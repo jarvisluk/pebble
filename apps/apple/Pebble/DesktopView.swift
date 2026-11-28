@@ -156,6 +156,9 @@ struct DesktopView: View {
                 let tab = StageStateOps.newTab(title: hub.t("stageNewTab"))
                 router.openStage(botId: nextBotId, tab: tab, replaceNew: false)
             }
+            if activeTab.kind == .desktop, let t = activeTab.target, !t.isEmpty, target != t {
+                target = t
+            }
             router.clearUnreadLatestStage(botId: nextBotId)
         }
         .onChange(of: hub.supports("stage.files")) { _, canFiles in
@@ -282,6 +285,13 @@ struct DesktopView: View {
             }
             .help(hub.t("deskChatSidebar"))
             .accessibilityLabel(hub.t("deskChatSidebar"))
+        } third: {
+            if !resolvedBotId.isEmpty {
+                StageBotSwitcher(selectedBotId: resolvedBotId) { nextId in
+                    chatBotId = nextId
+                    router.openBot(nextId)
+                }
+            }
         }
 
         ToolbarItemGroup(placement: .hubTrailing) {

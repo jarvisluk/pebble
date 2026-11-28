@@ -88,6 +88,7 @@ import ai.pebble.android.data.errText
 import ai.pebble.android.data.formatStamp
 import ai.pebble.android.data.parseIsoInstant
 import ai.pebble.android.ui.theme.BotAccent
+import ai.pebble.android.ui.desktop.StageBotDropdownMenu
 import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.LocalPalette
@@ -136,10 +137,11 @@ internal fun ChatTopBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box {
+                val canSwitchBot = onSelectBot != null && store.bots.isNotEmpty()
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .then(if (store.bots.size > 1) Modifier.clickable { botSwitcherOpen = true } else Modifier)
+                        .then(if (canSwitchBot) Modifier.clickable { botSwitcherOpen = true } else Modifier)
                         .padding(vertical = 2.dp, horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -162,30 +164,17 @@ internal fun ChatTopBar(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (store.bots.size > 1) {
+                    if (canSwitchBot) {
                         Icon(painterResource(PebbleIcons.KeyboardArrowDown), contentDescription = null, tint = p.mute, modifier = Modifier.size(16.dp))
                     }
                 }
-                DropdownMenu(
+                StageBotDropdownMenu(
+                    store = store,
+                    selectedBotId = botId,
                     expanded = botSwitcherOpen,
                     onDismissRequest = { botSwitcherOpen = false },
-                    containerColor = p.card,
-                ) {
-                    store.bots.forEach { b ->
-                        DropdownMenuItem(
-                            text = { Text(b.displayName, color = p.text) },
-                            trailingIcon = {
-                                if (b.id == botId) {
-                                    Icon(painterResource(PebbleIcons.Check), contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
-                                }
-                            },
-                            onClick = {
-                                botSwitcherOpen = false
-                                onSelectBot?.invoke(b.id)
-                            },
-                        )
-                    }
-                }
+                    onSelectBot = { nextId -> onSelectBot?.invoke(nextId) },
+                )
             }
             Spacer(Modifier.weight(1f))
             if (onCloseSidebar != null) {

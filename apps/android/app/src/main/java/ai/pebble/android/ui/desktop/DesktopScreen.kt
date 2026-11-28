@@ -398,13 +398,13 @@ fun DesktopScreen(
                         }
                     },
                     title = {
-                        Text(
-                            text = currentBot?.displayName ?: store.t("stageLatestTab"),
-                            color = p.text,
-                            fontSize = PebbleFont.cardTitle,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        StageBotSwitcher(
+                            store = store,
+                            selectedBotId = resolvedBotId,
+                            onSelectBot = { nextId ->
+                                chatBotId = nextId
+                                router.openBot(nextId)
+                            },
                         )
                     },
                     actions = {

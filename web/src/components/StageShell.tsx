@@ -252,10 +252,12 @@ export const StageShell: React.FC<StageShellProps> = ({
           tabs={stageState.tabs}
           activeTabId={activeTab.id}
           chatOpen={deskChatOpen}
-          botName={activeBot?.name}
+          bots={bots}
+          activeBotId={activeBotId || ''}
           lang={lang}
           onBack={() => setDeskOpen(false)}
           onToggleChat={() => setDeskChatOpen((v) => !v)}
+          onSelectBot={(id) => void selectBot(id)}
           onSelectTab={onSelectStageTab}
           onCloseTab={onCloseStageTab}
           onNewTab={() => onOpenStageTab(createNewTab(t), false)}

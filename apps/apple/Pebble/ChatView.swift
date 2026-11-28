@@ -68,14 +68,10 @@ struct ChatView: View {
         let base = VStack(spacing: 0) {
             if inDesktopSidebar {
                 HStack(spacing: 8) {
-                    if hub.bots.count > 1 {
+                    if onSelectBot != nil, !hub.bots.isEmpty {
                         Menu {
-                            ForEach(hub.bots) { b in
-                                Button {
-                                    onSelectBot?(b.id)
-                                } label: {
-                                    Label(b.displayName, systemImage: b.id == botId ? "checkmark" : "bubble.left")
-                                }
+                            StageBotSwitcherMenuContent(selectedBotId: botId) { nextId in
+                                onSelectBot?(nextId)
                             }
                         } label: {
                             HStack(spacing: 6) {
@@ -85,6 +81,7 @@ struct ChatView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .menuIndicator(.hidden)
                         .buttonStyle(.plain)
                     } else {
                         sidebarTitleView
