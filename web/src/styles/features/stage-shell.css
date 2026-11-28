@@ -152,6 +152,11 @@
   flex: none;
   color: var(--accent);
 }
+@media (min-width: 821px) {
+  .desk-fs-shell.chat-open .stage-topbar .stage-bot-switcher {
+    display: none;
+  }
+}
 
 .stage-topbar-sep {
   width: 1px;

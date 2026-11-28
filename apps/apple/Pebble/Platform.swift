@@ -607,64 +607,6 @@ struct HubSplitLeadingToolbar<First: View, Second: View, Third: View>: ToolbarCo
     }
 }
 
-/// Toolbar-safe dropdown menu trigger that displays a rasterized avatar + title reliably on both macOS and iOS.
-/// On macOS, SwiftUI toolbar `Menu` converts its label into an `NSToolbarItem` and ignores custom `Canvas` views,
-/// so passing a pre-rendered `PlatformImage` via `Label` + `.titleAndIcon` keeps the colored avatar intact.
-struct HubToolbarImageMenu<MenuContent: View>: View {
-    let title: String
-    let image: PlatformImage?
-    let fallbackSystemImage: String
-    let helpText: String
-    @ViewBuilder var content: () -> MenuContent
-
-    var body: some View {
-        #if os(macOS)
-        Menu {
-            content()
-        } label: {
-            Label {
-                Text(title)
-            } icon: {
-                if let image {
-                    Image(platform: image)
-                        .renderingMode(.original)
-                } else {
-                    Image(systemName: fallbackSystemImage)
-                }
-            }
-            .labelStyle(.titleAndIcon)
-        }
-        .menuIndicator(.visible)
-        .help(helpText)
-        .accessibilityLabel(helpText)
-        .accessibilityValue(title)
-        #else
-        Menu {
-            content()
-        } label: {
-            HStack(spacing: 5) {
-                if let image {
-                    Image(platform: image)
-                        .renderingMode(.original)
-                } else {
-                    Image(systemName: fallbackSystemImage)
-                }
-                Text(title)
-                    .font(.system(size: AppFont.secondary, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: AppFont.caption, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 4)
-        }
-        .accessibilityLabel(helpText)
-        .accessibilityValue(title)
-        #endif
-    }
-}
-
 extension View {
     @ViewBuilder
     func inlineNavTitle() -> some View {

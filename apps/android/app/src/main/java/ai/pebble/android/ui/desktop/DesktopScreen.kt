@@ -581,10 +581,7 @@ fun DesktopScreen(
                                 botId = resolvedBotId,
                                 compact = false,
                                 inDesktopSidebar = true,
-                                onSelectBot = {
-                                    chatBotId = it
-                                    router.openBot(it)
-                                },
+                                onSelectBot = null,
                                 onOpenStageRef = { bid, ref ->
                                     router.openStageRef(bid, ref)
                                 },

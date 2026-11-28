@@ -68,7 +68,7 @@ struct ChatView: View {
         let base = VStack(spacing: 0) {
             if inDesktopSidebar {
                 HStack(spacing: 8) {
-                    if onSelectBot != nil, !hub.bots.isEmpty {
+                    if compact, onSelectBot != nil, !hub.bots.isEmpty {
                         Menu {
                             StageBotSwitcherMenuContent(selectedBotId: botId) { nextId in
                                 onSelectBot?(nextId)
