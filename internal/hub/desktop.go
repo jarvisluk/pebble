@@ -275,7 +275,7 @@ func (h *Hub) ResolveBotDesktopTarget(botID, explicitTarget string) (string, err
 	}
 
 	spec := desktop.ParseTarget(raw)
-	if spec.IsLocal() {
+	if spec.IsLocalFor(h.HostID()) {
 		if spec.IsVirtualSlot() && (h.localDeskPool == nil || !h.localDeskPool.VirtualSupported()) {
 			return "", errors.New("this host does not support dedicated virtual screens (Linux only)")
 		}
@@ -404,8 +404,9 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 	if err != nil {
 		return nil, err
 	}
+	selfHostID := h.HostID()
 	spec := desktop.ParseTarget(target)
-	if !spec.IsLocal() {
+	if !spec.IsLocalFor(selfHostID) {
 		h.touchActiveDesktopTarget(spec.HostKey())
 	}
 
@@ -416,7 +417,13 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 	}
 	h.activeDesktopTasks[target] = botID
 	h.desktopTaskMu.Unlock()
+	if h.desktop != nil {
+		h.desktop.BeginAITask(target, botID, h.BotName(botID), "", selfHostID)
+	}
 	defer func() {
+		if h.desktop != nil {
+			h.desktop.EndAITask(target, "")
+		}
 		h.desktopTaskMu.Lock()
 		if h.activeDesktopTasks[target] == botID {
 			delete(h.activeDesktopTasks, target)
@@ -425,7 +432,7 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 	}()
 
 	var taskEnv map[string]string
-	if spec.IsLocal() && h.localDeskPool != nil {
+	if spec.IsLocalFor(selfHostID) && h.localDeskPool != nil {
 		eng, err := h.localDeskPool.ForSlot(spec.VirtualSlot)
 		if err != nil {
 			return nil, err

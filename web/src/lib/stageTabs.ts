@@ -62,6 +62,15 @@ export function createFileTab(path: string, title?: string): StageTab {
   };
 }
 
+export function createDesktopGridTab(t: TranslateFn): StageTab {
+  return {
+    id: 'desktop_grid',
+    kind: 'desktop_grid',
+    title: t('stageAllScreens'),
+    closable: true,
+  };
+}
+
 export function createDesktopTab(t: TranslateFn, target = 'local', label?: string): StageTab {
   const resolved = (target || '').trim() || 'local';
   return {
@@ -114,6 +123,16 @@ export function stageTabFromRef(ref: StageRef, t: TranslateFn, botId?: string): 
       id: (ref.id || '').trim() || 'files',
       kind: 'files',
       title: (ref.title || '').trim() || t('stageFilesTab'),
+      subtitle: (ref.subtitle || '').trim() || undefined,
+      botId,
+      closable: ref.closable !== false,
+    };
+  }
+  if (kind === 'desktop_grid') {
+    return {
+      id: (ref.id || '').trim() || 'desktop_grid',
+      kind: 'desktop_grid',
+      title: (ref.title || '').trim() || t('stageAllScreens'),
       subtitle: (ref.subtitle || '').trim() || undefined,
       botId,
       closable: ref.closable !== false,

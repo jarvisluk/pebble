@@ -2,69 +2,195 @@ package desktop
 
 import "strings"
 
+// TargetKind classifies the physical machine scope of a desktop target.
+type TargetKind string
+
+const (
+	TargetKindLocal TargetKind = "local"
+	TargetKindHost  TargetKind = "host"
+	TargetKindNode  TargetKind = "node"
+)
+
 // TargetSpec represents a parsed desktop target string:
-//   - "local" (default local desktop)
-//   - "virtual:<slot>" (dedicated local Linux virtual display slot)
-//   - "<nodeId>" (remote node default desktop)
-//   - "<nodeId>:virtual:<slot>" (dedicated remote Linux virtual display slot)
+//   - "local" (legacy alias for the active host's default desktop)
+//   - "virtual:<slot>" (legacy alias for a dedicated local Linux virtual display slot)
+//   - "host:<hostId>" (canonical host-group machine main desktop)
+//   - "host:<hostId>:virtual:<slot>" (canonical host-group machine virtual slot)
+//   - "node:<nodeId>" or "<nodeId>" (execution node main desktop)
+//   - "node:<nodeId>:virtual:<slot>" or "<nodeId>:virtual:<slot>" (execution node virtual slot)
 type TargetSpec struct {
 	Raw         string
+	Kind        TargetKind
+	HostID      string
 	NodeID      string
 	VirtualSlot string
+	LegacyAlias bool
 }
 
 // ParseTarget normalizes and parses a desktop target identifier.
 func ParseTarget(raw string) TargetSpec {
 	t := strings.TrimSpace(raw)
 	if t == "" || strings.EqualFold(t, "local") {
-		return TargetSpec{Raw: "local"}
+		return TargetSpec{Raw: "local", Kind: TargetKindLocal, LegacyAlias: true}
 	}
-	if len(t) > len("local:virtual:") && strings.EqualFold(t[:len("local:virtual:")], "local:virtual:") {
+	lower := strings.ToLower(t)
+	if strings.HasPrefix(lower, "local:virtual:") {
 		slot := strings.TrimSpace(t[len("local:virtual:"):])
 		if slot == "" {
-			return TargetSpec{Raw: "local"}
+			return TargetSpec{Raw: "local", Kind: TargetKindLocal, LegacyAlias: true}
 		}
 		return TargetSpec{
 			Raw:         "virtual:" + slot,
+			Kind:        TargetKindLocal,
 			VirtualSlot: slot,
+			LegacyAlias: true,
 		}
 	}
-	if len(t) > len("virtual:") && strings.EqualFold(t[:len("virtual:")], "virtual:") {
+	if strings.HasPrefix(lower, "virtual:") {
 		slot := strings.TrimSpace(t[len("virtual:"):])
 		if slot == "" {
-			return TargetSpec{Raw: "local"}
+			return TargetSpec{Raw: "local", Kind: TargetKindLocal, LegacyAlias: true}
 		}
 		return TargetSpec{
 			Raw:         "virtual:" + slot,
+			Kind:        TargetKindLocal,
 			VirtualSlot: slot,
+			LegacyAlias: true,
 		}
 	}
-	if idx := strings.Index(strings.ToLower(t), ":virtual:"); idx > 0 {
+	if strings.HasPrefix(lower, "host:") {
+		rest := strings.TrimSpace(t[len("host:"):])
+		if rest == "" {
+			return TargetSpec{Raw: "local", Kind: TargetKindLocal, LegacyAlias: true}
+		}
+		if idx := strings.Index(strings.ToLower(rest), ":virtual:"); idx > 0 {
+			hostID := strings.TrimSpace(rest[:idx])
+			slot := strings.TrimSpace(rest[idx+len(":virtual:"):])
+			if hostID == "" {
+				return TargetSpec{Raw: "local", Kind: TargetKindLocal, LegacyAlias: true}
+			}
+			if slot == "" {
+				return TargetSpec{Raw: "host:" + hostID, Kind: TargetKindHost, HostID: hostID}
+			}
+			return TargetSpec{
+				Raw:         "host:" + hostID + ":virtual:" + slot,
+				Kind:        TargetKindHost,
+				HostID:      hostID,
+				VirtualSlot: slot,
+			}
+		}
+		return TargetSpec{
+			Raw:    "host:" + rest,
+			Kind:   TargetKindHost,
+			HostID: rest,
+		}
+	}
+	if strings.HasPrefix(lower, "node:") {
+		rest := strings.TrimSpace(t[len("node:"):])
+		if rest == "" {
+			return TargetSpec{Raw: "local", Kind: TargetKindLocal, LegacyAlias: true}
+		}
+		if idx := strings.Index(strings.ToLower(rest), ":virtual:"); idx > 0 {
+			nodeID := strings.TrimSpace(rest[:idx])
+			slot := strings.TrimSpace(rest[idx+len(":virtual:"):])
+			if nodeID == "" {
+				return TargetSpec{Raw: "local", Kind: TargetKindLocal, LegacyAlias: true}
+			}
+			if slot == "" {
+				return TargetSpec{Raw: "node:" + nodeID, Kind: TargetKindNode, NodeID: nodeID}
+			}
+			return TargetSpec{
+				Raw:         "node:" + nodeID + ":virtual:" + slot,
+				Kind:        TargetKindNode,
+				NodeID:      nodeID,
+				VirtualSlot: slot,
+			}
+		}
+		return TargetSpec{
+			Raw:    "node:" + rest,
+			Kind:   TargetKindNode,
+			NodeID: rest,
+		}
+	}
+	if idx := strings.Index(lower, ":virtual:"); idx > 0 {
 		nodeID := strings.TrimSpace(t[:idx])
 		slot := strings.TrimSpace(t[idx+len(":virtual:"):])
 		if nodeID == "" || strings.EqualFold(nodeID, "local") {
 			if slot == "" {
-				return TargetSpec{Raw: "local"}
+				return TargetSpec{Raw: "local", Kind: TargetKindLocal, LegacyAlias: true}
 			}
-			return TargetSpec{Raw: "virtual:" + slot, VirtualSlot: slot}
+			return TargetSpec{Raw: "virtual:" + slot, Kind: TargetKindLocal, VirtualSlot: slot, LegacyAlias: true}
 		}
 		if slot == "" {
-			return TargetSpec{Raw: nodeID, NodeID: nodeID}
+			return TargetSpec{Raw: nodeID, Kind: TargetKindNode, NodeID: nodeID, LegacyAlias: true}
 		}
 		return TargetSpec{
 			Raw:         nodeID + ":virtual:" + slot,
+			Kind:        TargetKindNode,
 			NodeID:      nodeID,
 			VirtualSlot: slot,
+			LegacyAlias: true,
 		}
 	}
 	return TargetSpec{
-		Raw:    t,
-		NodeID: t,
+		Raw:         t,
+		Kind:        TargetKindNode,
+		NodeID:      t,
+		LegacyAlias: true,
 	}
 }
 
+// CanonicalTarget converts raw into its cluster-wide canonical target ID when selfHostID is known.
+// If selfHostID is empty, local aliases remain "local" / "virtual:<slot>".
+func CanonicalTarget(raw, selfHostID string) string {
+	spec := ParseTarget(raw)
+	selfHostID = strings.TrimSpace(selfHostID)
+	switch spec.Kind {
+	case TargetKindLocal:
+		if selfHostID == "" {
+			return spec.Raw
+		}
+		if spec.VirtualSlot != "" {
+			return "host:" + selfHostID + ":virtual:" + spec.VirtualSlot
+		}
+		return "host:" + selfHostID
+	case TargetKindHost:
+		return spec.Raw
+	case TargetKindNode:
+		if spec.VirtualSlot != "" {
+			return "node:" + spec.NodeID + ":virtual:" + spec.VirtualSlot
+		}
+		return "node:" + spec.NodeID
+	default:
+		return spec.Raw
+	}
+}
+
+// EquivalentTarget reports whether two target strings refer to the same physical screen
+// on the given selfHostID (handling legacy "local" and bare "<nodeId>" aliases).
+func EquivalentTarget(a, b, selfHostID string) bool {
+	return CanonicalTarget(a, selfHostID) == CanonicalTarget(b, selfHostID)
+}
+
 func (t TargetSpec) IsLocal() bool {
-	return t.NodeID == ""
+	return t.Kind == TargetKindLocal || (t.NodeID == "" && t.HostID == "")
+}
+
+// IsLocalFor reports whether this target resolves to the local machine with ID selfHostID.
+func (t TargetSpec) IsLocalFor(selfHostID string) bool {
+	if t.IsLocal() {
+		return true
+	}
+	selfHostID = strings.TrimSpace(selfHostID)
+	return t.Kind == TargetKindHost && selfHostID != "" && t.HostID == selfHostID
+}
+
+// IsPeerHost reports whether this target refers to a different Host Group peer machine.
+func (t TargetSpec) IsPeerHost(selfHostID string) bool {
+	if t.Kind != TargetKindHost || t.HostID == "" {
+		return false
+	}
+	return t.HostID != strings.TrimSpace(selfHostID)
 }
 
 func (t TargetSpec) IsVirtualSlot() bool {
@@ -72,6 +198,9 @@ func (t TargetSpec) IsVirtualSlot() bool {
 }
 
 func (t TargetSpec) HostKey() string {
+	if t.Kind == TargetKindHost && t.HostID != "" {
+		return "host:" + t.HostID
+	}
 	if t.NodeID == "" {
 		return "local"
 	}

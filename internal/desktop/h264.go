@@ -474,7 +474,9 @@ func h264EncodersForOS() []string {
 	case "darwin":
 		return []string{"h264_videotoolbox", "libx264"}
 	case "linux":
-		return []string{"libx264"}
+		return []string{"h264_nvenc", "h264_vaapi", "libx264"}
+	case "windows":
+		return []string{"h264_nvenc", "h264_qsv", "h264_mf", "libx264"}
 	default:
 		return nil
 	}
@@ -497,11 +499,14 @@ func buildFFmpegH264Args(encoder string, env []string, srcW, srcH, w, h int, cfg
 			disp = ":0"
 		}
 		args = append(args, "-f", "x11grab", "-framerate", fps, "-i", disp)
+	case "windows":
+		args = append(args, "-f", "gdigrab", "-framerate", fps, "-draw_mouse", "1", "-i", "desktop")
 	}
 	if w > 0 && h > 0 && (w != evenDim(srcW) || h != evenDim(srcH)) {
 		args = append(args, "-vf", fmt.Sprintf("scale=%d:%d:flags=fast_bilinear", w, h))
 	}
-	if encoder == "h264_videotoolbox" {
+	switch encoder {
+	case "h264_videotoolbox":
 		args = append(args,
 			"-c:v", "h264_videotoolbox",
 			"-realtime", "1",
@@ -510,7 +515,29 @@ func buildFFmpegH264Args(encoder string, env []string, srcW, srcH, w, h int, cfg
 			"-bf", "0",
 			"-pix_fmt", "nv12",
 		)
-	} else {
+	case "h264_nvenc":
+		args = append(args,
+			"-c:v", "h264_nvenc",
+			"-preset", "p1",
+			"-tune", "ull",
+			"-bf", "0",
+			"-pix_fmt", "yuv420p",
+		)
+	case "h264_qsv":
+		args = append(args,
+			"-c:v", "h264_qsv",
+			"-preset", "veryfast",
+			"-bf", "0",
+			"-pix_fmt", "nv12",
+		)
+	case "h264_mf":
+		args = append(args,
+			"-c:v", "h264_mf",
+			"-rate_control", "cbr",
+			"-scenario", "display_remoting",
+			"-pix_fmt", "nv12",
+		)
+	default:
 		args = append(args,
 			"-c:v", "libx264",
 			"-preset", "ultrafast",

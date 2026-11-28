@@ -60,9 +60,9 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 
 	target := s.resolveDesktopTarget(r, "")
 	spec := desktop.ParseTarget(target)
-	if !spec.IsLocal() {
-		_ = sendWSError(r.Context(), conn, "", "remote node does not support H.264 video streaming")
-		_ = conn.Close(websocket.StatusUnsupportedData, "unsupported target")
+	selfHostID := s.selfHostID()
+	if !spec.IsLocalFor(selfHostID) {
+		s.serveRemoteDesktopWS(r.Context(), conn, selfHostID, target, spec)
 		return
 	}
 	eng, err := s.localDeskPool().ForSlot(spec.VirtualSlot)
@@ -106,14 +106,25 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 		return conn.Write(wctx, websocket.MessageText, b)
 	}
 
-	// Ordered input worker: serialize mouse/keyboard events so keydown/keyup and drags stay in order.
+	// Ordered input worker: serialize mouse/keyboard events and guarantee synthetic modifier/button release on disconnect.
+	inputSess := desktop.NewInputSession()
 	inputCh := make(chan desktop.UnifiedInput, 128)
+	defer func() {
+		if rels := inputSess.ReleaseEvents(); len(rels) > 0 {
+			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			for _, ev := range rels {
+				_ = eng.SendInput(rctx, ev)
+			}
+			rcancel()
+		}
+	}()
 	go func() {
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case ev := <-inputCh:
+				inputSess.Track(ev)
 				ictx, icancel := context.WithTimeout(ctx, 4*time.Second)
 				_ = eng.SendInput(ictx, ev)
 				icancel()
@@ -146,6 +157,14 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 						case <-ctx.Done():
 							return
 						}
+					}
+				}
+			case "blur":
+				for _, rel := range inputSess.ReleaseEvents() {
+					select {
+					case inputCh <- rel:
+					case <-ctx.Done():
+						return
 					}
 				}
 			case "keyframe":
@@ -361,7 +380,7 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 			}
 		}()
 
-		err := eng.StartVideoStream(
+		err := eng.SubscribeVideoStream(
 			sctx,
 			preset,
 			reqCodec,
@@ -474,6 +493,161 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 			})
 			_ = conn.Close(websocket.StatusInternalError, "stream failed")
 			return
+		}
+	}
+}
+
+func (s *HTTPServer) serveRemoteDesktopWS(
+	parentCtx context.Context,
+	conn *websocket.Conn,
+	selfHostID string,
+	target string,
+	spec desktop.TargetSpec,
+) {
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	var writeMu sync.Mutex
+	writeText := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		wctx, wcancel := context.WithTimeout(ctx, 3*time.Second)
+		defer wcancel()
+		return conn.Write(wctx, websocket.MessageText, b)
+	}
+	writeJPEG := func(jpegBytes []byte) error {
+		pkt := make([]byte, 1+len(jpegBytes))
+		pkt[0] = wsSoloFrameJPEG
+		copy(pkt[1:], jpegBytes)
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		wctx, wcancel := context.WithTimeout(ctx, 3*time.Second)
+		defer wcancel()
+		return conn.Write(wctx, websocket.MessageBinary, pkt)
+	}
+
+	sendRemoteInput := func(ictx context.Context, ev desktop.UnifiedInput) {
+		if spec.IsPeerHost(selfHostID) {
+			_ = s.callPeerDesktopJSON(ictx, spec.HostID, http.MethodPost, "/api/peer/desktop/input", withSlotInput(ev, spec.VirtualSlot), nil)
+			return
+		}
+		_ = s.callRemoteDesktop(ictx, spec.NodeID, "desktop_input", withSlotInput(ev, spec.VirtualSlot), 4*time.Second, nil)
+	}
+
+	inputSess := desktop.NewInputSession()
+	inputCh := make(chan desktop.UnifiedInput, 128)
+	defer func() {
+		if rels := inputSess.ReleaseEvents(); len(rels) > 0 {
+			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			for _, ev := range rels {
+				sendRemoteInput(rctx, ev)
+			}
+			rcancel()
+		}
+	}()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev := <-inputCh:
+				inputSess.Track(ev)
+				ictx, icancel := context.WithTimeout(ctx, 4*time.Second)
+				sendRemoteInput(ictx, ev)
+				icancel()
+			}
+		}
+	}()
+
+	go func() {
+		defer cancel()
+		for {
+			_, data, rerr := conn.Read(ctx)
+			if rerr != nil {
+				return
+			}
+			var msg wsClientMsg
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			switch msg.Type {
+			case "input":
+				ev := msg.Event
+				select {
+				case inputCh <- ev:
+				default:
+					if !strings.EqualFold(ev.Kind, "move") {
+						select {
+						case inputCh <- ev:
+						case <-ctx.Done():
+							return
+						}
+					}
+				}
+			case "blur":
+				for _, rel := range inputSess.ReleaseEvents() {
+					select {
+					case inputCh <- rel:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	lastHash := ""
+	sentMeta := false
+	ticker := time.NewTicker(160 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		fctx, fcancel := context.WithTimeout(ctx, 5*time.Second)
+		jpegBytes, hash, stateStr, unchanged, ferr := s.fetchGridThumb(fctx, selfHostID, target, 1440, 75, lastHash)
+		fcancel()
+
+		if ctx.Err() != nil {
+			return
+		}
+		if ferr != nil {
+			code := ""
+			if stateStr == "permission_denied" {
+				code = "screen_recording_denied"
+			}
+			_ = writeText(map[string]any{
+				"type":   "target_state",
+				"target": target,
+				"state":  stateStr,
+				"code":   code,
+				"error":  ferr.Error(),
+			})
+		} else {
+			if !sentMeta {
+				sentMeta = true
+				_ = writeText(map[string]any{
+					"type":    "meta",
+					"codec":   "jpeg",
+					"preset":  "medium",
+					"fps":     6,
+					"backend": "remote/ws-jpeg",
+				})
+			}
+			if !unchanged && len(jpegBytes) > 0 {
+				lastHash = hash
+				if werr := writeJPEG(jpegBytes); werr != nil {
+					return
+				}
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
 }

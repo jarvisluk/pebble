@@ -128,9 +128,11 @@ fun BotDetailScreen(
     showClose: Boolean = true,
     onClose: () -> Unit,
     onOpenDesktop: (String) -> Unit,
+    onOpenAllScreens: (() -> Unit)? = null,
     onOpenTask: (BotTask) -> Unit,
 ) {
     val p = LocalPalette.current
+    val scope = rememberCoroutineScope()
 
     var err by remember(botId) { mutableStateOf("") }
     var previewConnected by remember(botId) { mutableStateOf(false) }
@@ -139,13 +141,14 @@ fun BotDetailScreen(
     var previewUseFrame by remember(botId) { mutableStateOf(false) }
     var previewBitmap by remember(botId) { mutableStateOf<ImageBitmap?>(null) }
     var previewFrameError by remember(botId) { mutableStateOf("") }
+    var selectedPreviewTarget by remember(botId) { mutableStateOf<String?>(null) }
+    var targetMenuOpen by remember(botId) { mutableStateOf(false) }
+    val viewerClientId = remember { "android-side-${java.util.UUID.randomUUID().toString().take(8)}" }
     var editingRoutine by remember(botId) { mutableStateOf<RoutineItem?>(null) }
     var creatingRoutine by remember(botId) { mutableStateOf(false) }
 
     LaunchedEffect(botId) {
-        if (store.desktopTargets.isEmpty()) {
-            runCatching { store.refreshDesktopTargets() }
-        }
+        runCatching { store.refreshDesktopTargets() }
         runCatching { store.fetchBotTasks(botId) }
         runCatching { store.fetchRoutines(botId) }
     }
@@ -171,7 +174,8 @@ fun BotDetailScreen(
         }
     }
 
-    val previewTarget = store.takeovers.firstOrNull { it.botId == botId }?.target?.takeIf { it.isNotEmpty() }
+    val previewTarget = selectedPreviewTarget?.takeIf { it.isNotEmpty() }
+        ?: store.takeovers.firstOrNull { it.botId == botId }?.target?.takeIf { it.isNotEmpty() }
         ?: store.bots.firstOrNull { it.id == botId }?.desktopTarget?.takeIf { it.isNotEmpty() }
         ?: store.activeDesktopTarget.target.takeIf { it.isNotEmpty() }
         ?: "local"
@@ -191,6 +195,26 @@ fun BotDetailScreen(
         }
         lifecycleOwner.lifecycle.addObserver(obs)
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    LaunchedEffect(botId, previewTarget, previewBadgeLabel, store.isConnected, isStarted) {
+        if (!store.isConnected || !isStarted) return@LaunchedEffect
+        while (isActive) {
+            store.reportViewerFocus(
+                clientId = viewerClientId,
+                botId = botId,
+                mode = "single",
+                target = previewTarget,
+                name = previewBadgeLabel,
+            )
+            delay(45_000L)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            scope.launch { store.reportViewerFocus(clientId = viewerClientId, clear = true) }
+        }
     }
 
     LaunchedEffect(previewTarget, previewStreamKey) {
@@ -360,7 +384,71 @@ fun BotDetailScreen(
                             }
                         }
                     }
-                    if (previewTarget != "local") {
+                    if (store.desktopTargets.size > 1) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.60f))
+                                    .clickable { targetMenuOpen = true }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = previewBadgeLabel,
+                                    color = Color.White,
+                                    fontSize = PebbleFont.caption,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    painter = painterResource(PebbleIcons.ArrowDropDown),
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = targetMenuOpen,
+                                onDismissRequest = { targetMenuOpen = false },
+                                containerColor = p.card,
+                            ) {
+                                store.desktopTargets.forEach { tr ->
+                                    DropdownMenuItem(
+                                        text = { Text(tr.displayName, color = p.text, fontSize = PebbleFont.secondary) },
+                                        trailingIcon = {
+                                            if (previewTarget == tr.id) {
+                                                Icon(painterResource(PebbleIcons.Check), contentDescription = null, tint = p.text, modifier = Modifier.size(16.dp))
+                                            }
+                                        },
+                                        onClick = {
+                                            selectedPreviewTarget = tr.id
+                                            targetMenuOpen = false
+                                        },
+                                    )
+                                }
+                                if (onOpenAllScreens != null) {
+                                    HorizontalDivider(color = p.s2)
+                                    DropdownMenuItem(
+                                        text = { Text(store.t("stageAllScreens"), color = p.text, fontSize = PebbleFont.secondary) },
+                                        leadingIcon = {
+                                            Icon(painterResource(PebbleIcons.Devices), contentDescription = null, tint = p.text2, modifier = Modifier.size(16.dp))
+                                        },
+                                        onClick = {
+                                            targetMenuOpen = false
+                                            onOpenAllScreens()
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    } else if (previewTarget != "local") {
                         Text(
                             text = previewBadgeLabel,
                             color = Color.White,

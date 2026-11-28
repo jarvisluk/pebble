@@ -42,7 +42,7 @@ struct StageDesktopCanvas: View {
     }
 
     private var activeTakeover: TakeoverRequest? {
-        hub.takeovers.first { $0.target == target } ?? hub.takeovers.first
+        hub.takeovers.first { $0.target == target }
     }
 
     private var preferredStreamMode: StreamMode {
@@ -137,9 +137,6 @@ struct StageDesktopCanvas: View {
             frameFps = 0
             error = ""
             streamMode = preferredStreamMode
-            if hub.activeDesktopTarget.target != next {
-                Task { try? await hub.setActiveDesktopTarget(next) }
-            }
         }
         .task(id: "\(target)-\(streaming)-\(isActive)-\(windowVisible)") {
             guard isActive, windowVisible else { return }

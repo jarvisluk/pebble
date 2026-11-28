@@ -163,6 +163,88 @@ internal fun PebbleStore.makeDesktopWsUrlImpl(target: String, preset: String? = 
     return "$wsBase/api/desktop/stream/ws?target=${encodeURIComponent(target)}&codec=${encodeURIComponent(resolvedCodec)}$presetPart"
 }
 
+internal fun PebbleStore.makeDesktopGridWsUrlImpl(): String? {
+    if (baseURL.isBlank()) return null
+    val wsBase = when {
+        baseURL.startsWith("https://", ignoreCase = true) -> "wss://" + baseURL.substring(8)
+        baseURL.startsWith("http://", ignoreCase = true) -> "ws://" + baseURL.substring(7)
+        else -> return null
+    }
+    return "$wsBase/api/desktop/grid/ws"
+}
+
+internal suspend fun PebbleStore.fetchDesktopDirectoryImpl(): TargetsResp {
+    val d = api.call<TargetsResp>("/api/desktop/targets")
+    desktopTargets = d.targets.orEmpty()
+    d.activeTarget?.let { activeDesktopTarget = it }
+    takeovers = d.takeovers.orEmpty()
+    return d
+}
+
+internal suspend fun PebbleStore.wakeDesktopTargetImpl(target: String) {
+    api.rawText("/api/desktop/power", method = "POST", body = mapOf("target" to target, "action" to "wake"))
+}
+
+internal suspend fun PebbleStore.reportViewerFocusImpl(
+    clientId: String,
+    botId: String? = null,
+    mode: String = "single",
+    target: String? = null,
+    targets: List<String>? = null,
+    name: String? = null,
+    clear: Boolean = false,
+) {
+    if (!isConnected) return
+    val body = mutableMapOf<String, Any?>("clientId" to clientId)
+    if (clear) {
+        body["clear"] = true
+    } else {
+        body["mode"] = mode
+        if (!botId.isNullOrBlank()) body["botId"] = botId
+        if (!target.isNullOrBlank()) body["target"] = target
+        if (!targets.isNullOrEmpty()) body["targets"] = targets
+        if (!name.isNullOrBlank()) body["name"] = name
+    }
+    runCatching { api.rawText("/api/desktop/viewer", method = "POST", body = body) }
+}
+
+internal suspend fun PebbleStore.fetchClusterStatusImpl(): ClusterStatus {
+    val st = api.call<ClusterStatus>("/api/cluster/status")
+    clusterStatus = st
+    return st
+}
+
+internal suspend fun PebbleStore.reorderClusterHostsImpl(hostIds: List<String>) {
+    api.rawText("/api/cluster/hosts/reorder", method = "POST", body = mapOf("hostIds" to hostIds))
+}
+
+internal suspend fun PebbleStore.removeClusterHostImpl(hostId: String, confirmLocalAuth: Boolean) {
+    api.rawText(
+        "/api/cluster/hosts/remove",
+        method = "POST",
+        body = mapOf("hostId" to hostId, "confirmLocalAuth" to confirmLocalAuth),
+    )
+}
+
+internal suspend fun PebbleStore.syncClusterNowImpl() {
+    api.rawText("/api/sync/now", method = "POST")
+}
+
+internal suspend fun PebbleStore.fetchSyncConflictsImpl(diff: Boolean = true): List<SyncConflictDetail> {
+    val q = if (diff) "?diff=1" else ""
+    val items = api.call<SyncConflictsResp>("/api/sync/conflicts$q").items.orEmpty()
+    syncConflicts = items
+    return items
+}
+
+internal suspend fun PebbleStore.resolveSyncConflictImpl(id: String, action: String) {
+    api.rawText(
+        "/api/sync/conflicts/${encodeURIComponent(id)}/resolve",
+        method = "POST",
+        body = mapOf("action" to action),
+    )
+}
+
 internal suspend fun PebbleStore.sendDesktopInputImpl(body: Map<String, Any?>) {
     api.rawText("/api/desktop/input", method = "POST", body = body)
 }

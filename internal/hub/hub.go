@@ -383,6 +383,30 @@ func (h *Hub) BroadcastUpdateStatus(payload any) {
 	})
 }
 
+// BroadcastEvent emits a server-side SSE event to all connected clients.
+func (h *Hub) BroadcastEvent(eventType, botID string, payload any) {
+	if h == nil || eventType == "" {
+		return
+	}
+	h.broadcast(Event{
+		Type:    eventType,
+		BotID:   botID,
+		Payload: payload,
+	})
+}
+
+// HostID returns this hub's stable host identifier (persisted in SQLite when available).
+func (h *Hub) HostID() string {
+	fallback, _ := os.Hostname()
+	if fallback == "" {
+		fallback = "pebble"
+	}
+	if h != nil && h.store != nil {
+		return h.store.GetOrCreateHostID(fallback)
+	}
+	return fallback
+}
+
 func (h *Hub) PushStatus() push.Status {
 	if h.push == nil {
 		return push.Status{Mode: "disabled"}

@@ -736,10 +736,126 @@ struct ActiveDesktopTarget: Codable, Equatable {
     var expiresAt: String?
 }
 
+struct DesktopMachineVirtualScreen: Decodable, Identifiable, Hashable {
+    var id: String
+    var canonicalId: String?
+    var slot: String?
+    var name: String?
+    var powerState: String?
+    var boundBotIds: [String]?
+    var screen: ScreenState?
+}
+
+struct DesktopMachine: Decodable, Identifiable, Hashable {
+    var machineId: String
+    var kind: String?
+    var hostId: String?
+    var nodeId: String?
+    var priority: Int?
+    var roleState: String?
+    var name: String?
+    var os: String?
+    var arch: String?
+    var online: Bool?
+    var powerState: String?
+    var capabilities: [String]?
+    var primaryTargetId: String?
+    var canonicalId: String?
+    var boundBotIds: [String]?
+    var screen: ScreenState?
+    var virtualScreens: [DesktopMachineVirtualScreen]?
+
+    var id: String { primaryTargetId ?? machineId }
+    var displayName: String { (name ?? "").isEmpty ? id : name! }
+}
+
 struct TargetsResp: Decodable {
+    var clusterActiveHostId: String?
+    var machines: [DesktopMachine]?
     var targets: [DesktopTarget]?
     var activeTarget: ActiveDesktopTarget?
     var takeovers: [TakeoverRequest]?
+}
+
+struct ClusterBotBadge: Decodable, Identifiable, Hashable {
+    var id: String
+    var name: String?
+    var avatar: String?
+    var color: String?
+}
+
+struct ClusterHostView: Decodable, Identifiable, Hashable {
+    var hostId: String
+    var name: String
+    var os: String?
+    var arch: String?
+    var priority: Int
+    var rank: Int
+    var isSelf: Bool
+    var roleState: String
+    var online: Bool
+    var lastSyncAt: String?
+    var allowPeerView: Bool?
+    var allowPeerControl: Bool?
+    var activeBots: [ClusterBotBadge]?
+
+    var id: String { hostId }
+}
+
+struct ClusterNodeView: Decodable, Identifiable, Hashable {
+    var id: String
+    var name: String?
+    var os: String?
+    var arch: String?
+    var online: Bool
+    var permissions: [String]?
+    var workspaces: [NodeWorkspace]?
+    var maxPermissionMode: String?
+    var activeBots: [ClusterBotBadge]?
+
+    var displayName: String { (name ?? "").isEmpty ? id : name! }
+}
+
+struct ClusterMobileView: Decodable, Identifiable, Hashable {
+    var deviceId: String
+    var name: String
+    var platform: String
+    var connectedHost: String?
+    var lastSeenAt: String?
+
+    var id: String { deviceId }
+}
+
+struct SyncConflictDetail: Decodable, Identifiable, Hashable {
+    var conflictId: String
+    var path: String
+    var localHost: String?
+    var remoteHost: String?
+    var conflictPath: String
+    var status: String
+    var resolution: String?
+    var createdAt: String
+    var localPreview: String?
+    var conflictPreview: String?
+
+    var id: String { conflictId }
+}
+
+struct SyncConflictsResp: Decodable {
+    var items: [SyncConflictDetail]?
+}
+
+struct ClusterStatus: Decodable, Equatable {
+    var selfHostId: String
+    var activeHostId: String
+    var roleState: String
+    var offline: Bool?
+    var hosts: [ClusterHostView]
+    var nodes: [ClusterNodeView]
+    var mobileClients: [ClusterMobileView]
+    var conflicts: [SyncConflictDetail]?
+    var lastMergeSummary: String?
+    var lastMergedAt: String?
 }
 
 struct ActiveTargetResp: Decodable {
@@ -853,6 +969,7 @@ enum StageKind: String, Codable, Hashable {
     case files
     case file
     case desktop
+    case desktopGrid = "desktop_grid"
     case task
     case browser
     case artifact

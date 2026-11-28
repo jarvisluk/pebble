@@ -18,7 +18,7 @@ import (
 	"bot-hub/internal/state"
 )
 
-const MaxSyncFileSize = 25 * 1024 * 1024 // 25 MiB
+const MaxSyncFileSize = 50 * 1024 * 1024 // 50 MiB
 
 // FileEntry describes a single syncable file or deletion tombstone inside workspaces/ or media/.
 type FileEntry struct {
@@ -409,6 +409,16 @@ func ApplyRemoteFileEntry(
 				UpdatedBy: remote.UpdatedBy,
 				UpdatedAt: remote.UpdatedAt,
 			})
+			if conflictPath != "" {
+				_, _ = store.RecordSyncConflict(state.SyncConflict{
+					Path:         remote.Path,
+					LocalHost:    localHostID,
+					RemoteHost:   remote.UpdatedBy,
+					WinnerSHA:    remote.SHA256,
+					ConflictSHA:  rec.SHA256,
+					ConflictPath: conflictPath,
+				})
+			}
 			return true, conflictPath, nil
 		}
 
@@ -422,6 +432,16 @@ func ApplyRemoteFileEntry(
 		}
 		rec.VCJSON = mergedVC.MarshalJSONString()
 		_ = store.UpsertSyncFile(rec)
+		if conflictPath != "" {
+			_, _ = store.RecordSyncConflict(state.SyncConflict{
+				Path:         remote.Path,
+				LocalHost:    localHostID,
+				RemoteHost:   remote.UpdatedBy,
+				WinnerSHA:    rec.SHA256,
+				ConflictSHA:  remote.SHA256,
+				ConflictPath: conflictPath,
+			})
+		}
 		return false, conflictPath, nil
 	}
 }

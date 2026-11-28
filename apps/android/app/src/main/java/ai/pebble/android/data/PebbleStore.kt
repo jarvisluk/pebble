@@ -99,6 +99,10 @@ class PebbleStore(context: Context) {
         internal set
     var desktopTargets by mutableStateOf<List<DesktopTarget>>(emptyList())
         internal set
+    var clusterStatus by mutableStateOf<ClusterStatus?>(null)
+        internal set
+    var syncConflicts by mutableStateOf<List<SyncConflictDetail>>(emptyList())
+        internal set
     var activeDesktopTarget by mutableStateOf(ActiveDesktopTarget(target = "local"))
         internal set
     var serverInfo by mutableStateOf<ServerInfo?>(null)
@@ -473,6 +477,26 @@ class PebbleStore(context: Context) {
     suspend fun bindTailscale(authKey: String = "", controlUrl: String = "") = bindTailscaleImpl(authKey, controlUrl)
     suspend fun logoutTailscale() = logoutTailscaleImpl()
     suspend fun refreshDesktopTargets() : List<DesktopTarget> = refreshDesktopTargetsImpl()
+    suspend fun fetchDesktopDirectory(): TargetsResp = fetchDesktopDirectoryImpl()
+    suspend fun wakeDesktopTarget(target: String) = wakeDesktopTargetImpl(target)
+    suspend fun reportViewerFocus(
+        clientId: String,
+        botId: String? = null,
+        mode: String = "single",
+        target: String? = null,
+        targets: List<String>? = null,
+        name: String? = null,
+        clear: Boolean = false,
+    ) = reportViewerFocusImpl(clientId, botId, mode, target, targets, name, clear)
+    fun makeDesktopGridWsUrl(): String? = makeDesktopGridWsUrlImpl()
+    suspend fun fetchClusterStatus(): ClusterStatus = fetchClusterStatusImpl()
+    suspend fun refreshClusterStatus(): ClusterStatus = fetchClusterStatusImpl()
+    suspend fun reorderClusterHosts(hostIds: List<String>) = reorderClusterHostsImpl(hostIds)
+    suspend fun removeClusterHost(hostId: String, confirmLocalAuth: Boolean) = removeClusterHostImpl(hostId, confirmLocalAuth)
+    suspend fun syncClusterNow() = syncClusterNowImpl()
+    suspend fun fetchSyncConflicts(diff: Boolean = true): List<SyncConflictDetail> = fetchSyncConflictsImpl(diff)
+    suspend fun refreshSyncConflicts(diff: Boolean = true): List<SyncConflictDetail> = fetchSyncConflictsImpl(diff)
+    suspend fun resolveSyncConflict(id: String, action: String) = resolveSyncConflictImpl(id, action)
     suspend fun setActiveDesktopTarget(target: String) = setActiveDesktopTargetImpl(target)
     suspend fun fetchDesktopState(target: String) : DesktopState = fetchDesktopStateImpl(target)
     suspend fun fetchDesktopPermissions(target: String) : DesktopPermissionsResp = fetchDesktopPermissionsImpl(target)

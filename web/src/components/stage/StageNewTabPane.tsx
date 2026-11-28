@@ -16,7 +16,8 @@ interface StageNewTabPaneProps {
   nodes: NodeInfo[];
   lang: ResolvedLang;
   onOpenFiles: () => void;
-  onOpenDesktop: () => void;
+  onOpenAllScreens: () => void;
+  onOpenDesktop: (target?: string, label?: string) => void;
   onOpenTask: (task: BotTask) => void;
 }
 
@@ -34,12 +35,20 @@ export const StageNewTabPane: React.FC<StageNewTabPaneProps> = ({
   nodes,
   lang,
   onOpenFiles,
+  onOpenAllScreens,
   onOpenDesktop,
   onOpenTask,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
 
   const items: LauncherItem[] = [];
+  items.push({
+    id: 'desktop_grid',
+    kind: 'desktop_grid',
+    title: t('stageAllScreens'),
+    desc: t('stageAllScreensDesc'),
+    onClick: onOpenAllScreens,
+  });
   if (canUseFiles) {
     items.push({
       id: 'files',
@@ -54,8 +63,13 @@ export const StageNewTabPane: React.FC<StageNewTabPaneProps> = ({
     kind: 'desktop',
     title: t('remoteDesktop'),
     desc: t('stageDesktopTabDesc'),
-    onClick: onOpenDesktop,
+    onClick: () => onOpenDesktop(),
   });
+
+  const onlineDesktopNodes = useMemo(
+    () => nodes.filter((n) => n.connected && (n.permissions || []).includes('desktop')),
+    [nodes]
+  );
 
   const launcherTasks = useMemo(() => tasksForStageLauncher(tasks, 8), [tasks]);
 
@@ -89,6 +103,40 @@ export const StageNewTabPane: React.FC<StageNewTabPaneProps> = ({
             </button>
           ))}
         </div>
+
+        {onlineDesktopNodes.length > 0 && (
+          <div className="stage-new-tasks">
+            <div className="stage-new-sec">
+              <span>{t('stageOnlineScreens')}</span>
+              <span className="stage-new-sec-cnt">{onlineDesktopNodes.length}</span>
+            </div>
+            <div className="stage-launcher-list">
+              {onlineDesktopNodes.map((n) => (
+                <button
+                  key={n.id}
+                  type="button"
+                  className="stage-launcher-row"
+                  onClick={() => onOpenDesktop(n.id, n.name || n.id)}
+                >
+                  <span className="stage-launcher-ico">
+                    <StageIcon kind="desktop" />
+                  </span>
+                  <span className="stage-launcher-main">
+                    <span className="stage-launcher-title">{n.name || n.id}</span>
+                    <span className="stage-launcher-desc">
+                      {[n.os, n.arch].filter(Boolean).join(' · ') || n.id}
+                    </span>
+                  </span>
+                  <span className="stage-launcher-chev">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {launcherTasks.length > 0 && (
           <div className="stage-new-tasks">

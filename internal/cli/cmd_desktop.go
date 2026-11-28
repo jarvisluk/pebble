@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -15,7 +16,7 @@ import (
 
 func runDesktopCmd(ctx context.Context, args []string, cwd string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: pebble desktop <task|takeover|setup|power|targets> [flags]")
+		return errors.New("usage: pebble desktop <task|takeover|setup|power|targets|focus> [flags]")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -28,7 +29,27 @@ func runDesktopCmd(ctx context.Context, args []string, cwd string, stdout, stder
 			return err
 		}
 		c := resolveClient(co, cwd)
-		body, err := c.DoJSON(ctx, http.MethodGet, "/api/desktop/targets", nil)
+		path := "/api/desktop/targets"
+		if bid := strings.TrimSpace(c.SelfBotID()); bid != "" {
+			path += "?botId=" + url.QueryEscape(bid)
+		}
+		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, body)
+
+	case "focus":
+		fs := newSubFlagSet("desktop focus", stderr, &co)
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		path := "/api/desktop/viewer"
+		if bid := strings.TrimSpace(c.SelfBotID()); bid != "" {
+			path += "?botId=" + url.QueryEscape(bid)
+		}
+		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
 		if err != nil {
 			return err
 		}

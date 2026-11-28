@@ -147,6 +147,7 @@ fun DesktopScreen(
 
     var keyMenuOpen by remember { mutableStateOf(false) }
     var settingsMenuOpen by remember { mutableStateOf(false) }
+    val viewerClientId = remember { "android-stage-${java.util.UUID.randomUUID().toString().take(8)}" }
 
     LaunchedEffect(activeTab?.id, activeTab?.target) {
         if (activeKind == StageKind.DESKTOP) {
@@ -169,7 +170,7 @@ fun DesktopScreen(
     }
 
     val activeTakeover = remember(store.takeovers, target) {
-        store.takeovers.firstOrNull { it.target == target } ?: store.takeovers.firstOrNull()
+        store.takeovers.firstOrNull { it.target == target }
     }
 
     val hasBoundTarget = !currentBot?.desktopTarget.isNullOrEmpty()
@@ -197,9 +198,6 @@ fun DesktopScreen(
         streamMeta = router.desktopStream.currentMetaFor(nextKey) ?: cached?.second
         streamErr = ""
         error = ""
-        if (store.activeDesktopTarget.target != next) {
-            runCatching { store.setActiveDesktopTarget(next) }
-        }
     }
 
     LaunchedEffect(store.serverInfo, store.unsupportedCaps, target) {
@@ -218,6 +216,40 @@ fun DesktopScreen(
         }
         lifecycleOwner.lifecycle.addObserver(obs)
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    LaunchedEffect(store.isConnected, isStarted, activeKind, target, resolvedBotId, targets) {
+        if (!store.isConnected || !isStarted) return@LaunchedEffect
+        if (activeKind != StageKind.DESKTOP && activeKind != StageKind.DESKTOP_GRID) {
+            store.reportViewerFocus(clientId = viewerClientId, clear = true)
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            if (activeKind == StageKind.DESKTOP_GRID) {
+                store.reportViewerFocus(
+                    clientId = viewerClientId,
+                    botId = resolvedBotId,
+                    mode = "grid",
+                    targets = targets.map { it.id },
+                )
+            } else {
+                val label = targets.firstOrNull { it.id == target }?.displayName ?: target
+                store.reportViewerFocus(
+                    clientId = viewerClientId,
+                    botId = resolvedBotId,
+                    mode = "single",
+                    target = target,
+                    name = label,
+                )
+            }
+            delay(45_000L)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            scope.launch { store.reportViewerFocus(clientId = viewerClientId, clear = true) }
+        }
     }
 
     LaunchedEffect(target, streaming, activeKind, isStarted, streamMode) {
@@ -623,17 +655,41 @@ fun DesktopScreen(
                                             StageStateOps.filesTab(title = store.t("stageFilesTab")),
                                         )
                                     },
-                                    onOpenDesktop = {
-                                        val preferredTarget = currentBot?.desktopTarget?.takeIf { it.isNotBlank() } ?: target
+                                    onOpenAllScreens = {
                                         router.replaceNewOrOpenStageTab(
                                             stageBotKey,
-                                            StageStateOps.desktopTab(target = preferredTarget, title = store.t("stageDesktopTab")),
+                                            StageStateOps.desktopGridTab(title = store.t("stageAllScreens")),
+                                        )
+                                    },
+                                    onOpenDesktop = { customTarget, customLabel ->
+                                        val preferredTarget = customTarget?.takeIf { it.isNotBlank() }
+                                            ?: currentBot?.desktopTarget?.takeIf { it.isNotBlank() }
+                                            ?: target
+                                        router.replaceNewOrOpenStageTab(
+                                            stageBotKey,
+                                            StageStateOps.desktopTab(
+                                                target = preferredTarget,
+                                                title = customLabel?.takeIf { it.isNotBlank() } ?: store.t("stageDesktopTab"),
+                                            ),
                                         )
                                     },
                                     onOpenTask = { task ->
                                         router.replaceNewOrOpenStageTab(
                                             stageBotKey,
                                             StageStateOps.taskTab(task),
+                                        )
+                                    },
+                                )
+                                StageKind.DESKTOP_GRID -> StageDesktopGridView(
+                                    store = store,
+                                    isActive = activeKind == StageKind.DESKTOP_GRID,
+                                    isStarted = isStarted,
+                                    onFocusTarget = { dest, label ->
+                                        target = dest
+                                        router.openStage(
+                                            botId = stageBotKey,
+                                            tab = StageStateOps.desktopTab(target = dest, title = label),
+                                            replaceNew = false,
                                         )
                                     },
                                 )

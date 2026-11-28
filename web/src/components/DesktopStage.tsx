@@ -183,7 +183,7 @@ export const DesktopStage: React.FC<DesktopStageProps> = ({
     wheelTimerRef,
   });
 
-  const activeTakeover = takeovers.find((to) => to.target === target) || takeovers[0] || null;
+  const activeTakeover = takeovers.find((to) => to.target === target) || null;
   const dotClass =
     mode === 'webrtc' || mode === 'ws-h264' || mode === 'frame'
       ? 'd-dot ok'

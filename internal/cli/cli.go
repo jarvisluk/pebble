@@ -121,7 +121,7 @@ func printUsage() {
   pebble task     <list|get|spawn|read|send|cancel|approve>      Manage durable background bot tasks
   pebble memory   <search|list|get|save|forget|status|dream|reindex|import-magpie> [flags] Manage native Pebble memories
   pebble node     <list|exec|file> [flags]                       List or invoke remote computer nodes
-  pebble desktop  <task|takeover|setup|power|targets> [flags]    Delegate desktop GUI tasks, list targets, setup virtual desktop, or control power
+  pebble desktop  <task|takeover|setup|power|targets|focus> [flags] Delegate desktop GUI tasks, inspect viewer focus/targets, setup, or power
   pebble update   [check|auto|channel|proxy] [flags]             Check GitHub Releases for newer versions and configure update checks
   pebble version  [--json]                                       Print Pebble version and build metadata`)
 }

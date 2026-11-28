@@ -284,6 +284,21 @@ CREATE TABLE IF NOT EXISTS bot_stage_latest (
   stage_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+  conflict_id   TEXT PRIMARY KEY,
+  path          TEXT NOT NULL,
+  local_host    TEXT NOT NULL DEFAULT '',
+  remote_host   TEXT NOT NULL DEFAULT '',
+  winner_sha    TEXT NOT NULL DEFAULT '',
+  conflict_sha  TEXT NOT NULL DEFAULT '',
+  conflict_path TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL DEFAULT 'unresolved',
+  resolution    TEXT NOT NULL DEFAULT '',
+  created_at    TEXT NOT NULL,
+  resolved_at   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status ON sync_conflicts(status, created_at DESC);
 `
 
 // DB exposes the underlying SQLite database handle for derived index packages.
@@ -336,6 +351,10 @@ func openSQLite(dbPath string) (*sql.DB, error) {
 	if err := ensureBotTasksWorktreeColumns(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate bot_tasks worktree columns: %w", err)
+	}
+	if err := ensureMessagesSyncColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate messages sync columns: %w", err)
 	}
 	return db, nil
 }

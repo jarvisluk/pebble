@@ -79,6 +79,48 @@ func (a *Agent) execDesktop(ctx context.Context, action string, raw json.RawMess
 		_ = json.Unmarshal(raw, &args)
 		fr, err := eng.Frame(ctx, args.WindowID, args.MaxDim, args.Quality)
 		return jsonOut(fr, err)
+	case "desktop_thumb":
+		var args struct {
+			MaxDim          int    `json:"maxDim"`
+			Quality         int    `json:"quality"`
+			IfNoneMatchHash string `json:"ifNoneMatchHash"`
+		}
+		_ = json.Unmarshal(raw, &args)
+		if args.MaxDim <= 0 {
+			args.MaxDim = 640
+		}
+		if args.Quality <= 0 {
+			args.Quality = 62
+		}
+		fr, hash, powerState, err := eng.FrameIfAwake(ctx, args.MaxDim, args.Quality)
+		if errors.Is(err, desktop.ErrVirtualScreenAsleep) {
+			return jsonOut(map[string]any{
+				"asleep":     true,
+				"powerState": string(powerState),
+			}, nil)
+		}
+		if err != nil {
+			return Result{OK: false, Error: err.Error()}
+		}
+		if args.IfNoneMatchHash != "" && hash == args.IfNoneMatchHash {
+			return jsonOut(map[string]any{
+				"unchanged":  true,
+				"hash":       hash,
+				"powerState": string(powerState),
+			}, nil)
+		}
+		return jsonOut(map[string]any{
+			"jpegBase64":    fr.JPEGBase64,
+			"imageWidth":    fr.ImageWidth,
+			"imageHeight":   fr.ImageHeight,
+			"logicalX":      fr.LogicalX,
+			"logicalY":      fr.LogicalY,
+			"logicalWidth":  fr.LogicalWidth,
+			"logicalHeight": fr.LogicalHeight,
+			"hash":          hash,
+			"powerState":    string(powerState),
+			"timestamp":     fr.Timestamp,
+		}, nil)
 	case "desktop_input":
 		var ev desktop.UnifiedInput
 		if err := json.Unmarshal(raw, &ev); err != nil {

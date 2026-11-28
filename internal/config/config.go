@@ -15,6 +15,9 @@ const (
 	RoutineFailoverPrimaryOnly = "primary_only"
 	RoutineFailoverManual      = "manual"
 
+	RoutineOfflineDefer    = "defer"
+	RoutineOfflineRunLocal = "run_local"
+
 	PermissionModeAuto = "auto"
 	PermissionModeEdit = "edit"
 	PermissionModeAsk  = "ask"
@@ -41,6 +44,8 @@ type ScheduleConfig struct {
 	Model          string `json:"model,omitempty"`
 	MainDelivery   string `json:"mainDelivery,omitempty"`   // "receipt" (default) | "notify" | "none"
 	FailoverPolicy string `json:"failoverPolicy,omitempty"` // "auto" (default) | "primary_only" | "manual"
+	OfflinePolicy  string `json:"offlinePolicy,omitempty"`  // "defer" (default) | "run_local"
+	Timezone       string `json:"timezone,omitempty"`       // optional IANA timezone
 	PermissionMode string `json:"permissionMode,omitempty"` // "" (follow bot) | "auto" | "plan"
 	Enabled        *bool  `json:"enabled,omitempty"`
 }
@@ -82,6 +87,16 @@ func (s ScheduleConfig) EffectiveFailoverPolicy() string {
 		return RoutineFailoverManual
 	default:
 		return strings.ToLower(strings.TrimSpace(s.FailoverPolicy))
+	}
+}
+
+// EffectiveOfflinePolicy returns the normalized offline policy ("defer" default, or "run_local").
+func (s ScheduleConfig) EffectiveOfflinePolicy() string {
+	switch strings.ToLower(strings.TrimSpace(s.OfflinePolicy)) {
+	case RoutineOfflineRunLocal:
+		return RoutineOfflineRunLocal
+	default:
+		return RoutineOfflineDefer
 	}
 }
 
@@ -227,6 +242,21 @@ type DesktopConfig struct {
 	IdleFreezeMinutes     int    `json:"idleFreezeMinutes,omitempty"`     // default 5; <0 disables auto-freeze
 	IdleStopMinutes       int    `json:"idleStopMinutes,omitempty"`       // default 30; <0 disables auto-stop
 	StopOnlyWhenNoWindows *bool  `json:"stopOnlyWhenNoWindows,omitempty"` // default true
+	AllowPeerView         *bool  `json:"allowPeerView,omitempty"`         // local-only ceiling, default true
+	AllowPeerControl      *bool  `json:"allowPeerControl,omitempty"`      // local-only ceiling, default true
+}
+
+// ShouldAllowPeerView reports whether cluster peer hosts may view this machine's screen (default true).
+func (d DesktopConfig) ShouldAllowPeerView() bool {
+	return d.AllowPeerView == nil || *d.AllowPeerView
+}
+
+// ShouldAllowPeerControl reports whether cluster peer hosts may inject mouse/keyboard input (default true).
+func (d DesktopConfig) ShouldAllowPeerControl() bool {
+	if !d.ShouldAllowPeerView() {
+		return false
+	}
+	return d.AllowPeerControl == nil || *d.AllowPeerControl
 }
 
 func (d DesktopConfig) EffectiveMode() string {
@@ -327,12 +357,20 @@ type SyncPeerConfig struct {
 type SyncConfig struct {
 	Role               string            `json:"role,omitempty"`     // "primary" (default) | "standby"
 	Priority           int               `json:"priority,omitempty"` // default: primary=10, standby=20
+	ClusterName        string            `json:"clusterName,omitempty"`
+	AutoSync           *bool             `json:"autoSync,omitempty"` // default true when peers exist
+	IntervalSec        int               `json:"intervalSec,omitempty"`
+	DebounceMs         int               `json:"debounceMs,omitempty"`
 	PeerURL            string            `json:"peerUrl,omitempty"`
 	PeerToken          string            `json:"peerToken,omitempty"`
 	Peers              []SyncPeerConfig  `json:"peers,omitempty"`
 	FailoverTimeoutSec int               `json:"failoverTimeoutSec,omitempty"` // default: 90
 	Git                *SyncGitConfig    `json:"git,omitempty"`
 	WebDAV             *SyncWebDAVConfig `json:"webdav,omitempty"`
+}
+
+func (s *SyncConfig) AutoSyncEnabled() bool {
+	return s == nil || s.AutoSync == nil || *s.AutoSync
 }
 
 func (s *SyncConfig) EffectivePriority() int {

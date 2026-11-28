@@ -101,6 +101,7 @@ struct SettingsNetworkTab: View {
     }
 
     var body: some View {
+        DevicesMatrixCard(saved: $saved, error: $error)
         connectionOrManagedSection
         tailcatPairingSection
         hostTailscaleSection

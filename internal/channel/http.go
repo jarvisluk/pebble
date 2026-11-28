@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"bot-hub/internal/cluster"
 	"bot-hub/internal/config"
 	"bot-hub/internal/desktop"
 	"bot-hub/internal/hub"
@@ -56,6 +57,8 @@ type HTTPServer struct {
 	fallbackEngine *desktop.EnginePool
 	syncOnce       sync.Once
 	syncSvc        *syncer.Syncer
+	fleetOnce      sync.Once
+	fleetRt        *cluster.FleetRuntime
 
 	mediaTicketsMu sync.Mutex
 	mediaTickets   map[string]mediaTicket
@@ -211,6 +214,9 @@ func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
 	mux.HandleFunc("GET /api/harnesses/{id}/login", s.handleHarnessLoginStatus)
 
 	mux.HandleFunc("GET /api/desktop/targets", s.handleDesktopTargets)
+	mux.HandleFunc("GET /api/desktop/viewer", s.handleDesktopViewerGet)
+	mux.HandleFunc("PUT /api/desktop/viewer", s.handleDesktopViewerSet)
+	mux.HandleFunc("POST /api/desktop/viewer", s.handleDesktopViewerSet)
 	mux.HandleFunc("PUT /api/desktop/target", s.handleDesktopTargetSet)
 	mux.HandleFunc("POST /api/desktop/target", s.handleDesktopTargetSet)
 	mux.HandleFunc("GET /api/desktop/state", s.handleDesktopState)
@@ -223,6 +229,15 @@ func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
 	mux.HandleFunc("POST /api/desktop/stream/offer", s.handleDesktopStreamOffer)
 	mux.HandleFunc("POST /api/desktop/stream/close", s.handleDesktopStreamClose)
 	mux.HandleFunc("GET /api/desktop/stream/ws", s.handleDesktopStreamWS)
+	mux.HandleFunc("GET /api/desktop/grid/ws", s.handleDesktopGridWS)
+	mux.HandleFunc("POST /api/desktop/control/claim", s.handleDesktopControlClaim)
+	mux.HandleFunc("POST /api/desktop/control/release", s.handleDesktopControlRelease)
+	mux.HandleFunc("GET /api/peer/desktop/thumb", s.handlePeerDesktopThumb)
+	mux.HandleFunc("GET /api/peer/desktop/state", s.handlePeerDesktopState)
+	mux.HandleFunc("GET /api/peer/desktop/frame", s.handlePeerDesktopFrame)
+	mux.HandleFunc("GET /api/peer/desktop/windows", s.handlePeerDesktopWindows)
+	mux.HandleFunc("POST /api/peer/desktop/focus", s.handlePeerDesktopFocus)
+	mux.HandleFunc("POST /api/peer/desktop/input", s.handlePeerDesktopInput)
 	mux.HandleFunc("POST /api/desktop/setup", s.handleDesktopSetup)
 	mux.HandleFunc("POST /api/desktop/power", s.handleDesktopPower)
 	mux.HandleFunc("GET /api/desktop/takeovers", s.handleDesktopTakeovers)
@@ -246,8 +261,15 @@ func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
 	mux.HandleFunc("POST /api/nodes/disconnect", s.handleNodeDisconnect)
 	mux.HandleFunc("POST /api/nodes/{id}/call", s.handleNodeCall)
 
-	// Multi-host sync & optional WebDAV
+	// Multi-host cluster, sync & optional WebDAV
+	mux.HandleFunc("GET /api/cluster/status", s.handleClusterStatus)
+	mux.HandleFunc("POST /api/cluster/hosts/reorder", s.handleClusterHostsReorder)
+	mux.HandleFunc("POST /api/cluster/hosts/remove", s.handleClusterHostsRemove)
+	mux.HandleFunc("POST /api/cluster/yield", s.handleClusterYield)
 	mux.HandleFunc("GET /api/sync/status", s.handleSyncStatus)
+	mux.HandleFunc("POST /api/sync/now", s.handleSyncNow)
+	mux.HandleFunc("GET /api/sync/conflicts", s.handleSyncConflictsList)
+	mux.HandleFunc("POST /api/sync/conflicts/{id}/resolve", s.handleSyncConflictResolve)
 	mux.HandleFunc("GET /api/sync/portable", s.handleSyncPortableGet)
 	mux.HandleFunc("POST /api/sync/portable", s.handleSyncPortablePost)
 	mux.HandleFunc("GET /api/sync/manifest", s.handleSyncManifest)

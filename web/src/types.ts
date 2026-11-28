@@ -742,7 +742,124 @@ export interface WorkspaceFileContent {
   truncated?: boolean;
 }
 
-export type StageKind = 'new' | 'files' | 'file' | 'desktop' | 'task' | 'browser' | 'artifact' | 'mcp-app' | string;
+export type StageKind =
+  | 'new'
+  | 'files'
+  | 'file'
+  | 'desktop'
+  | 'desktop_grid'
+  | 'task'
+  | 'browser'
+  | 'artifact'
+  | 'mcp-app'
+  | string;
+
+export interface DesktopMachineVirtualScreen {
+  id: string;
+  canonicalId?: string;
+  slot?: string;
+  name: string;
+  powerState?: string;
+  boundBotIds?: string[];
+  screen?: ScreenState;
+}
+
+export interface DesktopMachine {
+  machineId: string;
+  kind: 'host' | 'node' | string;
+  hostId?: string;
+  nodeId?: string;
+  priority?: number;
+  roleState?: string;
+  name: string;
+  os?: string;
+  arch?: string;
+  online: boolean;
+  powerState?: string;
+  capabilities?: string[];
+  primaryTargetId: string;
+  canonicalId?: string;
+  boundBotIds?: string[];
+  screen?: ScreenState;
+  virtualScreens?: DesktopMachineVirtualScreen[];
+}
+
+export interface ClusterBotBadge {
+  id: string;
+  name: string;
+  avatar?: string;
+  color?: string;
+  task?: string;
+}
+
+export interface ClusterHostView {
+  hostId: string;
+  name: string;
+  os?: string;
+  arch?: string;
+  priority: number;
+  rank: number;
+  isSelf: boolean;
+  roleState: string;
+  online: boolean;
+  lastSyncAt?: string;
+  allowPeerView: boolean;
+  allowPeerControl: boolean;
+  activeBots?: ClusterBotBadge[];
+}
+
+export interface ClusterNodeView {
+  id: string;
+  name: string;
+  os?: string;
+  arch?: string;
+  online: boolean;
+  permissions?: string[];
+  workspaces?: NodeWorkspace[];
+  maxPermissionMode?: string;
+  activeBots?: ClusterBotBadge[];
+}
+
+export interface ClusterMobileView {
+  deviceId: string;
+  name: string;
+  platform: string;
+  connectedHost?: string;
+  lastSeenAt?: string;
+}
+
+export interface SyncConflictDetail {
+  conflictId: string;
+  path: string;
+  localHost?: string;
+  remoteHost?: string;
+  winnerSha?: string;
+  conflictSha?: string;
+  conflictPath: string;
+  status: 'unresolved' | 'resolved' | string;
+  resolution?: string;
+  createdAt: string;
+  resolvedAt?: string;
+  localPreview?: string;
+  conflictPreview?: string;
+  localSize?: number;
+  conflictSize?: number;
+  localMtime?: string;
+  conflictMtime?: string;
+}
+
+export interface ClusterStatus {
+  selfHostId: string;
+  activeHostId: string;
+  roleState: string;
+  offline?: boolean;
+  hosts: ClusterHostView[];
+  nodes: ClusterNodeView[];
+  mobileClients: ClusterMobileView[];
+  conflicts: SyncConflictDetail[];
+  lastMergeSummary?: string;
+  lastMergedAt?: string;
+}
 
 export interface StageRef {
   id?: string;

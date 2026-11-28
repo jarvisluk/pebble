@@ -113,7 +113,9 @@ fun NetworkSettingsTab(
             val n = async { runCatching { store.refreshNodes() } }
             val tc = async { runCatching { store.refreshTailcat() } }
             val ht = async { runCatching { store.refreshHostTailscale() } }
-            n.await(); tc.await(); ht.await()
+            val cl = async { runCatching { store.refreshClusterStatus() } }
+            val cf = async { runCatching { store.refreshSyncConflicts(diff = false) } }
+            n.await(); tc.await(); ht.await(); cl.await(); cf.await()
         }
         if (tsHostnameIn.isEmpty()) store.hostTailscale?.hostname?.takeIf { it.isNotEmpty() }?.let { tsHostnameIn = it }
         if (tsControlUrlIn.isEmpty()) store.hostTailscale?.controlUrl?.takeIf { it.isNotEmpty() }?.let { tsControlUrlIn = it }
@@ -218,6 +220,17 @@ fun NetworkSettingsTab(
             "disabled" -> store.t("tsNotBound")
             else -> t.error?.takeIf { it.isNotEmpty() } ?: store.t("tailcatErr")
         }
+    }
+
+    // Section 0: Devices Matrix & Fleet Priority
+    if (store.isConnected) {
+        DevicesMatrixCard(
+            store = store,
+            onOpenDesktop = onOpenDesktop,
+            onError = onError,
+            onSaved = onSaved,
+            onConfirm = onConfirm,
+        )
     }
 
     // Section 1: Current Connection

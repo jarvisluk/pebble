@@ -123,6 +123,8 @@ type Engine struct {
 	streamMu         sync.Mutex
 	streamLease      func()
 	streamLeaseCount int
+	hubMu            sync.Mutex
+	streamHub        *StreamHub
 	webrtcMu         sync.Mutex
 	webrtcSessions   map[string]*nativeWebRTCSession
 }
@@ -232,6 +234,13 @@ func (e *Engine) wakeMacDisplay(wait bool) bool {
 func (e *Engine) Close() {
 	if e == nil {
 		return
+	}
+	e.hubMu.Lock()
+	sh := e.streamHub
+	e.streamHub = nil
+	e.hubMu.Unlock()
+	if sh != nil {
+		sh.Close()
 	}
 	e.closePionSession("")
 	e.releaseStreamLease()

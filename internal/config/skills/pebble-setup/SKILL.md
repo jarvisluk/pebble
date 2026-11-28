@@ -165,6 +165,7 @@ Note: `pebble settings set` rejects empty strings for `--default-harness`, `--de
   - `pebble node list`
   - `pebble node exec [--node <id>] --command <cmd> [--cwd <dir>] [--timeout N]`
   - `pebble node file [--node <id>] --op read|write|list --path <path> [--content "..." | --content-file <path>] [--append]`
+  - `pebble desktop focus` (inspect which device/screen the user is currently viewing in Stage or the sidebar)
   - `pebble desktop targets`
   - `pebble desktop task --goal <goal> [--node <target>] [--app <app>] [--timeout N]`
   - `pebble desktop takeover --reason <reason> [--node <target>] [--app <app>]`

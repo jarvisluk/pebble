@@ -393,6 +393,13 @@ fun RootScaffold(
                             showClose = true,
                             onClose = { router.detailOpen = false },
                             onOpenDesktop = { router.openDesktop(it) },
+                            onOpenAllScreens = {
+                                router.openStage(
+                                    botId = bid,
+                                    tab = StageStateOps.desktopGridTab(title = store.t("stageAllScreens")),
+                                    replaceNew = false,
+                                )
+                            },
                             onOpenTask = { router.openTask(bid, it) },
                         )
                     } else {
@@ -516,6 +523,13 @@ fun RootScaffold(
                                 showClose = false,
                                 onClose = { router.detailOpen = false },
                                 onOpenDesktop = { router.openDesktop(it) },
+                                onOpenAllScreens = {
+                                    router.openStage(
+                                        botId = selId,
+                                        tab = StageStateOps.desktopGridTab(title = store.t("stageAllScreens")),
+                                        replaceNew = false,
+                                    )
+                                },
                                 onOpenTask = { router.openTask(selId, it) },
                             )
                         }
@@ -537,6 +551,13 @@ fun RootScaffold(
                             showClose = true,
                             onClose = { router.detailOpen = false },
                             onOpenDesktop = { router.openDesktop(it) },
+                            onOpenAllScreens = {
+                                router.openStage(
+                                    botId = selId,
+                                    tab = StageStateOps.desktopGridTab(title = store.t("stageAllScreens")),
+                                    replaceNew = false,
+                                )
+                            },
                             onOpenTask = { router.openTask(selId, it) },
                         )
                     }

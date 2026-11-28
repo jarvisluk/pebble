@@ -449,7 +449,11 @@ data class DesktopTarget(
     val powerState: String? = null,
     val backend: String? = null,
     val screen: ScreenState? = null,
-)
+) {
+    val displayName: String get() = name?.takeIf { it.isNotBlank() } ?: id
+    val isOnline: Boolean get() = supported != false
+    val isSleeping: Boolean get() = powerState == "asleep" || powerState == "sleeping"
+}
 
 @Serializable
 data class DesktopFrame(
@@ -770,10 +774,127 @@ data class TaskRollbackResult(
 @Serializable data class InterruptResp(val interrupted: Boolean? = null)
 @Serializable data class OkResp(val ok: Boolean? = null, val output: String? = null, val error: String? = null)
 @Serializable data class TicketResp(val ticket: String? = null)
+@Serializable
+data class DesktopMachineVirtualScreen(
+    val id: String,
+    val canonicalId: String? = null,
+    val slot: String? = null,
+    val name: String? = null,
+    val powerState: String? = null,
+    val boundBotIds: List<String>? = null,
+    val screen: ScreenState? = null,
+)
+
+@Serializable
+data class DesktopMachine(
+    val machineId: String,
+    val kind: String? = null,
+    val hostId: String? = null,
+    val nodeId: String? = null,
+    val priority: Int? = null,
+    val roleState: String? = null,
+    val name: String? = null,
+    val os: String? = null,
+    val arch: String? = null,
+    val online: Boolean? = null,
+    val powerState: String? = null,
+    val capabilities: List<String>? = null,
+    val primaryTargetId: String? = null,
+    val canonicalId: String? = null,
+    val boundBotIds: List<String>? = null,
+    val screen: ScreenState? = null,
+    val virtualScreens: List<DesktopMachineVirtualScreen>? = null,
+) {
+    val resolvedId: String get() = primaryTargetId?.takeIf { it.isNotBlank() } ?: machineId
+    val displayName: String get() = name?.takeIf { it.isNotBlank() } ?: resolvedId
+}
+
 @Serializable data class TargetsResp(
+    val clusterActiveHostId: String? = null,
+    val machines: List<DesktopMachine>? = null,
     val targets: List<DesktopTarget>? = null,
     val activeTarget: ActiveDesktopTarget? = null,
     val takeovers: List<TakeoverRequest>? = null,
+)
+
+@Serializable
+data class ClusterBotBadge(
+    val id: String,
+    val name: String? = null,
+    val avatar: String? = null,
+    val color: String? = null,
+)
+
+@Serializable
+data class ClusterHostView(
+    val hostId: String,
+    val name: String,
+    val os: String? = null,
+    val arch: String? = null,
+    val priority: Int = 10,
+    val rank: Int = 1,
+    val isSelf: Boolean = false,
+    val roleState: String = "active",
+    val online: Boolean = true,
+    val lastSyncAt: String? = null,
+    val allowPeerView: Boolean = true,
+    val allowPeerControl: Boolean = true,
+    val activeBots: List<ClusterBotBadge>? = null,
+)
+
+@Serializable
+data class ClusterNodeView(
+    val id: String,
+    val name: String? = null,
+    val os: String? = null,
+    val arch: String? = null,
+    val online: Boolean = false,
+    val permissions: List<String>? = null,
+    val workspaces: List<NodeWorkspace>? = null,
+    val maxPermissionMode: String? = null,
+    val activeBots: List<ClusterBotBadge>? = null,
+) {
+    val displayName: String get() = name?.takeIf { it.isNotBlank() } ?: id
+}
+
+@Serializable
+data class ClusterMobileView(
+    val deviceId: String,
+    val name: String,
+    val platform: String,
+    val connectedHost: String? = null,
+    val lastSeenAt: String? = null,
+)
+
+@Serializable
+data class SyncConflictDetail(
+    val conflictId: String,
+    val path: String,
+    val localHost: String? = null,
+    val remoteHost: String? = null,
+    val conflictPath: String = "",
+    val status: String = "unresolved",
+    val resolution: String? = null,
+    val createdAt: String = "",
+    val localPreview: String? = null,
+    val conflictPreview: String? = null,
+)
+
+@Serializable
+data class SyncConflictsResp(val items: List<SyncConflictDetail>? = null)
+
+@Serializable
+data class ClusterStatus(
+    val selfHostId: String = "",
+    val activeHostId: String = "",
+    val roleState: String = "standalone",
+    val offline: Boolean? = null,
+    val hosts: List<ClusterHostView> = emptyList(),
+    val nodes: List<ClusterNodeView> = emptyList(),
+    val mobileClients: List<ClusterMobileView> = emptyList(),
+    val conflicts: List<SyncConflictDetail>? = null,
+    val lastMergeSummary: String? = null,
+    val lastMergedAt: String? = null,
 )
 @Serializable data class ActiveTargetResp(val activeTarget: ActiveDesktopTarget? = null)
 @Serializable data class CommandsResp(val commands: List<SlashCommandItem>? = null)
@@ -791,6 +912,7 @@ enum class StageKind(val raw: String) {
     FILES("files"),
     FILE("file"),
     DESKTOP("desktop"),
+    DESKTOP_GRID("desktop_grid"),
     TASK("task"),
     BROWSER("browser"),
     ARTIFACT("artifact"),
@@ -834,6 +956,7 @@ data class StageRef(
                     val dest = target?.trim().orEmpty().ifEmpty { "local" }
                     if (dest == "local") "desktop" else "desktop:$dest"
                 }
+                StageKind.DESKTOP_GRID -> "desktop_grid"
                 StageKind.TASK -> "task:${taskId.orEmpty().ifEmpty { "default" }}"
                 StageKind.NEW -> "new"
                 StageKind.BROWSER -> "browser:${url.orEmpty().ifEmpty { "default" }}"

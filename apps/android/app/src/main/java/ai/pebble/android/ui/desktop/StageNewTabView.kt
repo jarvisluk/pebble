@@ -43,13 +43,15 @@ internal fun StageNewTabView(
     canUseFiles: Boolean,
     inWideStage: Boolean,
     onOpenFiles: () -> Unit,
-    onOpenDesktop: () -> Unit,
+    onOpenAllScreens: () -> Unit,
+    onOpenDesktop: (target: String?, label: String?) -> Unit,
     onOpenTask: (BotTask) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val p = LocalPalette.current
     val allTasks = store.tasks[botId].orEmpty()
     val launcherTasks = (allTasks.filter { it.isActive } + allTasks.filter { it.isTerminal }).take(8)
+    val onlineScreens = store.desktopTargets.filter { it.isOnline }
 
     Box(
         modifier = modifier
@@ -90,12 +92,94 @@ internal fun StageNewTabView(
                 }
 
                 StageLauncherCard(
+                    icon = PebbleIcons.Devices,
+                    title = store.t("stageAllScreens"),
+                    description = store.t("stageAllScreensDesc"),
+                    inWideStage = inWideStage,
+                    onClick = onOpenAllScreens,
+                )
+
+                StageLauncherCard(
                     icon = PebbleIcons.DesktopWindows,
                     title = store.t("stageDesktopTab"),
                     description = store.t("stageDesktopTabDesc"),
                     inWideStage = inWideStage,
-                    onClick = onOpenDesktop,
+                    onClick = { onOpenDesktop(null, null) },
                 )
+
+                if (onlineScreens.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = store.t("stageOnlineScreens"),
+                            color = p.mute,
+                            fontSize = PebbleFont.caption,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TagPill("${onlineScreens.size}", p.s1, p.text2)
+                    }
+
+                    onlineScreens.forEach { scr ->
+                        val shape = RoundedCornerShape(16.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(if (inWideStage) p.s1 else p.card)
+                                .border(0.5.dp, p.s2, shape)
+                                .clickable { onOpenDesktop(scr.id, scr.displayName) }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (inWideStage) p.card else p.s1),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painter = painterResource(PebbleIcons.DesktopWindows),
+                                    contentDescription = null,
+                                    tint = p.text,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = scr.displayName,
+                                    color = p.text,
+                                    fontSize = PebbleFont.cardTitle,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (scr.isSleeping) store.t("screenStatusAsleep") else store.t("online"),
+                                    color = p.text2,
+                                    fontSize = PebbleFont.caption,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Icon(
+                                painter = painterResource(PebbleIcons.ChevronRight),
+                                contentDescription = null,
+                                tint = p.mute,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
 
                 if (launcherTasks.isNotEmpty()) {
                     Row(
