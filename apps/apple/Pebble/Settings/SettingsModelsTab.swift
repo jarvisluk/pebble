@@ -21,8 +21,17 @@ struct SettingsModelsTab: View {
     @State private var defaultPermModeTouched = false
     @State private var defaultModel = ""
     @State private var defaultTouched = false
+    @State private var scAutoRotate = true
+    @State private var scRecentMessages = "16"
+    @State private var scMinRotateTokens = "24000"
+    @State private var scFallbackTtlSec = "300"
+    @State private var scTouched = false
     @State private var drafts: [String: BotDraft] = [:]
     @State private var touchedBots: Set<String> = []
+
+    @State var probeHarness = ""
+    @State var probeProvider = ""
+    @State var probeModel = ""
 
     @State var moreEnginesOpen = false
     @State var expandedInstall: Set<String> = []
@@ -52,6 +61,30 @@ struct SettingsModelsTab: View {
         return m.isEmpty ? "auto" : m
     }
 
+    private var baseScAutoRotate: Bool {
+        hub.settings?.sessionContext?.autoRotate ?? true
+    }
+
+    private var baseScRecentMessages: Int {
+        hub.settings?.sessionContext?.recentMessages ?? 16
+    }
+
+    private var baseScMinRotateTokens: Int {
+        hub.settings?.sessionContext?.minRotateTokens ?? 24000
+    }
+
+    private var baseScFallbackTtlSec: Int {
+        hub.settings?.sessionContext?.fallbackTtlSec ?? 300
+    }
+
+    private var sessionContextChanged: Bool {
+        guard scTouched else { return false }
+        return scAutoRotate != baseScAutoRotate
+            || scRecentMessages.trimmingCharacters(in: .whitespacesAndNewlines) != "\(baseScRecentMessages)"
+            || scMinRotateTokens.trimmingCharacters(in: .whitespacesAndNewlines) != "\(baseScMinRotateTokens)"
+            || scFallbackTtlSec.trimmingCharacters(in: .whitespacesAndNewlines) != "\(baseScFallbackTtlSec)"
+    }
+
     private func origModel(_ b: BotStatus) -> String {
         (b.modelInherited == true ? "" : (b.model ?? "")).trimmingCharacters(in: .whitespaces)
     }
@@ -69,26 +102,38 @@ struct SettingsModelsTab: View {
     }
 
     private var settingsChanged: Bool {
-        guard let s = hub.settings else { return false }
+        guard hub.settings != nil else { return false }
         return (defaultHarnessTouched && defaultHarness != baseDefaultHarness)
             || (defaultPermModeTouched && defaultPermMode != baseDefaultPermMode)
             || (defaultTouched && defaultModel.trimmingCharacters(in: .whitespaces) != baseDefaultModel)
+            || sessionContextChanged
     }
 
     private var dirty: Bool { settingsChanged || !botUpdates.isEmpty }
 
     var body: some View {
         defaultsAndBotsSection
+        sessionContextSection
+        cacheWindowsSection
         enginesSection
             .task(id: hub.isConnected) {
                 guard hub.isConnected else { return }
                 _ = try? await hub.loadSettings()
                 try? await hub.refreshBots()
+                _ = try? await hub.loadCacheWindows()
                 sync()
             }
             .task(id: "\(hub.isConnected)|\(hub.modelsGeneration)|\(installedHarnesses.map(\.id).joined(separator: ","))") {
                 guard hub.isConnected else { return }
                 await preloadAllModels(force: false)
+            }
+            .task(id: "\(hub.isConnected)|\(hub.activeCacheProbes.isEmpty)") {
+                guard hub.isConnected, !hub.activeCacheProbes.isEmpty else { return }
+                while !Task.isCancelled && !hub.activeCacheProbes.isEmpty {
+                    try? await Task.sleep(for: .seconds(5))
+                    if Task.isCancelled { return }
+                    _ = try? await hub.loadCacheWindows()
+                }
             }
             .onAppear {
                 sync()
@@ -107,6 +152,7 @@ struct SettingsModelsTab: View {
             .onChange(of: hub.settings?.defaultModel) { _, _ in sync() }
             .onChange(of: hub.settings?.defaultModels) { _, _ in sync() }
             .onChange(of: hub.settings?.harnesses) { _, _ in sync() }
+            .onChange(of: hub.settings?.sessionContext) { _, _ in sync() }
             .onChange(of: botSnapshotKeys) { _, _ in syncDrafts() }
     }
 
@@ -256,13 +302,76 @@ struct SettingsModelsTab: View {
         }
     }
 
+    // MARK: Card - Session Context Rotation
+
+    private var sessionContextSection: some View {
+        Section {
+            Toggle(hub.t("sessionContextAutoRotate"), isOn: scBinding($scAutoRotate))
+
+            HubFormField(label: hub.t("sessionContextRecentMessages")) {
+                TextField(
+                    hub.t("sessionContextRecentMessages"),
+                    text: scBinding($scRecentMessages),
+                    prompt: Text(hub.t("sessionContextRecentMessagesPh"))
+                )
+                .monoInput()
+                .numberPadKeyboard()
+            }
+
+            HubFormField(label: hub.t("sessionContextMinRotateTokens")) {
+                TextField(
+                    hub.t("sessionContextMinRotateTokens"),
+                    text: scBinding($scMinRotateTokens),
+                    prompt: Text(hub.t("sessionContextMinRotateTokensPh"))
+                )
+                .monoInput()
+                .numberPadKeyboard()
+            }
+
+            HubFormField(label: hub.t("sessionContextFallbackTtl")) {
+                TextField(
+                    hub.t("sessionContextFallbackTtl"),
+                    text: scBinding($scFallbackTtlSec),
+                    prompt: Text(hub.t("sessionContextFallbackTtlPh"))
+                )
+                .monoInput()
+                .numberPadKeyboard()
+            }
+        } header: {
+            Text(hub.t("sessionContextTitle"))
+        } footer: {
+            Text(hub.t("sessionContextDesc"))
+        }
+    }
+
+    private func scBinding<T: Equatable>(_ binding: Binding<T>) -> Binding<T> {
+        Binding(
+            get: { binding.wrappedValue },
+            set: {
+                guard $0 != binding.wrappedValue else { return }
+                binding.wrappedValue = $0
+                scTouched = true
+                saved = ""
+            }
+        )
+    }
+
     // MARK: Actions & Sync
 
     private func sync() {
-        guard let s = hub.settings else { return }
+        guard hub.settings != nil else { return }
         if !defaultHarnessTouched { defaultHarness = baseDefaultHarness }
         if !defaultPermModeTouched { defaultPermMode = baseDefaultPermMode }
         if !defaultTouched { defaultModel = baseDefaultModel }
+        if !scTouched {
+            scAutoRotate = baseScAutoRotate
+            scRecentMessages = "\(baseScRecentMessages)"
+            scMinRotateTokens = "\(baseScMinRotateTokens)"
+            scFallbackTtlSec = "\(baseScFallbackTtlSec)"
+        }
+        if probeHarness.isEmpty {
+            probeHarness = baseDefaultHarness.isEmpty ? (installedHarnesses.first?.id ?? "") : baseDefaultHarness
+        }
         syncDrafts()
     }
 
@@ -283,6 +392,7 @@ struct SettingsModelsTab: View {
             defaultHarnessTouched = false
             defaultPermModeTouched = false
             defaultTouched = false
+            scTouched = false
             touchedBots = []
             drafts = [:]
             sync()
@@ -292,6 +402,28 @@ struct SettingsModelsTab: View {
     private func saveAll() async -> Bool {
         error = ""
         saved = ""
+        var scPayload: [String: Any]? = nil
+        if sessionContextChanged {
+            let rmStr = scRecentMessages.trimmingCharacters(in: .whitespacesAndNewlines)
+            let mtStr = scMinRotateTokens.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ttlStr = scFallbackTtlSec.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let rm = rmStr.isEmpty ? baseScRecentMessages : Int(rmStr), rm >= 0,
+                  let mt = mtStr.isEmpty ? baseScMinRotateTokens : Int(mtStr), mt >= 0,
+                  let ttl = ttlStr.isEmpty ? baseScFallbackTtlSec : Int(ttlStr), ttl >= 0 else {
+                self.error = hub.t("sessionContextInvalidNumber")
+                return false
+            }
+            var dict: [String: Any] = [
+                "autoRotate": scAutoRotate,
+                "recentMessages": min(100, rm),
+                "minRotateTokens": mt,
+                "fallbackTtlSec": ttl,
+            ]
+            if let seedMax = hub.settings?.sessionContext?.seedMaxChars, seedMax > 0 {
+                dict["seedMaxChars"] = seedMax
+            }
+            scPayload = dict
+        }
         do {
             let hasLegacyOverride = !(hub.settings?.defaultModels?[defaultHarness] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
             let patch: [String: String]? = (defaultTouched || defaultHarnessTouched) && hasLegacyOverride
@@ -303,11 +435,13 @@ struct SettingsModelsTab: View {
                 defaultPermissionMode: defaultPermMode,
                 defaultModel: defaultModel.trimmingCharacters(in: .whitespaces),
                 defaultModelsPatch: patch,
+                sessionContext: scPayload,
                 botUpdates: botUpdates
             )
             defaultHarnessTouched = false
             defaultPermModeTouched = false
             defaultTouched = false
+            scTouched = false
             touchedBots = []
             drafts = [:]
             sync()

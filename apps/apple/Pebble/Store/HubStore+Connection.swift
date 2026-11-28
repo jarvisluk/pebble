@@ -112,6 +112,7 @@ extension HubStore {
             bots = list
             msgs = [:]; last = [:]; unread = [:]; tools = [:]; routines = [:]
             tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]
+            cacheWindowProfiles = []; activeCacheProbes = []
             resetModelsCache()
             usingStandby = isStandby
             connState = .connected
@@ -245,6 +246,7 @@ extension HubStore {
             await Tunnel.stop()
             baseURL = ""; authToken = ""
             bots = []; msgs = [:]; last = [:]
+            cacheWindowProfiles = []; activeCacheProbes = []
             serverInfo = nil; unsupportedCaps = []; dismissedCompatProto = 0
             connState = .idle
             connError = ""
@@ -307,6 +309,7 @@ extension HubStore {
             bots = list
             msgs = [:]; last = [:]; unread = [:]; tools = [:]; routines = [:]
             tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]
+            cacheWindowProfiles = []; activeCacheProbes = []
             resetModelsCache()
             connState = .connected
             connError = ""
@@ -371,6 +374,8 @@ extension HubStore {
         takeovers = []
         questions = []
         approvals = []
+        cacheWindowProfiles = []
+        activeCacheProbes = []
         settings = nil
         serverInfo = nil
         unsupportedCaps = []

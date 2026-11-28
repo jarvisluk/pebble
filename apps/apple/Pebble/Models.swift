@@ -14,10 +14,23 @@ struct ServerInfo: Codable, Equatable {
     var capabilities: [String]?
 }
 
+struct SessionContextConfig: Codable, Equatable, Hashable {
+    var autoRotate: Bool?
+    var recentMessages: Int?
+    var minRotateTokens: Int?
+    var seedMaxChars: Int?
+    var fallbackTtlSec: Int?
+}
+
 struct SessionRecord: Codable, Hashable {
     var sessionId: String?
     var turnCount: Int?
     var totalCostUsd: Double?
+    var lastCacheReadTokens: Int?
+    var lastCacheWriteTokens: Int?
+    var lastContextTokens: Int?
+    var lastCacheTouchAt: String?
+    var provider: String?
 }
 
 struct BotStatus: Codable, Identifiable, Hashable {
@@ -38,6 +51,7 @@ struct BotStatus: Codable, Identifiable, Hashable {
     var busy: Bool?
     var queued: Int?
     var session: SessionRecord?
+    var sessionContext: SessionContextConfig?
     var instructions: String?
     var latestStage: StageRef?
 
@@ -298,6 +312,7 @@ struct SettingsData: Codable {
     var sharedUserMd: String?
     var harnesses: [HarnessInfo]?
     var memory: MemoryConfig?
+    var sessionContext: SessionContextConfig?
 }
 
 struct TailcatStatus: Codable {
@@ -953,4 +968,76 @@ struct UpdateStatus: Codable, Equatable {
     var error: String?
     var errorCode: String?
     var config: UpdateConfig
+}
+
+struct CacheWindowProfile: Codable, Identifiable, Hashable {
+    var profileKey: String
+    var harness: String
+    var provider: String?
+    var model: String
+    var status: String?
+    var lowerBoundSec: Int?
+    var upperBoundSec: Int?
+    var estimatedTtlSec: Int?
+    var confidence: Double?
+    var sampleCount: Int?
+    var lastProbedAt: String?
+    var lastObservedAt: String?
+    var updatedAt: String?
+
+    var id: String { profileKey }
+
+    var effectiveStatus: String {
+        let s = (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? "unknown" : s
+    }
+
+    var displayTarget: String {
+        let prov = (provider ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return prov.isEmpty ? model : "\(prov) / \(model)"
+    }
+}
+
+struct CacheProbeJob: Codable, Identifiable, Hashable {
+    var profileKey: String
+    var harness: String
+    var provider: String?
+    var model: String
+    var phase: String?
+    var step: Int?
+    var lowerBoundSec: Int?
+    var upperBoundSec: Int?
+    var startedAt: String?
+    var message: String?
+    var error: String?
+
+    var id: String { profileKey }
+
+    var effectivePhase: String {
+        let p = (phase ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return p.isEmpty ? "smoke" : p
+    }
+
+    var isTerminal: Bool {
+        let p = effectivePhase
+        return p == "done" || p == "error" || p == "cancelled"
+    }
+
+    var displayTarget: String {
+        let prov = (provider ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return prov.isEmpty ? model : "\(prov) / \(model)"
+    }
+}
+
+struct CacheWindowsResponse: Decodable {
+    var profiles: [CacheWindowProfile]?
+    var activeProbes: [CacheProbeJob]?
+}
+
+struct CacheProbeCancelResp: Decodable {
+    var cancelled: Bool?
+}
+
+struct CacheProfileDeleteResp: Decodable {
+    var deleted: Bool?
 }
