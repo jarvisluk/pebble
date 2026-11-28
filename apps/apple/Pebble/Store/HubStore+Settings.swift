@@ -53,7 +53,6 @@ extension HubStore {
         defaultPermissionMode: String? = nil,
         defaultModel: String,
         defaultModelsPatch: [String: String]? = nil,
-        sessionContext: [String: Any]? = nil,
         botUpdates: [(id: String, harness: String, model: String)]
     ) async throws {
         if changed {
@@ -69,14 +68,15 @@ extension HubStore {
             if let defaultPermissionMode, !defaultPermissionMode.isEmpty {
                 body["defaultPermissionMode"] = defaultPermissionMode
             }
-            if let sessionContext {
-                body["sessionContext"] = sessionContext
-            }
             settings = try await callAPI("/api/settings", method: "PUT", body: body)
         }
         for u in botUpdates { try await updateBot(u.id, ["harness": u.harness, "model": u.model]) }
         try await loadSettings()
         try await refreshBots()
+    }
+
+    func saveSessionContext(_ sessionContext: [String: Any]) async throws {
+        settings = try await callAPI("/api/settings", method: "PUT", body: ["sessionContext": sessionContext])
     }
 
     // MARK: Prompt Cache Windows

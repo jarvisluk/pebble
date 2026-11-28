@@ -463,6 +463,13 @@ class PebbleStore(context: Context) {
         sessionContext: Map<String, Any?>? = null,
         botUpdates: List<Triple<String, String, String>>,
     ) = saveModelsSettingsImpl(changed, defaultHarness, defaultPermissionMode, defaultModel, defaultModelsPatch, sessionContext, botUpdates)
+    suspend fun saveSessionContext(
+        autoRotate: Boolean,
+        recentMessages: Int,
+        minRotateTokens: Int,
+        seedMaxChars: Int,
+        fallbackTtlSec: Int,
+    ) = saveSessionContextImpl(autoRotate, recentMessages, minRotateTokens, seedMaxChars, fallbackTtlSec)
     suspend fun loadCacheWindows(): CacheWindowsResponse = loadCacheWindowsImpl()
     suspend fun startCacheProbe(
         harness: String,

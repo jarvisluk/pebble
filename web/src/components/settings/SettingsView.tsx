@@ -12,6 +12,7 @@ import type {
 } from '../../types';
 import { translate } from '../../lib/i18n';
 import type { ViewDir, ViewState } from '../../lib/useViewTransition';
+import { ContextTab } from './ContextTab';
 import { DesktopTab } from './DesktopTab';
 import { GeneralTab } from './GeneralTab';
 import { MemoryTab } from './MemoryTab';
@@ -89,19 +90,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
 
   const [modelsDirty, setModelsDirty] = useState(false);
+  const [contextDirty, setContextDirty] = useState(false);
   const [memoryDirty, setMemoryDirty] = useState(false);
   const [desktopDirty, setDesktopDirty] = useState(false);
   const [modelsSaving, setModelsSaving] = useState(false);
+  const [contextSaving, setContextSaving] = useState(false);
 
   const modelsSaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const modelsResetRef = useRef<(() => void) | null>(null);
+  const contextSaveRef = useRef<(() => Promise<boolean>) | null>(null);
+  const contextResetRef = useRef<(() => void) | null>(null);
   const memorySaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const memoryResetRef = useRef<(() => void) | null>(null);
   const desktopSaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const desktopResetRef = useRef<(() => void) | null>(null);
 
   const activeDirty =
-    tab === 'models' ? modelsDirty : tab === 'memory' ? memoryDirty : tab === 'desktop' ? desktopDirty : false;
+    tab === 'models'
+      ? modelsDirty
+      : tab === 'context'
+        ? contextDirty
+        : tab === 'memory'
+          ? memoryDirty
+          : tab === 'desktop'
+            ? desktopDirty
+            : false;
 
   useEffect(() => {
     onDirtyChange?.(activeDirty);
@@ -109,6 +122,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const activeSave = useCallback(async (): Promise<boolean> => {
     if (tab === 'models' && modelsSaveRef.current) return modelsSaveRef.current();
+    if (tab === 'context' && contextSaveRef.current) return contextSaveRef.current();
     if (tab === 'memory' && memorySaveRef.current) return memorySaveRef.current();
     if (tab === 'desktop' && desktopSaveRef.current) return desktopSaveRef.current();
     return true;
@@ -116,6 +130,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const activeReset = useCallback(() => {
     modelsResetRef.current?.();
+    contextResetRef.current?.();
     memoryResetRef.current?.();
     desktopResetRef.current?.();
   }, []);
@@ -145,9 +160,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ? 'tabDesktop'
         : tab === 'memory'
           ? 'tabMemory'
-          : tab === 'general'
-            ? 'tabGeneral'
-            : 'tabModels';
+          : tab === 'context'
+            ? 'tabContext'
+            : tab === 'general'
+              ? 'tabGeneral'
+              : 'tabModels';
 
   const activePane = !hidden;
 
@@ -208,15 +225,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </button>
         <h1 id="setTitle">{t(titleKey)}</h1>
         <div className="hd-acts">
-          {tab === 'models' && (
+          {(tab === 'models' || tab === 'context') && (
             <button
               type="button"
               id="settingsSubmit"
               className="btn go set-save"
-              disabled={!modelsDirty || modelsSaving}
-              onClick={() => void modelsSaveRef.current?.()}
+              disabled={tab === 'models' ? !modelsDirty || modelsSaving : !contextDirty || contextSaving}
+              onClick={() => void (tab === 'models' ? modelsSaveRef.current?.() : contextSaveRef.current?.())}
             >
-              {modelsSaving ? t('saving') : t('saveConfig')}
+              {(tab === 'models' ? modelsSaving : contextSaving) ? t('saving') : t('saveConfig')}
             </button>
           )}
         </div>
@@ -256,10 +273,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               bots={bots}
               settings={settings}
               models={models}
-              cacheProbeEvent={cacheProbeEvent}
               lang={lang}
               onToast={onToast}
-              onConfirm={onConfirm}
               onSettingsUpdated={onSettingsUpdated}
               onReloadBots={onReloadBots}
               onLoadModels={onLoadModels}
@@ -268,6 +283,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onSavingChange={setModelsSaving}
               saveRef={modelsSaveRef}
               resetRef={modelsResetRef}
+            />
+          )}
+          {tab === 'context' && (
+            <ContextTab
+              active={activePane}
+              settings={settings}
+              cacheProbeEvent={cacheProbeEvent}
+              lang={lang}
+              onToast={onToast}
+              onConfirm={onConfirm}
+              onSettingsUpdated={onSettingsUpdated}
+              onLoadModels={onLoadModels}
+              onPreloadAllModels={preloadAllModels}
+              onDirtyChange={setContextDirty}
+              onSavingChange={setContextSaving}
+              saveRef={contextSaveRef}
+              resetRef={contextResetRef}
             />
           )}
           {tab === 'memory' && (

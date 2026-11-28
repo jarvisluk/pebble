@@ -79,6 +79,28 @@ internal suspend fun PebbleStore.saveModelsSettingsImpl(
     refreshBots()
 }
 
+internal suspend fun PebbleStore.saveSessionContextImpl(
+    autoRotate: Boolean,
+    recentMessages: Int,
+    minRotateTokens: Int,
+    seedMaxChars: Int,
+    fallbackTtlSec: Int,
+) {
+    settings = api.call(
+        "/api/settings",
+        method = "PUT",
+        body = mapOf(
+            "sessionContext" to mapOf(
+                "autoRotate" to autoRotate,
+                "recentMessages" to recentMessages.coerceIn(0, 100),
+                "minRotateTokens" to minRotateTokens.coerceAtLeast(0),
+                "seedMaxChars" to seedMaxChars.coerceAtLeast(0),
+                "fallbackTtlSec" to fallbackTtlSec.coerceAtLeast(0),
+            ),
+        ),
+    )
+}
+
 internal fun PebbleStore.upsertCacheProbeJob(job: CacheProbeJob) {
     lastCacheProbeEvent = job
     val list = activeCacheProbes.toMutableList()

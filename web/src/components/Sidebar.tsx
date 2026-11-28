@@ -367,6 +367,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
           <button
             type="button"
+            className={`snav-item${settingsTab === 'context' ? ' on' : ''}`}
+            role="tab"
+            aria-selected={settingsTab === 'context'}
+            data-stab="context"
+            onClick={() => onSwitchSettingsTab('context')}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M3 12a9 9 0 0 1 15-6.7L21 8" />
+              <path d="M21 3v5h-5" />
+              <path d="M21 12a9 9 0 0 1-15 6.7L3 16" />
+              <path d="M8 16H3v5" />
+            </svg>
+            <span>{t('tabContext')}</span>
+          </button>
+          <button
+            type="button"
             className={`snav-item${settingsTab === 'memory' ? ' on' : ''}`}
             role="tab"
             aria-selected={settingsTab === 'memory'}

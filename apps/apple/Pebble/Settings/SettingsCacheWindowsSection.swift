@@ -1,6 +1,6 @@
 import SwiftUI
 
-extension SettingsModelsTab {
+extension SettingsContextTab {
     // MARK: Card - Prompt Cache Windows
 
     private var probeHarnessOptions: [(String, String)] {

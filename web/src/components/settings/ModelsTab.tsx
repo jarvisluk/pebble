@@ -1,11 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BotStatus,
-  ConfirmOptions,
   HarnessInfo,
   PermissionMode,
   ResolvedLang,
-  SessionContextConfig,
   SettingsData,
   SetupTaskStatus,
 } from '../../types';
@@ -15,17 +13,14 @@ import { translate } from '../../lib/i18n';
 import { BotAvatar } from '../BotAvatar';
 import { HarnessIcon } from '../HarnessIcon';
 import { ModelCombo } from '../ModelCombo';
-import { CacheWindowsCard, type CacheProbeEvent } from './CacheWindowsCard';
 
 interface ModelsTabProps {
   active: boolean;
   bots: BotStatus[];
   settings: SettingsData | null;
   models: Record<string, string[]>;
-  cacheProbeEvent: CacheProbeEvent | null;
   lang: ResolvedLang;
   onToast: (msg: string) => void;
-  onConfirm: (opts: ConfirmOptions) => void;
   onSettingsUpdated: (s: SettingsData) => void;
   onReloadBots: () => Promise<void>;
   onLoadModels: (harness: string, force?: boolean) => Promise<string[]>;
@@ -47,10 +42,8 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
   bots,
   settings,
   models,
-  cacheProbeEvent,
   lang,
   onToast,
-  onConfirm,
   onSettingsUpdated,
   onReloadBots,
   onLoadModels,
@@ -65,19 +58,11 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
   const [defaultHarness, setDefaultHarness] = useState('');
   const [defaultPermMode, setDefaultPermMode] = useState<PermissionMode>('auto');
   const [defaultModel, setDefaultModel] = useState('');
-  const [scAutoRotate, setScAutoRotate] = useState(true);
-  const [scRecentMessages, setScRecentMessages] = useState('16');
-  const [scMinRotateTokens, setScMinRotateTokens] = useState('24000');
-  const [scFallbackTtlSec, setScFallbackTtlSec] = useState('300');
   const [botDrafts, setBotDrafts] = useState<Record<string, { harness: string; model: string }>>({});
   const [touchedFields, setTouchedFields] = useState({
     defaultHarness: false,
     defaultPermMode: false,
     defaultModel: false,
-    scAutoRotate: false,
-    scRecentMessages: false,
-    scMinRotateTokens: false,
-    scFallbackTtlSec: false,
   });
   const [touchedBots, setTouchedBots] = useState<Set<string>>(() => new Set());
   const [err, setErr] = useState('');
@@ -117,7 +102,6 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     const installed = getInstalledHarnesses(settings);
     const dh = settings?.defaultHarness || installed[0]?.id || '';
     const dm = (settings?.defaultModels?.[dh] || settings?.defaultModel || '').trim();
-    const sc = settings?.sessionContext;
     const botMap: Record<string, { harness: string; model: string }> = {};
     for (const b of bots) {
       botMap[b.id] = {
@@ -129,17 +113,6 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
       defaultHarness: dh,
       defaultPermMode: (settings?.defaultPermissionMode || 'auto') as PermissionMode,
       defaultModel: dm,
-      scAutoRotate: sc?.autoRotate !== false,
-      scRecentMessages:
-        typeof sc?.recentMessages === 'number' ? String(sc.recentMessages) : '16',
-      scMinRotateTokens:
-        typeof sc?.minRotateTokens === 'number' && sc.minRotateTokens >= 0
-          ? String(sc.minRotateTokens)
-          : '24000',
-      scFallbackTtlSec:
-        typeof sc?.fallbackTtlSec === 'number' && sc.fallbackTtlSec > 0
-          ? String(sc.fallbackTtlSec)
-          : '300',
       bots: botMap,
     };
   }, [settings, bots]);
@@ -149,10 +122,6 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     if (touchedFields.defaultHarness && defaultHarness !== baseline.defaultHarness) return true;
     if (touchedFields.defaultPermMode && defaultPermMode !== baseline.defaultPermMode) return true;
     if (touchedFields.defaultModel && defaultModel.trim() !== baseline.defaultModel) return true;
-    if (touchedFields.scAutoRotate && scAutoRotate !== baseline.scAutoRotate) return true;
-    if (touchedFields.scRecentMessages && scRecentMessages.trim() !== baseline.scRecentMessages) return true;
-    if (touchedFields.scMinRotateTokens && scMinRotateTokens.trim() !== baseline.scMinRotateTokens) return true;
-    if (touchedFields.scFallbackTtlSec && scFallbackTtlSec.trim() !== baseline.scFallbackTtlSec) return true;
     for (const b of bots) {
       if (!touchedBots.has(b.id)) continue;
       const cur = botDrafts[b.id];
@@ -168,10 +137,6 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     defaultHarness,
     defaultPermMode,
     defaultModel,
-    scAutoRotate,
-    scRecentMessages,
-    scMinRotateTokens,
-    scFallbackTtlSec,
     botDrafts,
     baseline,
     bots,
@@ -193,19 +158,11 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
       defaultHarness: false,
       defaultPermMode: false,
       defaultModel: false,
-      scAutoRotate: false,
-      scRecentMessages: false,
-      scMinRotateTokens: false,
-      scFallbackTtlSec: false,
     });
     setTouchedBots(new Set());
     setDefaultHarness(baseline.defaultHarness);
     setDefaultPermMode(baseline.defaultPermMode);
     setDefaultModel(baseline.defaultModel);
-    setScAutoRotate(baseline.scAutoRotate);
-    setScRecentMessages(baseline.scRecentMessages);
-    setScMinRotateTokens(baseline.scMinRotateTokens);
-    setScFallbackTtlSec(baseline.scFallbackTtlSec);
     setBotDrafts({ ...baseline.bots });
     setErr('');
   }, [baseline]);
@@ -215,10 +172,6 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     if (!touchedFields.defaultHarness) setDefaultHarness(baseline.defaultHarness);
     if (!touchedFields.defaultPermMode) setDefaultPermMode(baseline.defaultPermMode);
     if (!touchedFields.defaultModel) setDefaultModel(baseline.defaultModel);
-    if (!touchedFields.scAutoRotate) setScAutoRotate(baseline.scAutoRotate);
-    if (!touchedFields.scRecentMessages) setScRecentMessages(baseline.scRecentMessages);
-    if (!touchedFields.scMinRotateTokens) setScMinRotateTokens(baseline.scMinRotateTokens);
-    if (!touchedFields.scFallbackTtlSec) setScFallbackTtlSec(baseline.scFallbackTtlSec);
   }, [settings, baseline, touchedFields]);
 
   useEffect(() => {
@@ -260,47 +213,18 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
         defaultHarness !== baseline.defaultHarness ||
         defaultPermMode !== baseline.defaultPermMode ||
         general !== baseline.defaultModel;
-      const scChanged =
-        scAutoRotate !== baseline.scAutoRotate ||
-        scRecentMessages.trim() !== baseline.scRecentMessages ||
-        scMinRotateTokens.trim() !== baseline.scMinRotateTokens ||
-        scFallbackTtlSec.trim() !== baseline.scFallbackTtlSec;
 
-      if (defaultsChanged || scChanged) {
-        const body: Record<string, unknown> = {};
-        if (defaultsChanged) {
-          body.defaultPermissionMode = defaultPermMode;
-          body.defaultModel = general;
-          if (defaultHarness) {
-            body.defaultHarness = defaultHarness;
-          }
-          const hasLegacyOverride = Boolean(settings?.defaultModels?.[defaultHarness]?.trim());
-          if (hasLegacyOverride && (general !== baseline.defaultModel || defaultHarness !== baseline.defaultHarness)) {
-            body.defaultModelsPatch = { [defaultHarness]: '' };
-          }
+      if (defaultsChanged) {
+        const body: Record<string, unknown> = {
+          defaultPermissionMode: defaultPermMode,
+          defaultModel: general,
+        };
+        if (defaultHarness) {
+          body.defaultHarness = defaultHarness;
         }
-        if (scChanged) {
-          const rawRecent = scRecentMessages.trim();
-          const parsedRecent = rawRecent === '' ? 16 : Number.parseInt(rawRecent, 10);
-          if (!Number.isFinite(parsedRecent) || parsedRecent < 0 || parsedRecent > 100) {
-            setErr(t('sessionContextRecentRangeErr'));
-            return false;
-          }
-          const parsedMinTok = Number.parseInt(scMinRotateTokens.trim(), 10);
-          const parsedFallback = Number.parseInt(scFallbackTtlSec.trim(), 10);
-          const scPayload: SessionContextConfig = {
-            autoRotate: scAutoRotate,
-            recentMessages: parsedRecent,
-            minRotateTokens: Number.isFinite(parsedMinTok) && parsedMinTok >= 0 ? parsedMinTok : 24000,
-            fallbackTtlSec: Number.isFinite(parsedFallback) && parsedFallback > 0 ? parsedFallback : 300,
-          };
-          if (
-            typeof settings?.sessionContext?.seedMaxChars === 'number' &&
-            settings.sessionContext.seedMaxChars > 0
-          ) {
-            scPayload.seedMaxChars = settings.sessionContext.seedMaxChars;
-          }
-          body.sessionContext = scPayload;
+        const hasLegacyOverride = Boolean(settings?.defaultModels?.[defaultHarness]?.trim());
+        if (hasLegacyOverride && (general !== baseline.defaultModel || defaultHarness !== baseline.defaultHarness)) {
+          body.defaultModelsPatch = { [defaultHarness]: '' };
         }
         const next = await api<SettingsData>('/api/settings', {
           method: 'PUT',
@@ -322,10 +246,6 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
         defaultHarness: false,
         defaultPermMode: false,
         defaultModel: false,
-        scAutoRotate: false,
-        scRecentMessages: false,
-        scMinRotateTokens: false,
-        scFallbackTtlSec: false,
       });
       setTouchedBots(new Set());
       onToast(t('saved'));
@@ -343,12 +263,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     baseline,
     defaultHarness,
     defaultPermMode,
-    scAutoRotate,
-    scRecentMessages,
-    scMinRotateTokens,
-    scFallbackTtlSec,
     settings?.defaultModels,
-    settings?.sessionContext?.seedMaxChars,
     onSettingsUpdated,
     bots,
     botDrafts,
@@ -795,91 +710,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
         </div>
       </section>
 
-      {/* Card 2: Session Context Rotation */}
-      <section id="sSessionContextCard" className="set-card">
-        <div className="set-card-hd">
-          <h2>{t('sessionContextTitle')}</h2>
-        </div>
-        <p className="set-card-desc">{t('sessionContextDesc')}</p>
-        <div className="mem-toggle-row">
-          <label htmlFor="sCtxAutoRotate">{t('sessionContextAutoRotate')}</label>
-          <button
-            type="button"
-            id="sCtxAutoRotate"
-            role="switch"
-            aria-checked={scAutoRotate}
-            className={`sw${scAutoRotate ? ' on' : ''}`}
-            onClick={() => {
-              setTouchedFields((prev) => ({ ...prev, scAutoRotate: true }));
-              setScAutoRotate((v) => !v);
-            }}
-          />
-        </div>
-        <div className="three">
-          <div className="fld">
-            <label htmlFor="sCtxRecentMessages">{t('sessionContextRecentMessages')}</label>
-            <input
-              id="sCtxRecentMessages"
-              type="number"
-              min={0}
-              max={100}
-              className="mono"
-              placeholder="16"
-              value={scRecentMessages}
-              onChange={(e) => {
-                setTouchedFields((prev) => ({ ...prev, scRecentMessages: true }));
-                setScRecentMessages(e.target.value);
-              }}
-            />
-          </div>
-          <div className="fld">
-            <label htmlFor="sCtxMinRotateTokens">{t('sessionContextMinRotateTokens')}</label>
-            <input
-              id="sCtxMinRotateTokens"
-              type="number"
-              min={0}
-              step={1000}
-              className="mono"
-              placeholder="24000"
-              value={scMinRotateTokens}
-              onChange={(e) => {
-                setTouchedFields((prev) => ({ ...prev, scMinRotateTokens: true }));
-                setScMinRotateTokens(e.target.value);
-              }}
-            />
-          </div>
-          <div className="fld">
-            <label htmlFor="sCtxFallbackTtl">{t('sessionContextFallbackTtlSec')}</label>
-            <input
-              id="sCtxFallbackTtl"
-              type="number"
-              min={30}
-              step={30}
-              className="mono"
-              placeholder="300"
-              value={scFallbackTtlSec}
-              onChange={(e) => {
-                setTouchedFields((prev) => ({ ...prev, scFallbackTtlSec: true }));
-                setScFallbackTtlSec(e.target.value);
-              }}
-            />
-          </div>
-        </div>
-        <div className="hint">{t('sessionContextHint')}</div>
-      </section>
-
-      {/* Card 3: Prompt Cache Windows */}
-      <CacheWindowsCard
-        active={active}
-        settings={settings}
-        lang={lang}
-        cacheProbeEvent={cacheProbeEvent}
-        onToast={onToast}
-        onConfirm={onConfirm}
-        onLoadModels={onLoadModels}
-      />
-
-      {/* Card 4: Harnesses (read-only routing status) */}
+      {/* Card 2: Harnesses (read-only routing status) */}
       <section id="sEnginesCard" className="set-card">
         <div className="set-card-hd">
           <h2>{t('enginesTitle')}</h2>
