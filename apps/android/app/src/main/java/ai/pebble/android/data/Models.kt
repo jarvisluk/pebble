@@ -32,10 +32,24 @@ data class ServerInfo(
 )
 
 @Serializable
+data class SessionContextConfig(
+    val autoRotate: Boolean? = null,
+    val recentMessages: Int? = null,
+    val minRotateTokens: Int? = null,
+    val seedMaxChars: Int? = null,
+    val fallbackTtlSec: Int? = null,
+)
+
+@Serializable
 data class SessionRecord(
     val sessionId: String? = null,
     val turnCount: Int? = null,
     val totalCostUsd: Double? = null,
+    val lastCacheReadTokens: Int? = null,
+    val lastCacheWriteTokens: Int? = null,
+    val lastContextTokens: Int? = null,
+    val lastCacheTouchAt: String? = null,
+    val provider: String? = null,
 )
 
 @Serializable
@@ -57,6 +71,7 @@ data class BotStatus(
     val busy: Boolean? = null,
     val queued: Int? = null,
     val session: SessionRecord? = null,
+    val sessionContext: SessionContextConfig? = null,
     val instructions: String? = null,
     val latestStage: StageRef? = null,
 ) {
@@ -311,6 +326,58 @@ data class SettingsData(
     val sharedUserMd: String? = null,
     val harnesses: List<HarnessInfo>? = null,
     val memory: MemoryConfig? = null,
+    val sessionContext: SessionContextConfig? = null,
+)
+
+@Serializable
+data class CacheWindowProfile(
+    val profileKey: String,
+    val harness: String = "",
+    val provider: String = "",
+    val model: String = "",
+    val status: String = "unknown",
+    val lowerBoundSec: Int = 0,
+    val upperBoundSec: Int = 0,
+    val estimatedTtlSec: Int = 0,
+    val confidence: Double = 0.0,
+    val sampleCount: Int = 0,
+    val lastProbedAt: String? = null,
+    val lastObservedAt: String? = null,
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class CacheProbeJob(
+    val profileKey: String,
+    val harness: String = "",
+    val provider: String = "",
+    val model: String = "",
+    val phase: String = "smoke",
+    val step: Int = 0,
+    val lowerBoundSec: Int = 0,
+    val upperBoundSec: Int = 0,
+    val startedAt: String = "",
+    val message: String? = null,
+    val error: String? = null,
+) {
+    val isTerminal: Boolean
+        get() = phase == "done" || phase == "error" || phase == "cancelled"
+}
+
+@Serializable
+data class CacheWindowsResponse(
+    val profiles: List<CacheWindowProfile> = emptyList(),
+    val activeProbes: List<CacheProbeJob> = emptyList(),
+)
+
+@Serializable
+data class CacheProbeCancelResp(
+    val cancelled: Boolean = false,
+)
+
+@Serializable
+data class CacheProfileDeleteResp(
+    val deleted: Boolean = false,
 )
 
 @Serializable

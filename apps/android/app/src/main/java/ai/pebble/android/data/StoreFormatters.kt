@@ -94,3 +94,41 @@ fun formatDurationMs(ms: Double?): String {
     }
     return "${mins}m ${rem}s"
 }
+
+fun formatCacheDurationSec(sec: Int): String {
+    if (sec <= 0) return ""
+    if (sec < 60) return "${sec}s"
+    val mins = sec / 60
+    val rem = sec % 60
+    return if (rem == 0) "${mins}m" else "${mins}m ${rem}s"
+}
+
+fun formatCacheBounds(lowerSec: Int, upperSec: Int): String = when {
+    lowerSec > 0 && upperSec > 0 -> "${lowerSec}\u2013${upperSec}s"
+    lowerSec > 0 -> "\u2265${lowerSec}s"
+    upperSec > 0 -> "\u2264${upperSec}s"
+    else -> ""
+}
+
+fun formatCacheWindowTtl(profile: CacheWindowProfile): String {
+    if (profile.status == "unsupported") return "\u2014"
+    val est = formatCacheDurationSec(profile.estimatedTtlSec)
+    val bounds = formatCacheBounds(profile.lowerBoundSec, profile.upperBoundSec)
+    return when {
+        est.isNotEmpty() && bounds.isNotEmpty() -> "~$est ($bounds)"
+        est.isNotEmpty() -> "~$est"
+        bounds.isNotEmpty() -> bounds
+        else -> "\u2014"
+    }
+}
+
+fun formatCacheTargetLabel(provider: String, model: String): String {
+    val p = provider.trim()
+    val m = model.trim()
+    return when {
+        p.isNotEmpty() && m.isNotEmpty() -> "$p / $m"
+        m.isNotEmpty() -> m
+        p.isNotEmpty() -> p
+        else -> "\u2014"
+    }
+}

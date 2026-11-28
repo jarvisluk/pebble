@@ -5,6 +5,11 @@ import ai.pebble.android.data.BotTask
 import ai.pebble.android.data.BotTaskEvent
 import ai.pebble.android.data.BotsResp
 import ai.pebble.android.data.CLIENT_PROTOCOL
+import ai.pebble.android.data.CacheProbeCancelResp
+import ai.pebble.android.data.CacheProbeJob
+import ai.pebble.android.data.CacheProfileDeleteResp
+import ai.pebble.android.data.CacheWindowProfile
+import ai.pebble.android.data.CacheWindowsResponse
 import ai.pebble.android.data.HarnessInfo
 import ai.pebble.android.data.HubJson
 import ai.pebble.android.data.NodeInfo
@@ -12,13 +17,20 @@ import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.PendingApproval
 import ai.pebble.android.data.PendingQuestion
 import ai.pebble.android.data.ServerInfo
+import ai.pebble.android.data.SessionContextConfig
+import ai.pebble.android.data.SettingsData
 import ai.pebble.android.data.StageKind
 import ai.pebble.android.data.StageOpenEvent
 import ai.pebble.android.data.StageRef
 import ai.pebble.android.data.TakeoverRequest
 import ai.pebble.android.data.TaskDiffResult
+import ai.pebble.android.data.applyBotSessionContextPatch
 import ai.pebble.android.data.buildPairingLink
 import ai.pebble.android.data.countToolCalls
+import ai.pebble.android.data.formatCacheBounds
+import ai.pebble.android.data.formatCacheDurationSec
+import ai.pebble.android.data.formatCacheTargetLabel
+import ai.pebble.android.data.formatCacheWindowTtl
 import ai.pebble.android.data.formatDurationMs
 import ai.pebble.android.data.maskedPairingLink
 import ai.pebble.android.data.normalizeAddress
@@ -360,5 +372,126 @@ class PebbleCoreTest {
             ),
         )
         assertEquals(listOf("t_run", "t_wait"), stripFiltered.map { it.id })
+    }
+
+    @Test
+    fun sessionContextAndCacheWindowModelsAndHelpersWork() {
+        val settings = HubJson.decodeFromString<SettingsData>(
+            """
+            {
+              "defaultHarness": "claude",
+              "sessionContext": {
+                "autoRotate": true,
+                "recentMessages": 16,
+                "minRotateTokens": 24000,
+                "seedMaxChars": 28000,
+                "fallbackTtlSec": 300
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(true, settings.sessionContext?.autoRotate)
+        assertEquals(16, settings.sessionContext?.recentMessages)
+        assertEquals(24000, settings.sessionContext?.minRotateTokens)
+        assertEquals(28000, settings.sessionContext?.seedMaxChars)
+        assertEquals(300, settings.sessionContext?.fallbackTtlSec)
+
+        val bot = HubJson.decodeFromString<BotStatus>(
+            """
+            {
+              "id": "b1",
+              "sessionContext": {"recentMessages": 8},
+              "session": {
+                "sessionId": "s1",
+                "turnCount": 4,
+                "lastCacheReadTokens": 12000,
+                "lastCacheWriteTokens": 4000,
+                "lastContextTokens": 18000,
+                "lastCacheTouchAt": "2026-11-28T20:00:00Z",
+                "provider": "anthropic"
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(8, bot.sessionContext?.recentMessages)
+        assertEquals(12000, bot.session?.lastCacheReadTokens)
+        assertEquals(4000, bot.session?.lastCacheWriteTokens)
+        assertEquals(18000, bot.session?.lastContextTokens)
+        assertEquals("anthropic", bot.session?.provider)
+
+        val resp = HubJson.decodeFromString<CacheWindowsResponse>(
+            """
+            {
+              "profiles": [
+                {
+                  "profileKey": "pi::openrouter::anthropic/claude-sonnet-4-5",
+                  "harness": "pi",
+                  "provider": "openrouter",
+                  "model": "anthropic/claude-sonnet-4-5",
+                  "status": "probed",
+                  "lowerBoundSec": 270,
+                  "upperBoundSec": 315,
+                  "estimatedTtlSec": 300,
+                  "confidence": 0.92,
+                  "sampleCount": 7
+                }
+              ],
+              "activeProbes": [
+                {
+                  "profileKey": "claude::anthropic::claude-sonnet-4-5",
+                  "harness": "claude",
+                  "provider": "anthropic",
+                  "model": "claude-sonnet-4-5",
+                  "phase": "bracketing",
+                  "step": 2,
+                  "lowerBoundSec": 120,
+                  "upperBoundSec": 360,
+                  "startedAt": "2026-11-28T20:05:00Z",
+                  "message": "Waiting 360s anchor"
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(1, resp.profiles.size)
+        val prof = resp.profiles.single()
+        assertEquals("~5m (270\u2013315s)", formatCacheWindowTtl(prof))
+        assertEquals("openrouter / anthropic/claude-sonnet-4-5", formatCacheTargetLabel(prof.provider, prof.model))
+        assertEquals("5m", formatCacheDurationSec(300))
+        assertEquals("4m 30s", formatCacheDurationSec(270))
+        assertEquals("120\u2013360s", formatCacheBounds(120, 360))
+        assertEquals("\u22653960s", formatCacheBounds(3960, 0))
+        assertEquals("\u2014", formatCacheWindowTtl(CacheWindowProfile(profileKey = "k", status = "unsupported", estimatedTtlSec = 300)))
+
+        val job = resp.activeProbes.single()
+        assertFalse(job.isTerminal)
+        assertTrue(job.copy(phase = "done").isTerminal)
+        assertTrue(job.copy(phase = "error").isTerminal)
+        assertTrue(job.copy(phase = "cancelled").isTerminal)
+
+        assertTrue(HubJson.decodeFromString<CacheProbeCancelResp>("""{"cancelled":true}""").cancelled)
+        assertTrue(HubJson.decodeFromString<CacheProfileDeleteResp>("""{"deleted":true}""").deleted)
+
+        val setPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(setPayload, existing = null, recentMessagesInput = "24")
+        assertEquals(mapOf("recentMessages" to 24), setPayload["sessionContext"])
+        assertFalse(setPayload.containsKey("clearSessionContext"))
+
+        val zeroPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(zeroPayload, existing = null, recentMessagesInput = "0")
+        assertEquals(mapOf("recentMessages" to 0), zeroPayload["sessionContext"])
+
+        val clampedPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(clampedPayload, existing = null, recentMessagesInput = "250")
+        assertEquals(mapOf("recentMessages" to 100), clampedPayload["sessionContext"])
+
+        val clearPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(clearPayload, existing = SessionContextConfig(recentMessages = 8), recentMessagesInput = "")
+        assertEquals(true, clearPayload["clearSessionContext"])
+        assertFalse(clearPayload.containsKey("sessionContext"))
+
+        val noopPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(noopPayload, existing = null, recentMessagesInput = "  ")
+        assertTrue(noopPayload.isEmpty())
     }
 }
