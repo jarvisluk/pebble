@@ -17,6 +17,7 @@ import { GeneralTab } from './GeneralTab';
 import { MemoryTab } from './MemoryTab';
 import { ModelsTab } from './ModelsTab';
 import { NetworkTab } from './NetworkTab';
+import type { CacheProbeEvent } from './CacheWindowsCard';
 
 interface SettingsViewProps {
   hidden: boolean;
@@ -32,6 +33,7 @@ interface SettingsViewProps {
   canCheckUpdate: boolean;
   models: Record<string, string[]>;
   nodesFromEvents: NodeInfo[] | null;
+  cacheProbeEvent: CacheProbeEvent | null;
   lang: ResolvedLang;
   langPref: LangPref;
   onOpenMenu: () => void;
@@ -65,6 +67,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   canCheckUpdate,
   models,
   nodesFromEvents,
+  cacheProbeEvent,
   lang,
   langPref,
   onOpenMenu,
@@ -253,6 +256,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               bots={bots}
               settings={settings}
               models={models}
+              cacheProbeEvent={cacheProbeEvent}
               lang={lang}
               onToast={onToast}
               onConfirm={onConfirm}

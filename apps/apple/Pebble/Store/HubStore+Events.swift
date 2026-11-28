@@ -222,6 +222,17 @@ extension HubStore {
             if let st = decodeAny(p, as: UpdateStatus.self) {
                 updateStatus = st
             }
+        case "cache_probe_updated":
+            let decoded = decodeAny(p, as: CacheProbeJob.self)
+                ?? (p["job"].flatMap { decodeAny($0, as: CacheProbeJob.self) })
+            if let job = decoded {
+                upsertCacheProbe(job)
+                if job.isTerminal {
+                    Task { [weak self] in
+                        _ = try? await self?.loadCacheWindows()
+                    }
+                }
+            }
         default: break
         }
     }

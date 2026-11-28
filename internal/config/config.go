@@ -29,6 +29,12 @@ const (
 	DefaultMemorySnapshotMaxChars = 12000
 	DefaultMemoryDreamDailyAt     = "03:30"
 	DefaultMemoryDreamMinMessages = 4
+
+	DefaultSessionRecentMessages  = 16
+	MaxSessionRecentMessages      = 100
+	DefaultSessionMinRotateTokens = 24000
+	DefaultSessionSeedMaxChars    = 28000
+	DefaultSessionFallbackTTLSec  = 300
 )
 
 type ScheduleConfig struct {
@@ -117,11 +123,22 @@ type BotConfig struct {
 	PermissionMode  string            `json:"permissionMode,omitempty"` // "auto" (default) | "edit" | "ask" | "plan"
 	TimeoutSec      int               `json:"timeoutSec,omitempty"`     // default: 300
 	PrivateSessions bool              `json:"privateSessions,omitempty"`
-	DesktopTarget         string            `json:"desktopTarget,omitempty"`
-	BrowserMode           string            `json:"browserMode,omitempty"` // "" | "auto" | "isolated" | "attach"
-	CoordinatorCanApprove *bool             `json:"coordinatorCanApprove,omitempty"`
-	Env                   map[string]string `json:"env,omitempty"`
-	Schedules             []ScheduleConfig  `json:"schedules,omitempty"`
+	DesktopTarget         string                `json:"desktopTarget,omitempty"`
+	BrowserMode           string                `json:"browserMode,omitempty"` // "" | "auto" | "isolated" | "attach"
+	CoordinatorCanApprove *bool                 `json:"coordinatorCanApprove,omitempty"`
+	SessionContext        *SessionContextConfig `json:"sessionContext,omitempty"`
+	Env                   map[string]string     `json:"env,omitempty"`
+	Schedules             []ScheduleConfig      `json:"schedules,omitempty"`
+}
+
+// EffectiveSessionContext resolves the bot's session rotation and seeding config
+// by merging any per-bot overrides over the hub-level defaults.
+func (b BotConfig) EffectiveSessionContext(hubCfg *HubConfig) *SessionContextConfig {
+	var base *SessionContextConfig
+	if hubCfg != nil {
+		base = hubCfg.SessionContext
+	}
+	return base.Merge(b.SessionContext)
 }
 
 // CanCoordinatorApprove reports whether the bot may approve/reject its own worker tasks' permission prompts.
@@ -561,6 +578,89 @@ func (m *MemoryConfig) EffectiveEmbedding() MemoryEmbedConfig {
 	}
 }
 
+type SessionContextConfig struct {
+	AutoRotate      *bool `json:"autoRotate,omitempty"`      // default: true
+	RecentMessages  *int  `json:"recentMessages,omitempty"`  // default: 16, clamped 0..100
+	MinRotateTokens int   `json:"minRotateTokens,omitempty"` // default: 24000
+	SeedMaxChars    int   `json:"seedMaxChars,omitempty"`    // default: 28000
+	FallbackTTLSec  int   `json:"fallbackTtlSec,omitempty"`  // default: 300
+}
+
+func (s *SessionContextConfig) IsAutoRotate() bool {
+	return s == nil || s.AutoRotate == nil || *s.AutoRotate
+}
+
+func (s *SessionContextConfig) EffectiveRecentMessages() int {
+	if s == nil || s.RecentMessages == nil {
+		return DefaultSessionRecentMessages
+	}
+	n := *s.RecentMessages
+	if n < 0 {
+		return 0
+	}
+	if n > MaxSessionRecentMessages {
+		return MaxSessionRecentMessages
+	}
+	return n
+}
+
+func (s *SessionContextConfig) EffectiveMinRotateTokens() int {
+	if s == nil || s.MinRotateTokens <= 0 {
+		return DefaultSessionMinRotateTokens
+	}
+	return s.MinRotateTokens
+}
+
+func (s *SessionContextConfig) EffectiveSeedMaxChars() int {
+	if s == nil || s.SeedMaxChars <= 0 {
+		return DefaultSessionSeedMaxChars
+	}
+	return s.SeedMaxChars
+}
+
+func (s *SessionContextConfig) EffectiveFallbackTTLSec() int {
+	if s == nil || s.FallbackTTLSec <= 0 {
+		return DefaultSessionFallbackTTLSec
+	}
+	return s.FallbackTTLSec
+}
+
+// Merge returns a cloned SessionContextConfig combining s (base) with override.
+func (s *SessionContextConfig) Merge(override *SessionContextConfig) *SessionContextConfig {
+	out := &SessionContextConfig{}
+	if s != nil {
+		*out = *s
+		if s.AutoRotate != nil {
+			v := *s.AutoRotate
+			out.AutoRotate = &v
+		}
+		if s.RecentMessages != nil {
+			v := *s.RecentMessages
+			out.RecentMessages = &v
+		}
+	}
+	if override != nil {
+		if override.AutoRotate != nil {
+			v := *override.AutoRotate
+			out.AutoRotate = &v
+		}
+		if override.RecentMessages != nil {
+			v := *override.RecentMessages
+			out.RecentMessages = &v
+		}
+		if override.MinRotateTokens > 0 {
+			out.MinRotateTokens = override.MinRotateTokens
+		}
+		if override.SeedMaxChars > 0 {
+			out.SeedMaxChars = override.SeedMaxChars
+		}
+		if override.FallbackTTLSec > 0 {
+			out.FallbackTTLSec = override.FallbackTTLSec
+		}
+	}
+	return out
+}
+
 type HubConfig struct {
 	ProjectRoot string `json:"-"`
 	ConfigPath  string `json:"-"`
@@ -570,22 +670,23 @@ type HubConfig struct {
 	CoordinatorCanApprove *bool  `json:"coordinatorCanApprove,omitempty"`
 	// DefaultModel applies to opencode and pi bots (they share provider/model
 	// IDs); DefaultModels overrides it per harness.
-	DefaultModel        string            `json:"defaultModel,omitempty"`
-	DefaultModels       map[string]string `json:"defaultModels,omitempty"`
-	OnboardingCompleted bool              `json:"onboardingCompleted,omitempty"`
-	DesktopHarness      string            `json:"desktopHarness,omitempty"`
-	DesktopModel        string            `json:"desktopModel,omitempty"`
-	Desktop           DesktopConfig `json:"desktop,omitempty"`
-	OpenCodeServerURL string        `json:"opencodeServerUrl,omitempty"`
-	SharedDir         string        `json:"sharedDir,omitempty"`
-	StateFile         string        `json:"stateFile,omitempty"`
-	MessagesDir       string        `json:"messagesDir,omitempty"`
-	HTTP              HTTPConfig    `json:"http,omitempty"`
-	Node              *NodeConfig   `json:"node,omitempty"`
-	Sync              *SyncConfig   `json:"sync,omitempty"`
-	Push              PushConfig    `json:"push,omitempty"`
-	Memory            *MemoryConfig `json:"memory,omitempty"`
-	Bots              []BotConfig   `json:"bots"`
+	DefaultModel        string                `json:"defaultModel,omitempty"`
+	DefaultModels       map[string]string     `json:"defaultModels,omitempty"`
+	OnboardingCompleted bool                  `json:"onboardingCompleted,omitempty"`
+	DesktopHarness      string                `json:"desktopHarness,omitempty"`
+	DesktopModel        string                `json:"desktopModel,omitempty"`
+	Desktop             DesktopConfig         `json:"desktop,omitempty"`
+	OpenCodeServerURL   string                `json:"opencodeServerUrl,omitempty"`
+	SharedDir           string                `json:"sharedDir,omitempty"`
+	StateFile           string                `json:"stateFile,omitempty"`
+	MessagesDir         string                `json:"messagesDir,omitempty"`
+	HTTP                HTTPConfig            `json:"http,omitempty"`
+	Node                *NodeConfig           `json:"node,omitempty"`
+	Sync                *SyncConfig           `json:"sync,omitempty"`
+	Push                PushConfig            `json:"push,omitempty"`
+	Memory              *MemoryConfig         `json:"memory,omitempty"`
+	SessionContext      *SessionContextConfig `json:"sessionContext,omitempty"`
+	Bots                []BotConfig           `json:"bots"`
 }
 
 // EffectiveBrowserMode returns "isolated", "attach", or "auto".

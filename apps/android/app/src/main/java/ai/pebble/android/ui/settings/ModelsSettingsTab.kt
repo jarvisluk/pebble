@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,6 +48,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.pebble.android.data.BotStatus
@@ -98,6 +100,11 @@ fun ModelsSettingsTab(
     val baseDefaultModel = store.settings?.defaultModels?.get(baseDefaultHarness)?.trim()?.takeIf { it.isNotEmpty() }
         ?: store.settings?.defaultModel.orEmpty().trim()
     val baseDefaultPermMode = store.settings?.defaultPermissionMode?.takeIf { it.isNotEmpty() } ?: "auto"
+    val baseAutoRotate = store.settings?.sessionContext?.autoRotate ?: true
+    val baseRecentMessages = (store.settings?.sessionContext?.recentMessages ?: 16).coerceIn(0, 100)
+    val baseMinRotateTokens = (store.settings?.sessionContext?.minRotateTokens ?: 24000).coerceAtLeast(0)
+    val baseSeedMaxChars = (store.settings?.sessionContext?.seedMaxChars ?: 28000).coerceAtLeast(0)
+    val baseFallbackTtlSec = (store.settings?.sessionContext?.fallbackTtlSec ?: 300).coerceAtLeast(0)
 
     var defaultHarness by remember { mutableStateOf(baseDefaultHarness) }
     var defaultHarnessTouched by remember { mutableStateOf(false) }
@@ -105,6 +112,11 @@ fun ModelsSettingsTab(
     var defaultPermModeTouched by remember { mutableStateOf(false) }
     var defaultModel by remember { mutableStateOf(baseDefaultModel) }
     var defaultTouched by remember { mutableStateOf(false) }
+    var autoRotate by remember { mutableStateOf(baseAutoRotate) }
+    var recentMessagesText by remember { mutableStateOf(baseRecentMessages.toString()) }
+    var minRotateTokensText by remember { mutableStateOf(baseMinRotateTokens.toString()) }
+    var fallbackTtlSecText by remember { mutableStateOf(baseFallbackTtlSec.toString()) }
+    var sessionCtxTouched by remember { mutableStateOf(false) }
     val drafts = remember { mutableStateMapOf<String, BotModelDraft>() }
     var touchedBots by remember { mutableStateOf(setOf<String>()) }
     var loadingModelsFor by remember { mutableStateOf(setOf<String>()) }
@@ -135,6 +147,12 @@ fun ModelsSettingsTab(
         if (!defaultHarnessTouched) defaultHarness = baseDefaultHarness
         if (!defaultPermModeTouched) defaultPermMode = baseDefaultPermMode
         if (!defaultTouched) defaultModel = baseDefaultModel
+        if (!sessionCtxTouched) {
+            autoRotate = baseAutoRotate
+            recentMessagesText = baseRecentMessages.toString()
+            minRotateTokensText = baseMinRotateTokens.toString()
+            fallbackTtlSecText = baseFallbackTtlSec.toString()
+        }
         syncDrafts()
     }
 
@@ -145,11 +163,20 @@ fun ModelsSettingsTab(
         if (d.harness != b.harness.orEmpty() || m != origModel(b)) Triple(b.id, d.harness, m) else null
     }
 
+    val sessionCtxChanged = run {
+        if (store.settings == null || !sessionCtxTouched) return@run false
+        autoRotate != baseAutoRotate ||
+            recentMessagesText.trim() != baseRecentMessages.toString() ||
+            minRotateTokensText.trim() != baseMinRotateTokens.toString() ||
+            fallbackTtlSecText.trim() != baseFallbackTtlSec.toString()
+    }
+
     val settingsChanged = run {
         val s = store.settings ?: return@run false
         (defaultHarnessTouched && defaultHarness != baseDefaultHarness) ||
             (defaultPermModeTouched && defaultPermMode != baseDefaultPermMode) ||
-            (defaultTouched && defaultModel.trim() != baseDefaultModel)
+            (defaultTouched && defaultModel.trim() != baseDefaultModel) ||
+            sessionCtxChanged
     }
     val dirty = settingsChanged || botUpdates.isNotEmpty()
 
@@ -176,6 +203,26 @@ fun ModelsSettingsTab(
     suspend fun saveAll(): Boolean {
         onError("")
         onSaved("")
+        val sessionCtxPayload: Map<String, Any?>? = if (sessionCtxChanged) {
+            val parsedRecent = recentMessagesText.trim().ifEmpty { baseRecentMessages.toString() }.toIntOrNull()
+            val parsedMinTok = minRotateTokensText.trim().ifEmpty { baseMinRotateTokens.toString() }.toIntOrNull()
+            val parsedFallbackTtl = fallbackTtlSecText.trim().ifEmpty { baseFallbackTtlSec.toString() }.toIntOrNull()
+            if (parsedRecent == null || parsedMinTok == null || parsedFallbackTtl == null ||
+                parsedRecent < 0 || parsedMinTok < 0 || parsedFallbackTtl < 0
+            ) {
+                onError(store.t("sessionCtxInvalidNumber"))
+                return false
+            }
+            mapOf(
+                "autoRotate" to autoRotate,
+                "recentMessages" to parsedRecent.coerceIn(0, 100),
+                "minRotateTokens" to parsedMinTok,
+                "seedMaxChars" to baseSeedMaxChars,
+                "fallbackTtlSec" to parsedFallbackTtl,
+            )
+        } else {
+            null
+        }
         return try {
             val hasLegacyOverride = !store.settings?.defaultModels?.get(defaultHarness)?.trim().isNullOrEmpty()
             val patch = if ((defaultTouched || defaultHarnessTouched) && hasLegacyOverride) {
@@ -189,11 +236,13 @@ fun ModelsSettingsTab(
                 defaultPermissionMode = defaultPermMode,
                 defaultModel = defaultModel.trim(),
                 defaultModelsPatch = patch,
+                sessionContext = sessionCtxPayload,
                 botUpdates = botUpdates,
             )
             defaultHarnessTouched = false
             defaultPermModeTouched = false
             defaultTouched = false
+            sessionCtxTouched = false
             touchedBots = emptySet()
             drafts.clear()
             sync()
@@ -316,6 +365,7 @@ fun ModelsSettingsTab(
             defaultHarnessTouched = false
             defaultPermModeTouched = false
             defaultTouched = false
+            sessionCtxTouched = false
             touchedBots = emptySet()
             drafts.clear()
             sync()
@@ -530,6 +580,154 @@ fun ModelsSettingsTab(
             }
         }
     }
+
+    // Session Context Rotation
+    SectionHeader(store.t("sessionCtxTitle"))
+    SectionCard {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = store.t("sessionCtxAutoRotate"),
+                        color = p.text,
+                        fontSize = PebbleFont.body,
+                        modifier = Modifier.weight(1f),
+                    )
+                    PebbleSwitch(
+                        checked = autoRotate,
+                        onCheckedChange = { next ->
+                            autoRotate = next
+                            sessionCtxTouched = true
+                            onSaved("")
+                        },
+                    )
+                }
+                Text(
+                    text = store.t("sessionCtxAutoRotateDesc"),
+                    color = p.mute,
+                    fontSize = PebbleFont.caption,
+                )
+            }
+
+            CardDivider()
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = store.t("sessionCtxRecentMessages"),
+                    color = p.text2,
+                    fontSize = PebbleFont.secondary,
+                    fontWeight = FontWeight.Medium,
+                )
+                OutlinedTextField(
+                    value = recentMessagesText,
+                    onValueChange = { next ->
+                        val filtered = next.filter { it.isDigit() }.take(3)
+                        if (filtered != recentMessagesText) {
+                            recentMessagesText = filtered
+                            sessionCtxTouched = true
+                            onSaved("")
+                        }
+                    },
+                    placeholder = { Text("16", fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
+                    shape = PebbleDimens.rowShape,
+                    colors = pebbleFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = store.t("sessionCtxRecentMessagesHint"),
+                    color = p.mute,
+                    fontSize = PebbleFont.caption,
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = store.t("sessionCtxMinRotateTokens"),
+                    color = p.text2,
+                    fontSize = PebbleFont.secondary,
+                    fontWeight = FontWeight.Medium,
+                )
+                OutlinedTextField(
+                    value = minRotateTokensText,
+                    onValueChange = { next ->
+                        val filtered = next.filter { it.isDigit() }.take(7)
+                        if (filtered != minRotateTokensText) {
+                            minRotateTokensText = filtered
+                            sessionCtxTouched = true
+                            onSaved("")
+                        }
+                    },
+                    placeholder = { Text("24000", fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
+                    shape = PebbleDimens.rowShape,
+                    colors = pebbleFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = store.t("sessionCtxMinRotateTokensHint"),
+                    color = p.mute,
+                    fontSize = PebbleFont.caption,
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = store.t("sessionCtxFallbackTtl"),
+                    color = p.text2,
+                    fontSize = PebbleFont.secondary,
+                    fontWeight = FontWeight.Medium,
+                )
+                OutlinedTextField(
+                    value = fallbackTtlSecText,
+                    onValueChange = { next ->
+                        val filtered = next.filter { it.isDigit() }.take(6)
+                        if (filtered != fallbackTtlSecText) {
+                            fallbackTtlSecText = filtered
+                            sessionCtxTouched = true
+                            onSaved("")
+                        }
+                    },
+                    placeholder = { Text("300", fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
+                    shape = PebbleDimens.rowShape,
+                    colors = pebbleFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = store.t("sessionCtxFallbackTtlHint"),
+                    color = p.mute,
+                    fontSize = PebbleFont.caption,
+                )
+            }
+        }
+    }
+
+    // Prompt Cache Windows
+    CacheWindowsCard(
+        store = store,
+        harnesses = harnesses,
+        installedHarnesses = installedHarnesses,
+        defaultHarness = defaultHarness,
+        loadingModelsFor = loadingModelsFor,
+        onLoadCandidates = { h, force -> loadCands(h, force = force) },
+        onError = onError,
+        onSaved = onSaved,
+        onConfirm = onConfirm,
+    )
 
     // Card 2: Execution Engines
     SectionHeader(

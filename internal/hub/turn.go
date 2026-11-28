@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bot-hub/internal/cachewindow"
 	"bot-hub/internal/config"
 	"bot-hub/internal/harness"
 	"bot-hub/internal/state"
@@ -125,10 +126,14 @@ func (h *Hub) platformInstructionsPath() string {
 }
 
 func (h *Hub) buildTurnPrompt(bot config.BotConfig, prompt string, isFirstTurn bool, platPath string, pendingReceipts []state.RoutineRun, memorySnapshot string) string {
-	return h.buildTurnPromptWithTasks(bot, prompt, isFirstTurn, platPath, pendingReceipts, nil, memorySnapshot)
+	return h.buildTurnPromptForSession(bot, prompt, isFirstTurn, "", platPath, pendingReceipts, nil, memorySnapshot)
 }
 
 func (h *Hub) buildTurnPromptWithTasks(bot config.BotConfig, prompt string, isFirstTurn bool, platPath string, pendingReceipts []state.RoutineRun, pendingTasks []state.BotTask, memorySnapshot string) string {
+	return h.buildTurnPromptForSession(bot, prompt, isFirstTurn, "", platPath, pendingReceipts, pendingTasks, memorySnapshot)
+}
+
+func (h *Hub) buildTurnPromptForSession(bot config.BotConfig, prompt string, isFirstTurn bool, excludeMsgID string, platPath string, pendingReceipts []state.RoutineRun, pendingTasks []state.BotTask, memorySnapshot string) string {
 	// Slash commands must stay at the start of the prompt so harnesses recognize them.
 	if strings.HasPrefix(strings.TrimSpace(prompt), "/") {
 		return prompt
@@ -139,6 +144,16 @@ func (h *Hub) buildTurnPromptWithTasks(bot config.BotConfig, prompt string, isFi
 			prefixParts = append(prefixParts, strings.TrimSpace(memorySnapshot))
 		}
 		if h.store != nil {
+			h.lanesMu.RLock()
+			sc := bot.EffectiveSessionContext(h.cfg)
+			h.lanesMu.RUnlock()
+
+			recentLimit := sc.EffectiveRecentMessages()
+			var recentMsgs []state.ChatMessage
+			if recentLimit > 0 {
+				recentMsgs = h.loadRecentSeedMessages(bot.ID, recentLimit, excludeMsgID)
+			}
+
 			if prev, ok := h.store.LatestArchivedSession(bot.ID); ok {
 				details := []string{fmt.Sprintf("%d turns", prev.TurnCount), "status=" + prev.Status}
 				if prev.LastError != "" {
@@ -147,12 +162,25 @@ func (h *Hub) buildTurnPromptWithTasks(bot config.BotConfig, prompt string, isFi
 				if prev.HandoffNote != "" {
 					details = append(details, fmt.Sprintf("handoff=%q", firstLineSummary(prev.HandoffNote, 120)))
 				}
-				prefixParts = append(prefixParts, fmt.Sprintf(
-					"[System Note: New session started. Previous session %s (%s) is archived. Use recall_session if you need prior context.]",
-					prev.ID, strings.Join(details, ", "),
-				))
-			} else if recent, err := h.store.RecentMessagesForHandoff(bot.ID, 8); err == nil && len(recent) > 0 {
-				prefixParts = append(prefixParts, formatCrossHostHandoffPrefix(recent))
+				if len(recentMsgs) > 0 {
+					prefixParts = append(prefixParts, fmt.Sprintf(
+						"[System Note: New session started. Previous session %s (%s) is archived. Recent messages are seeded below; use search_history to search older history. Use recall_session if you need prior context.]",
+						prev.ID, strings.Join(details, ", "),
+					))
+					if block := formatRecentSeedMessages(recentMsgs, sc.EffectiveSeedMaxChars()); block != "" {
+						prefixParts = append(prefixParts, block)
+					}
+				} else {
+					prefixParts = append(prefixParts, fmt.Sprintf(
+						"[System Note: New session started. Previous session %s (%s) is archived. Use search_history to search older history. Use recall_session if you need prior context.]",
+						prev.ID, strings.Join(details, ", "),
+					))
+				}
+			} else if len(recentMsgs) > 0 {
+				prefixParts = append(prefixParts, "[System Note: Cross-host session handoff — fresh runtime session seeded with recent conversation. Search older history with search_history and expand sessions with recall_session.]")
+				if block := formatRecentSeedMessages(recentMsgs, sc.EffectiveSeedMaxChars()); block != "" {
+					prefixParts = append(prefixParts, block)
+				}
 			}
 		}
 		if bot.Harness == "dsh" && platPath != "" {
@@ -173,13 +201,121 @@ func (h *Hub) buildTurnPromptWithTasks(bot config.BotConfig, prompt string, isFi
 	return strings.Join(prefixParts, "\n\n") + "\n\n" + prompt
 }
 
-func formatCrossHostHandoffPrefix(recent []state.SyncMessageRow) string {
-	var lines []string
-	lines = append(lines, "[System Note: Cross-host session handoff — recent conversation synced from another host:]")
-	for _, m := range recent {
-		lines = append(lines, fmt.Sprintf("- %s: %s", m.Role, firstLineSummary(m.Text, 240)))
+const seedMessageMaxRunes = 2500
+
+func (h *Hub) loadRecentSeedMessages(botID string, limit int, excludeMsgID string) []state.ChatMessage {
+	if h.store == nil || limit <= 0 {
+		return nil
+	}
+	fetchLimit := limit
+	if excludeMsgID != "" {
+		fetchLimit = limit + 1
+	}
+	raw, err := h.store.RecentContextMessages(botID, fetchLimit)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	out := make([]state.ChatMessage, 0, len(raw))
+	for _, m := range raw {
+		if excludeMsgID != "" && m.ID == excludeMsgID {
+			continue
+		}
+		out = append(out, m)
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
+}
+
+func formatSeedMessageLine(m state.ChatMessage) string {
+	var ts string
+	if parsed, ok := parseTimestamp(m.CreatedAt); ok {
+		ts = parsed.In(time.Local).Format("01-02 15:04")
+	}
+	speaker := m.Role
+	switch m.Role {
+	case "bot_in":
+		if m.From != "" {
+			speaker = m.From
+		}
+	case "bot_out":
+		if m.To != "" {
+			speaker = "assistant->" + m.To
+		}
+	}
+	toolsSuffix := ""
+	if len(m.Tools) > 0 {
+		toolsSuffix = " [tools: " + strings.Join(m.Tools, ", ") + "]"
+	}
+	text := truncateRunes(strings.TrimSpace(m.Text), seedMessageMaxRunes)
+	if ts != "" {
+		return fmt.Sprintf("- [%s] %s%s: %s", ts, speaker, toolsSuffix, text)
+	}
+	return fmt.Sprintf("- %s%s: %s", speaker, toolsSuffix, text)
+}
+
+func formatRecentSeedMessages(msgs []state.ChatMessage, maxChars int) string {
+	if len(msgs) == 0 {
+		return ""
+	}
+	if maxChars <= 0 {
+		maxChars = config.DefaultSessionSeedMaxChars
+	}
+	header := "[Recent conversation window]"
+	budget := maxChars - len(header) - 1
+	if budget <= 0 {
+		return ""
+	}
+
+	// Keep the newest messages that fit within maxChars, then emit chronologically.
+	var keptRev []string
+	used := 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		line := formatSeedMessageLine(msgs[i])
+		need := len(line)
+		if len(keptRev) > 0 {
+			need++ // newline
+		}
+		if used+need > budget {
+			if len(keptRev) == 0 {
+				keptRev = append(keptRev, truncateRunes(line, budget))
+			}
+			break
+		}
+		keptRev = append(keptRev, line)
+		used += need
+	}
+	if len(keptRev) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(keptRev)+1)
+	lines = append(lines, header)
+	for i := len(keptRev) - 1; i >= 0; i-- {
+		lines = append(lines, keptRev[i])
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (h *Hub) estimateSeedTokens(botID string, sc *config.SessionContextConfig, excludeMsgID string) int {
+	const minEstSeedTokens = 1000
+	if h.store == nil || sc == nil {
+		return minEstSeedTokens
+	}
+	recentLimit := sc.EffectiveRecentMessages()
+	if recentLimit <= 0 {
+		return minEstSeedTokens
+	}
+	msgs := h.loadRecentSeedMessages(botID, recentLimit, excludeMsgID)
+	if len(msgs) == 0 {
+		return minEstSeedTokens
+	}
+	preview := formatRecentSeedMessages(msgs, sc.EffectiveSeedMaxChars())
+	est := len(preview) / 3
+	if est < minEstSeedTokens {
+		return minEstSeedTokens
+	}
+	return est
 }
 
 func formatRoutineReceiptsPrefix(receipts []state.RoutineRun) string {
@@ -355,6 +491,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 
 	for attempt := 0; attempt < 2; attempt++ {
 		gen := lane.sessionGen.Load()
+		isSlashCmd := strings.HasPrefix(strings.TrimSpace(prompt), "/")
 		var sess state.SessionRecord
 		if h.store != nil {
 			var sErr error
@@ -367,6 +504,65 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				queuedSessionID = sess.ID
 			}
 		}
+
+		turnStart := h.now()
+
+		// Dynamic cache-aware session rotation before calling the harness runtime.
+		if attempt == 0 && !isSlashCmd && h.store != nil &&
+			sess.TurnCount >= 1 && sess.RuntimeSessionID != "" && sess.LastCacheTouchAt != "" {
+			if lastTouch, ok := parseTimestamp(sess.LastCacheTouchAt); ok {
+				h.lanesMu.RLock()
+				sc := bot.EffectiveSessionContext(h.cfg)
+				h.lanesMu.RUnlock()
+
+				idleSec := int(turnStart.Sub(lastTouch).Seconds())
+				target := cachewindow.NormalizeTarget(bot.Harness, sess.Provider, sess.Model, bot.Model)
+				var prof cachewindow.Profile
+				if sp, found, err := h.store.GetCacheWindowProfile(target.Key()); err == nil && found {
+					prof = stateProfileToCacheWindow(sp)
+				}
+				curCtx := sess.LastContextTokens
+				if curCtx <= 0 {
+					curCtx = sess.LastInputTokens
+				}
+				estSeedTokens := h.estimateSeedTokens(bot.ID, sc, userMsgID)
+				dec := cachewindow.DecideRotation(cachewindow.RotationInput{
+					Profile:              prof,
+					IdleSec:              idleSec,
+					CurrentContextTokens: curCtx,
+					EstSeedTokens:        estSeedTokens,
+					MinRotateTokens:      sc.EffectiveMinRotateTokens(),
+					FallbackTTLSec:       sc.EffectiveFallbackTTLSec(),
+					AutoRotateEnabled:    sc.IsAutoRotate(),
+				})
+				if dec.ShouldRotate {
+					prevSess := sess
+					if _, archived, _ := h.store.ArchiveSessionByID(prevSess.ID, "cache_rotated", "", ""); archived {
+						if prevSess.TurnCount >= 3 {
+							h.triggerSessionFlushAsync(bot.ID, prevSess.ID, "cache_rotate")
+						}
+						h.clearSessionAllow(bot.ID)
+						newSess, sErr := h.store.EnsureActiveSession(bot.ID, bot.Harness, bot.Model)
+						if sErr != nil {
+							return nil, sErr
+						}
+						sess = newSess
+						if userMsgID != "" {
+							_ = h.store.ReassignMessageSession(userMsgID, sess.ID, sess.TurnCount+1)
+							queuedSessionID = sess.ID
+						}
+					}
+				}
+			}
+		}
+
+		prevTurnCount := sess.TurnCount
+		prevContextTokens := sess.LastContextTokens
+		if prevContextTokens <= 0 {
+			prevContextTokens = sess.LastInputTokens
+		}
+		prevCacheTouchAt := sess.LastCacheTouchAt
+
 		turnNum := sess.TurnCount + 1
 		var pendingReceipts []state.RoutineRun
 		var pendingTasks []state.BotTask
@@ -375,10 +571,10 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 			pendingTasks, _ = h.store.ListPendingTaskReceipts(bot.ID, 5)
 		}
 		var memSnapshot string
-		if sess.TurnCount == 0 && !strings.HasPrefix(strings.TrimSpace(prompt), "/") {
+		if sess.TurnCount == 0 && !isSlashCmd {
 			memSnapshot = h.buildMemorySnapshot(ctx, bot, 0)
 		}
-		effectivePrompt := h.buildTurnPromptWithTasks(bot, prompt, sess.TurnCount == 0, platPath, pendingReceipts, pendingTasks, memSnapshot)
+		effectivePrompt := h.buildTurnPromptForSession(bot, prompt, sess.TurnCount == 0, userMsgID, platPath, pendingReceipts, pendingTasks, memSnapshot)
 
 		var toolMu sync.Mutex
 		var toolOrder []string
@@ -534,19 +730,44 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 			return nil, err
 		}
 
+		target := cachewindow.NormalizeTarget(bot.Harness, res.Provider, res.Model, bot.Model)
+		totalCtx := res.Usage.TotalInputTokens()
+		modelToSave := strings.TrimSpace(res.Model)
+		if modelToSave == "" {
+			modelToSave = bot.Model
+		}
 		if h.store != nil && sess.ID != "" {
 			if _, saveErr := h.store.RecordTurnDetail(sess.ID, state.TurnRecordUpdate{
 				RuntimeSessionID: res.SessionID,
 				Harness:          bot.Harness,
-				Model:            bot.Model,
+				Provider:         target.Provider,
+				Model:            modelToSave,
 				PromptTitle:      prompt,
 				CostUSD:          res.Usage.CostUSD,
 				InputTokens:      res.Usage.InputTokens,
+				CacheReadTokens:  res.Usage.CacheReadTokens,
+				CacheWriteTokens: res.Usage.CacheWriteTokens,
+				ContextTokens:    totalCtx,
 				IncrementTurn:    true,
 			}); saveErr != nil {
 				return res, fmt.Errorf("turn succeeded but failed to persist session: %w", saveErr)
 			}
 		}
+
+		// Passive online learning: zero extra cost observation from warm multi-turn traffic.
+		if h.store != nil && prevTurnCount >= 1 && prevContextTokens >= cachewindow.MinClassifyContextTokens && prevCacheTouchAt != "" {
+			if lastTouch, ok := parseTimestamp(prevCacheTouchAt); ok {
+				idleSec := int(turnStart.Sub(lastTouch).Seconds())
+				if idleSec >= 0 {
+					telemetryPresent := res.Usage.CacheReadTokens > 0 || res.Usage.CacheWriteTokens > 0 ||
+						(totalCtx > 0 && harnessSupportsCacheTelemetry(bot.Harness))
+					if usable, hit, _ := cachewindow.ClassifyHit(prevContextTokens, totalCtx, res.Usage.CacheReadTokens, res.Usage.CacheWriteTokens, telemetryPresent); usable {
+						h.recordPassiveCacheObservation(target, idleSec, hit, totalCtx, res.Usage.CacheReadTokens, res.Usage.CacheWriteTokens)
+					}
+				}
+			}
+		}
+
 		if h.store != nil && (len(pendingReceipts) > 0 || len(pendingTasks) > 0) {
 			receiptIDs := make([]string, 0, len(pendingReceipts)+len(pendingTasks))
 			for _, pr := range pendingReceipts {
@@ -562,53 +783,59 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		if opts.FromBotID != "" {
 			if strings.TrimSpace(res.Text) != "" {
 				h.appendMessage(state.ChatMessage{
-					BotID:        bot.ID,
-					SessionID:    sess.ID,
-					Turn:         turnNum,
-					Role:         "bot_out",
-					From:         "bot:" + bot.ID,
-					To:           "bot:" + opts.FromBotID,
-					Text:         res.Text,
-					Tools:        tools,
-					DurationMs:   res.DurationMs,
-					CostUSD:      res.Usage.CostUSD,
-					InputTokens:  res.Usage.InputTokens,
-					OutputTokens: res.Usage.OutputTokens,
+					BotID:            bot.ID,
+					SessionID:        sess.ID,
+					Turn:             turnNum,
+					Role:             "bot_out",
+					From:             "bot:" + bot.ID,
+					To:               "bot:" + opts.FromBotID,
+					Text:             res.Text,
+					Tools:            tools,
+					DurationMs:       res.DurationMs,
+					CostUSD:          res.Usage.CostUSD,
+					InputTokens:      res.Usage.InputTokens,
+					OutputTokens:     res.Usage.OutputTokens,
+					CacheReadTokens:  res.Usage.CacheReadTokens,
+					CacheWriteTokens: res.Usage.CacheWriteTokens,
 				})
 			}
 		} else {
 			if strings.TrimSpace(res.Text) != "" {
 				h.appendInternalMessage(state.ChatMessage{
-					BotID:        bot.ID,
-					SessionID:    sess.ID,
-					Turn:         turnNum,
-					From:         "bot:" + bot.ID,
-					Text:         res.Text,
-					Tools:        tools,
-					DurationMs:   res.DurationMs,
-					CostUSD:      res.Usage.CostUSD,
-					InputTokens:  res.Usage.InputTokens,
-					OutputTokens: res.Usage.OutputTokens,
+					BotID:            bot.ID,
+					SessionID:        sess.ID,
+					Turn:             turnNum,
+					From:             "bot:" + bot.ID,
+					Text:             res.Text,
+					Tools:            tools,
+					DurationMs:       res.DurationMs,
+					CostUSD:          res.Usage.CostUSD,
+					InputTokens:      res.Usage.InputTokens,
+					OutputTokens:     res.Usage.OutputTokens,
+					CacheReadTokens:  res.Usage.CacheReadTokens,
+					CacheWriteTokens: res.Usage.CacheWriteTokens,
 				})
 			}
 			if lane.turnSentCount.Load() > 0 {
 				lane.turnMu.Lock()
 				lastMsgID := lane.turnLastMsgID
 				lane.turnMu.Unlock()
-				h.updateMessageMeta(lastMsgID, tools, res.DurationMs, res.Usage.CostUSD, res.Usage.InputTokens, res.Usage.OutputTokens)
+				h.updateMessageMeta(lastMsgID, tools, res.DurationMs, res.Usage.CostUSD, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CacheReadTokens, res.Usage.CacheWriteTokens)
 			} else if strings.TrimSpace(res.Text) != "" && isUserDirectSource(opts) {
 				h.appendMessage(state.ChatMessage{
-					BotID:        bot.ID,
-					SessionID:    sess.ID,
-					Turn:         turnNum,
-					Role:         "assistant",
-					From:         "bot:" + bot.ID,
-					Text:         res.Text,
-					Tools:        tools,
-					DurationMs:   res.DurationMs,
-					CostUSD:      res.Usage.CostUSD,
-					InputTokens:  res.Usage.InputTokens,
-					OutputTokens: res.Usage.OutputTokens,
+					BotID:            bot.ID,
+					SessionID:        sess.ID,
+					Turn:             turnNum,
+					Role:             "assistant",
+					From:             "bot:" + bot.ID,
+					Text:             res.Text,
+					Tools:            tools,
+					DurationMs:       res.DurationMs,
+					CostUSD:          res.Usage.CostUSD,
+					InputTokens:      res.Usage.InputTokens,
+					OutputTokens:     res.Usage.OutputTokens,
+					CacheReadTokens:  res.Usage.CacheReadTokens,
+					CacheWriteTokens: res.Usage.CacheWriteTokens,
 				})
 			}
 		}

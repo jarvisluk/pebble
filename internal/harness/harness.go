@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,15 +15,32 @@ import (
 )
 
 type Usage struct {
-	CostUSD         float64 `json:"costUsd,omitempty"`
-	InputTokens     int     `json:"inputTokens,omitempty"`
-	OutputTokens    int     `json:"outputTokens,omitempty"`
-	CacheReadTokens int     `json:"cacheReadTokens,omitempty"`
+	CostUSD            float64 `json:"costUsd,omitempty"`
+	InputTokens        int     `json:"inputTokens,omitempty"`
+	OutputTokens       int     `json:"outputTokens,omitempty"`
+	CacheReadTokens    int     `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens   int     `json:"cacheWriteTokens,omitempty"`
+	InputIncludesCache bool    `json:"inputIncludesCache,omitempty"`
+}
+
+// TotalInputTokens returns the total prompt size in input tokens regardless of
+// whether the underlying harness reports InputTokens inclusive of cached input
+// (e.g. Codex/OpenAI) or exclusive of cached input (e.g. Claude/Pi/OpenCode).
+func (u Usage) TotalInputTokens() int {
+	if u.InputIncludesCache {
+		if u.CacheReadTokens > u.InputTokens {
+			return u.CacheReadTokens
+		}
+		return u.InputTokens
+	}
+	return u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens
 }
 
 type TurnResult struct {
 	BotID      string        `json:"botId"`
 	SessionID  string        `json:"sessionId"`
+	Provider   string        `json:"provider,omitempty"`
+	Model      string        `json:"model,omitempty"`
 	Text       string        `json:"text"`
 	Tools      []string      `json:"tools,omitempty"`
 	DurationMs int64         `json:"durationMs"`
@@ -87,6 +105,11 @@ type RunOptions struct {
 	Attachments              []Attachment
 	SessionID                string
 	Ephemeral                bool
+	// NoPool runs the turn in a dedicated unpooled process (terminated when the
+	// turn returns) while still honoring SessionID persistence/resume. Used by
+	// multi-turn isolated probes so they never leak idle processes or pollute a
+	// real bot's process pool.
+	NoPool                   bool
 	PermissionMode           string
 	PlatformInstructionsPath string
 	// MCPCommand/MCPEnv describe the bot-hub MCP server for harnesses that
@@ -171,6 +194,54 @@ type AgentLister interface {
 // or catalog should be restarted after CLI model/provider changes.
 type Reloader interface {
 	Reload()
+}
+
+// SessionCleaner is optionally implemented by harnesses that manage remote or
+// shared-process sessions and can clean up an isolated session (such as a probe).
+type SessionCleaner interface {
+	CleanupSession(ctx context.Context, sessionID string) error
+}
+
+// splitProviderModel extracts (provider, model) from "provider/model", or
+// ("", model) when no slash is present.
+func splitProviderModel(raw string) (provider, model string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ""
+	}
+	if p, m, ok := strings.Cut(s, "/"); ok && strings.TrimSpace(p) != "" && strings.TrimSpace(m) != "" {
+		return strings.TrimSpace(p), strings.TrimSpace(m)
+	}
+	return "", s
+}
+
+// providerFromBaseURL inspects envMaps (highest priority first) for envKey. If
+// set to a custom endpoint outside defaultDomain, it returns the lowercased
+// host (including port if specified) so proxies/relays map to distinct cache
+// profiles; otherwise it returns defaultProvider.
+func providerFromBaseURL(envKey, defaultProvider, defaultDomain string, envMaps ...map[string]string) string {
+	var raw string
+	for _, m := range envMaps {
+		if m == nil {
+			continue
+		}
+		if v := strings.TrimSpace(m[envKey]); v != "" {
+			raw = v
+			break
+		}
+	}
+	if raw == "" {
+		return defaultProvider
+	}
+	u, err := url.Parse(raw)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return defaultProvider
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Host))
+	if defaultDomain != "" && (host == defaultDomain || strings.HasSuffix(host, "."+defaultDomain)) {
+		return defaultProvider
+	}
+	return host
 }
 
 // ParseSlashCommand extracts a leading "/<name> [args]" from the first line of prompt.

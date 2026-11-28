@@ -119,7 +119,13 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 		}(sid)
 	}
 
-	partial := &TurnResult{BotID: bot.ID, SessionID: sid}
+	initProv, initModel := splitProviderModel(bot.Model)
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: sid,
+		Provider:  initProv,
+		Model:     initModel,
+	}
 	ch := h.subscribe(sid)
 	defer func() { h.unsubscribe(partial.SessionID) }()
 
@@ -259,12 +265,20 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 				Delta      string         `json:"delta"`
 				Text       string         `json:"text"`
 				Name       string         `json:"name"`
-				Cost       float64
-				Tokens     *struct {
+				ProviderID string         `json:"providerID"`
+				ModelID    string         `json:"modelID"`
+				Model      *struct {
+					ProviderID string `json:"providerID"`
+					ID         string `json:"id"`
+					ModelID    string `json:"modelID"`
+				} `json:"model"`
+				Cost   float64
+				Tokens *struct {
 					Input  int `json:"input"`
 					Output int `json:"output"`
 					Cache  struct {
-						Read int `json:"read"`
+						Read  int `json:"read"`
+						Write int `json:"write"`
 					} `json:"cache"`
 				} `json:"tokens"`
 				Error *struct {
@@ -303,10 +317,27 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 				}
 			case "session.step.ended":
 				usage.CostUSD += d.Cost
+				if p := strings.TrimSpace(d.ProviderID); p != "" {
+					partial.Provider = p
+				}
+				if m := strings.TrimSpace(d.ModelID); m != "" {
+					partial.Model = m
+				}
+				if d.Model != nil {
+					if p := strings.TrimSpace(d.Model.ProviderID); p != "" {
+						partial.Provider = p
+					}
+					if m := strings.TrimSpace(d.Model.ModelID); m != "" {
+						partial.Model = m
+					} else if m := strings.TrimSpace(d.Model.ID); m != "" {
+						partial.Model = m
+					}
+				}
 				if d.Tokens != nil {
 					usage.InputTokens += d.Tokens.Input
 					usage.OutputTokens += d.Tokens.Output
 					usage.CacheReadTokens += d.Tokens.Cache.Read
+					usage.CacheWriteTokens += d.Tokens.Cache.Write
 				}
 			case "permission.asked":
 				permID := d.ID
@@ -487,6 +518,8 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 				return &TurnResult{
 					BotID:      bot.ID,
 					SessionID:  sid,
+					Provider:   partial.Provider,
+					Model:      partial.Model,
 					Text:       text,
 					DurationMs: dur.Milliseconds(),
 					Duration:   dur,
@@ -495,6 +528,23 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 			}
 		}
 	}
+}
+
+// CleanupSession deletes an isolated OpenCode session (e.g. after a multi-turn probe).
+func (h *OpenCodeHarness) CleanupSession(ctx context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	h.applied.Delete(sessionID)
+	h.appliedAgent.Delete(sessionID)
+	base, pw, err := h.ensure(ctx)
+	if err != nil {
+		return err
+	}
+	api := h.apiClient(base, pw)
+	_, err = api.do(ctx, http.MethodDelete, "/api/session/"+sessionID, nil, nil)
+	return err
 }
 
 // modelRef splits "provider/model/id" into opencode's {providerID, id}.

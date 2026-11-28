@@ -64,6 +64,7 @@ func TestMCPStdioToolsFlow(t *testing.T) {
 		"desktop_task":     true,
 		"request_takeover": true,
 		"recall_session":   true,
+		"search_history":   true,
 		"open_stage":       true,
 		"recall_memory":    true,
 		"read_memory":      true,
@@ -112,6 +113,53 @@ func TestMCPRecallSessionTool(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "old context") {
 		t.Fatalf("unexpected recall_session output:\n%s", out.String())
+	}
+}
+
+func TestMCPSearchHistoryTool(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/bots/assistant/history":
+			q := r.URL.Query()
+			if q.Get("query") != "cache ttl" || q.Get("callerBotId") != "assistant" || q.Get("limit") != "5" || q.Get("sessionId") != "ses_1" {
+				http.Error(w, `{"error":"bad bot history query"}`, http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"query":"cache ttl","total":1,"returned":1,"hits":[{"messageId":"m1","sessionId":"ses_1","excerpt":"discussed cache ttl"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/history":
+			q := r.URL.Query()
+			if q.Get("botId") != "*" || q.Get("query") != "deploy" || q.Get("callerBotId") != "assistant" {
+				http.Error(w, `{"error":"bad wildcard history query"}`, http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"query":"deploy","total":1,"returned":1,"hits":[{"messageId":"m2","sessionId":"ses_2","botId":"ops","excerpt":"deploy done"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_history","arguments":{"query":"cache ttl","limit":5,"sessionId":"ses_1"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_history","arguments":{"query":"deploy","botId":"*"}}}`,
+		"",
+	}, "\n")
+
+	var out bytes.Buffer
+	srv := NewServer(api.URL, "assistant")
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d:\n%s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], "discussed cache ttl") {
+		t.Fatalf("unexpected bot search_history output:\n%s", lines[0])
+	}
+	if !strings.Contains(lines[1], "deploy done") {
+		t.Fatalf("unexpected wildcard search_history output:\n%s", lines[1])
 	}
 }
 

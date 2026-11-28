@@ -9,7 +9,8 @@ import (
 
 const messageSelectCols = `
   msg_uid, session_id, bot_id, turn, role, sender, recipient,
-  text, media_json, stage_json, tools_json, duration_ms, cost_usd, input_tokens, output_tokens, created_at
+  text, media_json, stage_json, tools_json, duration_ms, cost_usd,
+  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
 `
 
 func (s *Store) AppendMessage(msg ChatMessage) (ChatMessage, error) {
@@ -45,9 +46,9 @@ func (s *Store) AppendMessage(msg ChatMessage) (ChatMessage, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.Exec(`
-		INSERT INTO messages(msg_uid, session_id, bot_id, turn, role, sender, recipient, text, media_json, stage_json, tools_json, duration_ms, cost_usd, input_tokens, output_tokens, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, msg.ID, msg.SessionID, msg.BotID, msg.Turn, msg.Role, msg.From, msg.To, msg.Text, mediaJSON, stageJSON, toolsJSON, msg.DurationMs, msg.CostUSD, msg.InputTokens, msg.OutputTokens, msg.CreatedAt); err != nil {
+		INSERT INTO messages(msg_uid, session_id, bot_id, turn, role, sender, recipient, text, media_json, stage_json, tools_json, duration_ms, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, msg.ID, msg.SessionID, msg.BotID, msg.Turn, msg.Role, msg.From, msg.To, msg.Text, mediaJSON, stageJSON, toolsJSON, msg.DurationMs, msg.CostUSD, msg.InputTokens, msg.OutputTokens, msg.CacheReadTokens, msg.CacheWriteTokens, msg.CreatedAt); err != nil {
 		return msg, err
 	}
 
@@ -104,8 +105,9 @@ func (s *Store) ReassignMessageSession(msgID, sessionID string, turn int) error 
 }
 
 // UpdateMessageMeta updates the turn-level execution metadata (tools, duration,
-// cost, and token counts) on an already-persisted message (e.g. sent via send_message).
-func (s *Store) UpdateMessageMeta(msgID string, tools []string, durationMs int64, costUSD float64, inTok, outTok int) (ChatMessage, bool, error) {
+// cost, and token counts, plus optional cacheReadTokens, cacheWriteTokens) on an
+// already-persisted message (e.g. sent via send_message).
+func (s *Store) UpdateMessageMeta(msgID string, tools []string, durationMs int64, costUSD float64, inTok, outTok int, cacheToks ...int) (ChatMessage, bool, error) {
 	if msgID == "" {
 		return ChatMessage{}, false, nil
 	}
@@ -115,11 +117,29 @@ func (s *Store) UpdateMessageMeta(msgID string, tools []string, durationMs int64
 			toolsJSON = string(b)
 		}
 	}
-	res, err := s.db.Exec(`
-		UPDATE messages
-		SET tools_json = ?, duration_ms = ?, cost_usd = ?, input_tokens = ?, output_tokens = ?
-		WHERE msg_uid = ?
-	`, toolsJSON, durationMs, costUSD, inTok, outTok, msgID)
+	var (
+		res sql.Result
+		err error
+	)
+	if len(cacheToks) > 0 {
+		cacheRead := cacheToks[0]
+		cacheWrite := 0
+		if len(cacheToks) > 1 {
+			cacheWrite = cacheToks[1]
+		}
+		res, err = s.db.Exec(`
+			UPDATE messages
+			SET tools_json = ?, duration_ms = ?, cost_usd = ?, input_tokens = ?, output_tokens = ?,
+			    cache_read_tokens = ?, cache_write_tokens = ?
+			WHERE msg_uid = ?
+		`, toolsJSON, durationMs, costUSD, inTok, outTok, cacheRead, cacheWrite, msgID)
+	} else {
+		res, err = s.db.Exec(`
+			UPDATE messages
+			SET tools_json = ?, duration_ms = ?, cost_usd = ?, input_tokens = ?, output_tokens = ?
+			WHERE msg_uid = ?
+		`, toolsJSON, durationMs, costUSD, inTok, outTok, msgID)
+	}
 	if err != nil {
 		return ChatMessage{}, false, err
 	}
@@ -139,6 +159,42 @@ func (s *Store) UpdateMessageMeta(msgID string, tools []string, durationMs int64
 		return ChatMessage{}, false, err
 	}
 	return msg, true, nil
+}
+
+// RecentContextMessages returns up to limit recent conversational messages
+// across sessions for botID in chronological order, filtering to non-empty
+// user/assistant/bot_in/bot_out entries for new-session context seeding.
+func (s *Store) RecentContextMessages(botID string, limit int) ([]ChatMessage, error) {
+	if limit <= 0 {
+		return []ChatMessage{}, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT `+messageSelectCols+`
+		FROM (
+			SELECT `+messageSelectCols+`, id AS _row_id
+			FROM messages
+			WHERE bot_id = ?
+			  AND role IN ('user', 'assistant', 'bot_in', 'bot_out')
+			  AND TRIM(text) != ''
+			ORDER BY id DESC
+			LIMIT ?
+		) sub
+		ORDER BY _row_id ASC
+	`, botID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ChatMessage{}
+	for rows.Next() {
+		m, err := scanMessageRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) ListMessages(botID string, limit int) ([]ChatMessage, error) {

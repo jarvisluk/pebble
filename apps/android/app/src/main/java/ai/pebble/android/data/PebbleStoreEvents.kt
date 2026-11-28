@@ -196,5 +196,14 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
                 taskTools[taskId] = tool
             }
         }
+        "cache_probe_updated" -> {
+            val job = runCatching { HubJson.decodeFromJsonElement<CacheProbeJob>(p) }.getOrNull() ?: return
+            upsertCacheProbeJob(job)
+            if (job.isTerminal) {
+                scope.launch {
+                    runCatching { loadCacheWindows() }
+                }
+            }
+        }
     }
 }

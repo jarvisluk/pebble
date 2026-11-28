@@ -85,6 +85,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
   const [editDesktopTarget, setEditDesktopTarget] = useState('');
   const [editBrowserMode, setEditBrowserMode] = useState('');
   const [editPermissionMode, setEditPermissionMode] = useState<PermissionMode>('auto');
+  const [editRecentMessages, setEditRecentMessages] = useState('');
   const [desktopTargets, setDesktopTargets] = useState<DesktopTarget[]>([]);
   const [editInst, setEditInst] = useState('');
   const [editErr, setEditErr] = useState('');
@@ -117,6 +118,11 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
     setEditDesktopTarget(detail.desktopTarget || '');
     setEditBrowserMode(detail.browserMode || '');
     setEditPermissionMode((detail.permissionMode as PermissionMode) || 'auto');
+    setEditRecentMessages(
+      typeof detail.sessionContext?.recentMessages === 'number'
+        ? String(detail.sessionContext.recentMessages)
+        : ''
+    );
     setEditInst(detail.instructions || '');
     setEditErr('');
   }, [
@@ -133,6 +139,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
     detail?.desktopTarget,
     detail?.browserMode,
     detail?.permissionMode,
+    detail?.sessionContext?.recentMessages,
     detail?.instructions,
   ]);
 
@@ -154,6 +161,10 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
 
   const origModel = detail ? (detail.modelInherited ? '' : detail.model || '').trim() : '';
   const origHarness = detail?.harness || settings?.defaultHarness || 'opencode';
+  const origRecentMessages =
+    typeof detail?.sessionContext?.recentMessages === 'number'
+      ? String(detail.sessionContext.recentMessages)
+      : '';
 
   const isDirty = Boolean(
     detail &&
@@ -167,6 +178,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
         (canBindDesktop && editDesktopTarget !== (detail.desktopTarget || '')) ||
         (canIsolateBrowser && editBrowserMode !== (detail.browserMode || '')) ||
         editPermissionMode !== ((detail.permissionMode as PermissionMode) || 'auto') ||
+        editRecentMessages.trim() !== origRecentMessages ||
         editInst !== (detail.instructions || ''))
   );
 
@@ -177,6 +189,17 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
     if (!name) {
       setEditErr(t('nameRequired'));
       return;
+    }
+    const rawRecent = editRecentMessages.trim();
+    const recentChanged = rawRecent !== origRecentMessages;
+    let parsedRecent: number | null = null;
+    if (recentChanged && rawRecent !== '') {
+      const n = Number.parseInt(rawRecent, 10);
+      if (!Number.isFinite(n) || n < 0 || n > 100) {
+        setEditErr(t('sessionContextRecentRangeErr'));
+        return;
+      }
+      parsedRecent = n;
     }
     setEditSaving(true);
     setEditErr('');
@@ -194,6 +217,29 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
       if (canBindDesktop) body.desktopTarget = editDesktopTarget;
       if (canIsolateBrowser) body.browserMode = editBrowserMode;
       body.permissionMode = editPermissionMode;
+      if (recentChanged) {
+        const existing = detail.sessionContext;
+        const kept: Record<string, unknown> = {};
+        if (existing?.autoRotate !== undefined) kept.autoRotate = existing.autoRotate;
+        if (existing?.minRotateTokens !== undefined && existing.minRotateTokens > 0) {
+          kept.minRotateTokens = existing.minRotateTokens;
+        }
+        if (existing?.seedMaxChars !== undefined && existing.seedMaxChars > 0) {
+          kept.seedMaxChars = existing.seedMaxChars;
+        }
+        if (existing?.fallbackTtlSec !== undefined && existing.fallbackTtlSec > 0) {
+          kept.fallbackTtlSec = existing.fallbackTtlSec;
+        }
+        if (rawRecent === '') {
+          if (Object.keys(kept).length > 0) {
+            body.sessionContext = kept;
+          } else {
+            body.clearSessionContext = true;
+          }
+        } else if (parsedRecent !== null) {
+          body.sessionContext = { ...kept, recentMessages: parsedRecent };
+        }
+      }
       const st = await api<BotStatus>(`/api/bots/${encodeURIComponent(detail.id)}`, {
         method: 'PATCH',
         body,
@@ -328,6 +374,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
               editDesktopTarget={editDesktopTarget}
               editBrowserMode={editBrowserMode}
               editPermissionMode={editPermissionMode}
+              editRecentMessages={editRecentMessages}
               editPrivate={editPrivate}
               editInst={editInst}
               canBindDesktop={canBindDesktop}
@@ -338,6 +385,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
               onChangeDesktopTarget={setEditDesktopTarget}
               onChangeBrowserMode={setEditBrowserMode}
               onChangePermissionMode={setEditPermissionMode}
+              onChangeRecentMessages={setEditRecentMessages}
               onChangePrivate={setEditPrivate}
               onChangeInst={setEditInst}
               onLoadModels={onLoadModels}

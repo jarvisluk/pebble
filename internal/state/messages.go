@@ -50,9 +50,11 @@ type ChatMessage struct {
 	Tools        []string       `json:"tools,omitempty"`
 	DurationMs   int64          `json:"durationMs,omitempty"`
 	CostUSD      float64        `json:"costUsd,omitempty"`
-	InputTokens  int            `json:"inputTokens,omitempty"`
-	OutputTokens int            `json:"outputTokens,omitempty"`
-	CreatedAt    string         `json:"createdAt"`
+	InputTokens      int            `json:"inputTokens,omitempty"`
+	OutputTokens     int            `json:"outputTokens,omitempty"`
+	CacheReadTokens  int            `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int            `json:"cacheWriteTokens,omitempty"`
+	CreatedAt        string         `json:"createdAt"`
 }
 
 // MessageStore provides a standalone JSONL fallback when Hub is constructed

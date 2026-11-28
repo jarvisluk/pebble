@@ -78,6 +78,12 @@ class PebbleStore(context: Context) {
     val tools = mutableStateMapOf<String, String>()
     var settings by mutableStateOf<SettingsData?>(null)
         internal set
+    var cacheWindowProfiles by mutableStateOf<List<CacheWindowProfile>>(emptyList())
+        internal set
+    var activeCacheProbes by mutableStateOf<List<CacheProbeJob>>(emptyList())
+        internal set
+    var lastCacheProbeEvent by mutableStateOf<CacheProbeJob?>(null)
+        internal set
     val models = mutableStateMapOf<String, List<String>>()
     var modelsGeneration by mutableIntStateOf(0)
         internal set
@@ -454,8 +460,18 @@ class PebbleStore(context: Context) {
         defaultPermissionMode: String? = null,
         defaultModel: String,
         defaultModelsPatch: Map<String, String>? = null,
+        sessionContext: Map<String, Any?>? = null,
         botUpdates: List<Triple<String, String, String>>,
-    ) = saveModelsSettingsImpl(changed, defaultHarness, defaultPermissionMode, defaultModel, defaultModelsPatch, botUpdates)
+    ) = saveModelsSettingsImpl(changed, defaultHarness, defaultPermissionMode, defaultModel, defaultModelsPatch, sessionContext, botUpdates)
+    suspend fun loadCacheWindows(): CacheWindowsResponse = loadCacheWindowsImpl()
+    suspend fun startCacheProbe(
+        harness: String,
+        model: String,
+        provider: String? = null,
+        botId: String? = null,
+    ): CacheProbeJob = startCacheProbeImpl(harness, model, provider, botId)
+    suspend fun cancelCacheProbe(profileKey: String): Boolean = cancelCacheProbeImpl(profileKey)
+    suspend fun deleteCacheProfile(profileKey: String): Boolean = deleteCacheProfileImpl(profileKey)
     suspend fun saveSharedUserMd(content: String) = saveSharedUserMdImpl(content)
     suspend fun startHarnessInstall(harness: String) : SetupTaskStatus = startHarnessInstallImpl(harness)
     suspend fun getHarnessInstallStatus(harness: String) : SetupTaskStatus = getHarnessInstallStatusImpl(harness)

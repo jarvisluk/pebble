@@ -111,6 +111,42 @@ internal suspend fun PebbleStore.updateBotImpl(botId: String, body: Map<String, 
     return st
 }
 
+fun applyBotSessionContextPatch(
+    payload: MutableMap<String, Any?>,
+    existing: SessionContextConfig?,
+    recentMessagesInput: String,
+) {
+    val trimmed = recentMessagesInput.trim()
+    val hasOtherOverrides = existing != null && (
+        existing.autoRotate != null ||
+            existing.minRotateTokens != null ||
+            existing.seedMaxChars != null ||
+            existing.fallbackTtlSec != null
+        )
+    if (trimmed.isEmpty()) {
+        if (existing?.recentMessages != null) {
+            if (hasOtherOverrides) {
+                val kept = mutableMapOf<String, Any?>()
+                existing.autoRotate?.let { kept["autoRotate"] = it }
+                existing.minRotateTokens?.let { kept["minRotateTokens"] = it }
+                existing.seedMaxChars?.let { kept["seedMaxChars"] = it }
+                existing.fallbackTtlSec?.let { kept["fallbackTtlSec"] = it }
+                payload["sessionContext"] = kept
+            } else {
+                payload["clearSessionContext"] = true
+            }
+        }
+        return
+    }
+    val parsed = trimmed.toIntOrNull()?.coerceIn(0, 100) ?: return
+    val next = mutableMapOf<String, Any?>("recentMessages" to parsed)
+    existing?.autoRotate?.let { next["autoRotate"] = it }
+    existing?.minRotateTokens?.let { next["minRotateTokens"] = it }
+    existing?.seedMaxChars?.let { next["seedMaxChars"] = it }
+    existing?.fallbackTtlSec?.let { next["fallbackTtlSec"] = it }
+    payload["sessionContext"] = next
+}
+
 internal suspend fun PebbleStore.deleteBotImpl(botId: String) {
     api.rawText("/api/bots/${encodeURIComponent(botId)}", method = "DELETE")
     removeBotState(botId)

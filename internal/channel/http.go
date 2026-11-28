@@ -163,6 +163,12 @@ func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
 	mux.HandleFunc("GET /api/bots/{id}/sessions", s.handleListBotSessions)
 	mux.HandleFunc("GET /api/sessions/{sessionId}", s.handleRecallSession)
 	mux.HandleFunc("GET /api/bots/{id}/sessions/{sessionId}", s.handleRecallBotSession)
+	mux.HandleFunc("GET /api/history", s.handleSearchHistory)
+	mux.HandleFunc("GET /api/bots/{id}/history", s.handleSearchBotHistory)
+	mux.HandleFunc("GET /api/cache-windows", s.handleListCacheWindows)
+	mux.HandleFunc("POST /api/cache-windows/probe", s.handleStartCacheProbe)
+	mux.HandleFunc("POST /api/cache-windows/probe/cancel", s.handleCancelCacheProbe)
+	mux.HandleFunc("POST /api/cache-windows/profile/delete", s.handleDeleteCacheProfile)
 	mux.HandleFunc("GET /api/memory", s.handleMemorySearch)
 	mux.HandleFunc("POST /api/memory", s.handleMemorySave)
 	mux.HandleFunc("GET /api/memory/index", s.handleMemoryIndexGet)
@@ -436,6 +442,7 @@ func deviceTokenAllowsPath(scopes []string, reqPath string) bool {
 	isNodePath := strings.HasPrefix(reqPath, "/api/nodes/")
 	isMCPHubPath := strings.HasPrefix(reqPath, "/api/bots/") ||
 		strings.HasPrefix(reqPath, "/api/sessions") ||
+		strings.HasPrefix(reqPath, "/api/history") ||
 		strings.HasPrefix(reqPath, "/api/memory") ||
 		strings.HasPrefix(reqPath, "/api/media")
 	for _, raw := range scopes {

@@ -10,10 +10,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -29,6 +31,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.pebble.android.data.BotStatus
@@ -71,6 +74,9 @@ internal fun BotTechDetailsCard(
     onEditBrowserModeChange: (String) -> Unit,
     editPrivate: Boolean,
     onEditPrivateChange: (Boolean) -> Unit,
+    editRecentMessages: String,
+    onEditRecentMessagesChange: (String) -> Unit,
+    recentMessagesPlaceholder: String,
     editInst: String,
     onEditInstChange: (String) -> Unit,
     onClose: () -> Unit,
@@ -363,6 +369,47 @@ internal fun BotTechDetailsCard(
                     ) {
                         Text(store.t("privateSessions"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
                         Switch(checked = editPrivate, onCheckedChange = { onEditPrivateChange(it) })
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(store.t("botRecentMessagesLabel"), color = p.text2, fontSize = PebbleFont.secondary)
+                        OutlinedTextField(
+                            value = editRecentMessages,
+                            onValueChange = { next ->
+                                onEditRecentMessagesChange(next.filter { it.isDigit() }.take(3))
+                            },
+                            placeholder = {
+                                Text(
+                                    text = recentMessagesPlaceholder,
+                                    fontFamily = MonoFont,
+                                    fontSize = PebbleFont.secondary,
+                                )
+                            },
+                            trailingIcon = if (editRecentMessages.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { onEditRecentMessagesChange("") }) {
+                                        Icon(
+                                            painter = painterResource(PebbleIcons.Close),
+                                            contentDescription = store.t("clear"),
+                                            tint = p.mute,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
+                            shape = PebbleDimens.rowShape,
+                            colors = pebbleFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = store.t("botRecentMessagesHint"),
+                            color = p.mute,
+                            fontSize = PebbleFont.caption,
+                        )
                     }
                     Text("AGENTS.md", color = p.text2, fontSize = PebbleFont.secondary)
                     if (loading && detail == null) {

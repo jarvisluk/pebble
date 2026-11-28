@@ -86,8 +86,25 @@ extension HubStore {
     }
 
     @discardableResult
-    func updateBot(_ botId: String, _ body: [String: Any]) async throws -> BotStatus {
-        let st: BotStatus = try await callAPI("/api/bots/\(enc(botId))", method: "PATCH", body: body)
+    func updateBot(
+        _ botId: String,
+        _ body: [String: Any],
+        sessionContext: SessionContextConfig? = nil,
+        clearSessionContext: Bool = false
+    ) async throws -> BotStatus {
+        var payload = body
+        if clearSessionContext {
+            payload["clearSessionContext"] = true
+        } else if let sc = sessionContext {
+            var scDict: [String: Any] = [:]
+            if let autoRotate = sc.autoRotate { scDict["autoRotate"] = autoRotate }
+            if let recentMessages = sc.recentMessages { scDict["recentMessages"] = recentMessages }
+            if let minRotateTokens = sc.minRotateTokens { scDict["minRotateTokens"] = minRotateTokens }
+            if let seedMaxChars = sc.seedMaxChars { scDict["seedMaxChars"] = seedMaxChars }
+            if let fallbackTtlSec = sc.fallbackTtlSec { scDict["fallbackTtlSec"] = fallbackTtlSec }
+            payload["sessionContext"] = scDict
+        }
+        let st: BotStatus = try await callAPI("/api/bots/\(enc(botId))", method: "PATCH", body: payload)
         if let i = bots.firstIndex(where: { $0.id == st.id }) { bots[i] = st }
         return st
     }

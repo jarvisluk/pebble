@@ -47,6 +47,8 @@ func runCommand(ctx context.Context, args []string, cwd string, stdout, stderr i
 		err = runSettingsCmd(ctx, rest, cwd, stdout, stderr)
 	case "session":
 		err = runSessionCmd(ctx, rest, cwd, stdout, stderr)
+	case "cache":
+		err = runCacheCmd(ctx, rest, cwd, stdout, stderr)
 	case "routine":
 		err = runRoutineCmd(ctx, rest, cwd, stdout, stderr)
 	case "task":

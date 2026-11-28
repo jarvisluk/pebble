@@ -666,10 +666,11 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 	defer cancel()
 
 	var (
-		p   *acpProc
-		err error
+		p        *acpProc
+		err      error
+		unpooled = opts.Ephemeral || opts.NoPool
 	)
-	if opts.Ephemeral {
+	if unpooled {
 		p, err = h.startProc(ctx, opts)
 		if err != nil {
 			return nil, err
@@ -684,7 +685,7 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 		defer release()
 	}
 	dropProc := func() {
-		if opts.Ephemeral {
+		if unpooled {
 			p.kill()
 		} else {
 			h.dropProc(bot.ID, p)
@@ -714,7 +715,7 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 	var textBuf strings.Builder
 	var tools []string
 
-	_, err = p.call(ctx, "session/prompt", map[string]any{
+	rawRes, err := p.call(ctx, "session/prompt", map[string]any{
 		"sessionId": p.sessionID,
 		"prompt": []map[string]any{
 			{
@@ -786,10 +787,33 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 		return partial, fmt.Errorf("%s failed for bot %q: %w", h.opts.Kind, opts.Bot.ID, err)
 	}
 
+	var promptOut struct {
+		Usage *struct {
+			InputTokens         int `json:"inputTokens"`
+			OutputTokens        int `json:"outputTokens"`
+			CachedReadTokens    int `json:"cachedReadTokens"`
+			CachedWriteTokens   int `json:"cachedWriteTokens"`
+			CacheCreationTokens int `json:"cacheCreationTokens"`
+		} `json:"usage"`
+	}
+	_ = json.Unmarshal(rawRes, &promptOut)
+	var usage Usage
+	if promptOut.Usage != nil {
+		usage.InputTokens = promptOut.Usage.InputTokens
+		usage.OutputTokens = promptOut.Usage.OutputTokens
+		usage.CacheReadTokens = promptOut.Usage.CachedReadTokens
+		usage.CacheWriteTokens = promptOut.Usage.CachedWriteTokens
+		if usage.CacheWriteTokens == 0 && promptOut.Usage.CacheCreationTokens > 0 {
+			usage.CacheWriteTokens = promptOut.Usage.CacheCreationTokens
+		}
+	}
+	prov, mod := splitProviderModel(bot.Model)
 	res := finish(&TurnResult{
 		BotID:     opts.Bot.ID,
 		SessionID: p.sessionID,
-	}, strings.TrimSpace(textBuf.String()), Usage{}, started)
+		Provider:  prov,
+		Model:     mod,
+	}, strings.TrimSpace(textBuf.String()), usage, started)
 	res.Tools = tools
 	return res, nil
 }

@@ -631,3 +631,77 @@ func TestCLITaskCommands(t *testing.T) {
 		t.Fatalf("task rollback failed: code=%d payload=%#v out=%s err=%s", code, gotRollback, out, errOut)
 	}
 }
+
+func TestCLISessionSearchCacheAndSettingsSessionContext(t *testing.T) {
+	var (
+		gotProbe    map[string]any
+		gotCancel   map[string]any
+		gotDelete   map[string]any
+		gotSettings map[string]any
+		gotHistURL  string
+	)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/bots/assistant/history":
+			gotHistURL = r.URL.String()
+			_, _ = w.Write([]byte(`{"query":"cache ttl","total":1,"returned":1,"hits":[{"messageId":"m1","excerpt":"cache ttl hit"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/cache-windows":
+			_, _ = w.Write([]byte(`{"profiles":[{"profileKey":"claude::anthropic::claude-sonnet-4-5"}],"activeProbes":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/cache-windows/probe":
+			_ = json.NewDecoder(r.Body).Decode(&gotProbe)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"profileKey":"pi::openrouter::claude-sonnet-4-5","phase":"smoke"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/cache-windows/probe/cancel":
+			_ = json.NewDecoder(r.Body).Decode(&gotCancel)
+			_, _ = w.Write([]byte(`{"cancelled":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/cache-windows/profile/delete":
+			_ = json.NewDecoder(r.Body).Decode(&gotDelete)
+			_, _ = w.Write([]byte(`{"deleted":true}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/settings":
+			_ = json.NewDecoder(r.Body).Decode(&gotSettings)
+			_, _ = w.Write([]byte(`{"sessionContext":{"autoRotate":false,"recentMessages":20}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	ws := t.TempDir()
+	run := func(args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		code := runCommand(context.Background(), args, ws, &out, &errBuf)
+		return out.String(), errBuf.String(), code
+	}
+
+	if out, errOut, code := run("session", "search", "cache ttl", "--hub-url", api.URL, "--bot-id", "assistant", "--limit", "5", "--session", "ses_1"); code != 0 || !strings.Contains(out, "cache ttl hit") {
+		t.Fatalf("session search failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if !strings.Contains(gotHistURL, "query=cache+ttl") || !strings.Contains(gotHistURL, "limit=5") || !strings.Contains(gotHistURL, "sessionId=ses_1") {
+		t.Fatalf("unexpected history URL: %q", gotHistURL)
+	}
+
+	if out, errOut, code := run("cache", "list", "--hub-url", api.URL); code != 0 || !strings.Contains(out, "claude::anthropic::claude-sonnet-4-5") {
+		t.Fatalf("cache list failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if out, errOut, code := run("cache", "probe", "--hub-url", api.URL, "--harness", "pi", "--provider", "openrouter", "--model", "claude-sonnet-4-5"); code != 0 || !strings.Contains(out, "smoke") {
+		t.Fatalf("cache probe failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if gotProbe["harness"] != "pi" || gotProbe["provider"] != "openrouter" || gotProbe["model"] != "claude-sonnet-4-5" {
+		t.Fatalf("unexpected probe payload: %#v", gotProbe)
+	}
+	if out, errOut, code := run("cache", "cancel", "pi::openrouter::claude-sonnet-4-5", "--hub-url", api.URL); code != 0 || !strings.Contains(out, "true") || gotCancel["profileKey"] != "pi::openrouter::claude-sonnet-4-5" {
+		t.Fatalf("cache cancel failed: code=%d out=%s err=%s payload=%#v", code, out, errOut, gotCancel)
+	}
+	if out, errOut, code := run("cache", "delete", "pi::openrouter::claude-sonnet-4-5", "--hub-url", api.URL); code != 0 || !strings.Contains(out, "true") || gotDelete["profileKey"] != "pi::openrouter::claude-sonnet-4-5" {
+		t.Fatalf("cache delete failed: code=%d out=%s err=%s payload=%#v", code, out, errOut, gotDelete)
+	}
+
+	if out, errOut, code := run("settings", "set", "--hub-url", api.URL, "--force", "--auto-rotate=false", "--recent-messages", "20", "--min-rotate-tokens", "30000", "--fallback-ttl-sec", "600"); code != 0 || !strings.Contains(out, "sessionContext") {
+		t.Fatalf("settings set failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	sc, ok := gotSettings["sessionContext"].(map[string]any)
+	if !ok || sc["autoRotate"] != false || sc["recentMessages"] != float64(20) || sc["minRotateTokens"] != float64(30000) || sc["fallbackTtlSec"] != float64(600) {
+		t.Fatalf("unexpected sessionContext payload: %#v", gotSettings)
+	}
+}

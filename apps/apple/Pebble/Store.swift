@@ -50,6 +50,8 @@ final class HubStore {
     var unread: [String: Int] = [:]
     var tools: [String: String] = [:]
     var settings: SettingsData?
+    var cacheWindowProfiles: [CacheWindowProfile] = []
+    var activeCacheProbes: [CacheProbeJob] = []
     var models: [String: [String]] = [:]
     var modelsGeneration = 0
     var nodes: [NodeInfo] = []

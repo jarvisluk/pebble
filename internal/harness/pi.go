@@ -64,15 +64,18 @@ type piEvent struct {
 }
 
 type piEventMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
-	Stop    string          `json:"stopReason"`
-	ErrMsg  string          `json:"errorMessage"`
-	Usage   *struct {
-		Input     int `json:"input"`
-		Output    int `json:"output"`
-		CacheRead int `json:"cacheRead"`
-		Cost      struct {
+	Role     string          `json:"role"`
+	Provider string          `json:"provider"`
+	Model    string          `json:"model"`
+	Content  json.RawMessage `json:"content"`
+	Stop     string          `json:"stopReason"`
+	ErrMsg   string          `json:"errorMessage"`
+	Usage    *struct {
+		Input      int `json:"input"`
+		Output     int `json:"output"`
+		CacheRead  int `json:"cacheRead"`
+		CacheWrite int `json:"cacheWrite"`
+		Cost       struct {
 			Total float64 `json:"total"`
 		} `json:"cost"`
 	} `json:"usage"`
@@ -256,9 +259,20 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 		sessionID string
 		p         *piProc
 		err       error
+		unpooled  = opts.Ephemeral || opts.NoPool
 	)
 	if opts.Ephemeral {
 		p, err = h.startProc(opts, "", true)
+		if err != nil {
+			return nil, err
+		}
+		defer p.kill()
+	} else if opts.NoPool {
+		sessionID = opts.SessionID
+		if sessionID == "" {
+			sessionID = newUUID()
+		}
+		p, err = h.startProc(opts, sessionID, false)
 		if err != nil {
 			return nil, err
 		}
@@ -276,13 +290,19 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 		defer release()
 	}
 	dropProc := func() {
-		if opts.Ephemeral {
+		if unpooled {
 			p.kill()
 		} else {
 			h.drop(bot.ID, p)
 		}
 	}
-	partial := &TurnResult{BotID: bot.ID, SessionID: sessionID}
+	initProv, initModel := splitProviderModel(bot.Model)
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: sessionID,
+		Provider:  initProv,
+		Model:     initModel,
+	}
 
 	if bot.Model != "" && bot.Model != p.model {
 		provider, id := splitModel(bot.Model)
@@ -415,10 +435,17 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 				} else if m.Stop != "aborted" {
 					lastErr = ""
 				}
+				if prov := strings.TrimSpace(m.Provider); prov != "" {
+					partial.Provider = prov
+				}
+				if mod := strings.TrimSpace(m.Model); mod != "" {
+					partial.Model = mod
+				}
 				if u := m.Usage; u != nil {
 					usage.InputTokens += u.Input
 					usage.OutputTokens += u.Output
 					usage.CacheReadTokens += u.CacheRead
+					usage.CacheWriteTokens += u.CacheWrite
 					usage.CostUSD += u.Cost.Total
 				}
 			case "extension_ui_request":

@@ -363,7 +363,8 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 	skipPerms := mode == config.PermissionModeAuto
 
 	var p *agyACPProc
-	if opts.Ephemeral {
+	unpooled := opts.Ephemeral || opts.NoPool
+	if unpooled {
 		p, err = h.startACPProc(ctx, bin, opts, skipPerms)
 		if err != nil {
 			if errors.Is(err, errLegacyStreamJSON) {
@@ -385,7 +386,7 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 	}
 
 	dropProc := func() {
-		if opts.Ephemeral {
+		if unpooled {
 			p.kill()
 		} else {
 			h.acpPool.drop(bot.ID, p)
@@ -525,9 +526,11 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 	var promptOut struct {
 		StopReason string `json:"stopReason"`
 		Usage      *struct {
-			InputTokens      int `json:"inputTokens"`
-			OutputTokens     int `json:"outputTokens"`
-			CachedReadTokens int `json:"cachedReadTokens"`
+			InputTokens         int `json:"inputTokens"`
+			OutputTokens        int `json:"outputTokens"`
+			CachedReadTokens    int `json:"cachedReadTokens"`
+			CachedWriteTokens   int `json:"cachedWriteTokens"`
+			CacheCreationTokens int `json:"cacheCreationTokens"`
 		} `json:"usage"`
 	}
 	_ = json.Unmarshal(rawRes, &promptOut)
@@ -545,10 +548,20 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 		usage.InputTokens = promptOut.Usage.InputTokens
 		usage.OutputTokens = promptOut.Usage.OutputTokens
 		usage.CacheReadTokens = promptOut.Usage.CachedReadTokens
+		usage.CacheWriteTokens = promptOut.Usage.CachedWriteTokens
+		if usage.CacheWriteTokens == 0 && promptOut.Usage.CacheCreationTokens > 0 {
+			usage.CacheWriteTokens = promptOut.Usage.CacheCreationTokens
+		}
+	}
+	resolvedModel := strings.TrimSpace(p.appliedModel)
+	if resolvedModel == "" {
+		resolvedModel = strings.TrimSpace(bot.Model)
 	}
 	outRes := finish(&TurnResult{
 		BotID:     bot.ID,
 		SessionID: p.sessionID,
+		Provider:  inferAgyProvider(resolvedModel),
+		Model:     resolvedModel,
 	}, strings.TrimSpace(textBuf.String()), usage, started)
 	outRes.Tools = tools
 	return outRes, false, nil

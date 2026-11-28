@@ -459,7 +459,16 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 			h.mu.Unlock()
 		}(sid)
 	}
-	partial := &TurnResult{BotID: bot.ID, SessionID: sid}
+	initProv, initModel := splitProviderModel(bot.Model)
+	if initProv == "" {
+		initProv = "deepseek"
+	}
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: sid,
+		Provider:  initProv,
+		Model:     initModel,
+	}
 
 	h.mu.Lock()
 	s := h.open[sid]
@@ -558,6 +567,13 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 			}
 			var res struct {
 				StopReason string `json:"stopReason"`
+				Usage      *struct {
+					InputTokens         int `json:"inputTokens"`
+					OutputTokens        int `json:"outputTokens"`
+					CachedReadTokens    int `json:"cachedReadTokens"`
+					CachedWriteTokens   int `json:"cachedWriteTokens"`
+					CacheCreationTokens int `json:"cacheCreationTokens"`
+				} `json:"usage"`
 			}
 			_ = json.Unmarshal(r.raw, &res)
 			if cancelled || res.StopReason == "cancelled" {
@@ -568,7 +584,30 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 			if res.StopReason == "refusal" && text == "" {
 				return partial, fmt.Errorf("dsh refused the prompt for bot %q", bot.ID)
 			}
-			return finish(partial, text, Usage{}, started), nil
+			var usage Usage
+			if res.Usage != nil {
+				usage.InputTokens = res.Usage.InputTokens
+				usage.OutputTokens = res.Usage.OutputTokens
+				usage.CacheReadTokens = res.Usage.CachedReadTokens
+				usage.CacheWriteTokens = res.Usage.CachedWriteTokens
+				if usage.CacheWriteTokens == 0 && res.Usage.CacheCreationTokens > 0 {
+					usage.CacheWriteTokens = res.Usage.CacheCreationTokens
+				}
+			}
+			return finish(partial, text, usage, started), nil
 		}
 	}
+}
+
+// CleanupSession removes an isolated session entry from the shared dsh process map.
+func (h *DshHarness) CleanupSession(_ context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	h.mu.Lock()
+	delete(h.open, sessionID)
+	delete(h.sessionToBot, sessionID)
+	h.mu.Unlock()
+	return nil
 }
