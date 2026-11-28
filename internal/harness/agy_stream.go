@@ -116,7 +116,7 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 	partial := &TurnResult{
 		BotID:     bot.ID,
 		SessionID: opts.SessionID,
-		Provider:  "google",
+		Provider:  inferAgyProvider(bot.Model),
 		Model:     strings.TrimSpace(bot.Model),
 	}
 	var textBuf strings.Builder
@@ -192,6 +192,7 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 				}
 				if m := strings.TrimSpace(res.Model); m != "" {
 					partial.Model = m
+					partial.Provider = inferAgyProvider(m)
 				}
 				var usage Usage
 				if res.Usage != nil {

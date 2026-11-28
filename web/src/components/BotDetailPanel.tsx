@@ -218,10 +218,26 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
       if (canIsolateBrowser) body.browserMode = editBrowserMode;
       body.permissionMode = editPermissionMode;
       if (recentChanged) {
+        const existing = detail.sessionContext;
+        const kept: Record<string, unknown> = {};
+        if (existing?.autoRotate !== undefined) kept.autoRotate = existing.autoRotate;
+        if (existing?.minRotateTokens !== undefined && existing.minRotateTokens > 0) {
+          kept.minRotateTokens = existing.minRotateTokens;
+        }
+        if (existing?.seedMaxChars !== undefined && existing.seedMaxChars > 0) {
+          kept.seedMaxChars = existing.seedMaxChars;
+        }
+        if (existing?.fallbackTtlSec !== undefined && existing.fallbackTtlSec > 0) {
+          kept.fallbackTtlSec = existing.fallbackTtlSec;
+        }
         if (rawRecent === '') {
-          body.clearSessionContext = true;
+          if (Object.keys(kept).length > 0) {
+            body.sessionContext = kept;
+          } else {
+            body.clearSessionContext = true;
+          }
         } else if (parsedRecent !== null) {
-          body.sessionContext = { recentMessages: parsedRecent };
+          body.sessionContext = { ...kept, recentMessages: parsedRecent };
         }
       }
       const st = await api<BotStatus>(`/api/bots/${encodeURIComponent(detail.id)}`, {

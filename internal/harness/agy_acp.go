@@ -560,7 +560,7 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 	outRes := finish(&TurnResult{
 		BotID:     bot.ID,
 		SessionID: p.sessionID,
-		Provider:  "google",
+		Provider:  inferAgyProvider(resolvedModel),
 		Model:     resolvedModel,
 	}, strings.TrimSpace(textBuf.String()), usage, started)
 	outRes.Tools = tools

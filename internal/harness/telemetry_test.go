@@ -357,6 +357,43 @@ done
 		t.Fatalf("unexpected agy result: %+v", ares)
 	}
 
+	// Verify multi-provider model inference on agy (e.g. claude-* -> anthropic).
+	fakeAgyClaude := filepath.Join(tmp, "agy-claude")
+	agyClaudeScript := `#!/bin/sh
+while IFS= read -r line; do
+  echo '{"event":"result","result":{"conversation_id":"conv-2","status":"SUCCESS","model":"claude-opus-4-6","response":"OK","usage":{"input_tokens":200,"output_tokens":10,"cache_read_tokens":1500,"cache_write_tokens":300}}}'
+done
+`
+	if err := os.WriteFile(fakeAgyClaude, []byte(agyClaudeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ahClaude := &AgyHarness{binary: fakeAgyClaude, acpSupported: map[string]bool{fakeAgyClaude: false}}
+	defer ahClaude.Close()
+	acRes, err := ahClaude.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "agy-c", Workspace: ws, Model: "claude-opus-4-6"},
+		Prompt: "hi",
+		NoPool: true,
+	})
+	if err != nil {
+		t.Fatalf("Agy claude RunTurn failed: %v", err)
+	}
+	if acRes.Provider != "anthropic" || acRes.Model != "claude-opus-4-6" {
+		t.Fatalf("expected agy claude provider=anthropic model=claude-opus-4-6, got %q / %q", acRes.Provider, acRes.Model)
+	}
+	for model, wantProv := range map[string]string{
+		"claude-sonnet-4-5": "anthropic",
+		"gpt-5.4":           "openai",
+		"o3-mini":           "openai",
+		"deepseek-v3":       "deepseek",
+		"grok-4":            "xai",
+		"gemini-2.5-pro":    "google",
+		"":                  "google",
+	} {
+		if got := inferAgyProvider(model); got != wantProv {
+			t.Fatalf("inferAgyProvider(%q) = %q, want %q", model, got, wantProv)
+		}
+	}
+
 	fakeDsh := filepath.Join(tmp, "dsh")
 	dshScript := `#!/bin/sh
 while IFS= read -r line; do
