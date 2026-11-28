@@ -26,10 +26,13 @@ struct DesktopView: View {
     @State private var error = ""
     @State private var showText = false
     @State private var draft = ""
-    @State private var streamCtrl = H264StreamController()
     @State private var showHiddenFiles = false
     @State private var filesRefreshSeq = 0
     @FocusState private var draftFocused: Bool
+
+    private var streamCtrl: H264StreamController {
+        hub.desktopStream.controller
+    }
 
     init(initialTarget: String, initialBotId: String? = nil, onClose: (() -> Void)? = nil) {
         self.initialTarget = initialTarget

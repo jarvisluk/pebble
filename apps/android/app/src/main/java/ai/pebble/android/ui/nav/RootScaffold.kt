@@ -27,6 +27,7 @@ import androidx.compose.runtime.setValue
 import ai.pebble.android.data.StageRef
 import ai.pebble.android.data.StageTab
 import ai.pebble.android.ui.desktop.BotStageState
+import ai.pebble.android.ui.desktop.DesktopStreamHub
 import ai.pebble.android.ui.desktop.StageStateOps
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,6 +79,7 @@ class PebbleRouter {
     var pendingBackToSidebar by mutableStateOf(false)
     var settingsSaveAction: (suspend () -> Boolean)? = null
     var settingsDiscardAction: (() -> Unit)? = null
+    val desktopStream = DesktopStreamHub()
 
     fun openBot(id: String) {
         if (sheet is SheetRoute.BotInfo) sheet = null
@@ -303,6 +305,8 @@ fun RootScaffold(
         if (showGate) {
             router.sheet = null
             router.desktop = null
+            router.desktopStream.stopNow()
+            router.desktopStream.clearFallbackCache()
             router.closeBot()
         }
     }
@@ -385,6 +389,8 @@ fun RootScaffold(
                         BotDetailScreen(
                             store = store,
                             botId = bid,
+                            desktopStream = router.desktopStream,
+                            showClose = true,
                             onClose = { router.detailOpen = false },
                             onOpenDesktop = { router.openDesktop(it) },
                             onOpenTask = { router.openTask(bid, it) },
@@ -506,6 +512,8 @@ fun RootScaffold(
                             BotDetailScreen(
                                 store = store,
                                 botId = selId,
+                                desktopStream = router.desktopStream,
+                                showClose = false,
                                 onClose = { router.detailOpen = false },
                                 onOpenDesktop = { router.openDesktop(it) },
                                 onOpenTask = { router.openTask(selId, it) },
@@ -525,6 +533,8 @@ fun RootScaffold(
                         BotDetailScreen(
                             store = store,
                             botId = selId,
+                            desktopStream = router.desktopStream,
+                            showClose = true,
                             onClose = { router.detailOpen = false },
                             onOpenDesktop = { router.openDesktop(it) },
                             onOpenTask = { router.openTask(selId, it) },

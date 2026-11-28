@@ -91,6 +91,9 @@ import ai.pebble.android.ui.settings.ModelInputWithMenu
 import ai.pebble.android.ui.settings.localizedMemoryKind
 import ai.pebble.android.ui.settings.settingsHarnessList
 import ai.pebble.android.ui.chat.BotTasksBlock
+import ai.pebble.android.ui.desktop.DesktopStreamHub
+import ai.pebble.android.ui.desktop.DesktopStreamMeta
+import ai.pebble.android.ui.desktop.DesktopStreamOwner
 import ai.pebble.android.ui.desktop.H264SurfaceView
 import ai.pebble.android.ui.theme.BotAppearancePicker
 import ai.pebble.android.ui.theme.PebbleFont
@@ -121,6 +124,8 @@ import ai.pebble.android.ui.theme.PebbleIcons
 fun BotDetailScreen(
     store: PebbleStore,
     botId: String,
+    desktopStream: DesktopStreamHub = remember { DesktopStreamHub() },
+    showClose: Boolean = true,
     onClose: () -> Unit,
     onOpenDesktop: (String) -> Unit,
     onOpenTask: (BotTask) -> Unit,
@@ -129,6 +134,7 @@ fun BotDetailScreen(
 
     var err by remember(botId) { mutableStateOf("") }
     var previewConnected by remember(botId) { mutableStateOf(false) }
+    var previewMeta by remember(botId) { mutableStateOf<DesktopStreamMeta?>(null) }
     var previewError by remember(botId) { mutableStateOf("") }
     var previewUseFrame by remember(botId) { mutableStateOf(false) }
     var previewBitmap by remember(botId) { mutableStateOf<ImageBitmap?>(null) }
@@ -173,6 +179,7 @@ fun BotDetailScreen(
         ?: previewTarget
     val shouldUsePreviewFrame = !PebbleStore.isLocalDesktopTarget(previewTarget) || !store.supports("desktop.ws_h264") || previewUseFrame
     val previewCodec = if (store.supports("desktop.ws_hevc")) "hevc" else "h264"
+    val previewStreamKey = "${store.baseURL}|$previewTarget|$previewCodec"
     val previewWsUrl = store.makeDesktopWsUrl(previewTarget, preset = "preview", codec = previewCodec).orEmpty()
     val lifecycleOwner = LocalLifecycleOwner.current
     var isStarted by remember(lifecycleOwner) {
@@ -186,11 +193,12 @@ fun BotDetailScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
-    LaunchedEffect(previewTarget) {
+    LaunchedEffect(previewTarget, previewStreamKey) {
         previewUseFrame = false
-        previewConnected = false
+        previewConnected = desktopStream.isConnectedFor(previewStreamKey)
+        previewMeta = desktopStream.currentMetaFor(previewStreamKey)
         previewError = ""
-        previewBitmap = null
+        previewBitmap = desktopStream.cachedFallback(previewTarget)?.first
         previewFrameError = ""
     }
 
@@ -199,15 +207,30 @@ fun BotDetailScreen(
         while (isActive && store.isConnected && isStarted && shouldUsePreviewFrame) {
             runCatching {
                 val fr = store.fetchDesktopFrame(previewTarget)
-                withContext(Dispatchers.IO) {
+                val bmp = withContext(Dispatchers.IO) {
                     if (fr.jpegBase64.isEmpty()) return@withContext null
                     val raw = Base64.decode(fr.jpegBase64, Base64.DEFAULT)
                     BitmapFactory.decodeByteArray(raw, 0, raw.size)?.asImageBitmap()
                 }
-            }.onSuccess { bmp ->
+                fr to bmp
+            }.onSuccess { (fr, bmp) ->
                 if (!isActive || !isStarted) return@onSuccess
                 if (bmp != null) {
                     previewBitmap = bmp
+                    val iw = (fr.imageWidth ?: 0.0).let { if (it > 0) it else bmp.width.toDouble() }
+                    val ih = (fr.imageHeight ?: 0.0).let { if (it > 0) it else bmp.height.toDouble() }
+                    val meta = DesktopStreamMeta(
+                        imageWidth = iw,
+                        imageHeight = ih,
+                        logicalX = fr.logicalX ?: 0.0,
+                        logicalY = fr.logicalY ?: 0.0,
+                        logicalWidth = (fr.logicalWidth ?: 0.0).let { if (it > 0) it else 1440.0 },
+                        logicalHeight = (fr.logicalHeight ?: 0.0).let { if (it > 0) it else 900.0 },
+                        preset = "frame",
+                        bitrateKbps = 0,
+                    )
+                    previewMeta = meta
+                    desktopStream.cacheFallbackFrame(previewTarget, bmp, meta)
                     if (previewFrameError.isNotEmpty()) previewFrameError = ""
                 }
             }.onFailure { err ->
@@ -233,8 +256,10 @@ fun BotDetailScreen(
                     titleContentColor = p.text,
                 ),
                 navigationIcon = {
-                    IconButton(onClick = onClose) {
-                        Icon(painterResource(PebbleIcons.Close), contentDescription = store.t("close"), tint = p.text)
+                    if (showClose) {
+                        IconButton(onClick = onClose) {
+                            Icon(painterResource(PebbleIcons.Close), contentDescription = store.t("close"), tint = p.text)
+                        }
                     }
                 },
                 title = {
@@ -265,12 +290,25 @@ fun BotDetailScreen(
             if (store.isConnected && (shouldUsePreviewFrame || previewWsUrl.isNotEmpty())) {
                 val hasPreview = previewConnected || (shouldUsePreviewFrame && previewBitmap != null)
                 val displayPreviewErr = if (shouldUsePreviewFrame) previewFrameError else previewError
+                val cardSurface = if (p.dark) Color(0xFF1C1C1E) else p.s1
+                val cardBorder = if (p.dark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f)
+                val previewRatio = run {
+                    val raw = when {
+                        shouldUsePreviewFrame && previewBitmap != null && previewBitmap!!.width > 0 && previewBitmap!!.height > 0 ->
+                            previewBitmap!!.width.toFloat() / previewBitmap!!.height.toFloat()
+                        previewMeta != null && previewMeta!!.imageWidth > 0 && previewMeta!!.imageHeight > 0 ->
+                            (previewMeta!!.imageWidth / previewMeta!!.imageHeight).toFloat()
+                        else -> 16f / 10f
+                    }
+                    raw.coerceIn(1.25f, 2.2f)
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(16f / 10f)
+                        .aspectRatio(previewRatio)
                         .clip(PebbleDimens.cardShape)
-                        .background(Color.Black)
+                        .background(if (hasPreview) Color.Black else cardSurface)
+                        .border(0.5.dp, cardBorder, PebbleDimens.cardShape)
                         .clickable { onOpenDesktop(previewTarget) },
                 ) {
                     if (shouldUsePreviewFrame) {
@@ -287,9 +325,13 @@ fun BotDetailScreen(
                             H264SurfaceView(
                                 url = previewWsUrl,
                                 token = store.authToken,
+                                streamKey = previewStreamKey,
                                 preset = "preview",
                                 active = isStarted,
                                 trackFps = false,
+                                owner = DesktopStreamOwner.SIDEBAR,
+                                streamHub = desktopStream,
+                                onMeta = { previewMeta = it },
                                 onStatus = { connected, _ -> previewConnected = connected },
                                 onStreamError = { code, msg ->
                                     if (!previewConnected && code != "screen_recording_denied") {
@@ -311,10 +353,10 @@ fun BotDetailScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             if (displayPreviewErr.isNotEmpty()) {
-                                Icon(painterResource(PebbleIcons.DesktopWindows), contentDescription = null, tint = Color.White.copy(alpha = 0.6f))
-                                Text(displayPreviewErr, color = Color.White.copy(alpha = 0.7f), fontSize = PebbleFont.caption, textAlign = TextAlign.Center, maxLines = 2)
+                                Icon(painterResource(PebbleIcons.DesktopWindows), contentDescription = null, tint = p.mute)
+                                Text(displayPreviewErr, color = p.mute, fontSize = PebbleFont.caption, textAlign = TextAlign.Center, maxLines = 2)
                             } else {
-                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = Color.White)
+                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = if (p.dark) Color.White else p.text)
                             }
                         }
                     }
@@ -328,7 +370,7 @@ fun BotDetailScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
-                                .padding(12.dp)
+                                .padding(8.dp)
                                 .clip(CircleShape)
                                 .background(Color.Black.copy(alpha = 0.60f))
                                 .padding(horizontal = 9.dp, vertical = 4.dp),
@@ -337,13 +379,14 @@ fun BotDetailScreen(
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(12.dp)
-                            .size(30.dp)
+                            .padding(8.dp)
+                            .size(28.dp)
                             .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.55f)),
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(painterResource(PebbleIcons.OpenInFull), contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                        Icon(painterResource(PebbleIcons.OpenInFull), contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
                     }
                 }
             }

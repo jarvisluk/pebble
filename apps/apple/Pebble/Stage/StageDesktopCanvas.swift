@@ -100,6 +100,23 @@ struct StageDesktopCanvas: View {
         .background(stageBg)
         .onAppear {
             streamMode = preferredStreamMode
+            if fallbackImage == nil, let cached = hub.desktopStream.cachedFallback(for: target) {
+                fallbackImage = cached.image
+                fallbackMeta = cached.meta
+            }
+            if isActive && streaming && windowVisible && streamMode != .framePolling
+                && HubStore.isLocalDesktopTarget(target) && hub.supports("desktop.ws_h264")
+            {
+                let codec = streamMode == .wsHEVC ? "hevc" : "h264"
+                hub.desktopStream.acquire(
+                    owner: .stage,
+                    hub: hub,
+                    target: target,
+                    codec: codec,
+                    preset: "auto",
+                    trackFPS: true
+                )
+            }
         }
         .onChange(of: hub.activeDesktopTarget.target) { _, newTarget in
             guard !hasBoundTarget else { return }
@@ -110,8 +127,13 @@ struct StageDesktopCanvas: View {
         }
         .onChange(of: target) { _, newTarget in
             let next = newTarget.isEmpty ? "local" : newTarget
-            fallbackImage = nil
-            fallbackMeta = nil
+            if let cached = hub.desktopStream.cachedFallback(for: next) {
+                fallbackImage = cached.image
+                fallbackMeta = cached.meta
+            } else {
+                fallbackImage = nil
+                fallbackMeta = nil
+            }
             frameFps = 0
             error = ""
             streamMode = preferredStreamMode
@@ -127,11 +149,13 @@ struct StageDesktopCanvas: View {
         }
         .task(id: "\(target)-\(streaming)-\(streamMode)-\(isActive)-\(windowVisible)") {
             if !isActive || !streaming || !windowVisible {
-                streamCtrl.stop()
+                hub.desktopStream.release(owner: .stage, hub: hub, immediate: true)
                 return
             }
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            guard !Task.isCancelled, isActive, streaming, windowVisible else { return }
+            if !streamCtrl.connected {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                guard !Task.isCancelled, isActive, streaming, windowVisible else { return }
+            }
 
             if streamMode != .framePolling && (!HubStore.isLocalDesktopTarget(target) || !hub.supports("desktop.ws_h264")) {
                 streamMode = .framePolling
@@ -144,17 +168,26 @@ struct StageDesktopCanvas: View {
                 fallbackMeta = nil
                 frameFps = 0
                 let codec = streamMode == .wsHEVC ? "hevc" : "h264"
-                if let req = hub.makeDesktopWSRequest(target: target, codec: codec) {
-                    streamCtrl.start(request: req)
-                } else {
-                    streamCtrl.stop()
-                }
+                hub.desktopStream.acquire(
+                    owner: .stage,
+                    hub: hub,
+                    target: target,
+                    codec: codec,
+                    preset: "auto",
+                    trackFPS: true
+                )
             case .framePolling:
-                streamCtrl.stop()
+                hub.desktopStream.release(owner: .stage, hub: hub, immediate: true)
+                if fallbackImage == nil, let cached = hub.desktopStream.cachedFallback(for: target) {
+                    fallbackImage = cached.image
+                    fallbackMeta = cached.meta
+                }
                 await pollFrameLoop()
             }
         }
-        .onDisappear { streamCtrl.stop() }
+        .onDisappear {
+            hub.desktopStream.release(owner: .stage, hub: hub, immediate: false)
+        }
         .onChange(of: streamCtrl.screenRecordingDenied) { _, denied in
             if denied {
                 streaming = false
@@ -309,7 +342,7 @@ struct StageDesktopCanvas: View {
                 if let img = decoded {
                     let iw = (fr.imageWidth ?? 0) > 0 ? fr.imageWidth! : Double(img.size.width)
                     let ih = (fr.imageHeight ?? 0) > 0 ? fr.imageHeight! : Double(img.size.height)
-                    fallbackMeta = H264StreamMeta(
+                    let nextMeta = H264StreamMeta(
                         imageWidth: iw,
                         imageHeight: ih,
                         logicalX: fr.logicalX ?? 0,
@@ -321,7 +354,9 @@ struct StageDesktopCanvas: View {
                         preset: "frame",
                         bitrateKbps: 0
                     )
+                    fallbackMeta = nextMeta
                     fallbackImage = img
+                    hub.desktopStream.cacheFallbackFrame(target: target, image: img, meta: nextMeta)
                     consecErrors = 0
                     windowFrames += 1
                     let elapsedWindow = Date().timeIntervalSince(fpsWindowStart)

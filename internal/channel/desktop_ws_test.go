@@ -49,3 +49,23 @@ func TestDesktopStreamWSAuthAndUpgrade(t *testing.T) {
 	}
 	_ = conn.Close(websocket.StatusNormalClosure, "test done")
 }
+
+func TestResolveWSProfileUpdate(t *testing.T) {
+	// Promoting a preview stream to auto should immediately step up to high and unlock ultra.
+	cur, maxP, reconf := resolveWSProfileUpdate("preview", "preview", "auto")
+	if cur != "high" || maxP != "ultra" || !reconf {
+		t.Fatalf("preview->auto got (%q, %q, %v), want (high, ultra, true)", cur, maxP, reconf)
+	}
+
+	// Already on high -> auto only raises maxPreset without forcing an encoder restart.
+	cur, maxP, reconf = resolveWSProfileUpdate("high", "high", "auto")
+	if cur != "high" || maxP != "ultra" || reconf {
+		t.Fatalf("high->auto got (%q, %q, %v), want (high, ultra, false)", cur, maxP, reconf)
+	}
+
+	// Demoting from high back to preview should reconfigure to preview.
+	cur, maxP, reconf = resolveWSProfileUpdate("high", "ultra", "preview")
+	if cur != "preview" || maxP != "preview" || !reconf {
+		t.Fatalf("high->preview got (%q, %q, %v), want (preview, preview, true)", cur, maxP, reconf)
+	}
+}

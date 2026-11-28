@@ -82,6 +82,7 @@ final class HubStore {
     @ObservationIgnored var connSeq = 0
     @ObservationIgnored var managedIsRemote = false
     @ObservationIgnored let stream = EventStream()
+    @ObservationIgnored let desktopStream = DesktopStreamHub()
     @ObservationIgnored var modelLoadTasks: [String: (UUID, Task<[String], Error>)] = [:]
     @ObservationIgnored let mediaCache = NSCache<NSString, NSData>()
 

@@ -1,18 +1,22 @@
 import SwiftUI
 
-/// 右侧工作面板 Inspector：仅保留无外框电脑屏幕实时预览与定时任务（Routines）。
+/// 右侧工作面板 Inspector：仅保留无外框电脑屏幕实时预览、定时任务（Routines）与任务记录。
 struct BotDetailView: View {
     @Environment(HubStore.self) private var hub
     @Environment(Router.self) private var router
     @Environment(\.palette) private var p
+    @Environment(\.hubCompact) private var compact
     @Environment(\.hubWindowVisible) private var windowVisible
     var botId: String
     @Binding var isPresented: Bool
 
-    @State private var previewStream = H264StreamController()
     @State private var previewUseFrame = false
     @State private var previewFrameImage: PlatformImage?
     @State private var previewFrameError = ""
+
+    private var previewStream: H264StreamController {
+        hub.desktopStream.controller
+    }
 
     private var effectiveTarget: String {
         if let to = hub.takeovers.first(where: { $0.botId == botId }), let t = to.target, !t.isEmpty {
@@ -36,30 +40,53 @@ struct BotDetailView: View {
         return effectiveTarget
     }
 
-    var body: some View {
-        HubSheetScaffold(
-            title: hub.t("rightPanelTitle"),
-            onClose: { isPresented = false },
-            enableCancelShortcut: false
-        ) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    desktopPreviewCard
-                    RoutinesSection(botId: botId)
-                    BotTasksSection(
-                        botId: botId,
-                        onSelectTask: { task in
-                            router.openTask(botId: botId, task: task)
-                        }
-                    )
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
-                .padding(.bottom, 24)
-                .frame(maxWidth: .infinity, alignment: .leading)
+    private var previewAspectRatio: CGFloat {
+        let raw: CGFloat
+        if shouldUsePreviewFrame, let img = previewFrameImage, img.size.width > 0, img.size.height > 0 {
+            raw = img.size.width / img.size.height
+        } else if let m = previewStream.meta, m.imageWidth > 0, m.imageHeight > 0 {
+            raw = CGFloat(m.imageWidth / m.imageHeight)
+        } else {
+            raw = 16.0 / 10.0
+        }
+        return min(max(raw, 1.25), 2.2)
+    }
+
+    private var panelScrollBody: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                desktopPreviewCard
+                RoutinesSection(botId: botId)
+                BotTasksSection(
+                    botId: botId,
+                    onSelectTask: { task in
+                        router.openTask(botId: botId, task: task)
+                    }
+                )
             }
-            .scrollDismissesKeyboard(.interactively)
-            .background(p.page.ignoresSafeArea())
+            .padding(.horizontal, 16)
+            .padding(.top, platformInspectorUsesWindowToolbarTitle ? 10 : 6)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .background(p.page.ignoresSafeArea())
+    }
+
+    var body: some View {
+        Group {
+            if platformInspectorUsesWindowToolbarTitle {
+                panelScrollBody
+                    .hubInspectorToolbarTitle(hub.t("rightPanelTitle"))
+            } else {
+                HubSheetScaffold(
+                    title: hub.t("rightPanelTitle"),
+                    onClose: compact ? { isPresented = false } : nil,
+                    enableCancelShortcut: false
+                ) {
+                    panelScrollBody
+                }
+            }
         }
         .task(id: botId) {
             if hub.isConnected && hub.desktopTargets.isEmpty {
@@ -67,36 +94,44 @@ struct BotDetailView: View {
             }
             try? await hub.fetchRoutines(botId)
         }
-        .onChange(of: effectiveTarget) { _, _ in
+        .onChange(of: effectiveTarget) { _, nextTarget in
             previewUseFrame = false
-            previewFrameImage = nil
+            previewFrameImage = hub.desktopStream.cachedFallback(for: nextTarget)?.image
             previewFrameError = ""
         }
         .onChange(of: previewStream.preFirstFrameFailureSeq) { _, _ in
-            if windowVisible && hub.isConnected {
+            if windowVisible && hub.isConnected && !shouldUsePreviewFrame {
                 previewUseFrame = true
             }
         }
         .task(id: "\(botId)-\(hub.isConnected)-\(windowVisible)-\(effectiveTarget)-\(shouldUsePreviewFrame)") {
             guard windowVisible, hub.isConnected else {
-                previewStream.stop()
+                hub.desktopStream.release(owner: .sidebar, hub: hub, immediate: true)
                 return
             }
             if shouldUsePreviewFrame {
-                previewStream.stop()
+                hub.desktopStream.release(owner: .sidebar, hub: hub, immediate: true)
+                if previewFrameImage == nil, let cached = hub.desktopStream.cachedFallback(for: effectiveTarget) {
+                    previewFrameImage = cached.image
+                }
                 await pollPreviewFrames()
                 return
             }
             previewFrameImage = nil
             previewFrameError = ""
             let codec = hub.supports("desktop.ws_hevc") ? "hevc" : "h264"
-            guard let req = hub.makeDesktopWSRequest(target: effectiveTarget, preset: "preview", codec: codec) else {
-                previewStream.stop()
-                return
-            }
-            previewStream.start(request: req, trackFPS: false)
+            hub.desktopStream.acquire(
+                owner: .sidebar,
+                hub: hub,
+                target: effectiveTarget,
+                codec: codec,
+                preset: "preview",
+                trackFPS: false
+            )
         }
-        .onDisappear { previewStream.stop() }
+        .onDisappear {
+            hub.desktopStream.release(owner: .sidebar, hub: hub, immediate: false)
+        }
     }
 
     private func pollPreviewFrames() async {
@@ -111,6 +146,21 @@ struct BotDetailView: View {
                 if Task.isCancelled || !windowVisible { break }
                 if let img {
                     previewFrameImage = img
+                    let iw = (fr.imageWidth ?? 0) > 0 ? fr.imageWidth! : Double(img.size.width)
+                    let ih = (fr.imageHeight ?? 0) > 0 ? fr.imageHeight! : Double(img.size.height)
+                    let meta = H264StreamMeta(
+                        imageWidth: iw,
+                        imageHeight: ih,
+                        logicalX: fr.logicalX ?? 0,
+                        logicalY: fr.logicalY ?? 0,
+                        logicalWidth: (fr.logicalWidth ?? 0) > 0 ? fr.logicalWidth! : 1440,
+                        logicalHeight: (fr.logicalHeight ?? 0) > 0 ? fr.logicalHeight! : 900,
+                        fps: 1,
+                        codec: "jpeg",
+                        preset: "frame",
+                        bitrateKbps: 0
+                    )
+                    hub.desktopStream.cacheFallbackFrame(target: effectiveTarget, image: img, meta: meta)
                     if !previewFrameError.isEmpty { previewFrameError = "" }
                 }
             } catch {
@@ -129,43 +179,49 @@ struct BotDetailView: View {
 
     private var desktopPreviewCard: some View {
         let hasFrame = shouldUsePreviewFrame && previewFrameImage != nil
-        let isReady = hasFrame || previewStream.connected
+        let isStreamReady = !shouldUsePreviewFrame && previewStream.connected
+        let isReady = hasFrame || isStreamReady
         let displayErr = shouldUsePreviewFrame ? previewFrameError : previewStream.error
+        let cardSurface = p.dark ? Color(hex: "#1c1c1e") : p.s1
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+
         return Button {
             router.openDesktop(effectiveTarget)
         } label: {
-            ZStack(alignment: .topTrailing) {
-                ZStack {
-                    Color.black
-                    H264DisplayView(controller: previewStream)
-                    if let img = previewFrameImage, shouldUsePreviewFrame {
-                        Image(platform: img)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                    }
-                    if !isReady {
-                        VStack(spacing: 6) {
-                            if !displayErr.isEmpty {
-                                Image(systemName: "display")
-                                    .font(.system(size: AppFont.hero))
-                                    .foregroundStyle(.secondary)
-                                Text(displayErr)
-                                    .font(.system(size: AppFont.caption))
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .lineLimit(2)
-                                    .padding(.horizontal, 12)
-                            } else {
-                                ProgressView()
-                                    .tint(.white)
-                            }
+            ZStack {
+                cardSurface
+                if !shouldUsePreviewFrame {
+                    H264DisplayView(controller: previewStream, owner: .sidebar, cornerRadius: 16)
+                        .opacity(isStreamReady ? 1 : 0)
+                }
+                if let img = previewFrameImage, shouldUsePreviewFrame {
+                    Image(platform: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                }
+                if !isReady {
+                    VStack(spacing: 6) {
+                        if !displayErr.isEmpty {
+                            Image(systemName: "display")
+                                .font(.system(size: AppFont.hero))
+                                .foregroundStyle(.secondary)
+                            Text(displayErr)
+                                .font(.system(size: AppFont.caption))
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                                .padding(.horizontal, 12)
+                        } else {
+                            ProgressView()
+                                .tint(p.dark ? .white : .primary)
                         }
                     }
                 }
-                .frame(minWidth: 0, maxWidth: .infinity)
-                .aspectRatio(16.0 / 10.0, contentMode: .fit)
-                .clipped()
-
+            }
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .aspectRatio(previewAspectRatio, contentMode: .fit)
+            .clipShape(shape)
+            .overlay(alignment: .bottomLeading) {
                 if effectiveTarget != "local" {
                     Text(targetBadgeLabel)
                         .font(.system(size: AppFont.caption, weight: .medium))
@@ -174,18 +230,22 @@ struct BotDetailView: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .background(.black.opacity(0.60), in: Capsule())
-                        .padding(10)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        .padding(8)
                 }
-
+            }
+            .overlay(alignment: .topTrailing) {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: AppFont.caption, weight: .semibold))
                     .foregroundStyle(.white)
-                    .padding(7)
+                    .frame(width: 28, height: 28)
                     .background(.black.opacity(0.55), in: Circle())
-                    .padding(10)
+                    .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.75))
+                    .padding(8)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                shape.stroke(Color.primary.opacity(p.dark ? 0.12 : 0.08), lineWidth: 0.5)
+            )
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
     }

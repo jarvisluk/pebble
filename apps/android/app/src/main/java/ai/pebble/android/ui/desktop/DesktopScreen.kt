@@ -131,10 +131,16 @@ fun DesktopScreen(
     var filesRefreshSeq by remember { mutableIntStateOf(0) }
 
     var streamMode by remember { mutableStateOf(preferredDesktopStreamMode(store, target)) }
-    var fallbackBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    val initCodec = if (streamMode == DesktopStreamMode.WS_HEVC) "hevc" else "h264"
+    val initStreamKey = "${store.baseURL}|$target|$initCodec"
+    var fallbackBitmap by remember { mutableStateOf<ImageBitmap?>(router.desktopStream.cachedFallback(target)?.first) }
     var frameFps by remember { mutableIntStateOf(0) }
-    var streamMeta by remember { mutableStateOf<DesktopStreamMeta?>(null) }
-    var streamConnected by remember { mutableStateOf(false) }
+    var streamMeta by remember {
+        mutableStateOf<DesktopStreamMeta?>(
+            router.desktopStream.currentMetaFor(initStreamKey) ?: router.desktopStream.cachedFallback(target)?.second
+        )
+    }
+    var streamConnected by remember { mutableStateOf(router.desktopStream.isConnectedFor(initStreamKey)) }
     var streamFps by remember { mutableIntStateOf(0) }
     var streamErr by remember { mutableStateOf("") }
     val streamCtrl = remember { H264StreamController() }
@@ -180,10 +186,15 @@ fun DesktopScreen(
 
     LaunchedEffect(target) {
         val next = target.ifEmpty { "local" }
-        streamMode = preferredDesktopStreamMode(store, next)
-        fallbackBitmap = null
+        val nextMode = preferredDesktopStreamMode(store, next)
+        streamMode = nextMode
+        val nextCodec = if (nextMode == DesktopStreamMode.WS_HEVC) "hevc" else "h264"
+        val nextKey = "${store.baseURL}|$next|$nextCodec"
+        val cached = router.desktopStream.cachedFallback(next)
+        fallbackBitmap = cached?.first
         frameFps = 0
-        streamConnected = false
+        streamConnected = router.desktopStream.isConnectedFor(nextKey)
+        streamMeta = router.desktopStream.currentMetaFor(nextKey) ?: cached?.second
         streamErr = ""
         error = ""
         if (store.activeDesktopTarget.target != next) {
@@ -251,7 +262,7 @@ fun DesktopScreen(
                 if (bmp != null) {
                     val iw = (fr.imageWidth ?: 0.0).let { if (it > 0) it else bmp.width.toDouble() }
                     val ih = (fr.imageHeight ?: 0.0).let { if (it > 0) it else bmp.height.toDouble() }
-                    streamMeta = DesktopStreamMeta(
+                    val nextMeta = DesktopStreamMeta(
                         imageWidth = iw,
                         imageHeight = ih,
                         logicalX = fr.logicalX ?: 0.0,
@@ -261,7 +272,9 @@ fun DesktopScreen(
                         preset = "frame",
                         bitrateKbps = 0,
                     )
+                    streamMeta = nextMeta
                     fallbackBitmap = bmp
+                    router.desktopStream.cacheFallbackFrame(target, bmp, nextMeta)
                     consecErrors = 0
                     windowFrames += 1
                     val now = System.currentTimeMillis()
@@ -313,6 +326,7 @@ fun DesktopScreen(
     }
 
     val wsCodec = if (streamMode == DesktopStreamMode.WS_HEVC) "hevc" else "h264"
+    val wsStreamKey = "${store.baseURL}|$target|$wsCodec"
     val wsUrl = if (streamMode == DesktopStreamMode.FRAME_POLLING) "" else store.makeDesktopWsUrl(target, codec = wsCodec).orEmpty()
     val displayErr = error.ifEmpty { if (streamMode == DesktopStreamMode.FRAME_POLLING) "" else streamErr }
 
@@ -659,6 +673,8 @@ fun DesktopScreen(
                                     isStarted = isStarted,
                                     streamMode = streamMode,
                                     wsUrl = wsUrl,
+                                    wsStreamKey = wsStreamKey,
+                                    desktopStream = router.desktopStream,
                                     fallbackBitmap = fallbackBitmap,
                                     streamMeta = streamMeta,
                                     streamConnected = streamConnected,

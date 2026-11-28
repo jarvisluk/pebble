@@ -604,10 +604,6 @@ struct RootView: View {
                         } else if let id = router.selected, hub.bots.contains(where: { $0.id == id }) {
                             ChatView(botId: id)
                                 .id(id)
-                                .hubMacTrailingPanel(isPresented: r.detailOpen, width: 360) {
-                                    BotDetailView(botId: id, isPresented: $r.detailOpen)
-                                        .id(id)
-                                }
                                 .transition(.opacity)
                         } else {
                             VStack(spacing: 8) {
@@ -629,26 +625,30 @@ struct RootView: View {
                     .animation(.easeInOut(duration: 0.2), value: router.selected)
                 }
                 .hubSplitInspector(isPresented: $r.detailOpen) {
-                    if r.detailOpen, let id = router.selected, hub.bots.contains(where: { $0.id == id }) {
-                        BotDetailView(botId: id, isPresented: $r.detailOpen)
-                        .id(id)
-                        .inspectorColumnWidth(min: 320, ideal: 360, max: 440)
-                        .overlay(alignment: .leading) {
-                            Rectangle()
-                                .fill(platformSeparatorColor)
-                                .frame(width: 0.5)
-                                .ignoresSafeArea()
+                    Group {
+                        if r.detailOpen, let id = router.selected, hub.bots.contains(where: { $0.id == id }) {
+                            BotDetailView(botId: id, isPresented: $r.detailOpen)
+                                .id(id)
+                        } else {
+                            Color.clear
                         }
-                        .environment(\.palette, palette)
-                        .environment(\.hubCompact, compact)
-                        .environment(\.hubWindowVisible, windowVisible)
-                        .environment(router)
-                        .environment(hub)
-                        .tint(palette.accent)
-                        .buttonBorderShape(.capsule)
-                        .font(.system(size: AppFont.body))
-                        .environment(\.colorScheme, resolvedScheme)
                     }
+                    .inspectorColumnWidth(min: 320, ideal: 360, max: 440)
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(platformSeparatorColor)
+                            .frame(width: 0.5)
+                            .ignoresSafeArea()
+                    }
+                    .environment(\.palette, palette)
+                    .environment(\.hubCompact, compact)
+                    .environment(\.hubWindowVisible, windowVisible)
+                    .environment(router)
+                    .environment(hub)
+                    .tint(palette.accent)
+                    .buttonBorderShape(.capsule)
+                    .font(.system(size: AppFont.body))
+                    .environment(\.colorScheme, resolvedScheme)
                 }
             }
         }

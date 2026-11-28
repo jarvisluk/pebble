@@ -7,6 +7,8 @@ extension HubStore {
         connSeq += 1
         let seq = connSeq
         stream.stop()
+        desktopStream.stopNow()
+        desktopStream.clearFallbackCache()
         online = false
         usingStandby = false
         connState = .connecting
@@ -238,6 +240,8 @@ extension HubStore {
         } else {
             connSeq += 1
             stream.stop()
+            desktopStream.stopNow()
+            desktopStream.clearFallbackCache()
             await Tunnel.stop()
             baseURL = ""; authToken = ""
             bots = []; msgs = [:]; last = [:]
@@ -280,6 +284,8 @@ extension HubStore {
         connSeq += 1
         let seq = connSeq
         stream.stop()
+        desktopStream.stopNow()
+        desktopStream.clearFallbackCache()
         managedMode = true
         managedIsRemote = isRemote
         online = false
@@ -345,6 +351,8 @@ extension HubStore {
     func disconnectManagedEndpoint() {
         connSeq += 1
         stream.stop()
+        desktopStream.stopNow()
+        desktopStream.clearFallbackCache()
         online = false
         managedIsRemote = false
         baseURL = ""

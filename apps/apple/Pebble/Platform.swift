@@ -685,40 +685,38 @@ extension View {
         modifier(IOSWindowVisibilityModifier())
         #endif
     }
+}
 
-    /// iOS/iPadOS 使用原生 `.inspector`；macOS 上避开 SystemSplitView+NavigationSplitView 的两阶段约束崩溃循环。
+var platformInspectorUsesWindowToolbarTitle: Bool {
+    #if os(macOS)
+    return true
+    #else
+    return false
+    #endif
+}
+
+extension View {
+    /// macOS 原生 `.inspector` 顶栏标题：触发系统 `inspectorTrackingSeparator`，
+    /// 使聊天栏标题居中、右上角按钮被侧边面板顶走，并让工作区标题与顶栏齐平。
     @ViewBuilder
-    func hubSplitInspector<Panel: View>(isPresented: Binding<Bool>, @ViewBuilder panel: @escaping () -> Panel) -> some View {
+    func hubInspectorToolbarTitle(_ title: String) -> some View {
         #if os(macOS)
-        self
+        self.toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(title)
+                    .font(.system(size: AppFont.cardTitle, weight: .semibold))
+                    .lineLimit(1)
+            }
+        }
         #else
-        self.inspector(isPresented: isPresented, content: panel)
+        self
         #endif
     }
 
-    /// macOS 在主对话区域右侧嵌入纯 SwiftUI 侧边工作面板，替代系统 `.inspector`。
+    /// 全端（macOS / iPadOS / iOS）统一使用原生 `.inspector`，使 macOS 标题栏自动推开按钮并居中聊天标题。
     @ViewBuilder
-    func hubMacTrailingPanel<Panel: View>(isPresented: Bool, width: CGFloat = 360, @ViewBuilder panel: @escaping () -> Panel) -> some View {
-        #if os(macOS)
-        HStack(spacing: 0) {
-            self.frame(maxWidth: .infinity, maxHeight: .infinity)
-            if isPresented {
-                panel()
-                    .frame(width: width)
-                    .frame(maxHeight: .infinity)
-                    .overlay(alignment: .leading) {
-                        Rectangle()
-                            .fill(platformSeparatorColor)
-                            .frame(width: 0.5)
-                            .ignoresSafeArea()
-                    }
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
-            }
-        }
-        .animation(.easeInOut(duration: 0.2), value: isPresented)
-        #else
-        self
-        #endif
+    func hubSplitInspector<Panel: View>(isPresented: Binding<Bool>, @ViewBuilder panel: @escaping () -> Panel) -> some View {
+        self.inspector(isPresented: isPresented, content: panel)
     }
 }
 

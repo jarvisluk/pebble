@@ -22,6 +22,11 @@ struct H264StreamMeta {
     var bitrateKbps: Int = 0
 }
 
+enum DesktopStreamOwner: Hashable, Sendable {
+    case sidebar
+    case stage
+}
+
 #if os(iOS)
 final class SampleBufferCanvasView: UIView {
     override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
@@ -38,15 +43,38 @@ final class SampleBufferCanvasView: UIView {
 
 struct H264DisplayView: UIViewRepresentable {
     let controller: H264StreamController
+    var owner: DesktopStreamOwner = .stage
+    var cornerRadius: CGFloat = 0
+
+    final class Coordinator {
+        weak var controller: H264StreamController?
+        var owner: DesktopStreamOwner = .stage
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> SampleBufferCanvasView {
         let v = SampleBufferCanvasView()
-        controller.attach(layer: v.displayLayer)
+        v.layer.cornerRadius = cornerRadius
+        v.clipsToBounds = cornerRadius > 0
+        context.coordinator.controller = controller
+        context.coordinator.owner = owner
+        controller.attach(layer: v.displayLayer, owner: owner)
         return v
     }
 
     func updateUIView(_ uiView: SampleBufferCanvasView, context: Context) {
-        controller.attach(layer: uiView.displayLayer)
+        if uiView.layer.cornerRadius != cornerRadius {
+            uiView.layer.cornerRadius = cornerRadius
+            uiView.clipsToBounds = cornerRadius > 0
+        }
+        context.coordinator.controller = controller
+        context.coordinator.owner = owner
+        controller.attach(layer: uiView.displayLayer, owner: owner)
+    }
+
+    static func dismantleUIView(_ uiView: SampleBufferCanvasView, coordinator: Coordinator) {
+        coordinator.controller?.detach(layer: uiView.displayLayer, owner: coordinator.owner)
     }
 }
 #elseif os(macOS)
@@ -56,6 +84,12 @@ final class SampleBufferCanvasNSView: NSView {
     var onInput: (([String: Any]) -> Void)?
     private var trackingAreaRef: NSTrackingArea?
     private var lastMoveSent = Date.distantPast
+    var cornerRadius: CGFloat = 0 {
+        didSet {
+            guard oldValue != cornerRadius else { return }
+            applyCornerRadius()
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -68,6 +102,16 @@ final class SampleBufferCanvasNSView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func applyCornerRadius() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.cornerRadius = cornerRadius
+        layer?.masksToBounds = cornerRadius > 0
+        displayLayer.cornerRadius = cornerRadius
+        displayLayer.masksToBounds = cornerRadius > 0
+        CATransaction.commit()
+    }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -163,21 +207,40 @@ final class SampleBufferCanvasNSView: NSView {
 
 struct H264DisplayView: NSViewRepresentable {
     let controller: H264StreamController
+    var owner: DesktopStreamOwner = .stage
+    var cornerRadius: CGFloat = 0
     var mapPoint: ((CGPoint, CGSize) -> CGPoint?)? = nil
     var onInput: (([String: Any]) -> Void)? = nil
 
+    final class Coordinator {
+        weak var controller: H264StreamController?
+        var owner: DesktopStreamOwner = .stage
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> SampleBufferCanvasNSView {
         let v = SampleBufferCanvasNSView()
+        v.cornerRadius = cornerRadius
         v.mapPoint = mapPoint
         v.onInput = onInput
-        controller.attach(layer: v.displayLayer)
+        context.coordinator.controller = controller
+        context.coordinator.owner = owner
+        controller.attach(layer: v.displayLayer, owner: owner)
         return v
     }
 
     func updateNSView(_ nsView: SampleBufferCanvasNSView, context: Context) {
+        nsView.cornerRadius = cornerRadius
         nsView.mapPoint = mapPoint
         nsView.onInput = onInput
-        controller.attach(layer: nsView.displayLayer)
+        context.coordinator.controller = controller
+        context.coordinator.owner = owner
+        controller.attach(layer: nsView.displayLayer, owner: owner)
+    }
+
+    static func dismantleNSView(_ nsView: SampleBufferCanvasNSView, coordinator: Coordinator) {
+        coordinator.controller?.detach(layer: nsView.displayLayer, owner: coordinator.owner)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SampleBufferCanvasNSView, context: Context) -> CGSize? {
@@ -205,8 +268,48 @@ final class H264StreamController {
     @ObservationIgnored private var hadFirstFrameInCurrentGen = false
     @ObservationIgnored private var reportedFailureInCurrentGen = false
 
-    func attach(layer: AVSampleBufferDisplayLayer) {
-        decoder.attach(layer: layer)
+    var isRunning: Bool { task != nil }
+
+    func attach(layer: AVSampleBufferDisplayLayer, owner: DesktopStreamOwner = .stage) {
+        let gen = generation
+        decoder.attach(layer: layer, owner: owner) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen, self.task != nil else { return }
+                self.requestKeyframe()
+            }
+        }
+    }
+
+    func detach(layer: AVSampleBufferDisplayLayer, owner: DesktopStreamOwner = .stage) {
+        let gen = generation
+        decoder.detach(layer: layer, owner: owner) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen, self.task != nil else { return }
+                self.requestKeyframe()
+            }
+        }
+    }
+
+    func setTrackFPS(_ enabled: Bool) {
+        if !enabled {
+            fpsTimer?.cancel()
+            fpsTimer = nil
+            if fps != 0 { fps = 0 }
+            return
+        }
+        guard task != nil, fpsTimer == nil else { return }
+        let gen = generation
+        _ = decoder.drainFrameCount()
+        fpsTimer = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.generation == gen else { break }
+                let nextFps = self.decoder.drainFrameCount()
+                if self.fps != nextFps {
+                    self.fps = nextFps
+                }
+            }
+        }
     }
 
     func start(request: URLRequest, trackFPS: Bool = true) {
@@ -223,18 +326,7 @@ final class H264StreamController {
         task = ws
         ws.resume()
 
-        if trackFPS {
-            fpsTimer = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    guard let self, !Task.isCancelled, self.generation == gen else { break }
-                    let nextFps = self.decoder.drainFrameCount()
-                    if self.fps != nextFps {
-                        self.fps = nextFps
-                    }
-                }
-            }
-        }
+        setTrackFPS(trackFPS)
 
         receiveLoop = Task.detached { [weak self] in
             await self?.runReceive(ws: ws, gen: gen)
@@ -372,21 +464,61 @@ private final class H264DecoderWorker: @unchecked Sendable {
     private let counterLock = NSLock()
     private var frameCounter = 0
 
-    private weak var displayLayer: AVSampleBufferDisplayLayer?
+    private weak var sidebarLayer: AVSampleBufferDisplayLayer?
+    private weak var stageLayer: AVSampleBufferDisplayLayer?
     private var activeGeneration = 0
     private var formatDesc: CMVideoFormatDescription?
     private var vpsData: Data?
     private var spsData: Data?
     private var ppsData: Data?
+    private var lastKeyPacket: Data?
     private var needKeyframe = true
     private var reportedConnected = false
     private var ptsCounter: Int64 = 0
     private var fpsScale: Int32 = 60
 
-    func attach(layer: AVSampleBufferDisplayLayer) {
+    private var activeLayer: AVSampleBufferDisplayLayer? {
+        stageLayer ?? sidebarLayer
+    }
+
+    func attach(layer: AVSampleBufferDisplayLayer, owner: DesktopStreamOwner, onNeedKeyframe: @escaping @Sendable () -> Void) {
         queue.async { [weak self] in
-            self?.displayLayer = layer
+            guard let self else { return }
+            let prev = self.activeLayer
+            switch owner {
+            case .stage: self.stageLayer = layer
+            case .sidebar: self.sidebarLayer = layer
+            }
+            let next = self.activeLayer
+            if let next, next !== prev, self.reportedConnected {
+                self.replayLastKeyframe(onto: next, onNeedKeyframe: onNeedKeyframe)
+            }
         }
+    }
+
+    func detach(layer: AVSampleBufferDisplayLayer, owner: DesktopStreamOwner, onNeedKeyframe: @escaping @Sendable () -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let prev = self.activeLayer
+            switch owner {
+            case .stage:
+                if self.stageLayer === layer { self.stageLayer = nil }
+            case .sidebar:
+                if self.sidebarLayer === layer { self.sidebarLayer = nil }
+            }
+            let next = self.activeLayer
+            if let next, next !== prev, self.reportedConnected {
+                self.replayLastKeyframe(onto: next, onNeedKeyframe: onNeedKeyframe)
+            }
+        }
+    }
+
+    private func replayLastKeyframe(onto layer: AVSampleBufferDisplayLayer, onNeedKeyframe: @escaping @Sendable () -> Void) {
+        if let pkt = lastKeyPacket {
+            _ = decodeAndEnqueue(pkt, onto: layer, trackStats: false, onFirstFrame: nil, onNeedKeyframe: onNeedKeyframe)
+        }
+        needKeyframe = true
+        onNeedKeyframe()
     }
 
     func reset(generation: Int, fpsScale: Int32) {
@@ -401,6 +533,7 @@ private final class H264DecoderWorker: @unchecked Sendable {
             self.vpsData = nil
             self.spsData = nil
             self.ppsData = nil
+            self.lastKeyPacket = nil
             self.needKeyframe = true
             self.reportedConnected = false
             self.ptsCounter = 0
@@ -418,9 +551,11 @@ private final class H264DecoderWorker: @unchecked Sendable {
             self.vpsData = nil
             self.spsData = nil
             self.ppsData = nil
+            self.lastKeyPacket = nil
             self.needKeyframe = true
             self.reportedConnected = false
-            self.displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+            self.stageLayer?.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+            self.sidebarLayer?.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         }
     }
 
@@ -461,16 +596,28 @@ private final class H264DecoderWorker: @unchecked Sendable {
         onFirstFrame: @escaping @Sendable () -> Void,
         onNeedKeyframe: @escaping @Sendable () -> Void
     ) {
-        guard packet.count > 2 else { return }
+        guard let layer = activeLayer else { return }
+        _ = decodeAndEnqueue(packet, onto: layer, trackStats: true, onFirstFrame: onFirstFrame, onNeedKeyframe: onNeedKeyframe)
+    }
+
+    @discardableResult
+    private func decodeAndEnqueue(
+        _ packet: Data,
+        onto layer: AVSampleBufferDisplayLayer,
+        trackStats: Bool,
+        onFirstFrame: (@Sendable () -> Void)?,
+        onNeedKeyframe: @escaping @Sendable () -> Void
+    ) -> Bool {
+        guard packet.count > 2 else { return false }
         let kind = packet[packet.startIndex]
-        guard kind == 0x02 || kind == 0x03 || kind == 0x04 || kind == 0x05 else { return }
+        guard kind == 0x02 || kind == 0x03 || kind == 0x04 || kind == 0x05 else { return false }
         let isKey = (kind == 0x02 || kind == 0x04)
         let isHEVC = (kind == 0x04 || kind == 0x05)
-        if needKeyframe && !isKey { return }
+        if trackStats && needKeyframe && !isKey { return false }
 
         let payload = packet.dropFirst()
         let naluRanges = parseAnnexBNALURanges(payload)
-        if naluRanges.isEmpty { return }
+        if naluRanges.isEmpty { return false }
 
         var sliceRanges: [Range<Data.Index>] = []
         sliceRanges.reserveCapacity(naluRanges.count)
@@ -519,7 +666,7 @@ private final class H264DecoderWorker: @unchecked Sendable {
             if isKey, (formatDesc == nil || vpsChanged || spsChanged || ppsChanged),
                let vps = vpsData, let sps = spsData, let pps = ppsData {
                 if formatDesc != nil {
-                    displayLayer?.sampleBufferRenderer.flush()
+                    layer.sampleBufferRenderer.flush()
                 }
                 rebuildHEVCFormatDesc(vps: vps, sps: sps, pps: pps)
             }
@@ -527,23 +674,30 @@ private final class H264DecoderWorker: @unchecked Sendable {
             if isKey, (formatDesc == nil || spsChanged || ppsChanged),
                let sps = spsData, let pps = ppsData {
                 if formatDesc != nil {
-                    displayLayer?.sampleBufferRenderer.flush()
+                    layer.sampleBufferRenderer.flush()
                 }
                 rebuildFormatDesc(sps: sps, pps: pps)
             }
         }
 
-        guard !sliceRanges.isEmpty, let fmt = formatDesc else { return }
-        if enqueueAVCC(payload: payload, ranges: sliceRanges, formatDesc: fmt, isKey: isKey, onNeedKeyframe: onNeedKeyframe) {
-            needKeyframe = false
-            counterLock.lock()
-            frameCounter += 1
-            counterLock.unlock()
-            if !reportedConnected {
-                reportedConnected = true
-                onFirstFrame()
+        guard !sliceRanges.isEmpty, let fmt = formatDesc else { return false }
+        if enqueueAVCC(payload: payload, ranges: sliceRanges, formatDesc: fmt, isKey: isKey, onto: layer, onNeedKeyframe: onNeedKeyframe) {
+            if isKey {
+                lastKeyPacket = packet
             }
+            if trackStats {
+                needKeyframe = false
+                counterLock.lock()
+                frameCounter += 1
+                counterLock.unlock()
+                if !reportedConnected {
+                    reportedConnected = true
+                    onFirstFrame?()
+                }
+            }
+            return true
         }
+        return false
     }
 
     private func rebuildHEVCFormatDesc(vps: Data, sps: Data, pps: Data) {
@@ -613,6 +767,7 @@ private final class H264DecoderWorker: @unchecked Sendable {
         ranges: [Range<Data.Index>],
         formatDesc: CMVideoFormatDescription,
         isKey: Bool,
+        onto layer: AVSampleBufferDisplayLayer,
         onNeedKeyframe: @escaping @Sendable () -> Void
     ) -> Bool {
         var totalLen = 0
@@ -688,7 +843,6 @@ private final class H264DecoderWorker: @unchecked Sendable {
             }
         }
 
-        guard let layer = displayLayer else { return false }
         let renderer = layer.sampleBufferRenderer
         if renderer.status == .failed {
             renderer.flush()
@@ -698,6 +852,130 @@ private final class H264DecoderWorker: @unchecked Sendable {
         }
         renderer.enqueue(sampleBuf)
         return true
+    }
+}
+
+@MainActor
+@Observable
+final class DesktopStreamHub {
+    let controller = H264StreamController()
+    var cachedFallbackTarget = ""
+    var cachedFallbackImage: PlatformImage?
+    var cachedFallbackMeta: H264StreamMeta?
+
+    private struct Lease: Equatable {
+        var target: String
+        var codec: String
+        var preset: String
+        var trackFPS: Bool
+    }
+
+    @ObservationIgnored private var leases: [DesktopStreamOwner: Lease] = [:]
+    @ObservationIgnored private var activeTarget = ""
+    @ObservationIgnored private var activeCodec = ""
+    @ObservationIgnored private var activePreset = ""
+    @ObservationIgnored private var activeBaseURL = ""
+    @ObservationIgnored private var activeAuthToken = ""
+    @ObservationIgnored private var stopGraceTask: Task<Void, Never>?
+
+    func acquire(
+        owner: DesktopStreamOwner,
+        hub: HubStore,
+        target: String,
+        codec: String,
+        preset: String,
+        trackFPS: Bool
+    ) {
+        stopGraceTask?.cancel()
+        stopGraceTask = nil
+        leases[owner] = Lease(target: target, codec: codec, preset: preset, trackFPS: trackFPS)
+        reconcile(hub: hub)
+    }
+
+    func release(owner: DesktopStreamOwner, hub: HubStore? = nil, immediate: Bool = false) {
+        leases.removeValue(forKey: owner)
+        if !leases.isEmpty {
+            if let hub {
+                reconcile(hub: hub)
+            }
+            return
+        }
+        if immediate {
+            stopNow()
+            return
+        }
+        stopGraceTask?.cancel()
+        stopGraceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, !Task.isCancelled, self.leases.isEmpty else { return }
+            self.stopNow()
+        }
+    }
+
+    func stopNow() {
+        stopGraceTask?.cancel()
+        stopGraceTask = nil
+        leases.removeAll()
+        activeTarget = ""
+        activeCodec = ""
+        activePreset = ""
+        activeBaseURL = ""
+        activeAuthToken = ""
+        controller.stop()
+    }
+
+    func cacheFallbackFrame(target: String, image: PlatformImage, meta: H264StreamMeta?) {
+        cachedFallbackTarget = target
+        cachedFallbackImage = image
+        if let meta {
+            cachedFallbackMeta = meta
+        }
+    }
+
+    func cachedFallback(for target: String) -> (image: PlatformImage, meta: H264StreamMeta?)? {
+        guard cachedFallbackTarget == target, let img = cachedFallbackImage else { return nil }
+        return (img, cachedFallbackMeta)
+    }
+
+    func clearFallbackCache() {
+        cachedFallbackTarget = ""
+        cachedFallbackImage = nil
+        cachedFallbackMeta = nil
+    }
+
+    private func reconcile(hub: HubStore) {
+        guard let win = leases[.stage] ?? leases[.sidebar] else {
+            stopNow()
+            return
+        }
+        let canReuse = controller.isRunning
+            && activeTarget == win.target
+            && activeCodec == win.codec
+            && activeBaseURL == hub.baseURL
+            && activeAuthToken == hub.authToken
+            && controller.error.isEmpty
+            && !controller.screenRecordingDenied
+
+        if canReuse {
+            controller.setTrackFPS(win.trackFPS)
+            if activePreset != win.preset {
+                activePreset = win.preset
+                controller.setPreset(win.preset)
+            }
+            return
+        }
+
+        let reqPreset = win.preset == "auto" ? nil : win.preset
+        guard let req = hub.makeDesktopWSRequest(target: win.target, preset: reqPreset, codec: win.codec) else {
+            stopNow()
+            return
+        }
+        activeTarget = win.target
+        activeCodec = win.codec
+        activePreset = win.preset
+        activeBaseURL = hub.baseURL
+        activeAuthToken = hub.authToken
+        controller.start(request: req, trackFPS: win.trackFPS)
     }
 }
 

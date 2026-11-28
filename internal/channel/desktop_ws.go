@@ -28,6 +28,27 @@ type wsClientMsg struct {
 	Event       desktop.UnifiedInput `json:"event,omitempty"`
 }
 
+func resolveWSProfileUpdate(curPreset, maxPreset, rawWant string) (nextCur, nextMax string, reconfigure bool) {
+	want := strings.ToLower(strings.TrimSpace(rawWant))
+	nextCur = curPreset
+	nextMax = maxPreset
+	if want == "" || want == "auto" {
+		nextMax = "ultra"
+		if curPreset == "preview" {
+			nextCur = "high"
+			reconfigure = true
+		}
+		return nextCur, nextMax, reconfigure
+	}
+	resolved, _ := desktop.ResolveVideoPreset(want)
+	nextMax = resolved
+	if curPreset != resolved {
+		nextCur = resolved
+		reconfigure = true
+	}
+	return nextCur, nextMax, reconfigure
+}
+
 func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin is already verified by s.guard.
@@ -149,19 +170,14 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 					}
 				}
 			case "profile":
-				want := strings.ToLower(strings.TrimSpace(msg.Preset))
 				var cancelFn context.CancelFunc
 				mu.Lock()
-				if want == "" || want == "auto" {
-					maxPreset = "ultra"
-				} else {
-					resolved, _ := desktop.ResolveVideoPreset(want)
-					maxPreset = resolved
-					if curPreset != resolved {
-						curPreset = resolved
-						reconfigure = true
-						cancelFn = streamCancel
-					}
+				nextCur, nextMax, needReconf := resolveWSProfileUpdate(curPreset, maxPreset, msg.Preset)
+				curPreset = nextCur
+				maxPreset = nextMax
+				if needReconf {
+					reconfigure = true
+					cancelFn = streamCancel
 				}
 				mu.Unlock()
 				if cancelFn != nil {
