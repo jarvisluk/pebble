@@ -19,11 +19,13 @@ var errCodexAppServerInit = errors.New("codex app-server initialize failed")
 
 type codexAppProc struct {
 	*lineProc
-	binary      string
-	workspace   string
-	threadID    string
-	model       string
-	nextID      atomic.Int64
+	binary       string
+	workspace    string
+	threadID     string
+	model        string
+	appliedModel string
+	provider     string
+	nextID       atomic.Int64
 	turnMu      sync.Mutex
 	turnCtx     context.Context
 	turnOpts    RunOptions
@@ -168,15 +170,29 @@ func (p *codexAppProc) openThread(ctx context.Context, opts RunOptions, ephemera
 
 	var out struct {
 		Thread *struct {
-			ID string `json:"id"`
+			ID            string `json:"id"`
+			Model         string `json:"model"`
+			ModelProvider string `json:"modelProvider"`
 		} `json:"thread"`
-		ThreadID string `json:"threadId"`
+		ThreadID      string `json:"threadId"`
+		Model         string `json:"model"`
+		ModelProvider string `json:"modelProvider"`
 	}
 	_ = json.Unmarshal(res, &out)
 	if out.Thread != nil && out.Thread.ID != "" {
 		p.threadID = out.Thread.ID
 	} else if out.ThreadID != "" {
 		p.threadID = out.ThreadID
+	}
+	if m := strings.TrimSpace(out.Model); m != "" {
+		p.appliedModel = m
+	} else if out.Thread != nil && strings.TrimSpace(out.Thread.Model) != "" {
+		p.appliedModel = strings.TrimSpace(out.Thread.Model)
+	}
+	if prov := strings.TrimSpace(out.ModelProvider); prov != "" {
+		p.provider = prov
+	} else if out.Thread != nil && strings.TrimSpace(out.Thread.ModelProvider) != "" {
+		p.provider = strings.TrimSpace(out.Thread.ModelProvider)
 	}
 	if p.threadID == "" {
 		p.threadID = fmt.Sprintf("codex-%d", time.Now().UnixNano())

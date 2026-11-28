@@ -37,6 +37,7 @@ type claudeEvent struct {
 	Type          string   `json:"type"`
 	Subtype       string   `json:"subtype"`
 	SessionID     string   `json:"session_id"`
+	Model         string   `json:"model"`
 	SlashCommands []string `json:"slash_commands"`
 	Skills        []string `json:"skills"`
 	RequestID     string   `json:"request_id"`
@@ -49,19 +50,22 @@ type claudeEvent struct {
 		BlockedPath           string         `json:"blocked_path"`
 	} `json:"request"`
 	Message *struct {
+		Model   string `json:"model"`
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 			Name string `json:"name"`
 		} `json:"content"`
 	} `json:"message"`
-	Result    string  `json:"result"`
-	IsError   bool    `json:"is_error"`
-	TotalCost float64 `json:"total_cost_usd"`
-	Usage     *struct {
+	Result     string         `json:"result"`
+	IsError    bool           `json:"is_error"`
+	TotalCost  float64        `json:"total_cost_usd"`
+	ModelUsage map[string]any `json:"modelUsage"`
+	Usage      *struct {
 		InputTokens  int `json:"input_tokens"`
 		OutputTokens int `json:"output_tokens"`
 		CacheRead    int `json:"cache_read_input_tokens"`
+		CacheWrite   int `json:"cache_creation_input_tokens"`
 	} `json:"usage"`
 }
 
@@ -273,11 +277,12 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 	defer cancel()
 
 	var (
-		p   *claudeProc
-		err error
+		p        *claudeProc
+		err      error
+		unpooled = opts.Ephemeral || opts.NoPool
 	)
-	if opts.Ephemeral {
-		p, err = h.startProc(opts, true)
+	if unpooled {
+		p, err = h.startProc(opts, opts.Ephemeral)
 		if err != nil {
 			return nil, err
 		}
@@ -291,7 +296,7 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 		defer release()
 	}
 	dropProc := func() {
-		if opts.Ephemeral {
+		if unpooled {
 			p.kill()
 		} else {
 			h.drop(bot.ID, p)
@@ -328,7 +333,13 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 		return nil, fmt.Errorf("claude process: %w", err)
 	}
 
-	partial := &TurnResult{BotID: bot.ID, SessionID: opts.SessionID}
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: opts.SessionID,
+		Provider:  providerFromBaseURL("ANTHROPIC_BASE_URL", "anthropic", "anthropic.com", opts.ExtraEnv, bot.Env),
+		Model:     strings.TrimSpace(bot.Model),
+	}
+	var runtimeModel string
 	var texts []string
 	var permMu sync.Mutex
 	activePerms := make(map[string]context.CancelFunc)
@@ -460,24 +471,34 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 					})
 				}()
 			case "system":
-				if evt.Subtype == "init" && (len(evt.SlashCommands) > 0 || len(evt.Skills) > 0) {
-					var list []SlashCommand
-					for _, name := range evt.SlashCommands {
-						list = append(list, SlashCommand{Name: name, Source: "harness"})
+				if evt.Subtype == "init" {
+					if m := strings.TrimSpace(evt.Model); m != "" {
+						runtimeModel = m
+						partial.Model = m
 					}
-					for _, name := range evt.Skills {
-						list = append(list, SlashCommand{Name: name, Source: "skill"})
+					if len(evt.SlashCommands) > 0 || len(evt.Skills) > 0 {
+						var list []SlashCommand
+						for _, name := range evt.SlashCommands {
+							list = append(list, SlashCommand{Name: name, Source: "harness"})
+						}
+						for _, name := range evt.Skills {
+							list = append(list, SlashCommand{Name: name, Source: "skill"})
+						}
+						h.mu.Lock()
+						if h.cmdCache == nil {
+							h.cmdCache = make(map[string][]SlashCommand)
+						}
+						h.cmdCache[bot.ID] = list
+						h.mu.Unlock()
 					}
-					h.mu.Lock()
-					if h.cmdCache == nil {
-						h.cmdCache = make(map[string][]SlashCommand)
-					}
-					h.cmdCache[bot.ID] = list
-					h.mu.Unlock()
 				}
 			case "assistant":
 				if evt.Message == nil {
 					continue
+				}
+				if m := strings.TrimSpace(evt.Message.Model); m != "" {
+					runtimeModel = m
+					partial.Model = m
 				}
 				for _, c := range evt.Message.Content {
 					switch c.Type {
@@ -499,6 +520,19 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 					partial.Text = strings.Join(texts, "\n")
 					return partial, fmt.Errorf("claude failed for bot %q: %s", bot.ID, evt.Result)
 				}
+				if m := strings.TrimSpace(evt.Model); m != "" {
+					runtimeModel = m
+				}
+				if runtimeModel == "" && len(evt.ModelUsage) == 1 {
+					for k := range evt.ModelUsage {
+						if k = strings.TrimSpace(k); k != "" {
+							runtimeModel = k
+						}
+					}
+				}
+				if runtimeModel != "" {
+					partial.Model = runtimeModel
+				}
 				text := strings.TrimSpace(evt.Result)
 				if text == "" {
 					text = strings.Join(texts, "\n")
@@ -508,6 +542,7 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 					usage.InputTokens = evt.Usage.InputTokens
 					usage.OutputTokens = evt.Usage.OutputTokens
 					usage.CacheReadTokens = evt.Usage.CacheRead
+					usage.CacheWriteTokens = evt.Usage.CacheWrite
 				}
 				return finish(partial, text, usage, started), nil
 			}
@@ -527,6 +562,8 @@ func finish(partial *TurnResult, text string, usage Usage, started time.Time) *T
 	return &TurnResult{
 		BotID:      partial.BotID,
 		SessionID:  partial.SessionID,
+		Provider:   partial.Provider,
+		Model:      partial.Model,
 		Text:       text,
 		DurationMs: dur.Milliseconds(),
 		Duration:   dur,

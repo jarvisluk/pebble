@@ -18,6 +18,7 @@ import (
 type codexEvent struct {
 	Type     string `json:"type"`
 	ThreadID string `json:"thread_id"`
+	Model    string `json:"model"`
 	Message  string `json:"message"`
 	Error    *struct {
 		Message string `json:"message"`
@@ -55,8 +56,9 @@ func (h *CodexHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResul
 func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts RunOptions, started time.Time) (res *TurnResult, fallback bool, err error) {
 	bot := opts.Bot
 	var p *codexAppProc
-	if opts.Ephemeral {
-		p, err = h.startAppServerProc(ctx, bin, opts, true)
+	unpooled := opts.Ephemeral || opts.NoPool
+	if unpooled {
+		p, err = h.startAppServerProc(ctx, bin, opts, opts.Ephemeral)
 		if err != nil {
 			if errors.Is(err, errCodexAppServerInit) {
 				return nil, true, nil
@@ -77,7 +79,7 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 	}
 
 	dropProc := func() {
-		if opts.Ephemeral {
+		if unpooled {
 			p.kill()
 		} else {
 			h.pool.drop(bot.ID, p)
@@ -123,12 +125,25 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 		turnStartParams["model"] = m
 	}
 
-	partial := &TurnResult{BotID: bot.ID, SessionID: p.threadID}
+	resolvedProvider := p.provider
+	if resolvedProvider == "" {
+		resolvedProvider = providerFromBaseURL("OPENAI_BASE_URL", "openai", "openai.com", opts.ExtraEnv, bot.Env)
+	}
+	resolvedModel := p.appliedModel
+	if m := strings.TrimSpace(bot.Model); m != "" && m != "default" {
+		resolvedModel = m
+	}
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: p.threadID,
+		Provider:  resolvedProvider,
+		Model:     resolvedModel,
+	}
 	var (
 		textBuf     strings.Builder
 		fallbackMsg string
 		tools       []string
-		usage       Usage
+		usage       = Usage{InputIncludesCache: true}
 		turnID      string
 		turnDone    bool
 		turnFailed  string
@@ -381,11 +396,20 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 		}
 	}()
 
-	partial := &TurnResult{BotID: bot.ID, SessionID: opts.SessionID}
+	initModel := strings.TrimSpace(bot.Model)
+	if initModel == "default" {
+		initModel = ""
+	}
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: opts.SessionID,
+		Provider:  providerFromBaseURL("OPENAI_BASE_URL", "openai", "openai.com", opts.ExtraEnv, bot.Env),
+		Model:     initModel,
+	}
 	var lastText string
 	var texts []string
 	var tools []string
-	var usage Usage
+	usage := Usage{InputIncludesCache: true}
 	var errMsg string
 
 	r := bufio.NewReaderSize(stdout, 64*1024)
@@ -397,6 +421,9 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 			if json.Unmarshal(trimmed, &evt) == nil {
 				if evt.ThreadID != "" {
 					partial.SessionID = evt.ThreadID
+				}
+				if m := strings.TrimSpace(evt.Model); m != "" {
+					partial.Model = m
 				}
 				switch evt.Type {
 				case "item.updated", "item.completed":

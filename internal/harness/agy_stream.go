@@ -78,11 +78,12 @@ func (h *AgyHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*ag
 func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOptions, started time.Time) (*TurnResult, error) {
 	bot := opts.Bot
 	var (
-		p   *agyProc
-		err error
+		p        *agyProc
+		err      error
+		unpooled = opts.Ephemeral || opts.NoPool
 	)
-	if opts.Ephemeral {
-		p, err = h.startProc(bin, opts, true)
+	if unpooled {
+		p, err = h.startProc(bin, opts, opts.Ephemeral)
 		if err != nil {
 			return nil, err
 		}
@@ -96,7 +97,7 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 		defer release()
 	}
 	dropProc := func() {
-		if opts.Ephemeral {
+		if unpooled {
 			p.kill()
 		} else {
 			h.drop(bot.ID, p)
@@ -112,7 +113,12 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 		return nil, fmt.Errorf("agy process: %w", err)
 	}
 
-	partial := &TurnResult{BotID: bot.ID, SessionID: opts.SessionID}
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: opts.SessionID,
+		Provider:  "google",
+		Model:     strings.TrimSpace(bot.Model),
+	}
 	var textBuf strings.Builder
 	seenToolSteps := make(map[int]bool)
 
@@ -184,11 +190,15 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 				if text == "" {
 					text = strings.TrimSpace(textBuf.String())
 				}
+				if m := strings.TrimSpace(res.Model); m != "" {
+					partial.Model = m
+				}
 				var usage Usage
 				if res.Usage != nil {
 					usage.InputTokens = deltaCounter(res.Usage.InputTokens, &p.prevInput)
 					usage.OutputTokens = deltaCounter(res.Usage.OutputTokens, &p.prevOutput)
 					usage.CacheReadTokens = deltaCounter(res.Usage.CacheReadTokens, &p.prevCacheRead)
+					usage.CacheWriteTokens = deltaCounter(res.Usage.CacheWriteTokens, &p.prevCacheWrite)
 				}
 				return finish(partial, text, usage, started), nil
 			}

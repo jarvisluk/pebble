@@ -325,6 +325,26 @@ func ValidateMemoryConfig(m *MemoryConfig) error {
 	return nil
 }
 
+// ValidateSessionContextConfig checks SessionContextConfig bounds.
+func ValidateSessionContextConfig(sc *SessionContextConfig) error {
+	if sc == nil {
+		return nil
+	}
+	if sc.RecentMessages != nil && (*sc.RecentMessages < 0 || *sc.RecentMessages > MaxSessionRecentMessages) {
+		return fmt.Errorf("sessionContext recentMessages must be between 0 and %d", MaxSessionRecentMessages)
+	}
+	if sc.MinRotateTokens < 0 {
+		return errors.New("sessionContext minRotateTokens must be >= 0")
+	}
+	if sc.SeedMaxChars < 0 {
+		return errors.New("sessionContext seedMaxChars must be >= 0")
+	}
+	if sc.FallbackTTLSec < 0 {
+		return errors.New("sessionContext fallbackTtlSec must be >= 0")
+	}
+	return nil
+}
+
 func NormalizeBot(b *BotConfig, cfg *HubConfig) {
 	if b.Name == "" {
 		b.Name = b.ID

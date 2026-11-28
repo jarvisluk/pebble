@@ -42,6 +42,7 @@ type agyProc struct {
 	prevInput      int
 	prevOutput     int
 	prevCacheRead  int
+	prevCacheWrite int
 }
 
 type agyEvent struct {
@@ -58,12 +59,14 @@ type agyEvent struct {
 	Result *struct {
 		ConversationID string `json:"conversation_id"`
 		Status         string `json:"status"`
+		Model          string `json:"model"`
 		Response       string `json:"response"`
 		Error          string `json:"error"`
 		Usage          *struct {
-			InputTokens     int `json:"input_tokens"`
-			OutputTokens    int `json:"output_tokens"`
-			CacheReadTokens int `json:"cache_read_tokens"`
+			InputTokens      int `json:"input_tokens"`
+			OutputTokens     int `json:"output_tokens"`
+			CacheReadTokens  int `json:"cache_read_tokens"`
+			CacheWriteTokens int `json:"cache_write_tokens"`
 		} `json:"usage"`
 	} `json:"result"`
 }

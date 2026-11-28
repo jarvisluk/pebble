@@ -8,8 +8,9 @@ import (
 )
 
 const sessionSelectCols = `
-  id, bot_id, runtime_session_id, harness, model, status, title,
+  id, bot_id, runtime_session_id, harness, provider, model, status, title,
   last_error, handoff_note, turn_count, total_cost_usd, last_input_tokens,
+  last_cache_read_tokens, last_cache_write_tokens, last_context_tokens, last_cache_touch_at,
   created_at, last_active_at, ended_at
 `
 
@@ -167,9 +168,9 @@ func (s *Store) RecordTurn(botID, runtimeSessionID string, costUSD float64) (Ses
 			nextTurns := existing.TurnCount + 1
 			if _, err := tx.Exec(`
 				UPDATE sessions
-				SET runtime_session_id = ?, last_active_at = ?, turn_count = ?, total_cost_usd = ?
+				SET runtime_session_id = ?, last_active_at = ?, last_cache_touch_at = ?, turn_count = ?, total_cost_usd = ?
 				WHERE id = ?
-			`, nextRuntime, now, nextTurns, nextCost, existing.ID); err != nil {
+			`, nextRuntime, now, now, nextTurns, nextCost, existing.ID); err != nil {
 				return SessionRecord{}, err
 			}
 			if err := tx.Commit(); err != nil {
@@ -178,6 +179,7 @@ func (s *Store) RecordTurn(botID, runtimeSessionID string, costUSD float64) (Ses
 			existing.RuntimeSessionID = nextRuntime
 			existing.SessionID = nonEmpty(nextRuntime, existing.ID)
 			existing.LastActiveAt = now
+			existing.LastCacheTouchAt = now
 			existing.TurnCount = nextTurns
 			existing.TotalCostUSD = nextCost
 			existing.MagpieSession = MagpieSessionFor(existing.Harness, nextRuntime)
@@ -198,9 +200,9 @@ func (s *Store) RecordTurn(botID, runtimeSessionID string, costUSD float64) (Ses
 	hubID := newSessionID()
 	cost := roundCost(costUSD)
 	if _, err := tx.Exec(`
-		INSERT INTO sessions(id, bot_id, runtime_session_id, harness, model, status, title, last_error, handoff_note, turn_count, total_cost_usd, last_input_tokens, created_at, last_active_at, ended_at)
-		VALUES (?, ?, ?, '', '', 'active', '', '', '', 1, ?, 0, ?, ?, '')
-	`, hubID, botID, runtimeSessionID, cost, now, now); err != nil {
+		INSERT INTO sessions(id, bot_id, runtime_session_id, harness, model, status, title, last_error, handoff_note, turn_count, total_cost_usd, last_input_tokens, last_cache_touch_at, created_at, last_active_at, ended_at)
+		VALUES (?, ?, ?, '', '', 'active', '', '', '', 1, ?, 0, ?, ?, ?, '')
+	`, hubID, botID, runtimeSessionID, cost, now, now, now); err != nil {
 		return SessionRecord{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -214,6 +216,7 @@ func (s *Store) RecordTurn(botID, runtimeSessionID string, costUSD float64) (Ses
 		Status:           "active",
 		CreatedAt:        now,
 		LastActiveAt:     now,
+		LastCacheTouchAt: now,
 		TurnCount:        1,
 		TotalCostUSD:     cost,
 	}, nil
@@ -241,14 +244,39 @@ func (s *Store) RecordTurnDetail(sessionID string, upd TurnRecordUpdate) (Sessio
 	// when empty or matching; if changed while active, record as updated runtime ID.
 	nextRuntime := nonEmpty(upd.RuntimeSessionID, existing.RuntimeSessionID)
 	nextHarness := nonEmpty(upd.Harness, existing.Harness)
+	nextProvider := nonEmpty(upd.Provider, existing.Provider)
 	nextModel := nonEmpty(upd.Model, existing.Model)
 	nextTitle := existing.Title
 	if nextTitle == "" && upd.PromptTitle != "" {
 		nextTitle = firstLineSummary(upd.PromptTitle, 120)
 	}
 	nextTurns := existing.TurnCount
+	nextCacheRead := existing.LastCacheReadTokens
+	nextCacheWrite := existing.LastCacheWriteTokens
+	nextContext := existing.LastContextTokens
+	nextCacheTouchAt := existing.LastCacheTouchAt
 	if upd.IncrementTurn {
 		nextTurns++
+		nextCacheTouchAt = now
+		if upd.ContextTokens > 0 || upd.InputTokens > 0 || upd.CacheReadTokens > 0 || upd.CacheWriteTokens > 0 {
+			nextCacheRead = upd.CacheReadTokens
+			nextCacheWrite = upd.CacheWriteTokens
+			if upd.ContextTokens > 0 {
+				nextContext = upd.ContextTokens
+			} else {
+				nextContext = upd.InputTokens + upd.CacheReadTokens + upd.CacheWriteTokens
+			}
+		}
+	} else {
+		if upd.CacheReadTokens > 0 {
+			nextCacheRead = upd.CacheReadTokens
+		}
+		if upd.CacheWriteTokens > 0 {
+			nextCacheWrite = upd.CacheWriteTokens
+		}
+		if upd.ContextTokens > 0 {
+			nextContext = upd.ContextTokens
+		}
 	}
 	nextCost := roundCost(existing.TotalCostUSD + upd.CostUSD)
 	nextInput := existing.LastInputTokens
@@ -258,10 +286,13 @@ func (s *Store) RecordTurnDetail(sessionID string, upd TurnRecordUpdate) (Sessio
 
 	if _, err := tx.Exec(`
 		UPDATE sessions
-		SET runtime_session_id = ?, harness = ?, model = ?, title = ?,
-		    last_active_at = ?, turn_count = ?, total_cost_usd = ?, last_input_tokens = ?
+		SET runtime_session_id = ?, harness = ?, provider = ?, model = ?, title = ?,
+		    last_active_at = ?, turn_count = ?, total_cost_usd = ?, last_input_tokens = ?,
+		    last_cache_read_tokens = ?, last_cache_write_tokens = ?, last_context_tokens = ?,
+		    last_cache_touch_at = ?
 		WHERE id = ?
-	`, nextRuntime, nextHarness, nextModel, nextTitle, now, nextTurns, nextCost, nextInput, existing.ID); err != nil {
+	`, nextRuntime, nextHarness, nextProvider, nextModel, nextTitle, now, nextTurns, nextCost, nextInput,
+		nextCacheRead, nextCacheWrite, nextContext, nextCacheTouchAt, existing.ID); err != nil {
 		return SessionRecord{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -271,12 +302,17 @@ func (s *Store) RecordTurnDetail(sessionID string, upd TurnRecordUpdate) (Sessio
 	existing.RuntimeSessionID = nextRuntime
 	existing.SessionID = nonEmpty(nextRuntime, existing.ID)
 	existing.Harness = nextHarness
+	existing.Provider = nextProvider
 	existing.Model = nextModel
 	existing.Title = nextTitle
 	existing.LastActiveAt = now
 	existing.TurnCount = nextTurns
 	existing.TotalCostUSD = nextCost
 	existing.LastInputTokens = nextInput
+	existing.LastCacheReadTokens = nextCacheRead
+	existing.LastCacheWriteTokens = nextCacheWrite
+	existing.LastContextTokens = nextContext
+	existing.LastCacheTouchAt = nextCacheTouchAt
 	existing.MagpieSession = MagpieSessionFor(nextHarness, nextRuntime)
 	return existing, nil
 }

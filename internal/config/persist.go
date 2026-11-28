@@ -217,6 +217,9 @@ func Load(projectRoot, explicitPath string) (*HubConfig, string, error) {
 			cfg.Memory.Embedding.Model = strings.TrimSpace(expandEnv(cfg.Memory.Embedding.Model))
 		}
 	}
+	if err := ValidateSessionContextConfig(cfg.SessionContext); err != nil {
+		return nil, cfgPath, err
+	}
 
 	if cfg.SharedDir == "" {
 		cfg.SharedDir = "./workspaces/_shared"
@@ -276,6 +279,9 @@ func Load(projectRoot, explicitPath string) (*HubConfig, string, error) {
 			return nil, cfgPath, fmt.Errorf("bot %q: %w", b.ID, err)
 		}
 		b.PermissionMode = pm
+		if err := ValidateSessionContextConfig(b.SessionContext); err != nil {
+			return nil, cfgPath, fmt.Errorf("bot %q: %w", b.ID, err)
+		}
 		for j := range b.Schedules {
 			rpm, err := NormalizeRoutinePermissionMode(b.Schedules[j].PermissionMode)
 			if err != nil {
