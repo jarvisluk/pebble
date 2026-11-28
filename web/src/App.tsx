@@ -4,6 +4,7 @@ import type {
   BotDetail,
   BotStatus,
   BotTask,
+  CacheProbeJob,
   ChatMessage,
   ConfirmOptions,
   LangPref,
@@ -94,6 +95,7 @@ export default function App() {
   const [compatDismissedProto, setCompatDismissedProto] = useState(0);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
+  const [cacheProbeEvent, setCacheProbeEvent] = useState<{ seq: number; job: CacheProbeJob } | null>(null);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() => {
     try {
       return localStorage.getItem('pebble.dismissedUpdate') || '';
@@ -584,6 +586,7 @@ export default function App() {
     setApprovals,
     setRoutineRefreshSeq,
     setUpdateStatus,
+    setCacheProbeEvent,
     setUnboxStep,
     setUnboxOpen,
     setBootReady,
@@ -855,6 +858,7 @@ export default function App() {
             canCheckUpdate={canCheckUpdate}
             models={modelsMap}
             nodesFromEvents={nodesFromEvents}
+            cacheProbeEvent={cacheProbeEvent}
             lang={lang}
             langPref={langPref}
             onOpenMenu={() => setMobileSideOpen(true)}

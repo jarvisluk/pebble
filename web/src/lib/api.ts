@@ -1,6 +1,8 @@
 import type {
   BotTask,
   BotTaskEvent,
+  CacheProbeJob,
+  CacheWindowsResponse,
   MentionCandidate,
   MessageMedia,
   NodeInfo,
@@ -276,5 +278,35 @@ export async function rollbackTask(taskId: string, removeWorktree = false): Prom
   return api<TaskRollbackResult>(`/api/tasks/${encodeURIComponent(taskId)}/rollback`, {
     method: 'POST',
     body: { removeWorktree },
+  });
+}
+
+export async function fetchCacheWindows(): Promise<CacheWindowsResponse> {
+  return api<CacheWindowsResponse>('/api/cache-windows');
+}
+
+export async function startCacheProbe(req: {
+  harness: string;
+  provider?: string;
+  model: string;
+  botId?: string;
+}): Promise<CacheProbeJob> {
+  return api<CacheProbeJob>('/api/cache-windows/probe', {
+    method: 'POST',
+    body: req,
+  });
+}
+
+export async function cancelCacheProbe(profileKey: string): Promise<{ cancelled: boolean }> {
+  return api<{ cancelled: boolean }>('/api/cache-windows/probe/cancel', {
+    method: 'POST',
+    body: { profileKey },
+  });
+}
+
+export async function deleteCacheWindowProfile(profileKey: string): Promise<{ deleted: boolean }> {
+  return api<{ deleted: boolean }>('/api/cache-windows/profile/delete', {
+    method: 'POST',
+    body: { profileKey },
   });
 }

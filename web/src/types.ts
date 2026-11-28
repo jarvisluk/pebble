@@ -33,10 +33,58 @@ export interface PendingApproval {
   createdAt: string;
 }
 
+export interface SessionContextConfig {
+  autoRotate?: boolean;
+  recentMessages?: number;
+  minRotateTokens?: number;
+  seedMaxChars?: number;
+  fallbackTtlSec?: number;
+}
+
+export interface CacheWindowProfile {
+  profileKey: string;
+  harness: string;
+  provider: string;
+  model: string;
+  status: 'unknown' | 'learning' | 'probed' | 'unsupported' | string;
+  lowerBoundSec: number;
+  upperBoundSec: number;
+  estimatedTtlSec: number;
+  confidence: number;
+  sampleCount: number;
+  lastProbedAt?: string;
+  lastObservedAt?: string;
+  updatedAt?: string;
+}
+
+export interface CacheProbeJob {
+  profileKey: string;
+  harness: string;
+  provider: string;
+  model: string;
+  phase: 'smoke' | 'bracketing' | 'binary_search' | 'done' | 'error' | 'cancelled' | string;
+  step: number;
+  lowerBoundSec: number;
+  upperBoundSec: number;
+  startedAt: string;
+  message?: string;
+  error?: string;
+}
+
+export interface CacheWindowsResponse {
+  profiles: CacheWindowProfile[];
+  activeProbes: CacheProbeJob[];
+}
+
 export interface BotSessionInfo {
   sessionId?: string;
   turnCount?: number;
   totalCostUsd?: number;
+  lastCacheReadTokens?: number;
+  lastCacheWriteTokens?: number;
+  lastContextTokens?: number;
+  lastCacheTouchAt?: string;
+  provider?: string;
 }
 
 export interface BotStatus {
@@ -54,6 +102,7 @@ export interface BotStatus {
   desktopTarget?: string;
   browserMode?: 'auto' | 'isolated' | 'attach' | string;
   permissionMode?: PermissionMode;
+  sessionContext?: SessionContextConfig;
   latestStage?: StageRef;
 }
 
@@ -130,6 +179,7 @@ export interface SettingsData {
   defaultModels?: Record<string, string>;
   sharedUserMd?: string;
   memory?: MemoryConfig;
+  sessionContext?: SessionContextConfig;
   desktopHarness?: string;
   desktopModel?: string;
   canResetDesktopMode?: boolean;
