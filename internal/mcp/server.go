@@ -381,6 +381,44 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
+			"name":        "search_history",
+			"description": "Full-text search across historical and active conversation sessions (yours or another accessible bot's). Use this to find older discussions, then call recall_session(sessionId) if you need the full surrounding context.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type":        "string",
+						"description": "Search query text (substring or keyword phrase).",
+					},
+					"botId": map[string]any{
+						"type":        "string",
+						"description": "Optional target bot ID (defaults to this bot; pass '*' to search all accessible bots).",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum number of matching snippets to return (default 10, max 100).",
+					},
+					"before": map[string]any{
+						"type":        "string",
+						"description": "Optional ISO-8601 timestamp upper bound (exclusive).",
+					},
+					"after": map[string]any{
+						"type":        "string",
+						"description": "Optional ISO-8601 timestamp lower bound (inclusive).",
+					},
+					"sessionId": map[string]any{
+						"type":        "string",
+						"description": "Optional session ID filter.",
+					},
+					"maxChars": map[string]any{
+						"type":        "integer",
+						"description": "Optional max characters per snippet excerpt (default 320).",
+					},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
 			"name":        "open_stage",
 			"description": "Submit a side-tab item to the user's Single-Bot Stage UI and post a clickable jump card in chat. By default autoOpen is false (the user clicks the jump card or topbar Stage button to jump to fullscreen; set autoOpen=true only when explicitly asked to jump immediately). Use kind='file' (or 'files' with path) to submit a file preview tab, kind='files' without path for the workspace browser, kind='task' with taskId for a child task detail tab, or kind='desktop' for Remote Desktop.",
 			"inputSchema": map[string]any{
@@ -894,6 +932,58 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		path := "/api/sessions/" + url.PathEscape(sid)
 		if enc := q.Encode(); enc != "" {
 			path += "?" + enc
+		}
+		body, err := s.client.DoJSON(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			return err.Error(), true
+		}
+		return PrettyJSON(body), false
+
+	case "search_history":
+		var args struct {
+			Query     string `json:"query"`
+			BotID     string `json:"botId"`
+			Limit     int    `json:"limit"`
+			Before    string `json:"before"`
+			After     string `json:"after"`
+			SessionID string `json:"sessionId"`
+			MaxChars  int    `json:"maxChars"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Query) == "" {
+			return "query is required", true
+		}
+		targetBot := strings.TrimSpace(args.BotID)
+		if targetBot == "" {
+			targetBot = selfBotID
+		}
+		q := url.Values{}
+		q.Set("query", strings.TrimSpace(args.Query))
+		if selfBotID != "" {
+			q.Set("callerBotId", selfBotID)
+		}
+		if args.Limit > 0 {
+			q.Set("limit", strconv.Itoa(args.Limit))
+		}
+		if strings.TrimSpace(args.Before) != "" {
+			q.Set("before", strings.TrimSpace(args.Before))
+		}
+		if strings.TrimSpace(args.After) != "" {
+			q.Set("after", strings.TrimSpace(args.After))
+		}
+		if strings.TrimSpace(args.SessionID) != "" {
+			q.Set("sessionId", strings.TrimSpace(args.SessionID))
+		}
+		if args.MaxChars > 0 {
+			q.Set("maxChars", strconv.Itoa(args.MaxChars))
+		}
+		var path string
+		if targetBot != "" && targetBot != "*" {
+			path = "/api/bots/" + url.PathEscape(targetBot) + "/history?" + q.Encode()
+		} else {
+			if targetBot == "*" {
+				q.Set("botId", "*")
+			}
+			path = "/api/history?" + q.Encode()
 		}
 		body, err := s.client.DoJSON(ctx, http.MethodGet, path, nil)
 		if err != nil {

@@ -15,7 +15,7 @@ import (
 
 func runSessionCmd(ctx context.Context, args []string, cwd string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: pebble session <list|recall|rotate> [flags]")
+		return errors.New("usage: pebble session <list|recall|rotate|search> [flags]")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -134,7 +134,77 @@ func runSessionCmd(ctx context.Context, args []string, cwd string, stdout, stder
 		}
 		return writeJSONOut(stdout, body)
 
+	case "search":
+		fs := newSubFlagSet("session search", stderr, &co)
+		botID := fs.String("bot", "", "target bot ID (defaults to current bot; '*' for all)")
+		limit := fs.Int("limit", 0, "max hits to return")
+		before := fs.String("before", "", "only include messages before this ISO-8601 timestamp")
+		after := fs.String("after", "", "only include messages at or after this ISO-8601 timestamp")
+		sessionID := fs.String("session", "", "optional session ID filter")
+		maxChars := fs.Int("max-chars", 0, "max characters per excerpt")
+		queryFlag := fs.String("query", "", "search query")
+
+		var positionalQuery string
+		flagArgs := rest
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			positionalQuery = rest[0]
+			flagArgs = rest[1:]
+		}
+		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		query := strings.TrimSpace(*queryFlag)
+		if query == "" {
+			query = strings.TrimSpace(positionalQuery)
+		}
+		if query == "" && fs.NArg() > 0 {
+			query = strings.TrimSpace(strings.Join(fs.Args(), " "))
+		}
+		if query == "" {
+			return errors.New("usage: pebble session search <query> [--bot <id>] [--limit N] [--before ...] [--after ...] [--session ...]")
+		}
+
+		c := resolveClient(co, cwd)
+		target := strings.TrimSpace(*botID)
+		if target == "" {
+			target = c.SelfBotID()
+		}
+		q := url.Values{}
+		q.Set("query", query)
+		if c.SelfBotID() != "" {
+			q.Set("callerBotId", c.SelfBotID())
+		}
+		if *limit > 0 {
+			q.Set("limit", strconv.Itoa(*limit))
+		}
+		if strings.TrimSpace(*before) != "" {
+			q.Set("before", strings.TrimSpace(*before))
+		}
+		if strings.TrimSpace(*after) != "" {
+			q.Set("after", strings.TrimSpace(*after))
+		}
+		if strings.TrimSpace(*sessionID) != "" {
+			q.Set("sessionId", strings.TrimSpace(*sessionID))
+		}
+		if *maxChars > 0 {
+			q.Set("maxChars", strconv.Itoa(*maxChars))
+		}
+		var path string
+		if target != "" && target != "*" {
+			path = "/api/bots/" + url.PathEscape(target) + "/history?" + q.Encode()
+		} else {
+			if target == "*" {
+				q.Set("botId", "*")
+			}
+			path = "/api/history?" + q.Encode()
+		}
+		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, body)
+
 	default:
-		return fmt.Errorf("unknown session action %q (expected list|recall|rotate)", action)
+		return fmt.Errorf("unknown session action %q (expected list|recall|rotate|search)", action)
 	}
 }

@@ -58,7 +58,7 @@ func Main(args []string) {
 		return
 	}
 	switch sub {
-	case "bot", "settings", "session", "routine", "task", "memory", "node", "desktop", "update":
+	case "bot", "settings", "session", "cache", "routine", "task", "memory", "node", "desktop", "update":
 		cwd, _ := os.Getwd()
 		os.Exit(runCommand(context.Background(), args, cwd, os.Stdout, os.Stderr))
 	}
@@ -116,7 +116,8 @@ func printUsage() {
   pebble connect [-listen addr] [-node] <tailcat-link>           Reach a remote Pebble hub over Tailcat (optionally register as a node)
   pebble bot      <list|get|create|update|delete|message|send> [flags] Manage bots or send messages via running Hub API
   pebble settings <get|models|set> [flags]                       Read or update global Pebble settings and list available models
-  pebble session  <list|recall|rotate> [flags]                   Inspect, recall, or rotate bot sessions
+  pebble session  <list|recall|rotate|search> [flags]            Inspect, recall, rotate, or search bot sessions
+  pebble cache    <list|probe|cancel|delete> [flags]             Inspect or manually probe prompt cache TTL windows
   pebble routine  <list|upsert|delete|run> [flags]               Manage and trigger scheduled routines
   pebble task     <list|get|spawn|read|send|cancel|approve>      Manage durable background bot tasks
   pebble memory   <search|list|get|save|forget|status|dream|reindex|import-magpie> [flags] Manage native Pebble memories

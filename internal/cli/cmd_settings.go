@@ -117,6 +117,10 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		clearDeskModel := fs.Bool("clear-desktop-model", false, "clear desktop worker model")
 		sharedUserMD := fs.String("shared-user-md", "", "shared _shared/USER.md markdown content")
 		sharedUserMDFile := fs.String("shared-user-md-file", "", "path to markdown file for _shared/USER.md")
+		autoRotate := fs.Bool("auto-rotate", true, "enable cache-aware automatic session rotation")
+		recentMessages := fs.Int("recent-messages", 16, "number of recent messages seeded into new sessions (0-100)")
+		minRotateTokens := fs.Int("min-rotate-tokens", 24000, "minimum context tokens before auto-rotation triggers")
+		fallbackTTLSec := fs.Int("fallback-ttl-sec", 300, "fallback cache TTL in seconds before a profile is learned")
 		dryRun := fs.Bool("dry-run", false, "validate and preview impact without applying changes")
 		force := fs.Bool("force", false, "skip strict harness/model validation")
 		if err := fs.Parse(rest); err != nil {
@@ -204,6 +208,23 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		}
 		if hasUserMD {
 			payload["sharedUserMd"] = userMD
+		}
+
+		scPayload := map[string]any{}
+		if visited["auto-rotate"] {
+			scPayload["autoRotate"] = *autoRotate
+		}
+		if visited["recent-messages"] {
+			scPayload["recentMessages"] = *recentMessages
+		}
+		if visited["min-rotate-tokens"] {
+			scPayload["minRotateTokens"] = *minRotateTokens
+		}
+		if visited["fallback-ttl-sec"] {
+			scPayload["fallbackTtlSec"] = *fallbackTTLSec
+		}
+		if len(scPayload) > 0 {
+			payload["sessionContext"] = scPayload
 		}
 
 		if len(payload) == 0 {
