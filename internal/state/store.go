@@ -33,6 +33,7 @@ type SessionRecord struct {
 	LastCacheWriteTokens int     `json:"lastCacheWriteTokens,omitempty"`
 	LastContextTokens    int     `json:"lastContextTokens,omitempty"`
 	LastCacheTouchAt     string  `json:"lastCacheTouchAt,omitempty"`
+	EffectiveTTLSec      int     `json:"effectiveTtlSec,omitempty"`
 	MagpieSession        string  `json:"magpieSession,omitempty"`
 }
 

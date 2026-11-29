@@ -121,6 +121,7 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		recentMessages := fs.Int("recent-messages", 16, "number of recent messages seeded into new sessions (0-100)")
 		minRotateTokens := fs.Int("min-rotate-tokens", 24000, "minimum context tokens before auto-rotation triggers")
 		fallbackTTLSec := fs.Int("fallback-ttl-sec", 300, "fallback cache TTL in seconds before a profile is learned")
+		showContextStats := fs.Bool("show-context-stats", false, "show context cache hit rate and rotation stats in chat")
 		dryRun := fs.Bool("dry-run", false, "validate and preview impact without applying changes")
 		force := fs.Bool("force", false, "skip strict harness/model validation")
 		if err := fs.Parse(rest); err != nil {
@@ -222,6 +223,9 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		}
 		if visited["fallback-ttl-sec"] {
 			scPayload["fallbackTtlSec"] = *fallbackTTLSec
+		}
+		if visited["show-context-stats"] {
+			scPayload["showContextStats"] = *showContextStats
 		}
 		if len(scPayload) > 0 {
 			payload["sessionContext"] = scPayload

@@ -15,7 +15,7 @@ extension HubStore {
         let d: MessagesResp = try await callAPI("/api/bots/\(enc(botId))/messages?limit=200")
         let list = d.messages ?? []
         msgs[botId] = list
-        if let m = list.last { last[botId] = m }
+        if let m = list.last(where: { $0.role != "context_rotation" }) ?? list.last { last[botId] = m }
     }
 
     func loadCollabMessages(_ botId: String, peerId: String, limit: Int = 200) async throws -> [ChatMessage] {
@@ -102,6 +102,7 @@ extension HubStore {
             if let minRotateTokens = sc.minRotateTokens { scDict["minRotateTokens"] = minRotateTokens }
             if let seedMaxChars = sc.seedMaxChars { scDict["seedMaxChars"] = seedMaxChars }
             if let fallbackTtlSec = sc.fallbackTtlSec { scDict["fallbackTtlSec"] = fallbackTtlSec }
+            if let showContextStats = sc.showContextStats { scDict["showContextStats"] = showContextStats }
             payload["sessionContext"] = scDict
         }
         let st: BotStatus = try await callAPI("/api/bots/\(enc(botId))", method: "PATCH", body: payload)

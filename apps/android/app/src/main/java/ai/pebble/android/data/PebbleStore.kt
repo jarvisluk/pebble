@@ -84,6 +84,8 @@ class PebbleStore(context: Context) {
         internal set
     var lastCacheProbeEvent by mutableStateOf<CacheProbeJob?>(null)
         internal set
+    var contextStats by mutableStateOf<ContextStatsSummary?>(null)
+        internal set
     val models = mutableStateMapOf<String, List<String>>()
     var modelsGeneration by mutableIntStateOf(0)
         internal set
@@ -243,6 +245,9 @@ class PebbleStore(context: Context) {
     val isConnected: Boolean
         get() = connState == ConnState.CONNECTED
 
+    val showContextStatsInChat: Boolean
+        get() = settings?.sessionContext?.showContextStats == true
+
     fun updateThemePref(value: String) {
         themePref = value
         prefs.edit().putString("pebble.theme", value).apply()
@@ -335,7 +340,7 @@ class PebbleStore(context: Context) {
         val list = msgs[botId].orEmpty()
         if (list.any { it.id == msg.id }) return
         msgs[botId] = list + msg
-        if (msg.role != "system") {
+        if (msg.role != "system" && msg.role != "context_rotation") {
             last[botId] = msg
             if (activeChat != botId) {
                 unread[botId] = (unread[botId] ?: 0) + 1
@@ -469,7 +474,13 @@ class PebbleStore(context: Context) {
         minRotateTokens: Int,
         seedMaxChars: Int,
         fallbackTtlSec: Int,
-    ) = saveSessionContextImpl(autoRotate, recentMessages, minRotateTokens, seedMaxChars, fallbackTtlSec)
+        showContextStats: Boolean = false,
+    ) = saveSessionContextImpl(autoRotate, recentMessages, minRotateTokens, seedMaxChars, fallbackTtlSec, showContextStats)
+    suspend fun loadContextStats(
+        botId: String? = null,
+        days: Int = 30,
+        limit: Int = 20,
+    ): ContextStatsSummary = loadContextStatsImpl(botId, days, limit)
     suspend fun loadCacheWindows(): CacheWindowsResponse = loadCacheWindowsImpl()
     suspend fun startCacheProbe(
         harness: String,

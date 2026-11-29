@@ -20,6 +20,7 @@ struct SessionContextConfig: Codable, Equatable, Hashable {
     var minRotateTokens: Int?
     var seedMaxChars: Int?
     var fallbackTtlSec: Int?
+    var showContextStats: Bool?
 }
 
 struct SessionRecord: Codable, Hashable {
@@ -30,7 +31,185 @@ struct SessionRecord: Codable, Hashable {
     var lastCacheWriteTokens: Int?
     var lastContextTokens: Int?
     var lastCacheTouchAt: String?
+    var effectiveTtlSec: Int?
     var provider: String?
+}
+
+struct ContextRotationRecord: Codable, Equatable, Hashable, Identifiable {
+    var id: String
+    var botId: String
+    var oldSessionId: String?
+    var newSessionId: String?
+    var harness: String?
+    var provider: String?
+    var model: String?
+    var reason: String
+    var idleSec: Int
+    var effectiveTtlSec: Int
+    var hitProb: Double
+    var prevContextTokens: Int
+    var seedMessages: Int
+    var seedChars: Int
+    var memorySnapshotChars: Int
+    var estSeedTokens: Int
+    var actualFirstTurnContextTokens: Int
+    var savedTokens: Int
+    var createdAt: String
+    var completedAt: String?
+
+    init(
+        id: String,
+        botId: String = "",
+        oldSessionId: String? = nil,
+        newSessionId: String? = nil,
+        harness: String? = nil,
+        provider: String? = nil,
+        model: String? = nil,
+        reason: String = "",
+        idleSec: Int = 0,
+        effectiveTtlSec: Int = 0,
+        hitProb: Double = 0,
+        prevContextTokens: Int = 0,
+        seedMessages: Int = 0,
+        seedChars: Int = 0,
+        memorySnapshotChars: Int = 0,
+        estSeedTokens: Int = 0,
+        actualFirstTurnContextTokens: Int = 0,
+        savedTokens: Int = 0,
+        createdAt: String = "",
+        completedAt: String? = nil
+    ) {
+        self.id = id
+        self.botId = botId
+        self.oldSessionId = oldSessionId
+        self.newSessionId = newSessionId
+        self.harness = harness
+        self.provider = provider
+        self.model = model
+        self.reason = reason
+        self.idleSec = idleSec
+        self.effectiveTtlSec = effectiveTtlSec
+        self.hitProb = hitProb
+        self.prevContextTokens = prevContextTokens
+        self.seedMessages = seedMessages
+        self.seedChars = seedChars
+        self.memorySnapshotChars = memorySnapshotChars
+        self.estSeedTokens = estSeedTokens
+        self.actualFirstTurnContextTokens = actualFirstTurnContextTokens
+        self.savedTokens = savedTokens
+        self.createdAt = createdAt
+        self.completedAt = completedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, botId, oldSessionId, newSessionId, harness, provider, model, reason
+        case idleSec, effectiveTtlSec, hitProb, prevContextTokens
+        case seedMessages, seedChars, memorySnapshotChars, estSeedTokens
+        case actualFirstTurnContextTokens, savedTokens, createdAt, completedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let strId = try? c.decode(String.self, forKey: .id) {
+            id = strId
+        } else if let intId = try? c.decode(Int64.self, forKey: .id) {
+            id = String(intId)
+        } else {
+            id = UUID().uuidString
+        }
+        botId = (try? c.decodeIfPresent(String.self, forKey: .botId)) ?? ""
+        oldSessionId = try? c.decodeIfPresent(String.self, forKey: .oldSessionId)
+        newSessionId = try? c.decodeIfPresent(String.self, forKey: .newSessionId)
+        harness = try? c.decodeIfPresent(String.self, forKey: .harness)
+        provider = try? c.decodeIfPresent(String.self, forKey: .provider)
+        model = try? c.decodeIfPresent(String.self, forKey: .model)
+        reason = (try? c.decodeIfPresent(String.self, forKey: .reason)) ?? ""
+        idleSec = (try? c.decodeIfPresent(Int.self, forKey: .idleSec)) ?? 0
+        effectiveTtlSec = (try? c.decodeIfPresent(Int.self, forKey: .effectiveTtlSec)) ?? 0
+        hitProb = (try? c.decodeIfPresent(Double.self, forKey: .hitProb)) ?? 0
+        prevContextTokens = (try? c.decodeIfPresent(Int.self, forKey: .prevContextTokens)) ?? 0
+        seedMessages = (try? c.decodeIfPresent(Int.self, forKey: .seedMessages)) ?? 0
+        seedChars = (try? c.decodeIfPresent(Int.self, forKey: .seedChars)) ?? 0
+        memorySnapshotChars = (try? c.decodeIfPresent(Int.self, forKey: .memorySnapshotChars)) ?? 0
+        estSeedTokens = (try? c.decodeIfPresent(Int.self, forKey: .estSeedTokens)) ?? 0
+        actualFirstTurnContextTokens = (try? c.decodeIfPresent(Int.self, forKey: .actualFirstTurnContextTokens)) ?? 0
+        savedTokens = (try? c.decodeIfPresent(Int.self, forKey: .savedTokens)) ?? 0
+        createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
+        completedAt = try? c.decodeIfPresent(String.self, forKey: .completedAt)
+    }
+
+    var effectiveNewTokens: Int {
+        actualFirstTurnContextTokens > 0 ? actualFirstTurnContextTokens : estSeedTokens
+    }
+
+    var isEstimatedNewTokens: Bool {
+        actualFirstTurnContextTokens <= 0 && estSeedTokens > 0
+    }
+
+    var effectiveSavedTokens: Int {
+        if savedTokens > 0 { return savedTokens }
+        if prevContextTokens > 0 && effectiveNewTokens > 0 {
+            return max(0, prevContextTokens - effectiveNewTokens)
+        }
+        return 0
+    }
+}
+
+struct ContextStatsSummary: Codable, Equatable {
+    var days: Int
+    var botId: String?
+    var totalCacheHitRate: Double
+    var cacheHitCount: Int
+    var cacheEvalCount: Int
+    var rotationCount: Int
+    var completedRotationCount: Int
+    var avgFirstTurnContextTokens: Int
+    var totalSavedTokens: Int
+    var recentRotations: [ContextRotationRecord]
+
+    init(
+        days: Int = 30,
+        botId: String? = nil,
+        totalCacheHitRate: Double = 0,
+        cacheHitCount: Int = 0,
+        cacheEvalCount: Int = 0,
+        rotationCount: Int = 0,
+        completedRotationCount: Int = 0,
+        avgFirstTurnContextTokens: Int = 0,
+        totalSavedTokens: Int = 0,
+        recentRotations: [ContextRotationRecord] = []
+    ) {
+        self.days = days
+        self.botId = botId
+        self.totalCacheHitRate = totalCacheHitRate
+        self.cacheHitCount = cacheHitCount
+        self.cacheEvalCount = cacheEvalCount
+        self.rotationCount = rotationCount
+        self.completedRotationCount = completedRotationCount
+        self.avgFirstTurnContextTokens = avgFirstTurnContextTokens
+        self.totalSavedTokens = totalSavedTokens
+        self.recentRotations = recentRotations
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case days, botId, totalCacheHitRate, cacheHitCount, cacheEvalCount
+        case rotationCount, completedRotationCount, avgFirstTurnContextTokens
+        case totalSavedTokens, recentRotations
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        days = (try? c.decodeIfPresent(Int.self, forKey: .days)) ?? 30
+        botId = try? c.decodeIfPresent(String.self, forKey: .botId)
+        totalCacheHitRate = (try? c.decodeIfPresent(Double.self, forKey: .totalCacheHitRate)) ?? 0
+        cacheHitCount = (try? c.decodeIfPresent(Int.self, forKey: .cacheHitCount)) ?? 0
+        cacheEvalCount = (try? c.decodeIfPresent(Int.self, forKey: .cacheEvalCount)) ?? 0
+        rotationCount = (try? c.decodeIfPresent(Int.self, forKey: .rotationCount)) ?? 0
+        completedRotationCount = (try? c.decodeIfPresent(Int.self, forKey: .completedRotationCount)) ?? 0
+        avgFirstTurnContextTokens = (try? c.decodeIfPresent(Int.self, forKey: .avgFirstTurnContextTokens)) ?? 0
+        totalSavedTokens = (try? c.decodeIfPresent(Int.self, forKey: .totalSavedTokens)) ?? 0
+        recentRotations = (try? c.decodeIfPresent([ContextRotationRecord].self, forKey: .recentRotations)) ?? []
+    }
 }
 
 struct BotStatus: Codable, Identifiable, Hashable {
@@ -88,6 +267,11 @@ struct ChatMessage: Codable, Identifiable, Hashable {
     var tools: [String]?
     var durationMs: Double?
     var costUsd: Double?
+    var contextTokens: Int?
+    var cacheReadTokens: Int?
+    var cacheWriteTokens: Int?
+    var cacheHitRate: Double?
+    var rotation: ContextRotationRecord?
 
     var body: String { text ?? "" }
 }

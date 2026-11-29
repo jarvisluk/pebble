@@ -147,9 +147,11 @@ fun ChatScreen(
     val botQuestions = store.questions.filter { it.botId == botId }
     val showStop = (bot?.isBusy == true) && input.trim().isEmpty()
 
-    val timelineEntries = remember(messages) {
+    val showContextStats = store.showContextStatsInChat
+    val timelineEntries = remember(messages, showContextStats) {
         val entries = mutableListOf<TimelineEntry>()
         for (m in messages) {
+            if (m.role == "context_rotation" && !showContextStats) continue
             if (m.role == "bot_out" || m.role == "bot_in") {
                 val rawPeer = if (m.role == "bot_out") m.to.orEmpty() else m.from.orEmpty()
                 val peerId = rawPeer.removePrefix("bot:")
@@ -380,7 +382,7 @@ fun ChatScreen(
                 botApprovals = botApprovals,
                 botQuestions = botQuestions,
                 sendErr = sendErr,
-                isEmptyMessages = messages.isEmpty(),
+                isEmptyMessages = timelineEntries.isEmpty(),
                 onCollabClick = { if (it.isNotEmpty()) collabPeerId = it },
                 onPreviewMedia = { previewMedia = it },
                 onOpenStageRef = { ref -> onOpenStageRef(botId, ref) },

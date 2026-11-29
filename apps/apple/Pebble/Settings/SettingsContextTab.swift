@@ -10,6 +10,7 @@ struct SettingsContextTab: View {
     @Binding var confirm: ConfirmItem?
 
     @State private var scAutoRotate = true
+    @State private var scShowContextStats = false
     @State private var scRecentMessages = "16"
     @State private var scMinRotateTokens = "24000"
     @State private var scSeedMaxChars = "28000"
@@ -33,6 +34,10 @@ struct SettingsContextTab: View {
         hub.settings?.sessionContext?.autoRotate ?? true
     }
 
+    private var baseScShowContextStats: Bool {
+        hub.settings?.sessionContext?.showContextStats ?? false
+    }
+
     private var baseScRecentMessages: Int {
         hub.settings?.sessionContext?.recentMessages ?? 16
     }
@@ -52,6 +57,7 @@ struct SettingsContextTab: View {
     private var dirty: Bool {
         guard hub.settings != nil, scTouched else { return false }
         return scAutoRotate != baseScAutoRotate
+            || scShowContextStats != baseScShowContextStats
             || scRecentMessages.trimmingCharacters(in: .whitespacesAndNewlines) != "\(baseScRecentMessages)"
             || scMinRotateTokens.trimmingCharacters(in: .whitespacesAndNewlines) != "\(baseScMinRotateTokens)"
             || scSeedMaxChars.trimmingCharacters(in: .whitespacesAndNewlines) != "\(baseScSeedMaxChars)"
@@ -59,11 +65,13 @@ struct SettingsContextTab: View {
     }
 
     var body: some View {
+        contextStatsSection
         sessionContextSection
         cacheWindowsSection
             .task(id: hub.isConnected) {
                 guard hub.isConnected else { return }
                 _ = try? await hub.loadSettings()
+                _ = try? await hub.loadContextStats()
                 _ = try? await hub.loadCacheWindows()
                 sync()
             }
@@ -102,6 +110,7 @@ struct SettingsContextTab: View {
     private var sessionContextSection: some View {
         Section {
             Toggle(hub.t("sessionContextAutoRotate"), isOn: scBinding($scAutoRotate))
+            Toggle(hub.t("sessionContextShowStats"), isOn: scBinding($scShowContextStats))
 
             HubFormField(label: hub.t("sessionContextRecentMessages")) {
                 TextField(
@@ -167,6 +176,7 @@ struct SettingsContextTab: View {
         guard hub.settings != nil else { return }
         if !scTouched {
             scAutoRotate = baseScAutoRotate
+            scShowContextStats = baseScShowContextStats
             scRecentMessages = "\(baseScRecentMessages)"
             scMinRotateTokens = "\(baseScMinRotateTokens)"
             scSeedMaxChars = "\(baseScSeedMaxChars)"
@@ -202,6 +212,7 @@ struct SettingsContextTab: View {
         }
         let payload: [String: Any] = [
             "autoRotate": scAutoRotate,
+            "showContextStats": scShowContextStats,
             "recentMessages": min(100, rm),
             "minRotateTokens": mt,
             "seedMaxChars": sm,

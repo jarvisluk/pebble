@@ -259,6 +259,20 @@ struct APIClient {
     func deleteCacheWindowProfile(profileKey: String) async throws -> CacheProfileDeleteResp {
         try await call("/api/cache-windows/profile/delete", method: "POST", body: ["profileKey": profileKey])
     }
+
+    func loadContextStats(botId: String? = nil, days: Int = 30, limit: Int = 20) async throws -> ContextStatsSummary {
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "days", value: "\(days)"),
+            URLQueryItem(name: "limit", value: "\(limit)"),
+        ]
+        if let botId = botId?.trimmingCharacters(in: .whitespacesAndNewlines), !botId.isEmpty {
+            items.insert(URLQueryItem(name: "botId", value: botId), at: 0)
+        }
+        var comps = URLComponents()
+        comps.queryItems = items
+        let qs = comps.percentEncodedQuery.map { "?\($0)" } ?? ""
+        return try await call("/api/context-stats\(qs)")
+    }
 }
 
 /// `/api/events` SSE：ready 事件表示在线，断开后按 1s 起、×1.8、上限 12s 重连，401 停止；支持 `?since=<seq>` 断点续传。

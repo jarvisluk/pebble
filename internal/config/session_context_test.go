@@ -13,6 +13,7 @@ func intPtr(v int) *int    { return &v }
 func TestSessionContextConfigDefaultsMergeAndValidation(t *testing.T) {
 	var nilSC *SessionContextConfig
 	if !nilSC.IsAutoRotate() ||
+		nilSC.ShouldShowContextStats() ||
 		nilSC.EffectiveRecentMessages() != DefaultSessionRecentMessages ||
 		nilSC.EffectiveMinRotateTokens() != DefaultSessionMinRotateTokens ||
 		nilSC.EffectiveSeedMaxChars() != DefaultSessionSeedMaxChars ||
@@ -57,11 +58,12 @@ func TestSessionContextConfigDefaultsMergeAndValidation(t *testing.T) {
 	// Bot override merges cleanly over hub defaults without aliasing.
 	hubCfg := &HubConfig{
 		SessionContext: &SessionContextConfig{
-			AutoRotate:      boolPtr(true),
-			RecentMessages:  intPtr(20),
-			MinRotateTokens: 30000,
-			SeedMaxChars:    32000,
-			FallbackTTLSec:  600,
+			AutoRotate:       boolPtr(true),
+			RecentMessages:   intPtr(20),
+			MinRotateTokens:  30000,
+			SeedMaxChars:     32000,
+			FallbackTTLSec:   600,
+			ShowContextStats: boolPtr(true),
 		},
 	}
 	bot := BotConfig{
@@ -76,6 +78,9 @@ func TestSessionContextConfigDefaultsMergeAndValidation(t *testing.T) {
 	if eff.IsAutoRotate() {
 		t.Fatalf("expected bot autoRotate=false override")
 	}
+	if !eff.ShouldShowContextStats() {
+		t.Fatalf("expected hub showContextStats=true to be inherited")
+	}
 	if eff.EffectiveRecentMessages() != 0 {
 		t.Fatalf("expected bot recentMessages=0 override, got %d", eff.EffectiveRecentMessages())
 	}
@@ -86,8 +91,16 @@ func TestSessionContextConfigDefaultsMergeAndValidation(t *testing.T) {
 		t.Fatalf("expected bot fallbackTtlSec=900 override, got %d", eff.EffectiveFallbackTTLSec())
 	}
 	*eff.RecentMessages = 55
-	if *bot.SessionContext.RecentMessages != 0 || *hubCfg.SessionContext.RecentMessages != 20 {
+	*eff.ShowContextStats = false
+	if *bot.SessionContext.RecentMessages != 0 || *hubCfg.SessionContext.RecentMessages != 20 || !*hubCfg.SessionContext.ShowContextStats {
 		t.Fatalf("mutating merged SessionContextConfig must not alias source configs")
+	}
+	botOff := BotConfig{
+		ID:             "quiet",
+		SessionContext: &SessionContextConfig{ShowContextStats: boolPtr(false)},
+	}
+	if botOff.EffectiveSessionContext(hubCfg).ShouldShowContextStats() {
+		t.Fatalf("expected bot showContextStats=false override")
 	}
 }
 

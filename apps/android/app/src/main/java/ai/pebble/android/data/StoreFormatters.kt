@@ -1,6 +1,7 @@
 package ai.pebble.android.data
 
 import ai.pebble.android.i18n.L
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -130,5 +131,82 @@ fun formatCacheTargetLabel(provider: String, model: String): String {
         m.isNotEmpty() -> m
         p.isNotEmpty() -> p
         else -> "\u2014"
+    }
+}
+
+fun formatCompactTokens(tokens: Int): String {
+    if (tokens <= 0) return "0"
+    if (tokens < 1_000) return "$tokens"
+    if (tokens < 100_000) {
+        val raw = String.format(Locale.US, "%.1f", tokens / 1_000.0)
+        return "${raw.removeSuffix(".0")}K"
+    }
+    if (tokens < 1_000_000) {
+        return "${(tokens / 1_000.0).roundToInt()}K"
+    }
+    val raw = String.format(Locale.US, "%.1f", tokens / 1_000_000.0)
+    return "${raw.removeSuffix(".0")}M"
+}
+
+fun formatPercent(rate: Double): String {
+    val pct = if (rate > 1.0) {
+        rate.roundToInt().coerceIn(0, 100)
+    } else {
+        (rate.coerceIn(0.0, 1.0) * 100.0).roundToInt()
+    }
+    return "$pct%"
+}
+
+fun ContextRotationRecord.effectiveNewContextTokens(): Int =
+    if (actualFirstTurnContextTokens > 0) actualFirstTurnContextTokens else estSeedTokens
+
+fun ContextRotationRecord.effectiveSavedTokens(): Int =
+    if (savedTokens > 0) {
+        savedTokens
+    } else {
+        val nextTok = effectiveNewContextTokens()
+        if (prevContextTokens > 0 && nextTok > 0) (prevContextTokens - nextTok).coerceAtLeast(0) else 0
+    }
+
+data class ContextThermalInfo(
+    val contextTokens: Int,
+    val isHot: Boolean,
+    val idleSec: Long,
+    val ttlSec: Int,
+)
+
+fun computeContextThermal(
+    session: SessionRecord?,
+    fallbackTtlSec: Int = 300,
+    now: Instant = Instant.now(),
+): ContextThermalInfo? {
+    val ctxTokens = session?.lastContextTokens ?: 0
+    if (ctxTokens <= 0) return null
+    val ttl = (session?.effectiveTtlSec?.takeIf { it > 0 } ?: fallbackTtlSec).coerceAtLeast(1)
+    val touchAt = parseIsoInstant(session?.lastCacheTouchAt)
+    val idleSec = if (touchAt != null) {
+        Duration.between(touchAt, now).seconds.coerceAtLeast(0L)
+    } else {
+        Long.MAX_VALUE
+    }
+    val isHot = touchAt != null && idleSec < ttl.toLong()
+    return ContextThermalInfo(
+        contextTokens = ctxTokens,
+        isHot = isHot,
+        idleSec = idleSec,
+        ttlSec = ttl,
+    )
+}
+
+fun localizedRotationReason(t: (String) -> String, reason: String): String {
+    val clean = reason.trim().lowercase(Locale.US)
+    return when (clean) {
+        "cache_expired", "ttl_expired", "cold_cache" -> t("ctxRotReason_cache_expired")
+        "low_hit_prob", "cost_optimal_uncertain_zone", "cost_saving" -> t("ctxRotReason_low_hit_prob")
+        "context_limit", "context_full", "max_tokens" -> t("ctxRotReason_context_limit")
+        "manual" -> t("ctxRotReason_manual")
+        "auto" -> t("ctxRotReason_auto")
+        "" -> t("ctxRotCleanStart")
+        else -> reason.trim().replace('_', ' ')
     }
 }

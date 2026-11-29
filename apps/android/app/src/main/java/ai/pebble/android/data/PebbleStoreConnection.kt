@@ -32,6 +32,7 @@ internal suspend fun PebbleStore.connectProfileImpl(profile: ServerProfile) {
     cacheWindowProfiles = emptyList()
     activeCacheProbes = emptyList()
     lastCacheProbeEvent = null
+    contextStats = null
 
     try {
         connectEndpoint(profile, profile.address, profile.token, isStandby = false, seq = seq)
@@ -289,7 +290,7 @@ internal suspend fun PebbleStore.removeServerImpl(id: String) {
         activeTakeoverIds.clear(); activeApprovalIds.clear()
         serverInfo = null; unsupportedCaps = emptySet(); dismissedCompatProto = 0
         updateStatus = null; updateChecking = false
-        cacheWindowProfiles = emptyList(); activeCacheProbes = emptyList(); lastCacheProbeEvent = null
+        cacheWindowProfiles = emptyList(); activeCacheProbes = emptyList(); lastCacheProbeEvent = null; contextStats = null
         connState = ConnState.IDLE
         connError = ""
     }

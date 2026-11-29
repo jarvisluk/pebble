@@ -220,15 +220,20 @@ func (r *hubProbeRunner) RunProbeTurn(ctx context.Context, in cachewindow.ProbeT
 		cleanupOnExit()
 	}
 
-	totalInput := res.Usage.TotalInputTokens()
-	telemetryPresent := res.Usage.CacheReadTokens > 0 || res.Usage.CacheWriteTokens > 0 ||
+	totalInput, cacheRead, cacheWrite, exact := res.Usage.FirstStepTelemetry()
+	if !exact {
+		totalInput = res.Usage.TotalInputTokens()
+		cacheRead = res.Usage.CacheReadTokens
+		cacheWrite = res.Usage.CacheWriteTokens
+	}
+	telemetryPresent := cacheRead > 0 || cacheWrite > 0 ||
 		(totalInput > 0 && harnessSupportsCacheTelemetry(in.Target.Harness))
 
 	return cachewindow.ProbeTurnOutput{
 		SessionID:        sessID,
 		TotalInputTokens: totalInput,
-		CacheReadTokens:  res.Usage.CacheReadTokens,
-		CacheWriteTokens: res.Usage.CacheWriteTokens,
+		CacheReadTokens:  cacheRead,
+		CacheWriteTokens: cacheWrite,
 		TelemetryPresent: telemetryPresent,
 	}, nil
 }
@@ -261,6 +266,25 @@ func (h *Hub) now() time.Time {
 		return h.nowFunc()
 	}
 	return time.Now()
+}
+
+// ContextStats returns prompt-cache hit-rate and session rotation telemetry.
+func (h *Hub) ContextStats(botID string, days, limit int) (*state.ContextStatsSummary, error) {
+	if days <= 0 {
+		days = 30
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	botID = strings.TrimSpace(botID)
+	if h.store == nil {
+		return &state.ContextStatsSummary{
+			Days:            days,
+			BotID:           botID,
+			RecentRotations: []state.ContextRotationRecord{},
+		}, nil
+	}
+	return h.store.GetContextStats(botID, days, limit)
 }
 
 // ListCacheWindows returns all learned/probed cache window profiles and any currently running manual probes.

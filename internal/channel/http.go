@@ -169,6 +169,7 @@ func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
 	mux.HandleFunc("POST /api/cache-windows/probe", s.handleStartCacheProbe)
 	mux.HandleFunc("POST /api/cache-windows/probe/cancel", s.handleCancelCacheProbe)
 	mux.HandleFunc("POST /api/cache-windows/profile/delete", s.handleDeleteCacheProfile)
+	mux.HandleFunc("GET /api/context-stats", s.handleContextStats)
 	mux.HandleFunc("GET /api/memory", s.handleMemorySearch)
 	mux.HandleFunc("POST /api/memory", s.handleMemorySave)
 	mux.HandleFunc("GET /api/memory/index", s.handleMemoryIndexGet)

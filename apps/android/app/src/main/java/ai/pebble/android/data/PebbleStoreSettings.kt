@@ -85,6 +85,7 @@ internal suspend fun PebbleStore.saveSessionContextImpl(
     minRotateTokens: Int,
     seedMaxChars: Int,
     fallbackTtlSec: Int,
+    showContextStats: Boolean = false,
 ) {
     settings = api.call(
         "/api/settings",
@@ -96,9 +97,29 @@ internal suspend fun PebbleStore.saveSessionContextImpl(
                 "minRotateTokens" to minRotateTokens.coerceAtLeast(0),
                 "seedMaxChars" to seedMaxChars.coerceAtLeast(0),
                 "fallbackTtlSec" to fallbackTtlSec.coerceAtLeast(0),
+                "showContextStats" to showContextStats,
             ),
         ),
     )
+}
+
+internal suspend fun PebbleStore.loadContextStatsImpl(
+    botId: String? = null,
+    days: Int = 30,
+    limit: Int = 20,
+): ContextStatsSummary {
+    val params = mutableListOf(
+        "days=${days.coerceAtLeast(1)}",
+        "limit=${limit.coerceAtLeast(1)}",
+    )
+    botId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        params.add("botId=${encodeURIComponent(it)}")
+    }
+    val resp = api.call<ContextStatsSummary>("/api/context-stats?${params.joinToString("&")}")
+    if (botId.isNullOrBlank()) {
+        contextStats = resp
+    }
+    return resp
 }
 
 internal fun PebbleStore.upsertCacheProbeJob(job: CacheProbeJob) {

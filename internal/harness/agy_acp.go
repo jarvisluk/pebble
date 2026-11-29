@@ -553,6 +553,9 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 			usage.CacheWriteTokens = promptOut.Usage.CacheCreationTokens
 		}
 	}
+	if len(tools) > 0 && usage.FirstStep == nil {
+		usage.AggregatedOnly = true
+	}
 	resolvedModel := strings.TrimSpace(p.appliedModel)
 	if resolvedModel == "" {
 		resolvedModel = strings.TrimSpace(bot.Model)

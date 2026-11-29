@@ -6,8 +6,42 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 )
+
+func (s *HTTPServer) handleContextStats(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	botID := strings.TrimSpace(q.Get("botId"))
+	days := 30
+	if rawDays := strings.TrimSpace(q.Get("days")); rawDays != "" {
+		v, err := strconv.Atoi(rawDays)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid days parameter"})
+			return
+		}
+		if v > 0 {
+			days = v
+		}
+	}
+	limit := 20
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid limit parameter"})
+			return
+		}
+		if v > 0 {
+			limit = v
+		}
+	}
+	res, err := s.hub.ContextStats(botID, days, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
 
 func (s *HTTPServer) handleListCacheWindows(w http.ResponseWriter, _ *http.Request) {
 	res, err := s.hub.ListCacheWindows()

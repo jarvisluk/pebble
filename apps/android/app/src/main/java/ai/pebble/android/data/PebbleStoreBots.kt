@@ -16,7 +16,7 @@ internal suspend fun PebbleStore.loadMessagesImpl(botId: String) {
     if (baseURL.isEmpty()) return
     val list = api.call<MessagesResp>("/api/bots/${encodeURIComponent(botId)}/messages?limit=200").messages.orEmpty()
     msgs[botId] = list
-    list.lastOrNull()?.let { last[botId] = it }
+    list.lastOrNull { it.role != "context_rotation" }?.let { last[botId] = it }
 }
 
 internal suspend fun PebbleStore.loadCollabMessagesImpl(botId: String, peerId: String, limit: Int = 200): List<ChatMessage> {
@@ -121,7 +121,8 @@ fun applyBotSessionContextPatch(
         existing.autoRotate != null ||
             existing.minRotateTokens != null ||
             existing.seedMaxChars != null ||
-            existing.fallbackTtlSec != null
+            existing.fallbackTtlSec != null ||
+            existing.showContextStats != null
         )
     if (trimmed.isEmpty()) {
         if (existing?.recentMessages != null) {
@@ -131,6 +132,7 @@ fun applyBotSessionContextPatch(
                 existing.minRotateTokens?.let { kept["minRotateTokens"] = it }
                 existing.seedMaxChars?.let { kept["seedMaxChars"] = it }
                 existing.fallbackTtlSec?.let { kept["fallbackTtlSec"] = it }
+                existing.showContextStats?.let { kept["showContextStats"] = it }
                 payload["sessionContext"] = kept
             } else {
                 payload["clearSessionContext"] = true
@@ -144,6 +146,7 @@ fun applyBotSessionContextPatch(
     existing?.minRotateTokens?.let { next["minRotateTokens"] = it }
     existing?.seedMaxChars?.let { next["seedMaxChars"] = it }
     existing?.fallbackTtlSec?.let { next["fallbackTtlSec"] = it }
+    existing?.showContextStats?.let { next["showContextStats"] = it }
     payload["sessionContext"] = next
 }
 

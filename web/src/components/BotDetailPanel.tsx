@@ -11,6 +11,12 @@ import type {
   SettingsData,
 } from '../types';
 import { api } from '../lib/api';
+import {
+  computeCacheThermalState,
+  formatDurationSec,
+  formatTokenCount,
+  pickLatestSession,
+} from '../lib/contextStats';
 import { translate } from '../lib/i18n';
 import { botColor, contrastText } from '../lib/theme';
 import { BotAppearancePicker } from './BotAppearancePicker';
@@ -90,6 +96,30 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
   const [editInst, setEditInst] = useState('');
   const [editErr, setEditErr] = useState('');
   const [editSaving, setEditSaving] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const showContextStats = Boolean(settings?.sessionContext?.showContextStats);
+  const liveBot = detail ? bots.find((b) => b.id === detail.id) : undefined;
+  const liveSession = pickLatestSession(liveBot?.session, detail?.session);
+  const hasDetailContext = open && showContextStats && (liveSession?.lastContextTokens || 0) > 0;
+
+  useEffect(() => {
+    if (!hasDetailContext) return;
+    setNowMs(Date.now());
+    const tick = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    const id = window.setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [hasDetailContext, detail?.id, liveSession?.lastCacheTouchAt, liveSession?.lastContextTokens]);
+
+  const thermal = hasDetailContext
+    ? computeCacheThermalState(liveSession, settings?.sessionContext?.fallbackTtlSec || 300, nowMs)
+    : null;
 
   const loadDesktopTargets = async () => {
     try {
@@ -230,6 +260,9 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
         if (existing?.fallbackTtlSec !== undefined && existing.fallbackTtlSec > 0) {
           kept.fallbackTtlSec = existing.fallbackTtlSec;
         }
+        if (existing?.showContextStats !== undefined) {
+          kept.showContextStats = existing.showContextStats;
+        }
         if (rawRecent === '') {
           if (Object.keys(kept).length > 0) {
             body.sessionContext = kept;
@@ -336,6 +369,36 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
                 <span>{t('statState')}</span>
               </div>
             </div>
+            {thermal && (
+              <div id="pContextRow" className="p-ctx-row">
+                <span className="p-ctx-lbl">{t('ctxDetailLabel')}</span>
+                <div className="p-ctx-val">
+                  <span className="p-ctx-tokens">{formatTokenCount(thermal.contextTokens)}</span>
+                  <span
+                    className={`ctx-pill ${thermal.isHot ? 'hot' : 'cold'}`}
+                    title={
+                      thermal.isHot
+                        ? t('ctxThermalHotTitle', {
+                            tokens: formatTokenCount(thermal.contextTokens),
+                            rem: formatDurationSec(thermal.remainingSec),
+                            ttl: formatDurationSec(thermal.ttlSec),
+                          })
+                        : t('ctxThermalColdTitle', {
+                            tokens: formatTokenCount(thermal.contextTokens),
+                            ttl: formatDurationSec(thermal.ttlSec),
+                          })
+                    }
+                  >
+                    <span className="ctx-pill-dot" aria-hidden="true" />
+                    <span>
+                      {thermal.isHot
+                        ? t('ctxCacheHotRemaining', { rem: formatDurationSec(thermal.remainingSec) })
+                        : t('ctxCacheColdLabel')}
+                    </span>
+                  </span>
+                </div>
+              </div>
+            )}
 
             <BotMemorySection
               open={open}

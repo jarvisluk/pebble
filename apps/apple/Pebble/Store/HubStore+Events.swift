@@ -36,7 +36,7 @@ extension HubStore {
         if list.contains(where: { $0.id == msg.id }) { return }
         list.append(msg)
         msgs[botId] = list
-        if msg.role != "system" {
+        if msg.role != "system" && msg.role != "context_rotation" {
             last[botId] = msg
             if activeChat != botId { unread[botId, default: 0] += 1 }
             #if os(macOS)

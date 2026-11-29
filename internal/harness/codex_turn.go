@@ -207,6 +207,11 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 		case "thread/tokenUsage/updated":
 			var tu struct {
 				TokenUsage *struct {
+					Total *struct {
+						InputTokens       int `json:"inputTokens"`
+						CachedInputTokens int `json:"cachedInputTokens"`
+						OutputTokens      int `json:"outputTokens"`
+					} `json:"total"`
 					Last *struct {
 						InputTokens       int `json:"inputTokens"`
 						CachedInputTokens int `json:"cachedInputTokens"`
@@ -214,10 +219,42 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 					} `json:"last"`
 				} `json:"tokenUsage"`
 			}
-			if json.Unmarshal(msg.Params, &tu) == nil && tu.TokenUsage != nil && tu.TokenUsage.Last != nil {
-				usage.InputTokens = tu.TokenUsage.Last.InputTokens
-				usage.OutputTokens = tu.TokenUsage.Last.OutputTokens
-				usage.CacheReadTokens = tu.TokenUsage.Last.CachedInputTokens
+			if json.Unmarshal(msg.Params, &tu) == nil && tu.TokenUsage != nil {
+				if tu.TokenUsage.Last != nil {
+					last := tu.TokenUsage.Last
+					if last.InputTokens > 0 || last.OutputTokens > 0 || last.CachedInputTokens > 0 {
+						step := StepUsage{
+							InputTokens:     last.InputTokens,
+							OutputTokens:    last.OutputTokens,
+							CacheReadTokens: last.CachedInputTokens,
+						}
+						usage.Steps++
+						if usage.FirstStep == nil && last.InputTokens > 0 {
+							firstCopy := step
+							usage.FirstStep = &firstCopy
+						}
+						lastCopy := step
+						usage.LastStep = &lastCopy
+					}
+				}
+				if tu.TokenUsage.Total != nil {
+					usage.InputTokens = tu.TokenUsage.Total.InputTokens
+					usage.OutputTokens = tu.TokenUsage.Total.OutputTokens
+					usage.CacheReadTokens = tu.TokenUsage.Total.CachedInputTokens
+				} else if tu.TokenUsage.Last != nil {
+					last := tu.TokenUsage.Last
+					if last.InputTokens > 0 || last.OutputTokens > 0 || last.CachedInputTokens > 0 {
+						if usage.Steps <= 1 {
+							usage.InputTokens = last.InputTokens
+							usage.OutputTokens = last.OutputTokens
+							usage.CacheReadTokens = last.CachedInputTokens
+						} else {
+							usage.InputTokens += last.InputTokens
+							usage.OutputTokens += last.OutputTokens
+							usage.CacheReadTokens += last.CachedInputTokens
+						}
+					}
+				}
 			}
 		case "turn/completed":
 			var tc struct {
@@ -465,6 +502,9 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 						usage.InputTokens = evt.Usage.InputTokens
 						usage.OutputTokens = evt.Usage.OutputTokens
 						usage.CacheReadTokens = evt.Usage.CachedInputTokens
+					}
+					if len(tools) > 0 {
+						usage.AggregatedOnly = true
 					}
 				case "error":
 					if evt.Message != "" {

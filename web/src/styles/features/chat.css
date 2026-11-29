@@ -15,7 +15,83 @@
 .collab-panel .msg.peer .bubble { background: color-mix(in srgb, var(--bot-accent) var(--bot-collab-bg-mix), var(--card)); }
 .collab-panel .msg .label { color: color-mix(in srgb, var(--bot-accent) var(--bot-collab-ink-mix), var(--bot-collab-ink-base)); }
 .msg .foot { font-size: var(--fs-xs); color: var(--mute); margin: 4px 16px 0; }
+.msg .foot .foot-ctx { font-variant-numeric: tabular-nums; color: var(--mute); }
 .msg.sys { align-items: center; }
+
+.ctx-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+  white-space: nowrap;
+  --wails-draggable: no-drag;
+}
+.ctx-pill.hot { background: var(--sage); color: var(--sage-ink); }
+.ctx-pill.cold { background: var(--s1); color: var(--mute); }
+.ctx-pill-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: currentColor; }
+.ctx-pill.cold .ctx-pill-dot { background: var(--s3); }
+
+.ctx-rot-row { width: 100%; margin: 8px 0; }
+.ctx-rot-divider { width: 100%; }
+.ctx-rot-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  color: var(--mute);
+  font-size: var(--fs-xs);
+  user-select: none;
+}
+.ctx-rot-summary::-webkit-details-marker { display: none; }
+.ctx-rot-summary::before,
+.ctx-rot-summary::after { content: ""; flex: 1; height: 1px; background: var(--s2); }
+.ctx-rot-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  transition: background var(--dur-fast), color var(--dur-fast);
+  max-width: 100%;
+}
+.desk-chat-pane .ctx-rot-pill { background: var(--s1); }
+.ctx-rot-summary:hover .ctx-rot-pill { background: var(--s1); color: var(--text); }
+.desk-chat-pane .ctx-rot-summary:hover .ctx-rot-pill { background: var(--s2); color: var(--text); }
+.ctx-rot-chev { width: 12px; height: 12px; flex: none; color: var(--mute); transition: transform var(--dur-fast); }
+.ctx-rot-divider[open] .ctx-rot-chev { transform: rotate(90deg); }
+.ctx-rot-body {
+  margin: 8px auto 0;
+  max-width: 440px;
+  background: var(--card);
+  border-radius: var(--r-row);
+  padding: 8px 12px;
+}
+.desk-chat-pane .ctx-rot-body { background: var(--s1); }
+.ctx-rot-grid { display: flex; flex-direction: column; font-size: var(--fs-xs); }
+.ctx-rot-grid div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 4px 0; }
+.ctx-rot-grid div + div { border-top: 1px solid var(--s2); }
+.ctx-rot-grid dt { color: var(--mute); flex: none; }
+.ctx-rot-grid dd {
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  min-width: 0;
+  word-break: break-word;
+}
 
 .collab-row { margin: 2px 0; }
 .collab-chip {

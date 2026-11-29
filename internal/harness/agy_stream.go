@@ -121,6 +121,7 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 	}
 	var textBuf strings.Builder
 	seenToolSteps := make(map[int]bool)
+	sawTool := false
 
 	for {
 		select {
@@ -162,6 +163,7 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 						}
 					}
 				case "tool":
+					sawTool = true
 					if su.ToolName != "" && !seenToolSteps[su.StepIndex] {
 						seenToolSteps[su.StepIndex] = true
 						if opts.OnToolUse != nil {
@@ -200,6 +202,9 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 					usage.OutputTokens = deltaCounter(res.Usage.OutputTokens, &p.prevOutput)
 					usage.CacheReadTokens = deltaCounter(res.Usage.CacheReadTokens, &p.prevCacheRead)
 					usage.CacheWriteTokens = deltaCounter(res.Usage.CacheWriteTokens, &p.prevCacheWrite)
+				}
+				if (sawTool || len(seenToolSteps) > 0) && usage.FirstStep == nil {
+					usage.AggregatedOnly = true
 				}
 				return finish(partial, text, usage, started), nil
 			}

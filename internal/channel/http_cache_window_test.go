@@ -85,16 +85,20 @@ func TestSettingsSessionContextBotPatchHistoryAndCacheWindowsEndpoints(t *testin
 		t.Fatalf("GET /api/settings: %d %s", rec.Code, rec.Body.String())
 	}
 	var settingsResp struct {
-		SessionContext *config.SessionContextConfig `json:"sessionContext"`
+		SessionContext   *config.SessionContextConfig `json:"sessionContext"`
+		ShowContextStats *bool                        `json:"showContextStats"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &settingsResp); err != nil {
 		t.Fatal(err)
 	}
 	if settingsResp.SessionContext == nil || !settingsResp.SessionContext.IsAutoRotate() ||
+		settingsResp.SessionContext.ShouldShowContextStats() ||
+		settingsResp.SessionContext.ShowContextStats == nil ||
+		settingsResp.ShowContextStats == nil || *settingsResp.ShowContextStats ||
 		settingsResp.SessionContext.EffectiveRecentMessages() != 16 ||
 		settingsResp.SessionContext.EffectiveMinRotateTokens() != 24000 ||
 		settingsResp.SessionContext.EffectiveFallbackTTLSec() != 300 {
-		t.Fatalf("unexpected default sessionContext: %+v", settingsResp.SessionContext)
+		t.Fatalf("unexpected default sessionContext: %+v topShow=%v", settingsResp.SessionContext, settingsResp.ShowContextStats)
 	}
 
 	// 2. PUT /api/settings updates sessionContext and validates bounds.
@@ -102,16 +106,29 @@ func TestSettingsSessionContextBotPatchHistoryAndCacheWindowsEndpoints(t *testin
 	if bad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for out-of-range recentMessages, got %d %s", bad.Code, bad.Body.String())
 	}
-	upd := doReq(http.MethodPut, "/api/settings", `{"sessionContext":{"autoRotate":false,"recentMessages":20,"minRotateTokens":32000,"fallbackTtlSec":600}}`)
+	upd := doReq(http.MethodPut, "/api/settings", `{"sessionContext":{"autoRotate":false,"recentMessages":20,"minRotateTokens":32000,"fallbackTtlSec":600,"showContextStats":true}}`)
 	if upd.Code != http.StatusOK {
 		t.Fatalf("PUT /api/settings: %d %s", upd.Code, upd.Body.String())
 	}
 	if err := json.Unmarshal(upd.Body.Bytes(), &settingsResp); err != nil {
 		t.Fatal(err)
 	}
-	if settingsResp.SessionContext.IsAutoRotate() || settingsResp.SessionContext.EffectiveRecentMessages() != 20 ||
+	if settingsResp.SessionContext.IsAutoRotate() || !settingsResp.SessionContext.ShouldShowContextStats() ||
+		settingsResp.ShowContextStats == nil || !*settingsResp.ShowContextStats ||
+		settingsResp.SessionContext.EffectiveRecentMessages() != 20 ||
 		settingsResp.SessionContext.EffectiveMinRotateTokens() != 32000 || settingsResp.SessionContext.EffectiveFallbackTTLSec() != 600 {
 		t.Fatalf("unexpected updated sessionContext: %+v", settingsResp.SessionContext)
+	}
+	// Top-level showContextStats in PUT /api/settings also round-trips cleanly.
+	updTop := doReq(http.MethodPut, "/api/settings", `{"showContextStats":false}`)
+	if updTop.Code != http.StatusOK {
+		t.Fatalf("PUT top-level showContextStats: %d %s", updTop.Code, updTop.Body.String())
+	}
+	if err := json.Unmarshal(updTop.Body.Bytes(), &settingsResp); err != nil {
+		t.Fatal(err)
+	}
+	if settingsResp.SessionContext.ShouldShowContextStats() || *settingsResp.ShowContextStats {
+		t.Fatalf("expected showContextStats=false after top-level PUT, got %+v", settingsResp.SessionContext)
 	}
 
 	// 3. PATCH /api/bots/{id} sets and clears per-bot sessionContext.
@@ -233,5 +250,48 @@ func TestSettingsSessionContextBotPatchHistoryAndCacheWindowsEndpoints(t *testin
 	}
 	if len(cwResp.Profiles) != 0 {
 		t.Fatalf("expected 0 profiles after delete, got %+v", cwResp.Profiles)
+	}
+
+	// 6. GET /api/context-stats returns rotation & passive cache hit rate telemetry.
+	if _, err := store.AppendCacheWindowObservation(state.CacheWindowObservation{
+		ProfileKey: "claude::anthropic::claude-sonnet-4-5",
+		Harness:    "claude",
+		Provider:   "anthropic",
+		Model:      "claude-sonnet-4-5",
+		Source:     "passive",
+		IdleSec:    90,
+		Hit:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InsertContextRotation(state.ContextRotationRecord{
+		BotID:             "pub",
+		OldSessionID:      "ses_old",
+		NewSessionID:      "ses_new",
+		PrevContextTokens: 45000,
+		EstSeedTokens:     12000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CompleteContextRotationByNewSession("ses_new", 13000); err != nil {
+		t.Fatal(err)
+	}
+
+	badStats := doReq(http.MethodGet, "/api/context-stats?days=abc", "")
+	if badStats.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid days, got %d %s", badStats.Code, badStats.Body.String())
+	}
+	statsRec := doReq(http.MethodGet, "/api/context-stats?botId=pub&days=30&limit=10", "")
+	if statsRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/context-stats: %d %s", statsRec.Code, statsRec.Body.String())
+	}
+	var statsResp state.ContextStatsSummary
+	if err := json.Unmarshal(statsRec.Body.Bytes(), &statsResp); err != nil {
+		t.Fatal(err)
+	}
+	if statsResp.BotID != "pub" || statsResp.Days != 30 || statsResp.CacheHitCount != 1 || statsResp.CacheEvalCount != 1 ||
+		statsResp.TotalCacheHitRate != 1.0 || statsResp.RotationCount != 1 || statsResp.TotalSavedTokens != 32000 ||
+		len(statsResp.RecentRotations) != 1 {
+		t.Fatalf("unexpected context-stats response: %+v", statsResp)
 	}
 }

@@ -69,7 +69,7 @@ func (s *Store) SearchHistory(opts HistorySearchOptions) (*HistorySearchResult, 
 		maxChars = defaultHistorySearchMaxChars
 	}
 
-	baseWhere := []string{"m.role != 'internal'"}
+	baseWhere := []string{"m.role NOT IN ('internal', 'context_rotation')"}
 	var baseArgs []any
 
 	botFilter := strings.TrimSpace(opts.BotID)

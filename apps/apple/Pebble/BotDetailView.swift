@@ -57,9 +57,39 @@ struct BotDetailView: View {
         return min(max(raw, 1.25), 2.2)
     }
 
+    private var currentBot: BotStatus? {
+        hub.bots.first { $0.id == botId }
+    }
+
+    @ViewBuilder
+    private var botContextSummaryCard: some View {
+        if hub.showContextStatsInChat,
+           let session = currentBot?.session,
+           (session.lastContextTokens ?? 0) > 0 {
+            let ttl = session.effectiveTtlSec ?? hub.settings?.sessionContext?.fallbackTtlSec ?? 300
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(hub.t("ctxCurrentContext"))
+                        .font(.system(size: AppFont.secondary, weight: .semibold))
+                        .foregroundStyle(p.text)
+                    Spacer(minLength: 8)
+                    ContextWaterlineBadge(session: session)
+                }
+                Text(hub.t("ctxEffectiveTtl", ["ttl": formatContextDurationSec(ttl)]))
+                    .font(.system(size: AppFont.caption))
+                    .foregroundStyle(p.mute)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(p.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+    }
+
     private var panelScrollBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                botContextSummaryCard
                 desktopPreviewCard
                 RoutinesSection(botId: botId)
                 BotTasksSection(

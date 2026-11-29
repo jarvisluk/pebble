@@ -33,10 +33,14 @@ struct MessageBubble: View {
             let clock = formatClockTime(msg.createdAt)
             let toolCalls = countToolCalls(msg.tools)
             let dur = formatDurationMs(msg.durationMs)
+            let contextMeta = hub.showContextStatsInChat
+                ? formatAssistantContextFooter(msg: msg, hub: hub)
+                : nil
             let meta = [
                 clock.isEmpty ? nil : clock,
                 toolCalls > 0 ? hub.t("msgToolCalls", ["count": "\(toolCalls)"]) : nil,
                 dur.isEmpty ? nil : hub.t("msgDuration", ["dur": dur]),
+                contextMeta,
                 (msg.costUsd ?? 0) > 0 ? String(format: "$%.4f", msg.costUsd!) : nil,
             ].compactMap { $0 }
             VStack(alignment: .leading, spacing: 6) {
@@ -87,6 +91,12 @@ struct MessageBubble: View {
                     }
                     Spacer(minLength: 0)
                 }
+            }
+        case "context_rotation":
+            if hub.showContextStatsInChat {
+                ContextRotationDivider(msg: msg, inSidebar: inSidebar)
+            } else {
+                EmptyView()
             }
         default:
             if msg.from == "command" {

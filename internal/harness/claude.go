@@ -33,6 +33,13 @@ type claudeProc struct {
 	hasPromptTool  bool
 }
 
+type claudeUsage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+	CacheRead    int `json:"cache_read_input_tokens"`
+	CacheWrite   int `json:"cache_creation_input_tokens"`
+}
+
 type claudeEvent struct {
 	Type          string   `json:"type"`
 	Subtype       string   `json:"subtype"`
@@ -50,23 +57,20 @@ type claudeEvent struct {
 		BlockedPath           string         `json:"blocked_path"`
 	} `json:"request"`
 	Message *struct {
+		ID      string `json:"id"`
 		Model   string `json:"model"`
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 			Name string `json:"name"`
 		} `json:"content"`
+		Usage *claudeUsage `json:"usage"`
 	} `json:"message"`
 	Result     string         `json:"result"`
 	IsError    bool           `json:"is_error"`
 	TotalCost  float64        `json:"total_cost_usd"`
 	ModelUsage map[string]any `json:"modelUsage"`
-	Usage      *struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-		CacheRead    int `json:"cache_read_input_tokens"`
-		CacheWrite   int `json:"cache_creation_input_tokens"`
-	} `json:"usage"`
+	Usage      *claudeUsage   `json:"usage"`
 }
 
 func NewClaudeHarness() *ClaudeHarness {
@@ -341,6 +345,9 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 	}
 	var runtimeModel string
 	var texts []string
+	var stepOrder []string
+	stepUsages := make(map[string]StepUsage)
+	sawToolUse := false
 	var permMu sync.Mutex
 	activePerms := make(map[string]context.CancelFunc)
 	cancelAllPerms := func() {
@@ -500,6 +507,21 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 					runtimeModel = m
 					partial.Model = m
 				}
+				if u := evt.Message.Usage; u != nil {
+					key := strings.TrimSpace(evt.Message.ID)
+					if key == "" {
+						key = fmt.Sprintf("__anon_%d", len(stepOrder))
+					}
+					if _, exists := stepUsages[key]; !exists {
+						stepOrder = append(stepOrder, key)
+					}
+					stepUsages[key] = StepUsage{
+						InputTokens:      u.InputTokens,
+						OutputTokens:     u.OutputTokens,
+						CacheReadTokens:  u.CacheRead,
+						CacheWriteTokens: u.CacheWrite,
+					}
+				}
 				for _, c := range evt.Message.Content {
 					switch c.Type {
 					case "text":
@@ -510,6 +532,7 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 							}
 						}
 					case "tool_use":
+						sawToolUse = true
 						if opts.OnToolUse != nil {
 							opts.OnToolUse(c.Name)
 						}
@@ -538,11 +561,18 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 					text = strings.Join(texts, "\n")
 				}
 				usage := Usage{CostUSD: evt.TotalCost}
+				for _, id := range stepOrder {
+					su := stepUsages[id]
+					usage.RecordStep(su.InputTokens, su.OutputTokens, su.CacheReadTokens, su.CacheWriteTokens)
+				}
 				if evt.Usage != nil {
 					usage.InputTokens = evt.Usage.InputTokens
 					usage.OutputTokens = evt.Usage.OutputTokens
 					usage.CacheReadTokens = evt.Usage.CacheRead
 					usage.CacheWriteTokens = evt.Usage.CacheWrite
+				}
+				if len(stepOrder) == 0 && sawToolUse {
+					usage.AggregatedOnly = true
 				}
 				return finish(partial, text, usage, started), nil
 			}

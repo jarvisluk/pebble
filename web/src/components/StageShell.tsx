@@ -59,6 +59,8 @@ interface StageShellProps {
   approvals: PendingApproval[];
   questions: PendingQuestion[];
   harnesses?: HarnessInfo[];
+  showContextStats?: boolean;
+  fallbackCacheTtlSec?: number;
   lang: ResolvedLang;
   deskInputRef: React.RefObject<HTMLTextAreaElement | null>;
   stageInsert: { seq: number; text: string } | null;
@@ -122,6 +124,8 @@ export const StageShell: React.FC<StageShellProps> = ({
   approvals,
   questions,
   harnesses,
+  showContextStats = false,
+  fallbackCacheTtlSec = 300,
   lang,
   deskInputRef,
   stageInsert,
@@ -268,6 +272,8 @@ export const StageShell: React.FC<StageShellProps> = ({
             approvals={activeBotId ? approvals.filter((a) => a.botId === activeBotId) : []}
             questions={activeBotId ? questions.filter((q) => q.botId === activeBotId) : []}
             harnesses={harnesses}
+            showContextStats={showContextStats}
+            fallbackCacheTtlSec={fallbackCacheTtlSec}
             deskOpen={deskOpen}
             inDesktopSidebar
             lang={lang}

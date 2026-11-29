@@ -121,6 +121,13 @@ struct BotInfoSheet: View {
                     }
                     LabeledContent(hub.t("statTurns"), value: "\(active?.session?.turnCount ?? 0)")
                     LabeledContent(hub.t("statCost"), value: String(format: "$%.4f", active?.session?.totalCostUsd ?? 0))
+                    if hub.showContextStatsInChat,
+                       let session = active?.session,
+                       (session.lastContextTokens ?? 0) > 0 {
+                        LabeledContent(hub.t("ctxCurrentContext")) {
+                            ContextWaterlineBadge(session: session)
+                        }
+                    }
                 }
 
                 BotMemorySectionView(botId: botId, accent: pal.accent, error: $err, confirm: $confirm)
@@ -324,7 +331,7 @@ struct BotInfoSheet: View {
         var clearSC = false
         if trimmedRM.isEmpty {
             if var existing = active?.sessionContext {
-                if existing.autoRotate != nil || existing.minRotateTokens != nil || existing.seedMaxChars != nil || existing.fallbackTtlSec != nil {
+                if existing.autoRotate != nil || existing.minRotateTokens != nil || existing.seedMaxChars != nil || existing.fallbackTtlSec != nil || existing.showContextStats != nil {
                     existing.recentMessages = nil
                     scOverride = existing
                 } else {

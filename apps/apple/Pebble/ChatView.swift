@@ -41,6 +41,12 @@ struct ChatView: View {
     private var timelineEntries: [TimelineEntry] {
         var entries: [TimelineEntry] = []
         for m in list {
+            if m.role == "context_rotation" {
+                if hub.showContextStatsInChat {
+                    entries.append(.message(m))
+                }
+                continue
+            }
             if m.role == "bot_out" || m.role == "bot_in" {
                 let rawPeer = (m.role == "bot_out" ? (m.to ?? "") : (m.from ?? ""))
                 let peerId = rawPeer.hasPrefix("bot:") ? String(rawPeer.dropFirst(4)) : rawPeer
@@ -289,6 +295,7 @@ struct ChatView: View {
         HStack(spacing: 8) {
             BotAvatar(id: botId, size: 28, index: index, avatar: bot?.avatar, color: bot?.color, busy: bot?.isBusy ?? false)
             Text(name).font(.system(size: AppFont.cardTitle, weight: .bold)).lineLimit(1)
+            ContextWaterlineBadge(session: bot?.session)
         }
         .padding(.horizontal, 6)
         .fixedSize(horizontal: true, vertical: false)
@@ -301,13 +308,14 @@ struct ChatView: View {
                 .font(.system(size: AppFont.cardTitle, weight: .semibold))
                 .foregroundStyle(p.text)
                 .lineLimit(1)
+            ContextWaterlineBadge(session: bot?.session)
         }
         .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
     private func thread(_ pal: (accent: Color, text: Color, soft: Color)) -> some View {
-        if list.isEmpty && bot?.isBusy != true && botQuestions.isEmpty && sendErr.isEmpty {
+        if timelineEntries.isEmpty && bot?.isBusy != true && botQuestions.isEmpty && sendErr.isEmpty {
             emptyState(pal)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 24)

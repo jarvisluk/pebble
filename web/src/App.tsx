@@ -784,6 +784,8 @@ export default function App() {
             approvals={activeBotId ? approvals.filter((a) => a.botId === activeBotId) : []}
             questions={activeBotId ? questions.filter((q) => q.botId === activeBotId) : []}
             harnesses={settings?.harnesses}
+            showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
+            fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
             deskOpen={deskOpen}
             hasUnreadLatestStage={Boolean(activeBotId && botStages[activeBotId]?.unreadLatestStageId)}
             lang={lang}
@@ -921,6 +923,8 @@ export default function App() {
         approvals={approvals}
         questions={questions}
         harnesses={settings?.harnesses}
+        showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
+        fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
         lang={lang}
         deskInputRef={deskInputRef}
         stageInsert={stageInsert}
