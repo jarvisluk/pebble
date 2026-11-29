@@ -32,6 +32,7 @@ var managedIgnoreLines = []string{
 	"*.db-shm",
 	"media/",
 	"bin/",
+	"**/.pebble/",
 	"**/opencode.json",
 	"**/PEBBLE.md",
 	"**/BOT_HUB.md",

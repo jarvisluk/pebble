@@ -62,7 +62,7 @@ func ShouldSyncPath(relPath string) bool {
 		if seg == "" || seg == "." || seg == ".." {
 			return false
 		}
-		if seg == ".git" || seg == "node_modules" {
+		if seg == ".git" || seg == "node_modules" || strings.EqualFold(seg, ".pebble") {
 			return false
 		}
 		if seg == ".env" || strings.HasPrefix(seg, ".env.") {
@@ -122,7 +122,7 @@ func BuildManifest(projectRoot, hostID string, includeMedia bool) (*Manifest, er
 			}
 			rel := filepath.ToSlash(relOS)
 			if d.IsDir() {
-				if rel != r && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == ".DS_Store") {
+				if rel != r && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == ".DS_Store" || strings.EqualFold(d.Name(), ".pebble")) {
 					return filepath.SkipDir
 				}
 				return nil

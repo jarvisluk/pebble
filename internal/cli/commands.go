@@ -1,18 +1,16 @@
 package cli
 
 import (
-	"bot-hub/internal/config"
-	"bot-hub/internal/mcp"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"bot-hub/internal/pebbleapi"
 )
 
 type connOpts struct {
@@ -29,8 +27,25 @@ func registerConnFlags(fs *flag.FlagSet, o *connOpts) {
 	fs.StringVar(&o.token, "token", "", "pebble API token")
 }
 
-// runCommand executes `pebble <bot|settings|session|routine|node|desktop> ...` and
-// returns a process exit code. Separated from os.Exit for unit testing.
+// APICommandGroups returns the top-level bot/API CLI command groups routed
+// through Pebble's Hub API.
+func APICommandGroups() []string {
+	return []string{
+		"bot",
+		"stage",
+		"settings",
+		"session",
+		"cache",
+		"routine",
+		"task",
+		"memory",
+		"node",
+		"desktop",
+	}
+}
+
+// runCommand executes `pebble <bot|stage|settings|session|cache|routine|task|memory|node|desktop|update> ...`
+// and returns a process exit code. Separated from os.Exit for unit testing.
 func runCommand(ctx context.Context, args []string, cwd string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "missing command")
@@ -43,6 +58,8 @@ func runCommand(ctx context.Context, args []string, cwd string, stdout, stderr i
 	switch sub {
 	case "bot":
 		err = runBotCmd(ctx, rest, cwd, stdout, stderr)
+	case "stage":
+		err = runStageCmd(ctx, rest, cwd, stdout, stderr)
 	case "settings":
 		err = runSettingsCmd(ctx, rest, cwd, stdout, stderr)
 	case "session":
@@ -73,134 +90,13 @@ func runCommand(ctx context.Context, args []string, cwd string, stdout, stderr i
 	return 0
 }
 
-func rejectComputerUseRole(cmdName string) error {
-	if config.LookupEnv("PEBBLE_MCP_ROLE", "BOT_HUB_MCP_ROLE") == "computer_use" {
-		return fmt.Errorf("%s cannot be called from inside a computer-use worker", cmdName)
-	}
-	return nil
-}
-
-func resolveClient(o connOpts, cwd string) *mcp.Client {
-	hubURL := strings.TrimSpace(o.hubURL)
-	if hubURL == "" {
-		hubURL = config.LookupEnv("PEBBLE_URL", "BOT_HUB_URL")
-	}
-	botID := strings.TrimSpace(o.botID)
-	if botID == "" {
-		botID = config.LookupEnv("PEBBLE_BOT_ID", "BOT_HUB_BOT_ID")
-	}
-	cfgPath := strings.TrimSpace(o.cfg)
-	if cfgPath == "" {
-		cfgPath = config.LookupEnv("PEBBLE_CONFIG", "BOT_HUB_CONFIG")
-	}
-	tok := strings.TrimSpace(o.token)
-	if tok == "" {
-		tok = config.LookupEnv("PEBBLE_API_TOKEN", "BOT_HUB_API_TOKEN")
-	}
-
-	if hubURL == "" || botID == "" || cfgPath == "" || tok == "" {
-		ws := discoverWorkspaceContext(cwd)
-		if hubURL == "" {
-			hubURL = ws.hubURL
-		}
-		if botID == "" {
-			botID = ws.botID
-		}
-		if cfgPath == "" {
-			cfgPath = ws.cfg
-		}
-		if tok == "" {
-			tok = ws.token
-		}
-	}
-	return mcp.NewClient(hubURL, botID, cfgPath, tok)
-}
-
-func lookupTokenEnvMap(m map[string]string) string {
-	if tok := strings.TrimSpace(m["PEBBLE_API_TOKEN"]); tok != "" {
-		return tok
-	}
-	return strings.TrimSpace(m["BOT_HUB_API_TOKEN"])
-}
-
-func discoverWorkspaceContext(cwd string) connOpts {
-	var out connOpts
-	if strings.TrimSpace(cwd) == "" {
-		return out
-	}
-
-	// 1. opencode.json -> mcp.servers.pebble (or legacy bot-hub)
-	if raw, err := os.ReadFile(filepath.Join(cwd, "opencode.json")); err == nil {
-		var doc struct {
-			MCP struct {
-				Servers map[string]struct {
-					Command     []string          `json:"command"`
-					Environment map[string]string `json:"environment"`
-				} `json:"servers"`
-			} `json:"mcp"`
-		}
-		if json.Unmarshal(raw, &doc) == nil {
-			for _, key := range []string{config.MCPServerName, config.LegacyMCPServerName} {
-				if srv, ok := doc.MCP.Servers[key]; ok {
-					parseMCPArgs(srv.Command, &out)
-					if out.token == "" {
-						out.token = lookupTokenEnvMap(srv.Environment)
-					}
-					return out
-				}
-			}
-		}
-	}
-
-	// 2. .agents/mcp_config.json (agy) or .pi/mcp.json (pi) -> mcpServers.pebble (or legacy bot-hub)
-	for _, rel := range []string{filepath.Join(".agents", "mcp_config.json"), filepath.Join(".pi", "mcp.json")} {
-		raw, err := os.ReadFile(filepath.Join(cwd, rel))
-		if err != nil {
-			continue
-		}
-		var doc struct {
-			MCPServers map[string]struct {
-				Command string            `json:"command"`
-				Args    []string          `json:"args"`
-				Env     map[string]string `json:"env"`
-			} `json:"mcpServers"`
-		}
-		if json.Unmarshal(raw, &doc) == nil {
-			for _, key := range []string{config.MCPServerName, config.LegacyMCPServerName} {
-				if srv, ok := doc.MCPServers[key]; ok {
-					parseMCPArgs(append([]string{srv.Command}, srv.Args...), &out)
-					if out.token == "" {
-						out.token = lookupTokenEnvMap(srv.Env)
-					}
-					return out
-				}
-			}
-		}
-	}
-	return out
-}
-
-func parseMCPArgs(argv []string, out *connOpts) {
-	for i := 0; i < len(argv); i++ {
-		arg := argv[i]
-		take := func(flagName string) (string, bool) {
-			if arg == flagName && i+1 < len(argv) {
-				i++
-				return argv[i], true
-			}
-			if strings.HasPrefix(arg, flagName+"=") {
-				return strings.TrimPrefix(arg, flagName+"="), true
-			}
-			return "", false
-		}
-		if v, ok := take("--hub-url"); ok && out.hubURL == "" {
-			out.hubURL = strings.TrimSpace(v)
-		} else if v, ok := take("--bot-id"); ok && out.botID == "" {
-			out.botID = strings.TrimSpace(v)
-		} else if v, ok := take("--config"); ok && out.cfg == "" {
-			out.cfg = strings.TrimSpace(v)
-		}
-	}
+func resolveClient(o connOpts, cwd string) *pebbleapi.Client {
+	return pebbleapi.NewClientFromWorkspace(pebbleapi.Options{
+		HubURL:     o.hubURL,
+		BotID:      o.botID,
+		ConfigPath: o.cfg,
+		Token:      o.token,
+	}, cwd)
 }
 
 func newSubFlagSet(name string, stderr io.Writer, co *connOpts) *flag.FlagSet {
@@ -211,7 +107,7 @@ func newSubFlagSet(name string, stderr io.Writer, co *connOpts) *flag.FlagSet {
 }
 
 func writeJSONOut(w io.Writer, raw []byte) error {
-	_, err := fmt.Fprintln(w, mcp.PrettyJSON(raw))
+	_, err := fmt.Fprintln(w, pebbleapi.PrettyJSON(raw))
 	return err
 }
 
@@ -246,18 +142,4 @@ func (m *multiStringFlag) String() string { return strings.Join(*m, ",") }
 func (m *multiStringFlag) Set(v string) error {
 	*m = append(*m, v)
 	return nil
-}
-
-func appendValidateDryRunQuery(path string, validate, dryRun bool) string {
-	q := url.Values{}
-	if validate {
-		q.Set("validate", "1")
-	}
-	if dryRun {
-		q.Set("dryRun", "1")
-	}
-	if enc := q.Encode(); enc != "" {
-		return path + "?" + enc
-	}
-	return path
 }

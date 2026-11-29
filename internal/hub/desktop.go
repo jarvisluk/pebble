@@ -463,8 +463,8 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 	}
 	lines = append(lines,
 		"Rules:",
-		"- Operate ONLY on the visible desktop via `node_desktop` (never launch headless browsers or hidden background UI sessions) so the user can observe and take over at any moment.",
-		"- Capture a screenshot with `node_desktop(op=\"screenshot\")` and inspect it before clicking/typing; verify the final state visually after acting.",
+		"- Operate ONLY on the visible desktop via `agent-desktop` / visible browser (locally or via `node_exec` on remote nodes; never launch headless browsers or hidden background UI sessions) so the user can observe and take over at any moment.",
+		"- Inspect the current UI state (`agent-desktop snapshot` or screenshot) before clicking/typing; verify the final state visually after acting.",
 		"- If login/QR/2FA/CAPTCHA/payment confirmation is required, call `request_takeover(reason=...)` and wait for the human to finish.",
 		"- Never call `desktop_task` recursively.",
 		"- Return a concise factual summary of what was done and observed.",

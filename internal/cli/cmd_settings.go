@@ -2,14 +2,13 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"strings"
+
+	"bot-hub/internal/pebbleapi"
 )
 
 // --- settings ---
@@ -30,11 +29,7 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 			return err
 		}
 		c := resolveClient(co, cwd)
-		path := "/api/settings"
-		if *fresh {
-			path += "?fresh=1"
-		}
-		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
+		body, err := c.GetSettings(ctx, *fresh)
 		if err != nil {
 			return err
 		}
@@ -47,62 +42,13 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 			return err
 		}
 		c := resolveClient(co, cwd)
-		targetHarness := strings.TrimSpace(*harnessName)
-		if targetHarness == "" && c.SelfBotID() != "" {
-			if botBody, err := c.DoJSON(ctx, http.MethodGet, "/api/bots/"+url.PathEscape(c.SelfBotID()), nil); err == nil {
-				var botDoc struct {
-					Harness string `json:"harness"`
-				}
-				if json.Unmarshal(botBody, &botDoc) == nil && strings.TrimSpace(botDoc.Harness) != "" {
-					targetHarness = strings.TrimSpace(botDoc.Harness)
-				}
-			}
-		}
-		if targetHarness == "" {
-			if sBody, err := c.DoJSON(ctx, http.MethodGet, "/api/settings", nil); err == nil {
-				var sDoc struct {
-					DefaultHarness string `json:"defaultHarness"`
-				}
-				if json.Unmarshal(sBody, &sDoc) == nil && strings.TrimSpace(sDoc.DefaultHarness) != "" {
-					targetHarness = strings.TrimSpace(sDoc.DefaultHarness)
-				}
-			}
-		}
-		if targetHarness == "" {
-			targetHarness = "opencode"
-		}
-
-		q := url.Values{}
-		q.Set("harness", targetHarness)
-		body, err := c.DoJSON(ctx, http.MethodGet, "/api/models?"+q.Encode(), nil)
+		body, err := c.ListModels(ctx, *harnessName)
 		if err != nil {
 			return err
 		}
-		var mDoc struct {
-			Models []string `json:"models"`
-		}
-		if err := json.Unmarshal(body, &mDoc); err != nil {
-			return writeJSONOut(stdout, body)
-		}
-		if mDoc.Models == nil {
-			mDoc.Models = []string{}
-		}
-		outBytes, err := json.Marshal(struct {
-			Harness string   `json:"harness"`
-			Models  []string `json:"models"`
-		}{
-			Harness: targetHarness,
-			Models:  mDoc.Models,
-		})
-		if err != nil {
-			return err
-		}
-		return writeJSONOut(stdout, outBytes)
+		return writeJSONOut(stdout, body)
 
 	case "set":
-		if err := rejectComputerUseRole("settings set"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("settings set", stderr, &co)
 		defHarness := fs.String("default-harness", "", "hub-wide default harness")
 		defModel := fs.String("default-model", "", "hub-wide default model")
@@ -124,6 +70,10 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		dryRun := fs.Bool("dry-run", false, "validate and preview impact without applying changes")
 		force := fs.Bool("force", false, "skip strict harness/model validation")
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapSettingsMutate, "settings set"); err != nil {
 			return err
 		}
 
@@ -231,9 +181,7 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 			return errors.New("specify at least one setting to update")
 		}
 
-		c := resolveClient(co, cwd)
-		path := appendValidateDryRunQuery("/api/settings", !*force, *dryRun)
-		body, err := c.DoJSON(ctx, http.MethodPatch, path, payload)
+		body, err := c.UpdateSettings(ctx, payload, !*force, *dryRun)
 		if err != nil {
 			return err
 		}

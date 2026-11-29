@@ -5,8 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"strings"
+
+	"bot-hub/internal/pebbleapi"
 )
 
 // --- cache ---
@@ -26,16 +27,13 @@ func runCacheCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 			return err
 		}
 		c := resolveClient(co, cwd)
-		body, err := c.DoJSON(ctx, http.MethodGet, "/api/cache-windows", nil)
+		body, err := c.ListCacheWindows(ctx)
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "probe":
-		if err := rejectComputerUseRole("cache probe"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("cache probe", stderr, &co)
 		harnessKind := fs.String("harness", "", "target harness ID")
 		provider := fs.String("provider", "", "optional upstream provider override")
@@ -44,35 +42,19 @@ func runCacheCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
-		hVal := strings.TrimSpace(*harnessKind)
-		bVal := strings.TrimSpace(*botID)
-		if hVal == "" && bVal == "" {
-			return errors.New("--harness or --bot is required")
-		}
-		payload := map[string]any{}
-		if hVal != "" {
-			payload["harness"] = hVal
-		}
-		if pVal := strings.TrimSpace(*provider); pVal != "" {
-			payload["provider"] = pVal
-		}
-		if mVal := strings.TrimSpace(*model); mVal != "" {
-			payload["model"] = mVal
-		}
-		if bVal != "" {
-			payload["botId"] = bVal
-		}
 		c := resolveClient(co, cwd)
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/cache-windows/probe", payload)
+		body, err := c.StartCacheProbe(ctx, pebbleapi.CacheProbeRequest{
+			Harness:  *harnessKind,
+			Provider: *provider,
+			Model:    *model,
+			BotID:    *botID,
+		})
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "cancel":
-		if err := rejectComputerUseRole("cache cancel"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("cache cancel", stderr, &co)
 		profileFlag := fs.String("profile", "", "canonical profileKey")
 		var positionalKey string
@@ -82,6 +64,10 @@ func runCacheCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 			flagArgs = rest[1:]
 		}
 		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapCacheMutate, "cache cancel"); err != nil {
 			return err
 		}
 		key := strings.TrimSpace(*profileFlag)
@@ -94,19 +80,13 @@ func runCacheCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 		if key == "" {
 			return errors.New("usage: pebble cache cancel <profileKey>")
 		}
-		c := resolveClient(co, cwd)
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/cache-windows/probe/cancel", map[string]any{
-			"profileKey": key,
-		})
+		body, err := c.CancelCacheProbe(ctx, key)
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "delete":
-		if err := rejectComputerUseRole("cache delete"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("cache delete", stderr, &co)
 		profileFlag := fs.String("profile", "", "canonical profileKey")
 		var positionalKey string
@@ -116,6 +96,10 @@ func runCacheCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 			flagArgs = rest[1:]
 		}
 		if err := fs.Parse(flagArgs); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapCacheMutate, "cache delete"); err != nil {
 			return err
 		}
 		key := strings.TrimSpace(*profileFlag)
@@ -128,10 +112,7 @@ func runCacheCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 		if key == "" {
 			return errors.New("usage: pebble cache delete <profileKey>")
 		}
-		c := resolveClient(co, cwd)
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/cache-windows/profile/delete", map[string]any{
-			"profileKey": key,
-		})
+		body, err := c.DeleteCacheProfile(ctx, key)
 		if err != nil {
 			return err
 		}

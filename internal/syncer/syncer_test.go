@@ -37,6 +37,9 @@ func TestShouldSyncPathFilters(t *testing.T) {
 		".env",
 		"workspaces/assistant/.env",
 		"workspaces/assistant/.env.local",
+		"workspaces/assistant/.pebble",
+		"workspaces/assistant/.pebble/context.json",
+		"workspaces/assistant/sub/.pebble/context.json",
 		"workspaces/assistant/opencode.json",
 		"workspaces/assistant/PEBBLE.md",
 		"workspaces/assistant/BOT_HUB.md",
@@ -124,6 +127,8 @@ func TestPeerPullAndPushSync(t *testing.T) {
 	// Secret and glue files must NOT be synced.
 	_ = os.WriteFile(filepath.Join(primaryDir, "workspaces", "assistant", "opencode.json"), []byte("{}"), 0o644)
 	_ = os.WriteFile(filepath.Join(primaryDir, "workspaces", "assistant", ".env"), []byte("SECRET=1"), 0o600)
+	_ = os.MkdirAll(filepath.Join(primaryDir, "workspaces", "assistant", ".pebble"), 0o700)
+	_ = os.WriteFile(filepath.Join(primaryDir, "workspaces", "assistant", ".pebble", "context.json"), []byte(`{"version":1,"apiToken":"secret"}`), 0o600)
 
 	mux := http.NewServeMux()
 	primarySvc := New(primaryCfg)
@@ -167,6 +172,9 @@ func TestPeerPullAndPushSync(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(standbyDir, "workspaces", "assistant", ".env")); !os.IsNotExist(err) {
 		t.Fatalf(".env should not be synced")
 	}
+	if _, err := os.Stat(filepath.Join(standbyDir, "workspaces", "assistant", ".pebble", "context.json")); !os.IsNotExist(err) {
+		t.Fatalf(".pebble/context.json should not be synced")
+	}
 }
 
 func TestGitCheckpointPushAndPull(t *testing.T) {
@@ -179,6 +187,8 @@ func TestGitCheckpointPushAndPull(t *testing.T) {
 	primaryDir := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(primaryDir, "workspaces", "_shared"), 0o755)
 	_ = os.WriteFile(filepath.Join(primaryDir, "workspaces", "_shared", "USER.md"), []byte("shared rules"), 0o644)
+	_ = os.MkdirAll(filepath.Join(primaryDir, "workspaces", "ops", ".pebble"), 0o700)
+	_ = os.WriteFile(filepath.Join(primaryDir, "workspaces", "ops", ".pebble", "context.json"), []byte(`{"version":1,"apiToken":"secret"}`), 0o600)
 	_ = os.WriteFile(filepath.Join(primaryDir, ".env"), []byte("API_KEY=secret"), 0o600)
 	_ = os.MkdirAll(filepath.Join(primaryDir, "state"), 0o755)
 	_ = os.WriteFile(filepath.Join(primaryDir, "state", "hub.db"), []byte("sqlite"), 0o600)
@@ -202,12 +212,12 @@ func TestGitCheckpointPushAndPull(t *testing.T) {
 		t.Fatalf("expected committed and pushed, got %+v", pushRes)
 	}
 
-	// Verify .env and state/hub.db were NOT tracked in git.
+	// Verify .env, .pebble/context.json, and state/hub.db were NOT tracked in git.
 	lsFiles, err := runGit(ctx, primaryDir, "ls-files")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(lsFiles, ".env") || strings.Contains(lsFiles, "hub.db") {
+	if strings.Contains(lsFiles, ".env") || strings.Contains(lsFiles, ".pebble") || strings.Contains(lsFiles, "hub.db") {
 		t.Fatalf("sensitive files leaked into git: %s", lsFiles)
 	}
 
@@ -240,6 +250,8 @@ func TestWebDAVReadOnlyAndPropfind(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(wsRoot, "assistant"), 0o755)
 	_ = os.WriteFile(filepath.Join(wsRoot, "assistant", "AGENTS.md"), []byte("hello dav"), 0o644)
 	_ = os.WriteFile(filepath.Join(wsRoot, "assistant", ".env"), []byte("SECRET=1"), 0o600)
+	_ = os.MkdirAll(filepath.Join(wsRoot, "assistant", ".pebble"), 0o700)
+	_ = os.WriteFile(filepath.Join(wsRoot, "assistant", ".pebble", "context.json"), []byte(`{"apiToken":"secret"}`), 0o600)
 
 	h := NewWebDAVHandler(wsRoot, true)
 
@@ -251,8 +263,16 @@ func TestWebDAVReadOnlyAndPropfind(t *testing.T) {
 	if rec.Code != http.StatusMultiStatus {
 		t.Fatalf("PROPFIND status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "AGENTS.md") || strings.Contains(rec.Body.String(), ".env") {
+	if !strings.Contains(rec.Body.String(), "AGENTS.md") || strings.Contains(rec.Body.String(), ".env") || strings.Contains(rec.Body.String(), ".pebble") {
 		t.Fatalf("unexpected PROPFIND body:\n%s", rec.Body.String())
+	}
+
+	// GET blocked .pebble/context.json
+	req = httptest.NewRequest(http.MethodGet, "/assistant/.pebble/context.json", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on GET .pebble/context.json, got %d", rec.Code)
 	}
 
 	// GET allowed file
@@ -440,7 +460,7 @@ func TestEnsureGitIgnoreMigratesLegacyBlock(t *testing.T) {
 	if strings.Contains(s, "bot-hub-sync") {
 		t.Fatalf("expected legacy bot-hub-sync block migrated:\n%s", s)
 	}
-	if strings.Count(s, gitIgnoreBegin) != 1 || !strings.Contains(s, "**/PEBBLE.md") || !strings.Contains(s, "**/BOT_HUB.md") {
+	if strings.Count(s, gitIgnoreBegin) != 1 || !strings.Contains(s, "**/PEBBLE.md") || !strings.Contains(s, "**/BOT_HUB.md") || !strings.Contains(s, "**/.pebble/") {
 		t.Fatalf("unexpected migrated .gitignore:\n%s", s)
 	}
 	if !strings.Contains(s, "custom-ignore/") || !strings.Contains(s, "local.tmp") {

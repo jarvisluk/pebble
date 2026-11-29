@@ -158,14 +158,29 @@ func TestPlatformInstructionsAndOpenCodeSync(t *testing.T) {
 		t.Fatalf("expected _shared/PEBBLE.md: %v", err)
 	}
 	if !strings.Contains(string(pebbleMD), "recall_session") ||
+		!strings.Contains(string(pebbleMD), "search_history(") ||
 		!strings.Contains(string(pebbleMD), "recall_memory") || !strings.Contains(string(pebbleMD), "read_memory") ||
-		!strings.Contains(string(pebbleMD), "save_memory") || !strings.Contains(string(pebbleMD), "forget_memory") ||
+		!strings.Contains(string(pebbleMD), "save_memory") || !strings.Contains(string(pebbleMD), "open_stage") ||
 		!strings.Contains(string(pebbleMD), "pebble memory") || !strings.Contains(string(pebbleMD), "Magpie Coexistence Boundary") ||
 		!strings.Contains(string(pebbleMD), "agent-desktop") || !strings.Contains(string(pebbleMD), "agent-browser") ||
 		!strings.Contains(string(pebbleMD), "request_takeover") || !strings.Contains(string(pebbleMD), "pebble bot") ||
+		!strings.Contains(string(pebbleMD), "pebble stage") || !strings.Contains(string(pebbleMD), "pebble task") ||
+		!strings.Contains(string(pebbleMD), "pebble cache") || !strings.Contains(string(pebbleMD), ".pebble/context.json") ||
 		!strings.Contains(string(pebbleMD), "pebble settings") || !strings.Contains(string(pebbleMD), "pebble-setup") ||
 		!strings.Contains(string(pebbleMD), "update") || strings.Contains(string(pebbleMD), "node_desktop") {
 		t.Fatalf("unexpected PEBBLE.md content:\n%s", pebbleMD)
+	}
+	ctxPath := filepath.Join(cfg.Bots[0].Workspace, WorkspaceContextDir, WorkspaceContextFile)
+	ctxInfo, err := os.Stat(ctxPath)
+	if err != nil {
+		t.Fatalf("expected .pebble/context.json: %v", err)
+	}
+	if ctxInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on .pebble/context.json, got %o", ctxInfo.Mode().Perm())
+	}
+	wsCtx, ok := ReadWorkspaceContext(cfg.Bots[0].Workspace)
+	if !ok || wsCtx.Version != WorkspaceContextVersion || wsCtx.BotID != "ops" || wsCtx.HubURL != "http://127.0.0.1:3789" {
+		t.Fatalf("unexpected workspace context: ok=%v ctx=%+v", ok, wsCtx)
 	}
 	for _, dir := range []string{
 		filepath.Join(cfg.SharedDir, "memory", "items"),

@@ -58,7 +58,7 @@ func Main(args []string) {
 		return
 	}
 	switch sub {
-	case "bot", "settings", "session", "cache", "routine", "task", "memory", "node", "desktop", "update":
+	case "bot", "stage", "settings", "session", "cache", "routine", "task", "memory", "node", "desktop", "update":
 		cwd, _ := os.Getwd()
 		os.Exit(runCommand(context.Background(), args, cwd, os.Stdout, os.Stderr))
 	}
@@ -107,24 +107,29 @@ func Main(args []string) {
 	}
 }
 
-func printUsage() {
-	fmt.Println(`Usage:
+func usageText() string {
+	return `Usage:
   pebble serve  [-config path] [-auto-desktop]                   Start Web UI, HTTP API, and scheduler
   pebble chat   [-config path] [bot]                             Interactive terminal chat with a bot
   pebble status [-config path]                                   Show configured bots and persisted sessions
-  pebble mcp     [--hub-url url] [--bot-id id] [--config path]   Run stdio MCP server exposing core runtime primitives
+  pebble mcp     [--hub-url url] [--bot-id id] [--config path] [--toolset core|full] Run stdio MCP server exposing core runtime primitives
   pebble connect [-listen addr] [-node] <tailcat-link>           Reach a remote Pebble hub over Tailcat (optionally register as a node)
   pebble bot      <list|get|create|update|delete|message|send> [flags] Manage bots or send messages via running Hub API
+  pebble stage    <open> [flags]                                 Submit a Stage side tab and chat jump card
   pebble settings <get|models|set> [flags]                       Read or update global Pebble settings and list available models
   pebble session  <list|recall|rotate|search> [flags]            Inspect, recall, rotate, or search bot sessions
   pebble cache    <list|probe|cancel|delete> [flags]             Inspect or manually probe prompt cache TTL windows
   pebble routine  <list|upsert|delete|run> [flags]               Manage and trigger scheduled routines
-  pebble task     <list|get|spawn|read|send|cancel|approve>      Manage durable background bot tasks
+  pebble task     <list|get|spawn|read|send|cancel|approve|diff|rollback> [flags] Manage durable background bot tasks
   pebble memory   <search|list|get|save|forget|status|dream|reindex|import-magpie> [flags] Manage native Pebble memories
   pebble node     <list|exec|file> [flags]                       List or invoke remote computer nodes
   pebble desktop  <task|takeover|setup|power|targets|focus> [flags] Delegate desktop GUI tasks, inspect viewer focus/targets, setup, or power
   pebble update   [check|auto|channel|proxy] [flags]             Check GitHub Releases for newer versions and configure update checks
-  pebble version  [--json]                                       Print Pebble version and build metadata`)
+  pebble version  [--json]                                       Print Pebble version and build metadata`
+}
+
+func printUsage() {
+	fmt.Println(usageText())
 }
 
 func runVersion(args []string) {
@@ -263,14 +268,40 @@ func runConnect(args []string) {
 	}
 }
 
-func runMCP(args []string) {
-	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	hubURL := fs.String("hub-url", "http://127.0.0.1:3789", "running Pebble HTTP base URL")
+func parseMCPServerOptions(args []string, cwd string, errOut io.Writer) (mcp.ServerOptions, error) {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	if errOut != nil {
+		fs.SetOutput(errOut)
+	}
+	hubURL := fs.String("hub-url", "", "running Pebble HTTP base URL (defaults to env, .pebble/context.json, or http://127.0.0.1:3789)")
 	botID := fs.String("bot-id", "", "caller bot ID")
 	cfgPath := fs.String("config", "", "path to bots.json config file")
-	_ = fs.Parse(args)
+	token := fs.String("token", "", "pebble API token")
+	toolset := fs.String("toolset", "", "MCP toolset preset: core (default) or full")
+	if err := fs.Parse(args); err != nil {
+		return mcp.ServerOptions{}, err
+	}
+	return mcp.ServerOptions{
+		HubURL:     *hubURL,
+		SelfBotID:  *botID,
+		ConfigPath: *cfgPath,
+		Token:      *token,
+		Cwd:        cwd,
+		Toolset:    *toolset,
+	}, nil
+}
 
-	srv := mcp.NewServerWithConfig(*hubURL, *botID, *cfgPath)
+func runMCP(args []string) {
+	cwd, _ := os.Getwd()
+	opts, err := parseMCPServerOptions(args, cwd, os.Stderr)
+	if err != nil {
+		if err == flag.ErrHelp {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
+
+	srv := mcp.NewServerWithOptions(opts)
 	if err := srv.ServeStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "mcp server error: %v\n", err)
 		os.Exit(1)

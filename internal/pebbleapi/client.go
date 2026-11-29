@@ -1,4 +1,6 @@
-package mcp
+// Package pebbleapi provides the shared typed HTTP client, context discovery,
+// and unified policy guard used by both Pebble's MCP server and CLI commands.
+package pebbleapi
 
 import (
 	"bytes"
@@ -13,56 +15,75 @@ import (
 	"time"
 
 	"bot-hub/internal/config"
-	"bot-hub/internal/node"
 )
 
-// Client talks to a running Pebble HTTP server on behalf of a bot (used by
-// both the stdio MCP server and `pebble` CLI subcommands).
+// Client talks to a running Pebble HTTP server on behalf of a bot or operator.
 type Client struct {
 	hubURL     string
 	selfBotID  string
 	configPath string
 	httpClient *http.Client
+	policy     Policy
+	hop        int
+	taskID     string
+	deviceID   string
 
 	mu          sync.Mutex
 	cachedToken string
 }
 
-// NewClient constructs a Hub API client, falling back to environment variables
-// when explicit arguments are empty.
-func NewClient(hubURL, selfBotID, configPath, explicitToken string) *Client {
-	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
-	if hubURL == "" {
-		hubURL = strings.TrimRight(config.LookupEnv("PEBBLE_URL", "BOT_HUB_URL"), "/")
+// NewClient constructs a Pebble Hub API client, resolving unset fields from
+// environment variables and defaults (without scanning workspace files).
+func NewClient(opts Options) *Client {
+	return newClientResolved(ResolveOptions(opts, ""))
+}
+
+// NewClientFromWorkspace constructs a Pebble Hub API client using full
+// precedence: flags > PEBBLE_* env > .pebble/context.json > legacy MCP configs.
+func NewClientFromWorkspace(explicit Options, cwd string) *Client {
+	return newClientResolved(ResolveOptions(explicit, cwd))
+}
+
+func newClientResolved(resolved Options) *Client {
+	canApprove := false
+	if resolved.CoordinatorCanApprove != nil {
+		canApprove = *resolved.CoordinatorCanApprove
 	}
-	if hubURL == "" {
-		hubURL = "http://127.0.0.1:3789"
-	}
-	selfBotID = strings.TrimSpace(selfBotID)
-	if selfBotID == "" {
-		selfBotID = config.LookupEnv("PEBBLE_BOT_ID", "BOT_HUB_BOT_ID")
-	}
-	configPath = strings.TrimSpace(configPath)
-	if configPath == "" {
-		configPath = config.LookupEnv("PEBBLE_CONFIG", "BOT_HUB_CONFIG")
-	}
-	tok := strings.TrimSpace(explicitToken)
-	if tok == "" {
-		tok = config.LookupEnv("PEBBLE_API_TOKEN", "BOT_HUB_API_TOKEN")
+	hop := 0
+	if resolved.Hop != nil {
+		hop = *resolved.Hop
 	}
 	return &Client{
-		hubURL:      hubURL,
-		selfBotID:   selfBotID,
-		configPath:  configPath,
-		httpClient:  &http.Client{Timeout: 10 * time.Minute},
-		cachedToken: tok,
+		hubURL:     resolved.HubURL,
+		selfBotID:  resolved.BotID,
+		configPath: resolved.ConfigPath,
+		httpClient: &http.Client{Timeout: 10 * time.Minute},
+		policy: Policy{
+			Role:                  resolved.Role,
+			CoordinatorCanApprove: canApprove,
+			SelfBotID:             resolved.BotID,
+		},
+		hop:         hop,
+		taskID:      resolved.TaskID,
+		deviceID:    resolved.DeviceID,
+		cachedToken: resolved.Token,
 	}
 }
 
 func (c *Client) HubURL() string     { return c.hubURL }
 func (c *Client) SelfBotID() string  { return c.selfBotID }
 func (c *Client) ConfigPath() string { return c.configPath }
+func (c *Client) Policy() Policy     { return c.policy }
+func (c *Client) Hop() int           { return c.hop }
+func (c *Client) TaskID() string     { return c.taskID }
+func (c *Client) DeviceID() string   { return c.deviceID }
 
+// Check enforces the client's unified Policy for cap.
+func (c *Client) Check(cap Capability, actionLabel string) error {
+	return c.policy.Check(cap, actionLabel)
+}
+
+// ResolveBotID returns explicit when non-empty, otherwise the client's SelfBotID.
 func (c *Client) ResolveBotID(explicit string) string {
 	if id := strings.TrimSpace(explicit); id != "" {
 		return id
@@ -79,6 +100,8 @@ func (c *Client) token() string {
 	return c.cachedToken
 }
 
+// DoJSON sends a JSON HTTP request to path on the configured Hub, retrying
+// once with a refreshed config apiToken on HTTP 401.
 func (c *Client) DoJSON(ctx context.Context, method, path string, payload any) ([]byte, error) {
 	var rawBody []byte
 	if payload != nil {
@@ -141,54 +164,22 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, payload any) (
 	return b, nil
 }
 
-func (c *Client) CallNode(ctx context.Context, nodeID, action string, args any, timeoutSec int) (string, bool) {
-	targetID := strings.TrimSpace(nodeID)
-	if targetID == "" {
-		targetID = "_default"
+// AppendValidateDryRunQuery appends validate=1 and/or dryRun=1 query parameters.
+func AppendValidateDryRunQuery(path string, validate, dryRun bool) string {
+	q := url.Values{}
+	if validate {
+		q.Set("validate", "1")
 	}
-	payload := map[string]any{
-		"action":     action,
-		"args":       args,
-		"timeoutSec": timeoutSec,
-		"botId":      c.selfBotID,
+	if dryRun {
+		q.Set("dryRun", "1")
 	}
-	body, err := c.DoJSON(ctx, http.MethodPost, "/api/nodes/"+url.PathEscape(targetID)+"/call", payload)
-	if err != nil {
-		return err.Error(), true
+	if enc := q.Encode(); enc != "" {
+		return path + "?" + enc
 	}
-	var res node.Result
-	if err := json.Unmarshal(body, &res); err != nil {
-		return PrettyJSON(body), false
-	}
-	return formatNodeResult(action, &res)
+	return path
 }
 
-func formatNodeResult(action string, res *node.Result) (string, bool) {
-	if !res.OK {
-		msg := res.Error
-		if msg == "" {
-			msg = res.Output
-		}
-		if msg == "" {
-			msg = "node command failed"
-		}
-		return msg, true
-	}
-	if res.SavedPath != "" {
-		if res.Output != "" {
-			return fmt.Sprintf("[node:%s saved=%s]\n%s", res.NodeID, res.SavedPath, res.Output), false
-		}
-		return fmt.Sprintf("[node:%s saved=%s]", res.NodeID, res.SavedPath), false
-	}
-	if action == "exec" {
-		return fmt.Sprintf("[node:%s exit=%d]\n%s", res.NodeID, res.ExitCode, res.Output), false
-	}
-	if res.Output != "" {
-		return res.Output, false
-	}
-	return "ok", false
-}
-
+// PrettyJSON indents raw JSON bytes, returning raw as a string if invalid JSON.
 func PrettyJSON(raw []byte) string {
 	var buf bytes.Buffer
 	if err := json.Indent(&buf, raw, "", "  "); err != nil {

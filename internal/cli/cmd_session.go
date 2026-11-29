@@ -5,10 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
-	"strconv"
 	"strings"
+
+	"bot-hub/internal/pebbleapi"
 )
 
 // --- session ---
@@ -31,25 +30,11 @@ func runSessionCmd(ctx context.Context, args []string, cwd string, stdout, stder
 			return err
 		}
 		c := resolveClient(co, cwd)
-		target := c.ResolveBotID(*botID)
-		q := url.Values{}
-		if target != "" {
-			q.Set("botId", target)
-		}
-		if c.SelfBotID() != "" {
-			q.Set("callerBotId", c.SelfBotID())
-		}
-		if strings.TrimSpace(*query) != "" {
-			q.Set("query", strings.TrimSpace(*query))
-		}
-		if *limit > 0 {
-			q.Set("limit", strconv.Itoa(*limit))
-		}
-		path := "/api/sessions"
-		if enc := q.Encode(); enc != "" {
-			path += "?" + enc
-		}
-		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
+		body, err := c.ListSessions(ctx, pebbleapi.SessionListRequest{
+			BotID: *botID,
+			Query: *query,
+			Limit: *limit,
+		})
 		if err != nil {
 			return err
 		}
@@ -69,44 +54,16 @@ func runSessionCmd(ctx context.Context, args []string, cwd string, stdout, stder
 			return err
 		}
 		c := resolveClient(co, cwd)
-		sessionID := strings.TrimSpace(*sid)
-		if sessionID == "" {
-			sessionID = "previous"
-		}
-		targetBot := strings.TrimSpace(*botID)
-		if targetBot == "" && sessionID == "previous" {
-			targetBot = c.SelfBotID()
-		}
-		q := url.Values{}
-		if targetBot != "" {
-			q.Set("botId", targetBot)
-		}
-		if c.SelfBotID() != "" {
-			q.Set("callerBotId", c.SelfBotID())
-		}
-		if *tail > 0 {
-			q.Set("tail", strconv.Itoa(*tail))
-		}
-		if *offset > 0 {
-			q.Set("offset", strconv.Itoa(*offset))
-		}
-		if *limit > 0 {
-			q.Set("limit", strconv.Itoa(*limit))
-		}
-		if strings.TrimSpace(*query) != "" {
-			q.Set("query", strings.TrimSpace(*query))
-		}
-		if *maxChars > 0 {
-			q.Set("maxChars", strconv.Itoa(*maxChars))
-		}
-		if strings.TrimSpace(*msgID) != "" {
-			q.Set("messageId", strings.TrimSpace(*msgID))
-		}
-		path := "/api/sessions/" + url.PathEscape(sessionID)
-		if enc := q.Encode(); enc != "" {
-			path += "?" + enc
-		}
-		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
+		body, err := c.RecallSession(ctx, pebbleapi.SessionRecallRequest{
+			SessionID: *sid,
+			BotID:     *botID,
+			Tail:      *tail,
+			Offset:    *offset,
+			Limit:     *limit,
+			Query:     *query,
+			MaxChars:  *maxChars,
+			MessageID: *msgID,
+		})
 		if err != nil {
 			return err
 		}
@@ -121,13 +78,10 @@ func runSessionCmd(ctx context.Context, args []string, cwd string, stdout, stder
 			return err
 		}
 		c := resolveClient(co, cwd)
-		target := c.ResolveBotID(*botID)
-		if target == "" {
-			return errors.New("bot ID is required (--bot or PEBBLE_BOT_ID)")
-		}
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/bots/"+url.PathEscape(target)+"/rotate", map[string]any{
-			"handoffNote": *handoff,
-			"defer":       *deferRotate,
+		body, err := c.RotateSession(ctx, pebbleapi.SessionRotateRequest{
+			BotID:       *botID,
+			HandoffNote: *handoff,
+			Defer:       *deferRotate,
 		})
 		if err != nil {
 			return err
@@ -153,6 +107,10 @@ func runSessionCmd(ctx context.Context, args []string, cwd string, stdout, stder
 		if err := fs.Parse(flagArgs); err != nil {
 			return err
 		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapSessionRead, "session search"); err != nil {
+			return err
+		}
 		query := strings.TrimSpace(*queryFlag)
 		if query == "" {
 			query = strings.TrimSpace(positionalQuery)
@@ -163,42 +121,15 @@ func runSessionCmd(ctx context.Context, args []string, cwd string, stdout, stder
 		if query == "" {
 			return errors.New("usage: pebble session search <query> [--bot <id>] [--limit N] [--before ...] [--after ...] [--session ...]")
 		}
-
-		c := resolveClient(co, cwd)
-		target := strings.TrimSpace(*botID)
-		if target == "" {
-			target = c.SelfBotID()
-		}
-		q := url.Values{}
-		q.Set("query", query)
-		if c.SelfBotID() != "" {
-			q.Set("callerBotId", c.SelfBotID())
-		}
-		if *limit > 0 {
-			q.Set("limit", strconv.Itoa(*limit))
-		}
-		if strings.TrimSpace(*before) != "" {
-			q.Set("before", strings.TrimSpace(*before))
-		}
-		if strings.TrimSpace(*after) != "" {
-			q.Set("after", strings.TrimSpace(*after))
-		}
-		if strings.TrimSpace(*sessionID) != "" {
-			q.Set("sessionId", strings.TrimSpace(*sessionID))
-		}
-		if *maxChars > 0 {
-			q.Set("maxChars", strconv.Itoa(*maxChars))
-		}
-		var path string
-		if target != "" && target != "*" {
-			path = "/api/bots/" + url.PathEscape(target) + "/history?" + q.Encode()
-		} else {
-			if target == "*" {
-				q.Set("botId", "*")
-			}
-			path = "/api/history?" + q.Encode()
-		}
-		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
+		body, err := c.SearchHistory(ctx, pebbleapi.HistorySearchRequest{
+			Query:     query,
+			BotID:     *botID,
+			SessionID: *sessionID,
+			Before:    *before,
+			After:     *after,
+			Limit:     *limit,
+			MaxChars:  *maxChars,
+		})
 		if err != nil {
 			return err
 		}
