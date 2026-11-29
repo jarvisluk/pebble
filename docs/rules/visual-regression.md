@@ -59,15 +59,12 @@
 
 1. 所有截图文件统一保存到当前会话的 Artifact 目录（如 `<Artifact Directory Path>/scratch/`），**严禁写入仓库目录**；并在 Artifact 目录创建面向用户的画廊报告（如 `ui_regression_gallery.md`）。
 2. 报告顶部写明：隔离测试服务端口、对应端字号档位、本次改动覆盖的页面/状态范围及清理状态。
-3. 按端分节（macOS / iPadOS / iOS / Android / Web），每组改动页面使用四反引号 `carousel` 语法嵌入本地绝对路径截图：
-   `````markdown
-   ````carousel
+3. 按端分节（macOS / iPadOS / iOS / Android / Web），使用标准 Markdown 图片语法直接嵌入本地绝对路径截图（**禁止使用 `carousel` 代码块**，以免部分客户端不可见）：
+   ```markdown
    ![页面说明（深色）](/abs/path/to/dark.png)
-   <!-- slide -->
    ![页面说明（浅色）](/abs/path/to/light.png)
-   ````
-   `````
-4. 跨端对比页面（如 macOS vs iPadOS 同页同主题）在同一个 `carousel` 中紧邻排布，方便直观对比。
+   ```
+4. 跨端对比页面（如 macOS vs iPadOS 同页同主题）按顺序紧邻排布，方便直观对比。
 5. 若本次改动范围内的某项因客观环境限制未能截取，**必须在报告中显式列出未覆盖项与原因**，不得静默省略。
 
 ### 先逐张自审、再交付（强制）

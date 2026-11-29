@@ -97,10 +97,12 @@ struct MessageBubble: View {
                     .padding(.horizontal, hPad).padding(.vertical, vPad)
                     .background(inSidebar ? p.s1 : p.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
                     .padding(.trailing, inSidebar ? 8 : 24)
+            } else if msg.from == "error" {
+                ChatErrorCard(text: msg.body, inSidebar: inSidebar)
             } else {
                 Text(msg.body)
                     .font(.system(size: AppFont.caption))
-                    .foregroundStyle(msg.from == "error" ? p.danger : p.mute)
+                    .foregroundStyle(p.mute)
                     .multilineTextAlignment(.center)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity)

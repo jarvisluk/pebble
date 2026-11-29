@@ -247,11 +247,18 @@ fun MessageBubble(
                         )
                     }
                 }
+            } else if (msg.from == "error") {
+                ChatErrorCard(
+                    store = store,
+                    text = msg.body,
+                    modifier = modifier,
+                    inSidebar = inSidebar,
+                )
             } else {
                 SelectionContainer {
                     Text(
                         text = msg.body,
-                        color = if (msg.from == "error") p.danger else p.mute,
+                        color = p.mute,
                         fontSize = PebbleFont.secondary,
                         textAlign = TextAlign.Center,
                         modifier = modifier.fillMaxWidth(),

@@ -30,6 +30,7 @@ import ai.pebble.android.ui.chat.MarkdownBlock
 import ai.pebble.android.ui.chat.MarkdownParser
 import ai.pebble.android.ui.chat.TableAlign
 import ai.pebble.android.ui.chat.buildInlineMarkdown
+import ai.pebble.android.ui.chat.parseChatError
 import ai.pebble.android.ui.chat.renderMathAnnotated
 import ai.pebble.android.ui.theme.PebblePalette
 import ai.pebble.android.ui.theme.botColorHex
@@ -360,5 +361,44 @@ class PebbleCoreTest {
             ),
         )
         assertEquals(listOf("t_run", "t_wait"), stripFiltered.map { it.id })
+    }
+
+    @Test
+    fun parseChatErrorExtractsSummarySourceCodeAndDetails() {
+        val verbose =
+            "执行失败: opencode failed for bot \"assistant\": Acer: magpie knows no model \"antigravity-work/auto\"; did you mean trae-cn/doubao-for-auto, auto/glm-5.3-flash, auto/hy4free? Name a model as provider/model (as /v1/models lists it), a routing group's id or name; it has agy-cli/claude-opus-5-5, agy-cli/claude-sonnet-5-5 (HTTP 404, not_found_error)"
+        val p1 = parseChatError(verbose)
+        assertEquals("opencode", p1.source)
+        assertEquals("HTTP 404", p1.code)
+        assertEquals(
+            "Acer: magpie knows no model \"antigravity-work/auto\"; did you mean trae-cn/doubao-for-auto, auto/glm-5.3-flash, auto/hy4free?",
+            p1.summary,
+        )
+        assertTrue(p1.hasDetails)
+
+        val shortErr = parseChatError("Execution failed: context deadline exceeded")
+        assertEquals(null, shortErr.source)
+        assertEquals(null, shortErr.code)
+        assertEquals("context deadline exceeded", shortErr.summary)
+        assertFalse(shortErr.hasDetails)
+
+        val shortHarness = parseChatError("Execution failed: claude failed for bot \"coder\": Invalid API key (HTTP 401)")
+        assertEquals("claude", shortHarness.source)
+        assertEquals("HTTP 401", shortHarness.code)
+        assertEquals("Invalid API key", shortHarness.summary)
+        assertFalse(shortHarness.hasDetails)
+
+        val jsonErr = parseChatError(
+            "Execution failed: codex failed for bot \"dev\": HTTP 429: {\"error\":{\"message\":\"You exceeded your current quota.\",\"type\":\"insufficient_quota\"}}",
+        )
+        assertEquals("codex", jsonErr.source)
+        assertEquals("HTTP 429", jsonErr.code)
+        assertEquals("You exceeded your current quota.", jsonErr.summary)
+        assertTrue(jsonErr.hasDetails)
+
+        val multi = parseChatError("Execution failed: pi failed for bot \"a\": exit status 1\nError: ENOENT\n    at fs.js:1")
+        assertEquals("pi", multi.source)
+        assertEquals("Error: ENOENT", multi.summary)
+        assertTrue(multi.hasDetails)
     }
 }

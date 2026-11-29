@@ -14,6 +14,7 @@ import { ApprovalCard } from '../ApprovalCard';
 import { BotAvatar } from '../BotAvatar';
 import { QuestionCard } from '../QuestionCard';
 import { StageJumpCard } from '../stage/StageJumpCard';
+import { ChatErrorCard } from './ChatErrorCard';
 import { MessageAttachments } from './MessageAttachments';
 
 export type TimelineEntry =
@@ -211,8 +212,14 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                     />
                   </div>
                 );
+              } else if (m.from === 'error') {
+                body = (
+                  <div className={`msg sys err-row${fresh}`}>
+                    <ChatErrorCard text={m.text} lang={lang} />
+                  </div>
+                );
               } else {
-                const cls = m.from === 'error' ? 'err' : m.from === 'command' ? 'cmd' : '';
+                const cls = m.from === 'command' ? 'cmd' : '';
                 body = (
                   <div className={`msg sys ${cls}${fresh}`}>
                     {cls === 'cmd' ? (

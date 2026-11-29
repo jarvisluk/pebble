@@ -950,4 +950,6 @@ export const zhCN: Record<string, string> = {
   taskRollbackConfirmTitle: '回滚「{title}」的变更？',
   taskRollbackConfirmDesc: '将工作区恢复到该任务启动前保存的检查点状态。',
   taskRollbackDone: '已回滚到任务检查点',
+  chatErrorTitle: '执行失败',
+  chatErrorShowDetails: '查看详情',
 };

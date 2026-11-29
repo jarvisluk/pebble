@@ -952,4 +952,6 @@ export const en: Record<string, string> = {
   taskRollbackConfirmTitle: 'Rollback changes for "{title}"?',
   taskRollbackConfirmDesc: 'Restores workspace files to the checkpoint taken when this task started.',
   taskRollbackDone: 'Rolled back task checkpoint',
+  chatErrorTitle: 'Execution failed',
+  chatErrorShowDetails: 'Show details',
 };

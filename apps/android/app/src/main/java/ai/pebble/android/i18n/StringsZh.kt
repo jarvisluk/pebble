@@ -852,4 +852,6 @@ internal val zhStrings: Map<String, String> = mapOf(
     "taskRollbackBtn" to "回滚",
     "taskRollbackConfirmTitle" to "回滚「{title}」的变更？",
     "taskRollbackConfirmDesc" to "将工作区恢复到该任务启动前保存的检查点状态。",
+    "chatErrorTitle" to "执行失败",
+    "chatErrorShowDetails" to "查看详情",
 )

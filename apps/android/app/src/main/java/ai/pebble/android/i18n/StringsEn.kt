@@ -852,4 +852,6 @@ internal val enStrings: Map<String, String> = mapOf(
     "taskRollbackBtn" to "Rollback",
     "taskRollbackConfirmTitle" to "Rollback changes for \"{title}\"?",
     "taskRollbackConfirmDesc" to "Restores workspace files to the checkpoint taken when this task started.",
+    "chatErrorTitle" to "Execution failed",
+    "chatErrorShowDetails" to "Show details",
 )
