@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"bot-hub/internal/pebbleapi"
@@ -14,7 +17,7 @@ import (
 
 func runCacheCmd(ctx context.Context, args []string, cwd string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: pebble cache <list|probe|cancel|delete> [flags]")
+		return errors.New("usage: pebble cache <list|probe|cancel|delete|stats> [flags]")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -118,7 +121,36 @@ func runCacheCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 		}
 		return writeJSONOut(stdout, body)
 
+	case "stats":
+		fs := newSubFlagSet("cache stats", stderr, &co)
+		botID := fs.String("bot", "", "filter stats to a specific bot ID")
+		days := fs.Int("days", 30, "number of days to include in summary")
+		limit := fs.Int("limit", 20, "maximum number of recent rotations to return")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		q := url.Values{}
+		if b := strings.TrimSpace(*botID); b != "" {
+			q.Set("botId", b)
+		}
+		if *days > 0 {
+			q.Set("days", strconv.Itoa(*days))
+		}
+		if *limit > 0 {
+			q.Set("limit", strconv.Itoa(*limit))
+		}
+		path := "/api/context-stats"
+		if enc := q.Encode(); enc != "" {
+			path += "?" + enc
+		}
+		c := resolveClient(co, cwd)
+		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, body)
+
 	default:
-		return fmt.Errorf("unknown cache action %q (expected list|probe|cancel|delete)", action)
+		return fmt.Errorf("unknown cache action %q (expected list|probe|cancel|delete|stats)", action)
 	}
 }

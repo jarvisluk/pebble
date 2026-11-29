@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bot-hub/internal/cachewindow"
 	"bot-hub/internal/config"
 	"bot-hub/internal/harness"
 	"bot-hub/internal/state"
@@ -137,6 +138,14 @@ func (h *Hub) statusOfLocked(lane *botLane) BotStatus {
 	if h.store != nil {
 		if rec, ok := h.store.Get(lane.bot.ID); ok {
 			recCopy := rec
+			sc := lane.bot.EffectiveSessionContext(h.cfg)
+			fallbackTTL := sc.EffectiveFallbackTTLSec()
+			target := cachewindow.NormalizeTarget(lane.bot.Harness, recCopy.Provider, recCopy.Model, lane.bot.Model)
+			var prof cachewindow.Profile
+			if sp, found, err := h.store.GetCacheWindowProfile(target.Key()); err == nil && found {
+				prof = stateProfileToCacheWindow(sp)
+			}
+			recCopy.EffectiveTTLSec = cachewindow.EffectiveTTL(prof, fallbackTTL)
 			sessPtr = &recCopy
 		}
 		archivedCount = h.store.ArchivedCount(lane.bot.ID)
@@ -701,7 +710,7 @@ func cloneSessionContextConfig(sc *config.SessionContextConfig) *config.SessionC
 	if sc == nil {
 		return nil
 	}
-	if sc.AutoRotate == nil && sc.RecentMessages == nil &&
+	if sc.AutoRotate == nil && sc.RecentMessages == nil && sc.ShowContextStats == nil &&
 		sc.MinRotateTokens == 0 && sc.SeedMaxChars == 0 && sc.FallbackTTLSec == 0 {
 		return nil
 	}
@@ -713,6 +722,10 @@ func cloneSessionContextConfig(sc *config.SessionContextConfig) *config.SessionC
 	if sc.RecentMessages != nil {
 		v := *sc.RecentMessages
 		cp.RecentMessages = &v
+	}
+	if sc.ShowContextStats != nil {
+		v := *sc.ShowContextStats
+		cp.ShowContextStats = &v
 	}
 	return &cp
 }

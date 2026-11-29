@@ -80,6 +80,9 @@ CREATE TABLE IF NOT EXISTS messages (
   output_tokens      INTEGER NOT NULL DEFAULT 0,
   cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
   cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  context_tokens     INTEGER NOT NULL DEFAULT 0,
+  cache_hit_rate     REAL NOT NULL DEFAULT -1,
+  rotation_json      TEXT NOT NULL DEFAULT '',
   created_at         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session_turn ON messages(session_id, turn, id);
@@ -339,6 +342,34 @@ CREATE TABLE IF NOT EXISTS cache_window_observations (
 );
 CREATE INDEX IF NOT EXISTS idx_cache_window_obs_profile_created
   ON cache_window_observations(profile_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS context_rotations (
+  id                               TEXT PRIMARY KEY,
+  bot_id                           TEXT NOT NULL,
+  old_session_id                   TEXT NOT NULL DEFAULT '',
+  new_session_id                   TEXT NOT NULL DEFAULT '',
+  harness                          TEXT NOT NULL DEFAULT '',
+  provider                         TEXT NOT NULL DEFAULT '',
+  model                            TEXT NOT NULL DEFAULT '',
+  reason                           TEXT NOT NULL DEFAULT '',
+  idle_sec                         INTEGER NOT NULL DEFAULT 0,
+  effective_ttl_sec                INTEGER NOT NULL DEFAULT 0,
+  hit_prob                         REAL NOT NULL DEFAULT 0,
+  prev_context_tokens              INTEGER NOT NULL DEFAULT 0,
+  seed_messages                    INTEGER NOT NULL DEFAULT 0,
+  seed_chars                       INTEGER NOT NULL DEFAULT 0,
+  memory_snapshot_chars            INTEGER NOT NULL DEFAULT 0,
+  est_seed_tokens                  INTEGER NOT NULL DEFAULT 0,
+  actual_first_turn_context_tokens INTEGER NOT NULL DEFAULT 0,
+  saved_tokens                     INTEGER NOT NULL DEFAULT 0,
+  divider_msg_uid                  TEXT NOT NULL DEFAULT '',
+  created_at                       TEXT NOT NULL,
+  completed_at                     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_context_rotations_bot_created
+  ON context_rotations(bot_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_context_rotations_new_session
+  ON context_rotations(new_session_id);
 `
 
 // DB exposes the underlying SQLite database handle for derived index packages.
@@ -474,12 +505,21 @@ func ensureMessagesCacheColumns(db *sql.DB) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	cols := []string{"cache_read_tokens", "cache_write_tokens"}
+	cols := []struct {
+		name string
+		ddl  string
+	}{
+		{"cache_read_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"cache_write_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"context_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"cache_hit_rate", `REAL NOT NULL DEFAULT -1`},
+		{"rotation_json", `TEXT NOT NULL DEFAULT ''`},
+	}
 	for _, col := range cols {
-		if existing[col] {
+		if existing[col.name] {
 			continue
 		}
-		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN ` + col + ` INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN ` + col.name + ` ` + col.ddl); err != nil {
 			return err
 		}
 	}
@@ -1063,6 +1103,8 @@ func scanMessageRow(scanner interface{ Scan(...any) error }) (ChatMessage, error
 	var mediaJSON string
 	var stageJSON string
 	var toolsJSON string
+	var cacheHitRate float64
+	var rotationJSON string
 	err := scanner.Scan(
 		&m.ID,
 		&m.SessionID,
@@ -1081,6 +1123,9 @@ func scanMessageRow(scanner interface{ Scan(...any) error }) (ChatMessage, error
 		&m.OutputTokens,
 		&m.CacheReadTokens,
 		&m.CacheWriteTokens,
+		&m.ContextTokens,
+		&cacheHitRate,
+		&rotationJSON,
 		&m.CreatedAt,
 	)
 	if err != nil {
@@ -1089,7 +1134,24 @@ func scanMessageRow(scanner interface{ Scan(...any) error }) (ChatMessage, error
 	m.Media = decodeMediaJSON(mediaJSON)
 	m.Stage = decodeStageJSON(stageJSON)
 	m.Tools = decodeToolsJSON(toolsJSON)
+	if cacheHitRate >= 0 {
+		v := cacheHitRate
+		m.CacheHitRate = &v
+	}
+	m.Rotation = decodeRotationJSON(rotationJSON)
 	return m, nil
+}
+
+func decodeRotationJSON(raw string) *ContextRotationRecord {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" || raw == "{}" {
+		return nil
+	}
+	var out ContextRotationRecord
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return &out
 }
 
 func decodeMediaJSON(raw string) []MessageMedia {

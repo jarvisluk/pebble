@@ -137,6 +137,30 @@ fun TagPill(
 }
 
 @Composable
+fun ContextThermalPill(
+    text: String,
+    hot: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalPalette.current
+    Surface(
+        modifier = modifier,
+        color = if (hot) p.sage else p.s1,
+        shape = CircleShape,
+    ) {
+        Text(
+            text = text,
+            color = if (hot) p.sageInk else p.mute,
+            fontSize = PebbleFont.caption,
+            fontWeight = FontWeight.Medium,
+            fontFamily = MonoFont,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+        )
+    }
+}
+
+@Composable
 fun StatusTextBanner(
     text: String,
     error: Boolean = true,

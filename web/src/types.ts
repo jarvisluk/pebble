@@ -39,6 +39,43 @@ export interface SessionContextConfig {
   minRotateTokens?: number;
   seedMaxChars?: number;
   fallbackTtlSec?: number;
+  showContextStats?: boolean;
+}
+
+export interface ContextRotationRecord {
+  id: string;
+  botId: string;
+  oldSessionId?: string;
+  newSessionId?: string;
+  harness?: string;
+  provider?: string;
+  model?: string;
+  reason: string;
+  idleSec: number;
+  effectiveTtlSec: number;
+  hitProb: number;
+  prevContextTokens: number;
+  seedMessages: number;
+  seedChars: number;
+  memorySnapshotChars: number;
+  estSeedTokens: number;
+  actualFirstTurnContextTokens: number;
+  savedTokens: number;
+  createdAt: string;
+  completedAt?: string;
+}
+
+export interface ContextStatsSummary {
+  days: number;
+  botId?: string;
+  totalCacheHitRate: number;
+  cacheHitCount: number;
+  cacheEvalCount: number;
+  rotationCount: number;
+  completedRotationCount: number;
+  avgFirstTurnContextTokens: number;
+  totalSavedTokens: number;
+  recentRotations: ContextRotationRecord[];
 }
 
 export interface CacheWindowProfile {
@@ -84,6 +121,7 @@ export interface BotSessionInfo {
   lastCacheWriteTokens?: number;
   lastContextTokens?: number;
   lastCacheTouchAt?: string;
+  effectiveTtlSec?: number;
   provider?: string;
 }
 
@@ -103,6 +141,7 @@ export interface BotStatus {
   browserMode?: 'auto' | 'isolated' | 'attach' | string;
   permissionMode?: PermissionMode;
   sessionContext?: SessionContextConfig;
+  session?: BotSessionInfo;
   latestStage?: StageRef;
 }
 
@@ -125,7 +164,7 @@ export interface MessageMedia {
 export interface ChatMessage {
   id: string;
   botId: string;
-  role: 'user' | 'assistant' | 'bot_out' | 'bot_in' | 'stage' | 'system' | string;
+  role: 'user' | 'assistant' | 'bot_out' | 'bot_in' | 'stage' | 'system' | 'context_rotation' | string;
   from?: string;
   to?: string;
   text: string;
@@ -135,6 +174,11 @@ export interface ChatMessage {
   tools?: string[];
   durationMs?: number;
   costUsd?: number;
+  contextTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  cacheHitRate?: number;
+  rotation?: ContextRotationRecord;
 }
 
 export interface HarnessInfo {

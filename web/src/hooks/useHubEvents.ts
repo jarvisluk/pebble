@@ -134,7 +134,7 @@ export function useHubEvents(opts: UseHubEventsOpts) {
         if (m.id && list.some((x) => x.id === m.id)) return prev;
         return { ...prev, [m.botId]: [...list, m] };
       });
-      if (m.role !== 'system') {
+      if (m.role !== 'system' && m.role !== 'context_rotation') {
         setLastMap((prev) => ({ ...prev, [m.botId]: m }));
         if (activeBotIdRef.current !== m.botId) {
           setUnreadMap((prev) => ({ ...prev, [m.botId]: (prev[m.botId] || 0) + 1 }));

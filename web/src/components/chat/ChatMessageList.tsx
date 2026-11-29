@@ -7,6 +7,12 @@ import type {
   ResolvedLang,
   StageRef,
 } from '../../types';
+import {
+  clampPercent,
+  formatDurationSec,
+  formatTokenCount,
+  rotationReasonKey,
+} from '../../lib/contextStats';
 import { translate } from '../../lib/i18n';
 import { renderMarkdownHtml } from '../../lib/markdown';
 import { botColor, countToolCalls, formatClockTime, formatDurationMs, formatStamp } from '../../lib/theme';
@@ -30,6 +36,7 @@ interface ChatMessageListProps {
   seenIds: Set<string>;
   approvals: PendingApproval[];
   questions: PendingQuestion[];
+  showContextStats?: boolean;
   lang: ResolvedLang;
   onOpenCreate: () => void;
   onOpenCollab?: (peerId: string) => void;
@@ -54,6 +61,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
   seenIds,
   approvals,
   questions,
+  showContextStats = false,
   lang,
   onOpenCreate,
   onOpenCollab,
@@ -63,7 +71,16 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
   onReplyQuestion,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+  const hasVisibleMessages = showContextStats
+    ? messages.length > 0
+    : messages.some((m) => m.role !== 'context_rotation');
   let lastTs = 0;
+
+  const reasonLabel = (reason?: string): string => {
+    const key = rotationReasonKey(reason);
+    if (key) return t(key);
+    return reason || t('ctxRotCleanStart');
+  };
 
   return (
     <div ref={scrollRef} id={inDesktopSidebar ? undefined : 'scroll'} className="scroll">
@@ -79,7 +96,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
               </button>
             </div>
           </div>
-        ) : messages.length === 0 && !activeBot.busy ? (
+        ) : !hasVisibleMessages && !activeBot.busy ? (
           <div className="hello">
             <BotAvatar id={activeBot.id} bots={bots} />
             <h2>{activeBot.name}</h2>
@@ -88,6 +105,9 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
         ) : (
           <>
             {timelineItems.map((entry) => {
+              if (entry.kind === 'msg' && entry.msg.role === 'context_rotation' && !showContextStats) {
+                return null;
+              }
               const stampSource = entry.kind === 'collab' ? entry.createdAt : entry.msg.createdAt;
               const ts = Date.parse(stampSource) || 0;
               let stampEl: React.ReactNode = null;
@@ -138,16 +158,114 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
 
               const m = entry.msg;
               const fresh = seenIds.has(m.id) ? '' : ' fresh';
+
+              if (m.role === 'context_rotation') {
+                const rot = m.rotation;
+                let summaryText = m.text || t('ctxRotCleanStart');
+                if (rot) {
+                  const fromStr = formatTokenCount(rot.prevContextTokens);
+                  const toStr =
+                    rot.actualFirstTurnContextTokens > 0
+                      ? formatTokenCount(rot.actualFirstTurnContextTokens)
+                      : `~${formatTokenCount(rot.estSeedTokens)}`;
+                  summaryText =
+                    rot.actualFirstTurnContextTokens > 0 && rot.savedTokens > 0
+                      ? t('ctxRotDividerSummarySaved', {
+                          from: fromStr,
+                          to: toStr,
+                          saved: formatTokenCount(rot.savedTokens),
+                        })
+                      : t('ctxRotDividerSummary', { from: fromStr, to: toStr });
+                }
+                const hitProbPct = rot ? clampPercent(rot.hitProb) : null;
+                return (
+                  <React.Fragment key={m.id}>
+                    {stampEl}
+                    <div className={`msg sys ctx-rot-row${fresh}`}>
+                      <details className="ctx-rot-divider">
+                        <summary className="ctx-rot-summary">
+                          <span className="ctx-rot-pill">
+                            <span>{summaryText}</span>
+                            <svg
+                              className="ctx-rot-chev"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2.2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            >
+                              <path d="m9 18 6-6-6-6" />
+                            </svg>
+                          </span>
+                        </summary>
+                        {rot && (
+                          <div className="ctx-rot-body">
+                            <dl className="ctx-rot-grid">
+                              <div>
+                                <dt>{t('ctxRotFieldReason')}</dt>
+                                <dd>{reasonLabel(rot.reason)}</dd>
+                              </div>
+                              <div>
+                                <dt>{t('ctxRotFieldIdleTtl')}</dt>
+                                <dd>
+                                  {formatDurationSec(rot.idleSec)} / {formatDurationSec(rot.effectiveTtlSec)}
+                                </dd>
+                              </div>
+                              {hitProbPct !== null && (
+                                <div>
+                                  <dt>{t('ctxRotFieldHitProb')}</dt>
+                                  <dd>{hitProbPct}%</dd>
+                                </div>
+                              )}
+                              <div>
+                                <dt>{t('ctxRotFieldSeed')}</dt>
+                                <dd>
+                                  {t('ctxRotSeedMeta', {
+                                    msgs: rot.seedMessages,
+                                    chars: formatTokenCount(rot.seedChars),
+                                  })}
+                                </dd>
+                              </div>
+                              <div>
+                                <dt>{t('ctxRotFieldMemory')}</dt>
+                                <dd>
+                                  {t('ctxRotMemChars', {
+                                    chars: formatTokenCount(rot.memorySnapshotChars),
+                                  })}
+                                </dd>
+                              </div>
+                            </dl>
+                          </div>
+                        )}
+                      </details>
+                    </div>
+                  </React.Fragment>
+                );
+              }
+
               const toolCount = countToolCalls(m.tools);
               const durText = formatDurationMs(m.durationMs);
-              const foot = [
+              const baseFoot = [
                 formatClockTime(m.createdAt),
                 toolCount > 0 ? t('msgToolCalls', { count: toolCount }) : '',
                 durText ? t('msgDuration', { dur: durText }) : '',
-                m.costUsd ? `$${Number(m.costUsd).toFixed(4)}` : '',
               ]
                 .filter(Boolean)
                 .join(' · ');
+
+              const ctxParts: string[] = [];
+              if (showContextStats) {
+                if ((m.contextTokens || 0) > 0) {
+                  ctxParts.push(t('msgCtxTokens', { tokens: formatTokenCount(m.contextTokens) }));
+                }
+                const hitPct = clampPercent(m.cacheHitRate);
+                if (hitPct !== null) {
+                  ctxParts.push(hitPct > 0 ? t('msgCacheHitPct', { pct: hitPct }) : t('msgCacheCold'));
+                }
+              }
+              const ctxFoot = ctxParts.join(' · ');
+              const costFoot = m.costUsd ? `$${Number(m.costUsd).toFixed(4)}` : '';
 
               const mediaEl = (
                 <MessageAttachments media={m.media} lang={lang} onPreviewImage={onPreviewImage} />
@@ -198,7 +316,23 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                       ) : null}
                       {mediaEl}
                     </div>
-                    {foot && <div className="foot">{foot}</div>}
+                    {(baseFoot || ctxFoot || costFoot) && (
+                      <div className="foot">
+                        {baseFoot}
+                        {ctxFoot && (
+                          <span className="foot-ctx">
+                            {baseFoot ? ' · ' : ''}
+                            {ctxFoot}
+                          </span>
+                        )}
+                        {costFoot && (
+                          <span>
+                            {baseFoot || ctxFoot ? ' · ' : ''}
+                            {costFoot}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               } else if (m.role === 'stage' && m.stage) {

@@ -501,6 +501,12 @@ func HitProbability(p Profile, idleSec int, fallbackTTLSec int) float64 {
 	return sigmoid(-k * (float64(idleSec) - t50))
 }
 
+// EffectiveTTL returns the effective cache TTL in seconds for p, falling back
+// to fallbackTTLSec when the profile does not constrain the window.
+func EffectiveTTL(p Profile, fallbackTTLSec int) int {
+	return effectiveTTLForProfile(p, fallbackTTLSec)
+}
+
 func effectiveTTLForProfile(p Profile, fallbackTTLSec int) int {
 	fallback := fallbackTTLSec
 	if fallback <= 0 {

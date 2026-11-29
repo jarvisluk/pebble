@@ -3,6 +3,7 @@ import type {
   BotTaskEvent,
   CacheProbeJob,
   CacheWindowsResponse,
+  ContextStatsSummary,
   MentionCandidate,
   MessageMedia,
   NodeInfo,
@@ -309,4 +310,15 @@ export async function deleteCacheWindowProfile(profileKey: string): Promise<{ de
     method: 'POST',
     body: { profileKey },
   });
+}
+
+export async function fetchContextStats(
+  opts: { botId?: string; days?: number; limit?: number } = {}
+): Promise<ContextStatsSummary> {
+  const qs = new URLSearchParams();
+  if (opts.botId) qs.set('botId', opts.botId);
+  if (typeof opts.days === 'number' && opts.days > 0) qs.set('days', String(opts.days));
+  if (typeof opts.limit === 'number' && opts.limit > 0) qs.set('limit', String(opts.limit));
+  const q = qs.toString();
+  return api<ContextStatsSummary>(`/api/context-stats${q ? `?${q}` : ''}`);
 }

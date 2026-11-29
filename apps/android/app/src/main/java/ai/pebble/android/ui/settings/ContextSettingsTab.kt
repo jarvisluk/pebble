@@ -55,12 +55,14 @@ fun ContextSettingsTab(
     val defaultHarness = store.settings?.defaultHarness?.takeIf { it.isNotEmpty() } ?: primaryHarness
 
     fun currentBaseAutoRotate(): Boolean = store.settings?.sessionContext?.autoRotate ?: true
+    fun currentBaseShowContextStats(): Boolean = store.settings?.sessionContext?.showContextStats == true
     fun currentBaseRecentMessages(): Int = (store.settings?.sessionContext?.recentMessages ?: 16).coerceIn(0, 100)
     fun currentBaseMinRotateTokens(): Int = (store.settings?.sessionContext?.minRotateTokens ?: 24000).coerceAtLeast(0)
     fun currentBaseSeedMaxChars(): Int = (store.settings?.sessionContext?.seedMaxChars ?: 28000).coerceAtLeast(0)
     fun currentBaseFallbackTtlSec(): Int = (store.settings?.sessionContext?.fallbackTtlSec ?: 300).coerceAtLeast(0)
 
     var autoRotate by remember { mutableStateOf(currentBaseAutoRotate()) }
+    var showContextStats by remember { mutableStateOf(currentBaseShowContextStats()) }
     var recentMessagesText by remember { mutableStateOf(currentBaseRecentMessages().toString()) }
     var minRotateTokensText by remember { mutableStateOf(currentBaseMinRotateTokens().toString()) }
     var seedMaxCharsText by remember { mutableStateOf(currentBaseSeedMaxChars().toString()) }
@@ -72,6 +74,7 @@ fun ContextSettingsTab(
         if (store.settings == null) return
         if (!sessionCtxTouched) {
             autoRotate = currentBaseAutoRotate()
+            showContextStats = currentBaseShowContextStats()
             recentMessagesText = currentBaseRecentMessages().toString()
             minRotateTokensText = currentBaseMinRotateTokens().toString()
             seedMaxCharsText = currentBaseSeedMaxChars().toString()
@@ -82,6 +85,7 @@ fun ContextSettingsTab(
     val dirty = run {
         if (store.settings == null || !sessionCtxTouched) return@run false
         autoRotate != currentBaseAutoRotate() ||
+            showContextStats != currentBaseShowContextStats() ||
             recentMessagesText.trim() != currentBaseRecentMessages().toString() ||
             minRotateTokensText.trim() != currentBaseMinRotateTokens().toString() ||
             seedMaxCharsText.trim() != currentBaseSeedMaxChars().toString() ||
@@ -129,6 +133,7 @@ fun ContextSettingsTab(
                 minRotateTokens = parsedMinTok,
                 seedMaxChars = parsedSeedMax,
                 fallbackTtlSec = parsedFallbackTtl,
+                showContextStats = showContextStats,
             )
             sessionCtxTouched = false
             sync()
@@ -178,6 +183,12 @@ fun ContextSettingsTab(
         }
     }
 
+    // Context Statistics (always-on in Settings)
+    ContextStatsCard(
+        store = store,
+        onError = onError,
+    )
+
     // Session Context Rotation
     SectionHeader(store.t("sessionCtxTitle"))
     SectionCard {
@@ -209,6 +220,37 @@ fun ContextSettingsTab(
                 }
                 Text(
                     text = store.t("sessionCtxAutoRotateDesc"),
+                    color = p.mute,
+                    fontSize = PebbleFont.caption,
+                )
+            }
+
+            CardDivider()
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = store.t("sessionCtxShowStats"),
+                        color = p.text,
+                        fontSize = PebbleFont.body,
+                        modifier = Modifier.weight(1f),
+                    )
+                    PebbleSwitch(
+                        checked = showContextStats,
+                        enabled = !saving,
+                        onCheckedChange = { next ->
+                            showContextStats = next
+                            sessionCtxTouched = true
+                            onSaved("")
+                        },
+                    )
+                }
+                Text(
+                    text = store.t("sessionCtxShowStatsDesc"),
                     color = p.mute,
                     fontSize = PebbleFont.caption,
                 )

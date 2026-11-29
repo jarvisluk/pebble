@@ -58,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,16 +80,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.pebble.android.data.ChatMessage
+import ai.pebble.android.data.ContextThermalInfo
 import ai.pebble.android.data.MentionCandidate
 import ai.pebble.android.data.MessageMedia
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.PendingAttachment
+import ai.pebble.android.data.SessionRecord
 import ai.pebble.android.data.SlashCommandItem
+import ai.pebble.android.data.computeContextThermal
 import ai.pebble.android.data.errText
+import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatStamp
 import ai.pebble.android.data.parseIsoInstant
 import ai.pebble.android.ui.theme.BotAccent
 import ai.pebble.android.ui.theme.BotAvatar
+import ai.pebble.android.ui.theme.ContextThermalPill
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
@@ -101,9 +107,48 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Duration
+import java.time.Instant
 import java.util.UUID
 import androidx.compose.ui.res.painterResource
 import ai.pebble.android.ui.theme.PebbleIcons
+
+
+@Composable
+fun rememberContextThermal(
+    session: SessionRecord?,
+    fallbackTtlSec: Int,
+): ContextThermalInfo? {
+    var tick by remember(
+        session?.lastCacheTouchAt,
+        session?.lastContextTokens,
+        session?.effectiveTtlSec,
+        fallbackTtlSec,
+    ) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+    val info = computeContextThermal(
+        session = session,
+        fallbackTtlSec = fallbackTtlSec,
+        now = Instant.ofEpochMilli(tick),
+    )
+    LaunchedEffect(
+        session?.lastCacheTouchAt,
+        session?.effectiveTtlSec,
+        fallbackTtlSec,
+        info?.isHot,
+    ) {
+        if (info?.isHot != true) return@LaunchedEffect
+        val remainSec = (info.ttlSec.toLong() - info.idleSec).coerceAtLeast(1L)
+        delay(minOf(remainSec, 15L) * 1000L)
+        tick = System.currentTimeMillis()
+    }
+    return info
+}
+
+fun formatThermalPillLabel(store: PebbleStore, thermal: ContextThermalInfo): String {
+    val state = store.t(if (thermal.isHot) "ctxThermalHot" else "ctxThermalCold")
+    return "${formatCompactTokens(thermal.contextTokens)} \u00b7 $state"
+}
 
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -127,6 +172,12 @@ internal fun ChatTopBar(
 ) {
     val p = LocalPalette.current
     var botSwitcherOpen by remember { mutableStateOf(false) }
+    val fallbackTtl = store.settings?.sessionContext?.fallbackTtlSec ?: 300
+    val thermal = if (store.showContextStatsInChat) {
+        rememberContextThermal(session = bot?.session, fallbackTtlSec = fallbackTtl)
+    } else {
+        null
+    }
 
     if (inDesktopSidebar) {
         Row(
@@ -153,15 +204,25 @@ internal fun ChatTopBar(
                         busy = bot?.isBusy == true,
                         interactive = true,
                     )
-                    Text(
-                        text = botName,
-                        color = p.text,
-                        fontSize = PebbleFont.cardTitle,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Column(
                         modifier = Modifier.weight(1f, fill = false),
-                    )
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = botName,
+                            color = p.text,
+                            fontSize = PebbleFont.cardTitle,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (thermal != null) {
+                            ContextThermalPill(
+                                text = formatThermalPillLabel(store, thermal),
+                                hot = thermal.isHot,
+                            )
+                        }
+                    }
                     if (store.bots.size > 1) {
                         Icon(painterResource(PebbleIcons.KeyboardArrowDown), contentDescription = null, tint = p.mute, modifier = Modifier.size(16.dp))
                     }
@@ -226,14 +287,39 @@ internal fun ChatTopBar(
                         busy = bot?.isBusy == true,
                         interactive = true,
                     )
-                    Text(
-                        text = botName,
-                        fontSize = PebbleFont.title,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
+                    if (compact && thermal != null) {
+                        Column(
+                            modifier = Modifier.weight(1f, fill = false),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = botName,
+                                fontSize = PebbleFont.cardTitle,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            ContextThermalPill(
+                                text = formatThermalPillLabel(store, thermal),
+                                hot = thermal.isHot,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = botName,
+                            fontSize = PebbleFont.title,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (thermal != null) {
+                            ContextThermalPill(
+                                text = formatThermalPillLabel(store, thermal),
+                                hot = thermal.isHot,
+                            )
+                        }
+                    }
                 }
             },
             actions = {

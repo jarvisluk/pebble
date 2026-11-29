@@ -579,15 +579,20 @@ func (m *MemoryConfig) EffectiveEmbedding() MemoryEmbedConfig {
 }
 
 type SessionContextConfig struct {
-	AutoRotate      *bool `json:"autoRotate,omitempty"`      // default: true
-	RecentMessages  *int  `json:"recentMessages,omitempty"`  // default: 16, clamped 0..100
-	MinRotateTokens int   `json:"minRotateTokens,omitempty"` // default: 24000
-	SeedMaxChars    int   `json:"seedMaxChars,omitempty"`    // default: 28000
-	FallbackTTLSec  int   `json:"fallbackTtlSec,omitempty"`  // default: 300
+	AutoRotate       *bool `json:"autoRotate,omitempty"`       // default: true
+	RecentMessages   *int  `json:"recentMessages,omitempty"`   // default: 16, clamped 0..100
+	MinRotateTokens  int   `json:"minRotateTokens,omitempty"`  // default: 24000
+	SeedMaxChars     int   `json:"seedMaxChars,omitempty"`     // default: 28000
+	FallbackTTLSec   int   `json:"fallbackTtlSec,omitempty"`   // default: 300
+	ShowContextStats *bool `json:"showContextStats,omitempty"` // default: false
 }
 
 func (s *SessionContextConfig) IsAutoRotate() bool {
 	return s == nil || s.AutoRotate == nil || *s.AutoRotate
+}
+
+func (s *SessionContextConfig) ShouldShowContextStats() bool {
+	return s != nil && s.ShowContextStats != nil && *s.ShowContextStats
 }
 
 func (s *SessionContextConfig) EffectiveRecentMessages() int {
@@ -638,6 +643,10 @@ func (s *SessionContextConfig) Merge(override *SessionContextConfig) *SessionCon
 			v := *s.RecentMessages
 			out.RecentMessages = &v
 		}
+		if s.ShowContextStats != nil {
+			v := *s.ShowContextStats
+			out.ShowContextStats = &v
+		}
 	}
 	if override != nil {
 		if override.AutoRotate != nil {
@@ -656,6 +665,10 @@ func (s *SessionContextConfig) Merge(override *SessionContextConfig) *SessionCon
 		}
 		if override.FallbackTTLSec > 0 {
 			out.FallbackTTLSec = override.FallbackTTLSec
+		}
+		if override.ShowContextStats != nil {
+			v := *override.ShowContextStats
+			out.ShowContextStats = &v
 		}
 	}
 	return out

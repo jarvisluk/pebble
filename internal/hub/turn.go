@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -256,8 +257,13 @@ func formatSeedMessageLine(m state.ChatMessage) string {
 }
 
 func formatRecentSeedMessages(msgs []state.ChatMessage, maxChars int) string {
+	block, _ := formatRecentSeedMessagesWithCount(msgs, maxChars)
+	return block
+}
+
+func formatRecentSeedMessagesWithCount(msgs []state.ChatMessage, maxChars int) (string, int) {
 	if len(msgs) == 0 {
-		return ""
+		return "", 0
 	}
 	if maxChars <= 0 {
 		maxChars = config.DefaultSessionSeedMaxChars
@@ -265,7 +271,7 @@ func formatRecentSeedMessages(msgs []state.ChatMessage, maxChars int) string {
 	header := "[Recent conversation window]"
 	budget := maxChars - len(header) - 1
 	if budget <= 0 {
-		return ""
+		return "", 0
 	}
 
 	// Keep the newest messages that fit within maxChars, then emit chronologically.
@@ -287,35 +293,49 @@ func formatRecentSeedMessages(msgs []state.ChatMessage, maxChars int) string {
 		used += need
 	}
 	if len(keptRev) == 0 {
-		return ""
+		return "", 0
 	}
 	lines := make([]string, 0, len(keptRev)+1)
 	lines = append(lines, header)
 	for i := len(keptRev) - 1; i >= 0; i-- {
 		lines = append(lines, keptRev[i])
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), len(keptRev)
 }
 
-func (h *Hub) estimateSeedTokens(botID string, sc *config.SessionContextConfig, excludeMsgID string) int {
-	const minEstSeedTokens = 1000
+func harnessColdStartTokens(harnessKind string) int {
+	switch strings.ToLower(strings.TrimSpace(harnessKind)) {
+	case "pi", "opencode", "dsh":
+		return 4500
+	case "claude", "codex", "agy", "codebuddy", "qoder", "grok", "trae":
+		return 10000
+	default:
+		return 6000
+	}
+}
+
+func (h *Hub) estimateSeedTokens(bot config.BotConfig, sc *config.SessionContextConfig, memorySnapshot string, excludeMsgID string) (estTokens, seedMsgs, seedChars, memChars int) {
+	estTokens = harnessColdStartTokens(bot.Harness)
+	trimmedMem := strings.TrimSpace(memorySnapshot)
+	memChars = len(trimmedMem)
+	estTokens += memChars / 3
+
 	if h.store == nil || sc == nil {
-		return minEstSeedTokens
+		return estTokens, 0, 0, memChars
 	}
 	recentLimit := sc.EffectiveRecentMessages()
 	if recentLimit <= 0 {
-		return minEstSeedTokens
+		return estTokens, 0, 0, memChars
 	}
-	msgs := h.loadRecentSeedMessages(botID, recentLimit, excludeMsgID)
+	msgs := h.loadRecentSeedMessages(bot.ID, recentLimit, excludeMsgID)
 	if len(msgs) == 0 {
-		return minEstSeedTokens
+		return estTokens, 0, 0, memChars
 	}
-	preview := formatRecentSeedMessages(msgs, sc.EffectiveSeedMaxChars())
-	est := len(preview) / 3
-	if est < minEstSeedTokens {
-		return minEstSeedTokens
-	}
-	return est
+	preview, keptCount := formatRecentSeedMessagesWithCount(msgs, sc.EffectiveSeedMaxChars())
+	seedMsgs = keptCount
+	seedChars = len(preview)
+	estTokens += seedChars / 3
+	return estTokens, seedMsgs, seedChars, memChars
 }
 
 func formatRoutineReceiptsPrefix(receipts []state.RoutineRun) string {
@@ -506,6 +526,8 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		}
 
 		turnStart := h.now()
+		var prebuiltMemSnapshot string
+		var hasPrebuiltMemSnapshot bool
 
 		// Dynamic cache-aware session rotation before calling the harness runtime.
 		if attempt == 0 && !isSlashCmd && h.store != nil &&
@@ -525,7 +547,11 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				if curCtx <= 0 {
 					curCtx = sess.LastInputTokens
 				}
-				estSeedTokens := h.estimateSeedTokens(bot.ID, sc, userMsgID)
+				if sc.IsAutoRotate() && curCtx >= sc.EffectiveMinRotateTokens() {
+					prebuiltMemSnapshot = h.buildMemorySnapshot(ctx, bot, 0)
+					hasPrebuiltMemSnapshot = true
+				}
+				estSeedTokens, seedMsgs, seedChars, memChars := h.estimateSeedTokens(bot, sc, prebuiltMemSnapshot, userMsgID)
 				dec := cachewindow.DecideRotation(cachewindow.RotationInput{
 					Profile:              prof,
 					IdleSec:              idleSec,
@@ -551,6 +577,37 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 							_ = h.store.ReassignMessageSession(userMsgID, sess.ID, sess.TurnCount+1)
 							queuedSessionID = sess.ID
 						}
+						rotRec := state.ContextRotationRecord{
+							ID:                  state.NewContextRotationID(),
+							BotID:               bot.ID,
+							OldSessionID:        prevSess.ID,
+							NewSessionID:        newSess.ID,
+							Harness:             target.Harness,
+							Provider:            target.Provider,
+							Model:               target.Model,
+							Reason:              dec.Reason,
+							IdleSec:             dec.IdleSec,
+							EffectiveTTLSec:     dec.EffectiveTTLSec,
+							HitProb:             dec.HitProb,
+							PrevContextTokens:   curCtx,
+							SeedMessages:        seedMsgs,
+							SeedChars:           seedChars,
+							MemorySnapshotChars: memChars,
+							EstSeedTokens:       estSeedTokens,
+							CreatedAt:           turnStart.UTC().Format(time.RFC3339Nano),
+						}
+						rotCopy := rotRec
+						dividerMsg := h.appendMessage(state.ChatMessage{
+							BotID:     bot.ID,
+							SessionID: newSess.ID,
+							Turn:      0,
+							Role:      "context_rotation",
+							From:      "system",
+							Text:      "",
+							Rotation:  &rotCopy,
+						})
+						rotRec.DividerMsgUID = dividerMsg.ID
+						_, _ = h.store.InsertContextRotation(rotRec)
 					}
 				}
 			}
@@ -572,7 +629,11 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		}
 		var memSnapshot string
 		if sess.TurnCount == 0 && !isSlashCmd {
-			memSnapshot = h.buildMemorySnapshot(ctx, bot, 0)
+			if hasPrebuiltMemSnapshot {
+				memSnapshot = prebuiltMemSnapshot
+			} else {
+				memSnapshot = h.buildMemorySnapshot(ctx, bot, 0)
+			}
 		}
 		effectivePrompt := h.buildTurnPromptForSession(bot, prompt, sess.TurnCount == 0, userMsgID, platPath, pendingReceipts, pendingTasks, memSnapshot)
 
@@ -731,7 +792,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		}
 
 		target := cachewindow.NormalizeTarget(bot.Harness, res.Provider, res.Model, bot.Model)
-		totalCtx := res.Usage.TotalInputTokens()
+		actualContextTokens := res.Usage.ContextTokens()
 		modelToSave := strings.TrimSpace(res.Model)
 		if modelToSave == "" {
 			modelToSave = bot.Model
@@ -747,22 +808,50 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				InputTokens:      res.Usage.InputTokens,
 				CacheReadTokens:  res.Usage.CacheReadTokens,
 				CacheWriteTokens: res.Usage.CacheWriteTokens,
-				ContextTokens:    totalCtx,
+				ContextTokens:    actualContextTokens,
 				IncrementTurn:    true,
 			}); saveErr != nil {
 				return res, fmt.Errorf("turn succeeded but failed to persist session: %w", saveErr)
 			}
 		}
 
+		// Backfill actual Turn-1 context tokens and saved tokens for a freshly rotated session.
+		if h.store != nil && prevTurnCount == 0 && sess.ID != "" && actualContextTokens > 0 {
+			if completed, cErr := h.store.CompleteContextRotationByNewSession(sess.ID, actualContextTokens); cErr == nil && completed != nil && completed.DividerMsgUID != "" {
+				if updatedMsg, ok, uErr := h.store.UpdateMessageRotation(completed.DividerMsgUID, *completed); uErr == nil && ok {
+					h.broadcast(Event{
+						Type:    "message_updated",
+						BotID:   bot.ID,
+						Payload: updatedMsg,
+					})
+				}
+			}
+		}
+
+		// Step-1 telemetry for passive online learning and per-turn cache hit rate.
+		firstTotal, firstCacheRead, firstCacheWrite, firstExact := res.Usage.FirstStepTelemetry()
+		telemetryPresent := firstCacheRead > 0 || firstCacheWrite > 0 ||
+			(firstTotal > 0 && harnessSupportsCacheTelemetry(bot.Harness))
+		var cacheHitRate *float64
+		if firstExact && telemetryPresent && firstTotal > 0 &&
+			(firstTotal >= cachewindow.MinClassifyContextTokens || turnNum > 1 || firstCacheRead > 0) {
+			rate := float64(firstCacheRead) / float64(firstTotal)
+			if rate < 0 {
+				rate = 0
+			} else if rate > 1 {
+				rate = 1
+			}
+			rounded := math.Round(rate*10000) / 10000
+			cacheHitRate = &rounded
+		}
+
 		// Passive online learning: zero extra cost observation from warm multi-turn traffic.
-		if h.store != nil && prevTurnCount >= 1 && prevContextTokens >= cachewindow.MinClassifyContextTokens && prevCacheTouchAt != "" {
+		if firstExact && h.store != nil && prevTurnCount >= 1 && prevContextTokens >= cachewindow.MinClassifyContextTokens && prevCacheTouchAt != "" {
 			if lastTouch, ok := parseTimestamp(prevCacheTouchAt); ok {
 				idleSec := int(turnStart.Sub(lastTouch).Seconds())
 				if idleSec >= 0 {
-					telemetryPresent := res.Usage.CacheReadTokens > 0 || res.Usage.CacheWriteTokens > 0 ||
-						(totalCtx > 0 && harnessSupportsCacheTelemetry(bot.Harness))
-					if usable, hit, _ := cachewindow.ClassifyHit(prevContextTokens, totalCtx, res.Usage.CacheReadTokens, res.Usage.CacheWriteTokens, telemetryPresent); usable {
-						h.recordPassiveCacheObservation(target, idleSec, hit, totalCtx, res.Usage.CacheReadTokens, res.Usage.CacheWriteTokens)
+					if usable, hit, _ := cachewindow.ClassifyHit(prevContextTokens, firstTotal, firstCacheRead, firstCacheWrite, telemetryPresent); usable {
+						h.recordPassiveCacheObservation(target, idleSec, hit, firstTotal, firstCacheRead, firstCacheWrite)
 					}
 				}
 			}
@@ -797,6 +886,8 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 					OutputTokens:     res.Usage.OutputTokens,
 					CacheReadTokens:  res.Usage.CacheReadTokens,
 					CacheWriteTokens: res.Usage.CacheWriteTokens,
+					ContextTokens:    actualContextTokens,
+					CacheHitRate:     cacheHitRate,
 				})
 			}
 		} else {
@@ -814,13 +905,25 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 					OutputTokens:     res.Usage.OutputTokens,
 					CacheReadTokens:  res.Usage.CacheReadTokens,
 					CacheWriteTokens: res.Usage.CacheWriteTokens,
+					ContextTokens:    actualContextTokens,
+					CacheHitRate:     cacheHitRate,
 				})
 			}
 			if lane.turnSentCount.Load() > 0 {
 				lane.turnMu.Lock()
 				lastMsgID := lane.turnLastMsgID
 				lane.turnMu.Unlock()
-				h.updateMessageMeta(lastMsgID, tools, res.DurationMs, res.Usage.CostUSD, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CacheReadTokens, res.Usage.CacheWriteTokens)
+				h.updateMessageTurnMeta(lastMsgID, state.MessageTurnMeta{
+					Tools:            tools,
+					DurationMs:       res.DurationMs,
+					CostUSD:          res.Usage.CostUSD,
+					InputTokens:      res.Usage.InputTokens,
+					OutputTokens:     res.Usage.OutputTokens,
+					CacheReadTokens:  res.Usage.CacheReadTokens,
+					CacheWriteTokens: res.Usage.CacheWriteTokens,
+					ContextTokens:    actualContextTokens,
+					CacheHitRate:     cacheHitRate,
+				})
 			} else if strings.TrimSpace(res.Text) != "" && isUserDirectSource(opts) {
 				h.appendMessage(state.ChatMessage{
 					BotID:            bot.ID,
@@ -836,6 +939,8 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 					OutputTokens:     res.Usage.OutputTokens,
 					CacheReadTokens:  res.Usage.CacheReadTokens,
 					CacheWriteTokens: res.Usage.CacheWriteTokens,
+					ContextTokens:    actualContextTokens,
+					CacheHitRate:     cacheHitRate,
 				})
 			}
 		}

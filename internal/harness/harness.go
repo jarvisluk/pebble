@@ -14,18 +14,63 @@ import (
 	"bot-hub/internal/config"
 )
 
-type Usage struct {
-	CostUSD            float64 `json:"costUsd,omitempty"`
-	InputTokens        int     `json:"inputTokens,omitempty"`
-	OutputTokens       int     `json:"outputTokens,omitempty"`
-	CacheReadTokens    int     `json:"cacheReadTokens,omitempty"`
-	CacheWriteTokens   int     `json:"cacheWriteTokens,omitempty"`
-	InputIncludesCache bool    `json:"inputIncludesCache,omitempty"`
+// StepUsage captures single LLM API step token usage inside a multi-step agent turn.
+type StepUsage struct {
+	InputTokens      int `json:"inputTokens,omitempty"`
+	OutputTokens     int `json:"outputTokens,omitempty"`
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
 }
 
-// TotalInputTokens returns the total prompt size in input tokens regardless of
-// whether the underlying harness reports InputTokens inclusive of cached input
-// (e.g. Codex/OpenAI) or exclusive of cached input (e.g. Claude/Pi/OpenCode).
+func (s StepUsage) totalInputTokens(includesCache bool) int {
+	if includesCache {
+		if s.CacheReadTokens > s.InputTokens {
+			return s.CacheReadTokens
+		}
+		return s.InputTokens
+	}
+	return s.InputTokens + s.CacheReadTokens + s.CacheWriteTokens
+}
+
+type Usage struct {
+	CostUSD            float64    `json:"costUsd,omitempty"`
+	InputTokens        int        `json:"inputTokens,omitempty"`
+	OutputTokens       int        `json:"outputTokens,omitempty"`
+	CacheReadTokens    int        `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens   int        `json:"cacheWriteTokens,omitempty"`
+	InputIncludesCache bool       `json:"inputIncludesCache,omitempty"`
+	Steps              int        `json:"steps,omitempty"`
+	FirstStep          *StepUsage `json:"firstStep,omitempty"`
+	LastStep           *StepUsage `json:"lastStep,omitempty"`
+	AggregatedOnly     bool       `json:"aggregatedOnly,omitempty"`
+}
+
+// RecordStep records a single LLM step's token counts into the cumulative turn
+// totals while preserving FirstStep (for prompt-cache hit/miss classification)
+// and LastStep (for true single-step context size).
+func (u *Usage) RecordStep(in, out, cacheRead, cacheWrite int) {
+	u.Steps++
+	step := StepUsage{
+		InputTokens:      in,
+		OutputTokens:     out,
+		CacheReadTokens:  cacheRead,
+		CacheWriteTokens: cacheWrite,
+	}
+	if u.FirstStep == nil {
+		first := step
+		u.FirstStep = &first
+	}
+	last := step
+	u.LastStep = &last
+	u.InputTokens += in
+	u.OutputTokens += out
+	u.CacheReadTokens += cacheRead
+	u.CacheWriteTokens += cacheWrite
+}
+
+// TotalInputTokens returns the cumulative input tokens across the turn
+// regardless of whether the underlying harness reports InputTokens inclusive of
+// cached input (e.g. Codex/OpenAI) or exclusive of cached input (e.g. Claude/Pi/OpenCode).
 func (u Usage) TotalInputTokens() int {
 	if u.InputIncludesCache {
 		if u.CacheReadTokens > u.InputTokens {
@@ -34,6 +79,29 @@ func (u Usage) TotalInputTokens() int {
 		return u.InputTokens
 	}
 	return u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens
+}
+
+// ContextTokens returns the true single-step prompt size at the end of the turn
+// (LastStep when per-step usage was captured, falling back to TotalInputTokens).
+func (u Usage) ContextTokens() int {
+	if u.LastStep != nil {
+		return u.LastStep.totalInputTokens(u.InputIncludesCache)
+	}
+	return u.TotalInputTokens()
+}
+
+// FirstStepTelemetry returns Step 1 input/cache token counts for prompt-cache
+// classification. When a harness only emits a cumulative multi-step sum
+// (AggregatedOnly == true without FirstStep), exact is false so passive
+// learning skips potentially contaminated intra-turn tool-loop cache hits.
+func (u Usage) FirstStepTelemetry() (totalInput, cacheRead, cacheWrite int, exact bool) {
+	if u.FirstStep != nil {
+		return u.FirstStep.totalInputTokens(u.InputIncludesCache), u.FirstStep.CacheReadTokens, u.FirstStep.CacheWriteTokens, true
+	}
+	if u.AggregatedOnly {
+		return 0, 0, 0, false
+	}
+	return u.TotalInputTokens(), u.CacheReadTokens, u.CacheWriteTokens, true
 }
 
 type TurnResult struct {

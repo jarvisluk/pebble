@@ -656,8 +656,9 @@ func TestCLISessionSearchCacheAndSettingsSessionContext(t *testing.T) {
 		gotProbe    map[string]any
 		gotCancel   map[string]any
 		gotDelete   map[string]any
-		gotSettings map[string]any
-		gotHistURL  string
+		gotSettings   map[string]any
+		gotHistURL    string
+		gotStatsURL   string
 	)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -667,6 +668,9 @@ func TestCLISessionSearchCacheAndSettingsSessionContext(t *testing.T) {
 			_, _ = w.Write([]byte(`{"query":"cache ttl","total":1,"returned":1,"hits":[{"messageId":"m1","excerpt":"cache ttl hit"}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/cache-windows":
 			_, _ = w.Write([]byte(`{"profiles":[{"profileKey":"claude::anthropic::claude-sonnet-4-5"}],"activeProbes":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/context-stats":
+			gotStatsURL = r.URL.String()
+			_, _ = w.Write([]byte(`{"days":7,"botId":"coder","totalCacheHitRate":0.8,"cacheHitCount":4,"cacheEvalCount":5,"rotationCount":1,"completedRotationCount":1,"avgFirstTurnContextTokens":12000,"totalSavedTokens":30000,"recentRotations":[]}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/cache-windows/probe":
 			_ = json.NewDecoder(r.Body).Decode(&gotProbe)
 			w.WriteHeader(http.StatusAccepted)
@@ -716,11 +720,18 @@ func TestCLISessionSearchCacheAndSettingsSessionContext(t *testing.T) {
 		t.Fatalf("cache delete failed: code=%d out=%s err=%s payload=%#v", code, out, errOut, gotDelete)
 	}
 
-	if out, errOut, code := run("settings", "set", "--hub-url", api.URL, "--force", "--auto-rotate=false", "--recent-messages", "20", "--min-rotate-tokens", "30000", "--fallback-ttl-sec", "600"); code != 0 || !strings.Contains(out, "sessionContext") {
+	if out, errOut, code := run("cache", "stats", "--hub-url", api.URL, "--bot", "coder", "--days", "7", "--limit", "5"); code != 0 || !strings.Contains(out, "totalSavedTokens") {
+		t.Fatalf("cache stats failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if !strings.Contains(gotStatsURL, "botId=coder") || !strings.Contains(gotStatsURL, "days=7") || !strings.Contains(gotStatsURL, "limit=5") {
+		t.Fatalf("unexpected context-stats URL: %q", gotStatsURL)
+	}
+
+	if out, errOut, code := run("settings", "set", "--hub-url", api.URL, "--force", "--auto-rotate=false", "--recent-messages", "20", "--min-rotate-tokens", "30000", "--fallback-ttl-sec", "600", "--show-context-stats=true"); code != 0 || !strings.Contains(out, "sessionContext") {
 		t.Fatalf("settings set failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 	sc, ok := gotSettings["sessionContext"].(map[string]any)
-	if !ok || sc["autoRotate"] != false || sc["recentMessages"] != float64(20) || sc["minRotateTokens"] != float64(30000) || sc["fallbackTtlSec"] != float64(600) {
+	if !ok || sc["autoRotate"] != false || sc["recentMessages"] != float64(20) || sc["minRotateTokens"] != float64(30000) || sc["fallbackTtlSec"] != float64(600) || sc["showContextStats"] != true {
 		t.Fatalf("unexpected sessionContext payload: %#v", gotSettings)
 	}
 }

@@ -38,6 +38,7 @@ data class SessionContextConfig(
     val minRotateTokens: Int? = null,
     val seedMaxChars: Int? = null,
     val fallbackTtlSec: Int? = null,
+    val showContextStats: Boolean? = null,
 )
 
 @Serializable
@@ -50,6 +51,45 @@ data class SessionRecord(
     val lastContextTokens: Int? = null,
     val lastCacheTouchAt: String? = null,
     val provider: String? = null,
+    val effectiveTtlSec: Int? = null,
+)
+
+@Serializable
+data class ContextRotationRecord(
+    val id: String = "",
+    val botId: String = "",
+    val oldSessionId: String = "",
+    val newSessionId: String = "",
+    val harness: String = "",
+    val provider: String = "",
+    val model: String = "",
+    val reason: String = "",
+    val idleSec: Int = 0,
+    val effectiveTtlSec: Int = 0,
+    val hitProb: Double = 0.0,
+    val prevContextTokens: Int = 0,
+    val seedMessages: Int = 0,
+    val seedChars: Int = 0,
+    val memorySnapshotChars: Int = 0,
+    val estSeedTokens: Int = 0,
+    val actualFirstTurnContextTokens: Int = 0,
+    val savedTokens: Int = 0,
+    val createdAt: String = "",
+    val completedAt: String = "",
+)
+
+@Serializable
+data class ContextStatsSummary(
+    val days: Int = 30,
+    val botId: String = "",
+    val totalCacheHitRate: Double = 0.0,
+    val cacheHitCount: Int = 0,
+    val cacheEvalCount: Int = 0,
+    val rotationCount: Int = 0,
+    val completedRotationCount: Int = 0,
+    val avgFirstTurnContextTokens: Int = 0,
+    val totalSavedTokens: Int = 0,
+    val recentRotations: List<ContextRotationRecord> = emptyList(),
 )
 
 @Serializable
@@ -111,6 +151,11 @@ data class ChatMessage(
     val tools: List<String>? = null,
     val durationMs: Double? = null,
     val costUsd: Double? = null,
+    val contextTokens: Int? = null,
+    val cacheReadTokens: Int? = null,
+    val cacheWriteTokens: Int? = null,
+    val cacheHitRate: Double? = null,
+    val rotation: ContextRotationRecord? = null,
 ) {
     val body: String get() = text ?: ""
 }

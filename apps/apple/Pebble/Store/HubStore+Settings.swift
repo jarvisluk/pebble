@@ -79,6 +79,15 @@ extension HubStore {
         settings = try await callAPI("/api/settings", method: "PUT", body: ["sessionContext": sessionContext])
     }
 
+    @discardableResult
+    func loadContextStats(botId: String? = nil, days: Int = 30, limit: Int = 20) async throws -> ContextStatsSummary {
+        let stats = try await performAPI {
+            try await $0.loadContextStats(botId: botId, days: days, limit: limit)
+        }
+        contextStats = stats
+        return stats
+    }
+
     // MARK: Prompt Cache Windows
 
     @discardableResult

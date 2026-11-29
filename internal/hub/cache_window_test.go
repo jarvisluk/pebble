@@ -690,3 +690,240 @@ func setSessionTouchAt(t *testing.T, store *state.Store, sessionID string, ts ti
 		t.Fatalf("update last_cache_touch_at: %v", err)
 	}
 }
+
+func TestMultiStepToolCallPreventsFalseHitAndTracksTrueContext(t *testing.T) {
+	// Turn 1: establishes 20,000 context tokens.
+	// Turn 2 (after 400s idle): 5-step tool call where Step 1 is a cache MISS
+	// (0 read, 20,500 write), and Steps 2..5 are intra-turn cache HITs!
+	// Cumulative cacheRead = 88,000 (looks like a massive HIT if summed!),
+	// cumulative totalInput = 115,000, while final Step 5 prompt size is 25,000.
+	var turn2Usage harness.Usage
+	turn2Usage.RecordStep(500, 100, 0, 20000)     // Step 1: MISS (total 20,500)
+	turn2Usage.RecordStep(200, 100, 20600, 1000)  // Step 2: intra-turn HIT
+	turn2Usage.RecordStep(200, 100, 21800, 1000)  // Step 3: intra-turn HIT
+	turn2Usage.RecordStep(200, 100, 23000, 1000)  // Step 4: intra-turn HIT
+	turn2Usage.RecordStep(200, 150, 24200, 600)   // Step 5: final prompt = 25,000
+
+	// Turn 3 (after 100s idle): AggregatedOnly tool-call turn -> must be skipped by passive learning.
+	turn3Usage := harness.Usage{
+		InputTokens:     4000,
+		CacheReadTokens: 80000,
+		AggregatedOnly:  true,
+	}
+
+	mock := &cacheTestHarness{
+		kind: "claude",
+		nextSpecs: []cacheTestTurnSpec{
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "turn 1 reply",
+				usage:    harness.Usage{InputTokens: 500, OutputTokens: 100, CacheWriteTokens: 19500},
+			},
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "turn 2 multi-step reply",
+				usage:    turn2Usage,
+			},
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "turn 3 aggregated reply",
+				usage:    turn3Usage,
+			},
+		},
+	}
+
+	autoOff := false
+	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
+		{ID: "coder", Name: "Coder", Harness: "claude", Model: "claude-sonnet-4-5"},
+	}, &config.SessionContextConfig{AutoRotate: &autoOff})
+
+	if _, err := h.Send(context.Background(), "coder", "step 1 prompt", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	sess1, _ := h.store.Get("coder")
+
+	// Turn 2 after 400s idle -> MUST classify as MISS from Step 1, NOT false HIT!
+	clockMu.Lock()
+	t0 := *clock
+	*clock = t0.Add(400 * time.Second)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, sess1.ID, t0)
+
+	if _, err := h.Send(context.Background(), "coder", "run 5 tool calls", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	sess2, _ := h.store.Get("coder")
+	if sess2.LastContextTokens != 25000 {
+		t.Fatalf("expected LastContextTokens = 25000 (Step 5 single-step size), got %d (cumulative would be %d)", sess2.LastContextTokens, turn2Usage.TotalInputTokens())
+	}
+
+	target := cachewindow.NormalizeTarget("claude", "anthropic", "claude-sonnet-4-5", "claude-sonnet-4-5")
+	obs, err := h.store.ListCacheWindowObservations(target.Key(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obs) != 1 || obs[0].Hit {
+		t.Fatalf("expected exactly 1 MISS passive observation (no false HIT contamination!), got %+v", obs)
+	}
+
+	msgs, err := h.store.ListMessages("coder", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turn2Msg *state.ChatMessage
+	for i := range msgs {
+		if msgs[i].Text == "turn 2 multi-step reply" {
+			turn2Msg = &msgs[i]
+		}
+	}
+	if turn2Msg == nil || turn2Msg.ContextTokens != 25000 || turn2Msg.CacheHitRate == nil || *turn2Msg.CacheHitRate != 0.0 {
+		t.Fatalf("expected turn 2 assistant message contextTokens=25000 cacheHitRate=0.0, got %+v", turn2Msg)
+	}
+
+	// Turn 3: AggregatedOnly -> passive learning must skip (still only 1 obs), cacheHitRate must be nil!
+	clockMu.Lock()
+	t1 := *clock
+	*clock = t1.Add(100 * time.Second)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, sess2.ID, t1)
+
+	if _, err := h.Send(context.Background(), "coder", "aggregated tool turn", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	obsAfter, err := h.store.ListCacheWindowObservations(target.Key(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obsAfter) != 1 {
+		t.Fatalf("expected AggregatedOnly turn to skip passive learning (still 1 obs), got %d: %+v", len(obsAfter), obsAfter)
+	}
+	msgs, _ = h.store.ListMessages("coder", 20)
+	var turn3Msg *state.ChatMessage
+	for i := range msgs {
+		if msgs[i].Text == "turn 3 aggregated reply" {
+			turn3Msg = &msgs[i]
+		}
+	}
+	if turn3Msg == nil || turn3Msg.CacheHitRate != nil {
+		t.Fatalf("expected AggregatedOnly turn message to have nil CacheHitRate, got %+v", turn3Msg)
+	}
+}
+
+func TestEstimateSeedTokensColdStartOverheadAndRotationDividerBackfill(t *testing.T) {
+	mock := &cacheTestHarness{
+		kind: "claude",
+		nextSpecs: []cacheTestTurnSpec{
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "initial big analysis",
+				usage:    harness.Usage{InputTokens: 4000, OutputTokens: 200, CacheWriteTokens: 46000},
+			},
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "fresh rotated turn 1",
+				usage:    harness.Usage{InputTokens: 1500, OutputTokens: 100, CacheWriteTokens: 12000},
+			},
+		},
+	}
+
+	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
+		{ID: "coder", Name: "Coder", Harness: "claude", Model: "claude-sonnet-4-5"},
+	}, &config.SessionContextConfig{
+		MinRotateTokens: 24000,
+		FallbackTTLSec:  300,
+	})
+
+	// Verify cold-start overhead by harness + memorySnapshot + recent messages.
+	sc := &config.SessionContextConfig{}
+	estPi, _, _, memPi := h.estimateSeedTokens(config.BotConfig{ID: "coder", Harness: "pi"}, sc, strings.Repeat("m", 900), "")
+	if memPi != 900 || estPi != 4500+300 {
+		t.Fatalf("pi estimateSeedTokens = (%d, mem=%d), want (4800, 900)", estPi, memPi)
+	}
+	estClaude, _, _, _ := h.estimateSeedTokens(config.BotConfig{ID: "coder", Harness: "claude"}, sc, strings.Repeat("m", 900), "")
+	if estClaude != 10000+300 {
+		t.Fatalf("claude estimateSeedTokens = %d, want 10300", estClaude)
+	}
+	estOther, _, _, _ := h.estimateSeedTokens(config.BotConfig{ID: "coder", Harness: "custom"}, sc, "", "")
+	if estOther != 6000 {
+		t.Fatalf("default estimateSeedTokens = %d, want 6000", estOther)
+	}
+
+	// Seed a probed profile so BotStatus.Session.EffectiveTTLSec reflects it.
+	target := cachewindow.NormalizeTarget("claude", "anthropic", "claude-sonnet-4-5", "claude-sonnet-4-5")
+	if err := h.store.UpsertCacheWindowProfile(state.CacheWindowProfile{
+		ProfileKey:      target.Key(),
+		Harness:         target.Harness,
+		Provider:        target.Provider,
+		Model:           target.Model,
+		Status:          cachewindow.StatusProbed,
+		LowerBoundSec:   270,
+		UpperBoundSec:   330,
+		EstimatedTTLSec: 300,
+		Confidence:      0.95,
+		SampleCount:     6,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: establishes 50,000 context tokens.
+	if _, err := h.Send(context.Background(), "coder", "analyze system", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	sts, err := h.Status("coder")
+	if err != nil || len(sts) != 1 || sts[0].Session == nil || sts[0].Session.EffectiveTTLSec != 300 {
+		t.Fatalf("expected Session.EffectiveTTLSec=300 in Status, got %+v err=%v", sts, err)
+	}
+	sess1 := sts[0].Session
+
+	// Subscribe to SSE before Turn 2 so we observe both divider creation and message_updated backfill.
+	subID, evCh := h.Subscribe()
+	defer h.Unsubscribe(subID)
+
+	clockMu.Lock()
+	t0 := *clock
+	*clock = t0.Add(500 * time.Second)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, sess1.ID, t0)
+
+	// Turn 2: triggers rotation -> inserts context_rotations + divider message -> Turn 1 completes -> backfills & broadcasts message_updated!
+	if _, err := h.Send(context.Background(), "coder", "continue after break", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotDividerUpdated *state.ChatMessage
+	drain := true
+	for drain {
+		select {
+		case ev := <-evCh:
+			if ev.Type == "message_updated" {
+				if msg, ok := ev.Payload.(state.ChatMessage); ok && msg.Role == "context_rotation" {
+					cp := msg
+					gotDividerUpdated = &cp
+				}
+			}
+		default:
+			drain = false
+		}
+	}
+	if gotDividerUpdated == nil || gotDividerUpdated.Rotation == nil {
+		t.Fatalf("expected message_updated SSE event for context_rotation divider backfill")
+	}
+	if gotDividerUpdated.Rotation.PrevContextTokens != 50000 ||
+		gotDividerUpdated.Rotation.ActualFirstTurnContextTokens != 13500 ||
+		gotDividerUpdated.Rotation.SavedTokens != 36500 {
+		t.Fatalf("unexpected backfilled divider rotation: %+v", gotDividerUpdated.Rotation)
+	}
+
+	stats, err := h.ContextStats("coder", 30, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.RotationCount != 1 || stats.CompletedRotationCount != 1 || stats.TotalSavedTokens != 36500 || stats.AvgFirstTurnContextTokens != 13500 {
+		t.Fatalf("unexpected Hub.ContextStats: %+v", stats)
+	}
+}

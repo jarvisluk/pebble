@@ -442,10 +442,7 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 					partial.Model = mod
 				}
 				if u := m.Usage; u != nil {
-					usage.InputTokens += u.Input
-					usage.OutputTokens += u.Output
-					usage.CacheReadTokens += u.CacheRead
-					usage.CacheWriteTokens += u.CacheWrite
+					usage.RecordStep(u.Input, u.Output, u.CacheRead, u.CacheWrite)
 					usage.CostUSD += u.Cost.Total
 				}
 			case "extension_ui_request":

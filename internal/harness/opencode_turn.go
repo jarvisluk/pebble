@@ -334,10 +334,7 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 					}
 				}
 				if d.Tokens != nil {
-					usage.InputTokens += d.Tokens.Input
-					usage.OutputTokens += d.Tokens.Output
-					usage.CacheReadTokens += d.Tokens.Cache.Read
-					usage.CacheWriteTokens += d.Tokens.Cache.Write
+					usage.RecordStep(d.Tokens.Input, d.Tokens.Output, d.Tokens.Cache.Read, d.Tokens.Cache.Write)
 				}
 			case "permission.asked":
 				permID := d.ID

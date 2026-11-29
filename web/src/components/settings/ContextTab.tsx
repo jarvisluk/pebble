@@ -8,6 +8,7 @@ import type {
 import { api } from '../../lib/api';
 import { translate } from '../../lib/i18n';
 import { CacheWindowsCard, type CacheProbeEvent } from './CacheWindowsCard';
+import { ContextStatsCard } from './ContextStatsCard';
 
 interface ContextTabProps {
   active: boolean;
@@ -51,12 +52,14 @@ export const ContextTab: React.FC<ContextTabProps> = ({
   );
 
   const [scAutoRotate, setScAutoRotate] = useState(true);
+  const [scShowContextStats, setScShowContextStats] = useState(false);
   const [scRecentMessages, setScRecentMessages] = useState(String(DEFAULT_RECENT_MESSAGES));
   const [scMinRotateTokens, setScMinRotateTokens] = useState(String(DEFAULT_MIN_ROTATE_TOKENS));
   const [scSeedMaxChars, setScSeedMaxChars] = useState(String(DEFAULT_SEED_MAX_CHARS));
   const [scFallbackTtlSec, setScFallbackTtlSec] = useState(String(DEFAULT_FALLBACK_TTL_SEC));
   const [touchedFields, setTouchedFields] = useState({
     scAutoRotate: false,
+    scShowContextStats: false,
     scRecentMessages: false,
     scMinRotateTokens: false,
     scSeedMaxChars: false,
@@ -68,6 +71,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
     const sc = settings?.sessionContext;
     return {
       scAutoRotate: sc?.autoRotate !== false,
+      scShowContextStats: sc?.showContextStats === true,
       scRecentMessages:
         typeof sc?.recentMessages === 'number'
           ? String(sc.recentMessages)
@@ -90,6 +94,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
   const isDirty = useMemo(() => {
     if (!settings) return false;
     if (touchedFields.scAutoRotate && scAutoRotate !== baseline.scAutoRotate) return true;
+    if (touchedFields.scShowContextStats && scShowContextStats !== baseline.scShowContextStats) return true;
     if (touchedFields.scRecentMessages && scRecentMessages.trim() !== baseline.scRecentMessages) return true;
     if (touchedFields.scMinRotateTokens && scMinRotateTokens.trim() !== baseline.scMinRotateTokens) return true;
     if (touchedFields.scSeedMaxChars && scSeedMaxChars.trim() !== baseline.scSeedMaxChars) return true;
@@ -99,6 +104,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
     settings,
     touchedFields,
     scAutoRotate,
+    scShowContextStats,
     scRecentMessages,
     scMinRotateTokens,
     scSeedMaxChars,
@@ -120,12 +126,14 @@ export const ContextTab: React.FC<ContextTabProps> = ({
   const resetDrafts = useCallback(() => {
     setTouchedFields({
       scAutoRotate: false,
+      scShowContextStats: false,
       scRecentMessages: false,
       scMinRotateTokens: false,
       scSeedMaxChars: false,
       scFallbackTtlSec: false,
     });
     setScAutoRotate(baseline.scAutoRotate);
+    setScShowContextStats(baseline.scShowContextStats);
     setScRecentMessages(baseline.scRecentMessages);
     setScMinRotateTokens(baseline.scMinRotateTokens);
     setScSeedMaxChars(baseline.scSeedMaxChars);
@@ -136,6 +144,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
   useEffect(() => {
     if (!settings) return;
     if (!touchedFields.scAutoRotate) setScAutoRotate(baseline.scAutoRotate);
+    if (!touchedFields.scShowContextStats) setScShowContextStats(baseline.scShowContextStats);
     if (!touchedFields.scRecentMessages) setScRecentMessages(baseline.scRecentMessages);
     if (!touchedFields.scMinRotateTokens) setScMinRotateTokens(baseline.scMinRotateTokens);
     if (!touchedFields.scSeedMaxChars) setScSeedMaxChars(baseline.scSeedMaxChars);
@@ -153,6 +162,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
     try {
       const scChanged =
         scAutoRotate !== baseline.scAutoRotate ||
+        scShowContextStats !== baseline.scShowContextStats ||
         scRecentMessages.trim() !== baseline.scRecentMessages ||
         scMinRotateTokens.trim() !== baseline.scMinRotateTokens ||
         scSeedMaxChars.trim() !== baseline.scSeedMaxChars ||
@@ -170,6 +180,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
         const parsedFallback = Number.parseInt(scFallbackTtlSec.trim(), 10);
         const scPayload: SessionContextConfig = {
           autoRotate: scAutoRotate,
+          showContextStats: scShowContextStats,
           recentMessages: parsedRecent,
           minRotateTokens:
             Number.isFinite(parsedMinTok) && parsedMinTok >= 0 ? parsedMinTok : DEFAULT_MIN_ROTATE_TOKENS,
@@ -187,6 +198,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
 
       setTouchedFields({
         scAutoRotate: false,
+        scShowContextStats: false,
         scRecentMessages: false,
         scMinRotateTokens: false,
         scSeedMaxChars: false,
@@ -203,6 +215,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
   }, [
     onSavingChange,
     scAutoRotate,
+    scShowContextStats,
     scRecentMessages,
     scMinRotateTokens,
     scSeedMaxChars,
@@ -224,7 +237,10 @@ export const ContextTab: React.FC<ContextTabProps> = ({
 
   return (
     <div id="sTabContext" className="tab-pane tab-anim">
-      {/* Card 1: Session Context Rotation */}
+      {/* Card 1: Context Statistics */}
+      <ContextStatsCard active={active} lang={lang} />
+
+      {/* Card 2: Session Context Rotation */}
       <section id="sSessionContextCard" className="set-card">
         <div className="set-card-hd">
           <h2>{t('sessionContextTitle')}</h2>
@@ -244,6 +260,21 @@ export const ContextTab: React.FC<ContextTabProps> = ({
             }}
           />
         </div>
+        <div className="mem-toggle-row">
+          <label htmlFor="sCtxShowStats">{t('sessionContextShowStats')}</label>
+          <button
+            type="button"
+            id="sCtxShowStats"
+            role="switch"
+            aria-checked={scShowContextStats}
+            className={`sw${scShowContextStats ? ' on' : ''}`}
+            onClick={() => {
+              setTouchedFields((prev) => ({ ...prev, scShowContextStats: true }));
+              setScShowContextStats((v) => !v);
+            }}
+          />
+        </div>
+        <div className="hint">{t('sessionContextShowStatsHint')}</div>
         <div className="two">
           <div className="fld">
             <label htmlFor="sCtxRecentMessages">{t('sessionContextRecentMessages')}</label>

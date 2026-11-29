@@ -276,12 +276,14 @@ func (h *Hub) SessionContextConfig() *config.SessionContextConfig {
 
 	autoRotate := sc.IsAutoRotate()
 	recent := sc.EffectiveRecentMessages()
+	showStats := sc.ShouldShowContextStats()
 	return &config.SessionContextConfig{
-		AutoRotate:      &autoRotate,
-		RecentMessages:  &recent,
-		MinRotateTokens: sc.EffectiveMinRotateTokens(),
-		SeedMaxChars:    sc.EffectiveSeedMaxChars(),
-		FallbackTTLSec:  sc.EffectiveFallbackTTLSec(),
+		AutoRotate:       &autoRotate,
+		RecentMessages:   &recent,
+		MinRotateTokens:  sc.EffectiveMinRotateTokens(),
+		SeedMaxChars:     sc.EffectiveSeedMaxChars(),
+		FallbackTTLSec:   sc.EffectiveFallbackTTLSec(),
+		ShowContextStats: &showStats,
 	}
 }
 
