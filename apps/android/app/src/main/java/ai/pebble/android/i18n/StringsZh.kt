@@ -979,4 +979,6 @@ internal val zhStrings: Map<String, String> = mapOf(
     "ctxThermalCold" to "冷缓存",
     "ctxWaterlineLabel" to "上下文水位",
     "ctxWaterlineTtl" to "缓存窗口 {ttl}",
+    "chatErrorTitle" to "执行失败",
+    "chatErrorShowDetails" to "查看详情",
 )

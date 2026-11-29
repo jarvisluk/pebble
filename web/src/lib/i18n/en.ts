@@ -1085,4 +1085,6 @@ export const en: Record<string, string> = {
   ctxDetailLabel: 'Context & cache',
   ctxCacheHotRemaining: 'Hot · {rem}',
   ctxCacheColdLabel: 'Cold',
+  chatErrorTitle: 'Execution failed',
+  chatErrorShowDetails: 'Show details',
 };

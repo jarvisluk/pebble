@@ -1002,5 +1002,7 @@
   "ctxThermalHot": "热缓存",
   "ctxThermalCold": "冷缓存",
   "ctxCurrentContext": "当前上下文",
-  "ctxEffectiveTtl": "缓存 TTL ~{ttl}"
+  "ctxEffectiveTtl": "缓存 TTL ~{ttl}",
+  "chatErrorTitle": "执行失败",
+  "chatErrorShowDetails": "查看详情"
 }

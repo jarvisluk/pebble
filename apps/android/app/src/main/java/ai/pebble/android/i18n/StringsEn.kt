@@ -979,4 +979,6 @@ internal val enStrings: Map<String, String> = mapOf(
     "ctxThermalCold" to "Cold",
     "ctxWaterlineLabel" to "Context",
     "ctxWaterlineTtl" to "Cache TTL {ttl}",
+    "chatErrorTitle" to "Execution failed",
+    "chatErrorShowDetails" to "Show details",
 )

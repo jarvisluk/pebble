@@ -1002,5 +1002,7 @@
   "ctxThermalHot": "Hot",
   "ctxThermalCold": "Cold",
   "ctxCurrentContext": "Context",
-  "ctxEffectiveTtl": "Cache TTL ~{ttl}"
+  "ctxEffectiveTtl": "Cache TTL ~{ttl}",
+  "chatErrorTitle": "Execution failed",
+  "chatErrorShowDetails": "Show details"
 }

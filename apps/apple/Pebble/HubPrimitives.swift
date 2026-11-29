@@ -168,7 +168,9 @@ struct HubMenuPicker<Selection: Hashable>: View {
     }
 }
 
-/// 跨平台无缝弹窗与 Inspector 顶栏外壳（消除 macOS 模态上下灰条分叉）。
+/// 跨平台无缝弹窗与 Inspector 顶栏外壳：
+/// - iOS / iPadOS：使用原生 `NavigationStack` + `.toolbar`，获得系统原生顶栏与按钮形态（含 iOS 26 Liquid Glass）。
+/// - macOS：保留顶部一体化栏位（避免系统把模态操作压到底部灰条），按钮采用系统原生样式。
 struct HubSheetScaffold<Content: View>: View {
     @Environment(\.palette) private var p
     var title: String
@@ -182,6 +184,35 @@ struct HubSheetScaffold<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
+        #if os(iOS)
+        NavigationStack {
+            content()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(p.page.ignoresSafeArea())
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    if let onClose {
+                        ToolbarItem(placement: .cancellationAction) {
+                            let closeBtn = Button(closeTitle, action: onClose)
+                            if enableCancelShortcut {
+                                closeBtn.keyboardShortcut(.cancelAction)
+                            } else {
+                                closeBtn
+                            }
+                        }
+                    }
+                    if let actionTitle, let onAction {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(action: onAction) {
+                                HubLoadingLabel(loading: loading) { Text(actionTitle) }
+                            }
+                            .disabled(actionDisabled || loading)
+                        }
+                    }
+                }
+        }
+        #else
         VStack(spacing: 0) {
             ZStack {
                 Text(title)
@@ -193,12 +224,9 @@ struct HubSheetScaffold<Content: View>: View {
                 HStack {
                     if let onClose {
                         let closeBtn = Button(closeTitle, action: onClose)
-                            .font(.system(size: AppFont.body))
-                            .foregroundStyle(p.text2)
-                            .buttonStyle(.plain)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(p.s1, in: Capsule())
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.regular)
                         if enableCancelShortcut {
                             closeBtn.keyboardShortcut(.cancelAction)
                         } else {
@@ -208,14 +236,15 @@ struct HubSheetScaffold<Content: View>: View {
                     Spacer()
                     if let actionTitle, let onAction {
                         Button(action: onAction) {
-                            HubLoadingLabel(loading: loading) { Text(actionTitle) }
+                            HubLoadingLabel(loading: loading) {
+                                Text(actionTitle)
+                                    .foregroundStyle(actionDisabled ? p.mute : p.card)
+                            }
                         }
-                        .font(.system(size: AppFont.body, weight: .semibold))
-                        .foregroundStyle(actionDisabled ? p.mute : p.card)
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(actionDisabled ? p.s1 : p.accent))
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.regular)
+                        .tint(p.accent)
                         .disabled(actionDisabled || loading)
                     }
                 }
@@ -228,6 +257,7 @@ struct HubSheetScaffold<Content: View>: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(p.page.ignoresSafeArea())
+        #endif
     }
 }
 

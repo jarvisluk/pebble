@@ -1083,4 +1083,6 @@ export const zhCN: Record<string, string> = {
   ctxDetailLabel: '上下文与缓存',
   ctxCacheHotRemaining: '热 · {rem}',
   ctxCacheColdLabel: '冷',
+  chatErrorTitle: '执行失败',
+  chatErrorShowDetails: '查看详情',
 };
