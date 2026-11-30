@@ -36,22 +36,22 @@ func TestSchedulerDreamTimerSyncAndFailover(t *testing.T) {
 	h.SetOnSchedulesChanged(s.Sync)
 	s.Start(ctx)
 
-	// Armed by default at 03:30.
-	firstNext := s.DreamNextRunAt()
-	if firstNext.IsZero() {
-		t.Fatal("expected system Dream timer armed on Start")
+	// Unarmed by default so nightly Dream never burns background tokens unexpectedly.
+	if firstNext := s.DreamNextRunAt(); !firstNext.IsZero() {
+		t.Fatalf("expected system Dream timer unarmed by default on Start, got %v", firstNext)
 	}
 
-	// Updating DailyAt via SetMemoryConfig re-arms Dream timer via Sync().
+	// Explicitly enabling Dream and setting DailyAt via SetMemoryConfig arms the Dream timer via Sync().
+	enabled := true
 	newTime := "05:15"
 	if err := h.SetMemoryConfig(hub.MemoryConfigPatch{
-		Dream: &hub.MemoryDreamConfigPatch{DailyAt: &newTime},
+		Dream: &hub.MemoryDreamConfigPatch{Enabled: &enabled, DailyAt: &newTime},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	secondNext := s.DreamNextRunAt()
 	if secondNext.IsZero() || secondNext.In(time.Local).Format("15:04") != "05:15" {
-		t.Fatalf("expected Dream timer re-armed to 05:15, got %v", secondNext)
+		t.Fatalf("expected Dream timer armed to 05:15 when explicitly enabled, got %v", secondNext)
 	}
 
 	// Standby failover guard: while primary is alive, executeMemoryDream skips.

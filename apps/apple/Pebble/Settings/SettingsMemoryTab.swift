@@ -26,7 +26,7 @@ struct SettingsMemoryTab: View {
     @State var memStatus: MemoryStatusResp?
     @State var cfgCoexistence = "auto"
     @State var cfgDisableClaudeAuto = false
-    @State var cfgDreamEnabled = true
+    @State var cfgDreamEnabled = false
     @State var cfgDreamDailyAt = "03:00"
     @State var cfgDreamModel = ""
     @State var cfgDreamMinMsgs = ""

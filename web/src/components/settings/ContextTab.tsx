@@ -51,7 +51,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
     [lang]
   );
 
-  const [scAutoRotate, setScAutoRotate] = useState(true);
+  const [scAutoRotate, setScAutoRotate] = useState(false);
   const [scShowContextStats, setScShowContextStats] = useState(false);
   const [scRecentMessages, setScRecentMessages] = useState(String(DEFAULT_RECENT_MESSAGES));
   const [scMinRotateTokens, setScMinRotateTokens] = useState(String(DEFAULT_MIN_ROTATE_TOKENS));
@@ -70,7 +70,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
   const baseline = useMemo(() => {
     const sc = settings?.sessionContext;
     return {
-      scAutoRotate: sc?.autoRotate !== false,
+      scAutoRotate: sc?.autoRotate === true,
       scShowContextStats: sc?.showContextStats === true,
       scRecentMessages:
         typeof sc?.recentMessages === 'number'

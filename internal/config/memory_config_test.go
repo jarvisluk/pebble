@@ -11,10 +11,14 @@ func TestMemoryConfigDefaultsValidationAndEnvRefs(t *testing.T) {
 	var nilMem *MemoryConfig
 	if !nilMem.IsEnabled() || nilMem.EffectiveCoexistence() != MemoryCoexistenceAuto ||
 		nilMem.EffectiveSnapshotMaxChars() != DefaultMemorySnapshotMaxChars ||
-		!nilMem.ShouldDisableClaudeAutoMemory() || !nilMem.DreamEnabled() ||
+		!nilMem.ShouldDisableClaudeAutoMemory() || nilMem.DreamEnabled() ||
 		nilMem.EffectiveDreamDailyAt() != DefaultMemoryDreamDailyAt ||
 		nilMem.EffectiveDreamMinNewMessages() != DefaultMemoryDreamMinMessages {
 		t.Fatalf("unexpected nil MemoryConfig defaults")
+	}
+	dreamOn := true
+	if !(&MemoryConfig{Dream: &MemoryDreamConfig{Enabled: &dreamOn}}).DreamEnabled() {
+		t.Fatalf("expected explicit Dream.Enabled=true to enable Dream")
 	}
 
 	invalidCases := []*MemoryConfig{

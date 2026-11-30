@@ -63,7 +63,7 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		clearDeskModel := fs.Bool("clear-desktop-model", false, "clear desktop worker model")
 		sharedUserMD := fs.String("shared-user-md", "", "shared _shared/USER.md markdown content")
 		sharedUserMDFile := fs.String("shared-user-md-file", "", "path to markdown file for _shared/USER.md")
-		autoRotate := fs.Bool("auto-rotate", true, "enable cache-aware automatic session rotation")
+		autoRotate := fs.Bool("auto-rotate", false, "enable cache-aware automatic session rotation")
 		recentMessages := fs.Int("recent-messages", 16, "number of recent messages seeded into new sessions (0-100)")
 		minRotateTokens := fs.Int("min-rotate-tokens", 24000, "minimum context tokens before auto-rotation triggers")
 		seedMaxChars := fs.Int("seed-max-chars", 28000, "maximum seed characters carried into rotated sessions")

@@ -202,7 +202,7 @@ extension SettingsMemoryTab {
         let cfg = hub.settings?.memory ?? memStatus?.config
         cfgCoexistence = (cfg?.coexistence == "isolated") ? "isolated" : "auto"
         cfgDisableClaudeAuto = cfg?.disableClaudeAutoMemory ?? false
-        cfgDreamEnabled = cfg?.dream?.enabled ?? true
+        cfgDreamEnabled = cfg?.dream?.enabled ?? false
         cfgDreamDailyAt = (cfg?.dream?.dailyAt ?? "").isEmpty ? "03:00" : (cfg?.dream?.dailyAt ?? "03:00")
         cfgDreamModel = cfg?.dream?.model ?? ""
         if let mins = cfg?.dream?.minNewMessages, mins > 0 {

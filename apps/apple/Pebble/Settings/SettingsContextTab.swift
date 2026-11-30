@@ -9,7 +9,7 @@ struct SettingsContextTab: View {
     @Binding var saved: String
     @Binding var confirm: ConfirmItem?
 
-    @State private var scAutoRotate = true
+    @State private var scAutoRotate = false
     @State private var scShowContextStats = false
     @State private var scRecentMessages = "16"
     @State private var scMinRotateTokens = "24000"
@@ -31,7 +31,7 @@ struct SettingsContextTab: View {
     }
 
     private var baseScAutoRotate: Bool {
-        hub.settings?.sessionContext?.autoRotate ?? true
+        hub.settings?.sessionContext?.autoRotate ?? false
     }
 
     private var baseScShowContextStats: Bool {

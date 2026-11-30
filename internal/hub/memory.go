@@ -82,6 +82,15 @@ func (h *Hub) memoryEnabled() bool {
 	return h.cfg.Memory.IsEnabled()
 }
 
+func (h *Hub) memoryDreamEnabled() bool {
+	h.lanesMu.RLock()
+	defer h.lanesMu.RUnlock()
+	if h.cfg == nil {
+		return false
+	}
+	return h.cfg.Memory.DreamEnabled()
+}
+
 func (h *Hub) memoryDisableClaudeAutoMemory() bool {
 	h.lanesMu.RLock()
 	defer h.lanesMu.RUnlock()

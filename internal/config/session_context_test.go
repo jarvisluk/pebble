@@ -12,13 +12,16 @@ func intPtr(v int) *int    { return &v }
 
 func TestSessionContextConfigDefaultsMergeAndValidation(t *testing.T) {
 	var nilSC *SessionContextConfig
-	if !nilSC.IsAutoRotate() ||
+	if nilSC.IsAutoRotate() ||
 		nilSC.ShouldShowContextStats() ||
 		nilSC.EffectiveRecentMessages() != DefaultSessionRecentMessages ||
 		nilSC.EffectiveMinRotateTokens() != DefaultSessionMinRotateTokens ||
 		nilSC.EffectiveSeedMaxChars() != DefaultSessionSeedMaxChars ||
 		nilSC.EffectiveFallbackTTLSec() != DefaultSessionFallbackTTLSec {
 		t.Fatalf("unexpected nil SessionContextConfig defaults")
+	}
+	if !(&SessionContextConfig{AutoRotate: boolPtr(true)}).IsAutoRotate() {
+		t.Fatalf("expected explicit AutoRotate=true to return IsAutoRotate()==true")
 	}
 
 	// Explicit 0 recentMessages must be preserved rather than defaulting to 16.

@@ -609,14 +609,15 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 			pendingTasks, _ = h.store.ListPendingTaskReceipts(bot.ID, 5)
 		}
 
+		h.lanesMu.RLock()
+		sc := bot.EffectiveSessionContext(h.cfg)
+		h.lanesMu.RUnlock()
+
 		// Dynamic cache-aware session rotation before calling the harness runtime.
-		if attempt == 0 && !isSlashCmd && h.store != nil &&
+		// Completely skipped when autoRotate is disabled (the default).
+		if sc.IsAutoRotate() && attempt == 0 && !isSlashCmd && h.store != nil &&
 			sess.TurnCount >= 1 && sess.RuntimeSessionID != "" && sess.LastCacheTouchAt != "" {
 			if lastTouch, ok := parseTimestamp(sess.LastCacheTouchAt); ok {
-				h.lanesMu.RLock()
-				sc := bot.EffectiveSessionContext(h.cfg)
-				h.lanesMu.RUnlock()
-
 				idleSec := int(turnStart.Sub(lastTouch).Seconds())
 				target := cachewindow.NormalizeTarget(bot.Harness, sess.Provider, sess.Model, bot.Model)
 				var prof cachewindow.Profile
@@ -626,7 +627,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				// Use only verified single-step LastContextTokens (never raw LastInputTokens,
 				// which may hold a 2x-15x inflated multi-step aggregated sum).
 				curCtx := sess.LastContextTokens
-				if sc.IsAutoRotate() && curCtx >= sc.EffectiveMinRotateTokens() {
+				if curCtx >= sc.EffectiveMinRotateTokens() {
 					prebuiltMemSnapshot = h.buildMemorySnapshot(ctx, bot, 0)
 					hasPrebuiltMemSnapshot = true
 				}
@@ -640,7 +641,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 					EstSeedTokens:        estSeedTokens,
 					MinRotateTokens:      sc.EffectiveMinRotateTokens(),
 					FallbackTTLSec:       sc.EffectiveFallbackTTLSec(),
-					AutoRotateEnabled:    sc.IsAutoRotate(),
+					AutoRotateEnabled:    true,
 				})
 				if dec.ShouldRotate {
 					prevSess := sess
@@ -937,10 +938,11 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		}
 
 		// Passive online learning: zero extra cost observation from warm multi-turn traffic.
+		// Only active when autoRotate or showContextStats is opted in (both default false).
 		// Skip when model/provider switched mid-session so the forced cross-model cache MISS
 		// does not poison the new model's TTL profile.
 		sameTarget := prevTarget.Key() == target.Key()
-		if firstExact && sameTarget && h.store != nil && prevTurnCount >= 1 && prevContextTokens >= cachewindow.MinClassifyContextTokens && prevCacheTouchAt != "" {
+		if (sc.IsAutoRotate() || sc.ShouldShowContextStats()) && firstExact && sameTarget && h.store != nil && prevTurnCount >= 1 && prevContextTokens >= cachewindow.MinClassifyContextTokens && prevCacheTouchAt != "" {
 			if lastTouch, ok := parseTimestamp(prevCacheTouchAt); ok {
 				idleSec := int(turnStart.Sub(lastTouch).Seconds())
 				if idleSec >= 0 {

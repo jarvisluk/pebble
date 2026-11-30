@@ -54,7 +54,7 @@ fun ContextSettingsTab(
     val primaryHarness = installedHarnesses.firstOrNull()?.id.orEmpty()
     val defaultHarness = store.settings?.defaultHarness?.takeIf { it.isNotEmpty() } ?: primaryHarness
 
-    fun currentBaseAutoRotate(): Boolean = store.settings?.sessionContext?.autoRotate ?: true
+    fun currentBaseAutoRotate(): Boolean = store.settings?.sessionContext?.autoRotate ?: false
     fun currentBaseShowContextStats(): Boolean = store.settings?.sessionContext?.showContextStats == true
     fun currentBaseRecentMessages(): Int = (store.settings?.sessionContext?.recentMessages ?: 16).coerceIn(0, 100)
     fun currentBaseMinRotateTokens(): Int = (store.settings?.sessionContext?.minRotateTokens ?: 24000).coerceAtLeast(0)

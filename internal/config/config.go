@@ -495,7 +495,7 @@ func (p PushConfig) IsEnabled() bool {
 }
 
 type MemoryDreamConfig struct {
-	Enabled        *bool  `json:"enabled,omitempty"`        // default: true
+	Enabled        *bool  `json:"enabled,omitempty"`        // default: false
 	DailyAt        string `json:"dailyAt,omitempty"`        // default: "03:30"
 	Model          string `json:"model,omitempty"`          // optional override model
 	MinNewMessages int    `json:"minNewMessages,omitempty"` // default: 4
@@ -543,7 +543,7 @@ func (m *MemoryConfig) DreamEnabled() bool {
 	if !m.IsEnabled() {
 		return false
 	}
-	return m == nil || m.Dream == nil || m.Dream.Enabled == nil || *m.Dream.Enabled
+	return m != nil && m.Dream != nil && m.Dream.Enabled != nil && *m.Dream.Enabled
 }
 
 func (m *MemoryConfig) EffectiveDreamDailyAt() string {
@@ -582,7 +582,7 @@ func (m *MemoryConfig) EffectiveEmbedding() MemoryEmbedConfig {
 }
 
 type SessionContextConfig struct {
-	AutoRotate       *bool `json:"autoRotate,omitempty"`       // default: true
+	AutoRotate       *bool `json:"autoRotate,omitempty"`       // default: false
 	RecentMessages   *int  `json:"recentMessages,omitempty"`   // default: 16, clamped 0..100
 	MinRotateTokens  int   `json:"minRotateTokens,omitempty"`  // default: 24000
 	SeedMaxChars     int   `json:"seedMaxChars,omitempty"`     // default: 28000
@@ -591,7 +591,7 @@ type SessionContextConfig struct {
 }
 
 func (s *SessionContextConfig) IsAutoRotate() bool {
-	return s == nil || s.AutoRotate == nil || *s.AutoRotate
+	return s != nil && s.AutoRotate != nil && *s.AutoRotate
 }
 
 func (s *SessionContextConfig) ShouldShowContextStats() bool {

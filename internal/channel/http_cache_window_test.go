@@ -91,7 +91,7 @@ func TestSettingsSessionContextBotPatchHistoryAndCacheWindowsEndpoints(t *testin
 	if err := json.Unmarshal(rec.Body.Bytes(), &settingsResp); err != nil {
 		t.Fatal(err)
 	}
-	if settingsResp.SessionContext == nil || !settingsResp.SessionContext.IsAutoRotate() ||
+	if settingsResp.SessionContext == nil || settingsResp.SessionContext.IsAutoRotate() ||
 		settingsResp.SessionContext.ShouldShowContextStats() ||
 		settingsResp.SessionContext.ShowContextStats == nil ||
 		settingsResp.ShowContextStats == nil || *settingsResp.ShowContextStats ||
@@ -106,14 +106,14 @@ func TestSettingsSessionContextBotPatchHistoryAndCacheWindowsEndpoints(t *testin
 	if bad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for out-of-range recentMessages, got %d %s", bad.Code, bad.Body.String())
 	}
-	upd := doReq(http.MethodPut, "/api/settings", `{"sessionContext":{"autoRotate":false,"recentMessages":20,"minRotateTokens":32000,"fallbackTtlSec":600,"showContextStats":true}}`)
+	upd := doReq(http.MethodPut, "/api/settings", `{"sessionContext":{"autoRotate":true,"recentMessages":20,"minRotateTokens":32000,"fallbackTtlSec":600,"showContextStats":true}}`)
 	if upd.Code != http.StatusOK {
 		t.Fatalf("PUT /api/settings: %d %s", upd.Code, upd.Body.String())
 	}
 	if err := json.Unmarshal(upd.Body.Bytes(), &settingsResp); err != nil {
 		t.Fatal(err)
 	}
-	if settingsResp.SessionContext.IsAutoRotate() || !settingsResp.SessionContext.ShouldShowContextStats() ||
+	if !settingsResp.SessionContext.IsAutoRotate() || !settingsResp.SessionContext.ShouldShowContextStats() ||
 		settingsResp.ShowContextStats == nil || !*settingsResp.ShowContextStats ||
 		settingsResp.SessionContext.EffectiveRecentMessages() != 20 ||
 		settingsResp.SessionContext.EffectiveMinRotateTokens() != 32000 || settingsResp.SessionContext.EffectiveFallbackTTLSec() != 600 {

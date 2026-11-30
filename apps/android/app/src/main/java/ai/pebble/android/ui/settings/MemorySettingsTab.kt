@@ -65,7 +65,7 @@ fun MemorySettingsTab(
     // Card 3: Settings & Maintenance
     var memStatus by remember { mutableStateOf<MemoryStatusResp?>(null) }
     var cfgCoexistence by remember { mutableStateOf("auto") }
-    var cfgDreamEnabled by remember { mutableStateOf(true) }
+    var cfgDreamEnabled by remember { mutableStateOf(false) }
     var cfgDreamDailyAt by remember { mutableStateOf("03:00") }
     var cfgDreamModel by remember { mutableStateOf("") }
     var cfgEmbEnabled by remember { mutableStateOf(false) }
@@ -96,7 +96,7 @@ fun MemorySettingsTab(
     fun syncConfig(cfg: MemoryConfig?) {
         if (!cfgTouched && cfg != null) {
             cfgCoexistence = cfg.coexistence?.takeIf { it == "auto" || it == "isolated" } ?: "auto"
-            cfgDreamEnabled = cfg.dream?.enabled ?: true
+            cfgDreamEnabled = cfg.dream?.enabled ?: false
             cfgDreamDailyAt = cfg.dream?.dailyAt.orEmpty().ifBlank { "03:00" }
             cfgDreamModel = cfg.dream?.model.orEmpty()
             cfgEmbEnabled = cfg.embedding?.enabled == true
@@ -120,7 +120,7 @@ fun MemorySettingsTab(
         val cfg = currentBaseCfg()
         return cfgTouched && (
             cfgCoexistence != (cfg?.coexistence?.takeIf { it == "auto" || it == "isolated" } ?: "auto") ||
-                cfgDreamEnabled != (cfg?.dream?.enabled ?: true) ||
+                cfgDreamEnabled != (cfg?.dream?.enabled ?: false) ||
                 cfgDreamDailyAt.trim() != (cfg?.dream?.dailyAt.orEmpty().ifBlank { "03:00" }) ||
                 cfgDreamModel.trim() != cfg?.dream?.model.orEmpty().trim() ||
                 cfgEmbEnabled != (cfg?.embedding?.enabled == true) ||

@@ -171,9 +171,11 @@ func TestCacheAwareAutoRotationAndRollingSeed(t *testing.T) {
 		},
 	}
 
+	autoOn := true
 	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
 		{ID: "coder", Name: "Coder", Harness: "claude", Model: "claude-sonnet-4-5"},
 	}, &config.SessionContextConfig{
+		AutoRotate:      &autoOn,
 		MinRotateTokens: 24000,
 		FallbackTTLSec:  300,
 	})
@@ -320,10 +322,12 @@ func TestCacheRotationSkippedWhenSmallContextOrDisabled(t *testing.T) {
 		},
 	}
 
+	autoOn := true
 	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
 		{ID: "small", Name: "Small", Harness: "claude", Model: "claude-sonnet-4-5"},
 		{ID: "disabled", Name: "Disabled", Harness: "claude", Model: "claude-sonnet-4-5", SessionContext: &config.SessionContextConfig{AutoRotate: &autoOff}},
 	}, &config.SessionContextConfig{
+		AutoRotate:      &autoOn,
 		MinRotateTokens: 24000,
 		FallbackTTLSec:  300,
 	})
@@ -399,10 +403,12 @@ func TestPassiveCacheLearningUpdatesProfile(t *testing.T) {
 	}
 
 	autoOff := false
+	showOn := true
 	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
 		{ID: "pi-bot", Name: "Pi Bot", Harness: "pi", Model: "openrouter/anthropic/claude-sonnet-4-5"},
 	}, &config.SessionContextConfig{
-		AutoRotate: &autoOff,
+		AutoRotate:       &autoOff,
+		ShowContextStats: &showOn,
 	})
 
 	if _, err := h.Send(context.Background(), "pi-bot", "turn 1", SendOptions{Source: "web"}); err != nil {
@@ -736,9 +742,10 @@ func TestMultiStepToolCallPreventsFalseHitAndTracksTrueContext(t *testing.T) {
 	}
 
 	autoOff := false
+	showOn := true
 	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
 		{ID: "coder", Name: "Coder", Harness: "claude", Model: "claude-sonnet-4-5"},
-	}, &config.SessionContextConfig{AutoRotate: &autoOff})
+	}, &config.SessionContextConfig{AutoRotate: &autoOff, ShowContextStats: &showOn})
 
 	if _, err := h.Send(context.Background(), "coder", "step 1 prompt", SendOptions{Source: "web"}); err != nil {
 		t.Fatal(err)
@@ -831,9 +838,11 @@ func TestEstimateSeedTokensColdStartOverheadAndRotationDividerBackfill(t *testin
 		},
 	}
 
+	autoOn := true
 	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
 		{ID: "coder", Name: "Coder", Harness: "claude", Model: "claude-sonnet-4-5"},
 	}, &config.SessionContextConfig{
+		AutoRotate:      &autoOn,
 		MinRotateTokens: 24000,
 		FallbackTTLSec:  300,
 	})
@@ -941,9 +950,10 @@ func TestAuditFixesZeroHiddenFlushNoDoubleSeedModelSwitchAndProbeGuards(t *testi
 				}
 			},
 		}
+		autoOn := true
 		h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
 			{ID: "b1", Name: "B1", Harness: "pi", Model: "anthropic/claude-sonnet-4-5"},
-		}, &config.SessionContextConfig{MinRotateTokens: 24000, FallbackTTLSec: 300})
+		}, &config.SessionContextConfig{AutoRotate: &autoOn, MinRotateTokens: 24000, FallbackTTLSec: 300})
 
 		target := cachewindow.NormalizeTarget("pi", "anthropic", "claude-sonnet-4-5", "anthropic/claude-sonnet-4-5")
 		_ = h.store.UpsertCacheWindowProfile(state.CacheWindowProfile{
@@ -989,9 +999,10 @@ func TestAuditFixesZeroHiddenFlushNoDoubleSeedModelSwitchAndProbeGuards(t *testi
 				{provider: "anthropic", model: "claude-sonnet-4-5", text: "retry ok", usage: harness.Usage{InputTokens: 12000}},
 			},
 		}
+		autoOn := true
 		h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
 			{ID: "b2", Name: "B2", Harness: "pi", Model: "anthropic/claude-sonnet-4-5"},
-		}, &config.SessionContextConfig{MinRotateTokens: 24000, FallbackTTLSec: 300})
+		}, &config.SessionContextConfig{AutoRotate: &autoOn, MinRotateTokens: 24000, FallbackTTLSec: 300})
 
 		if _, err := h.Send(context.Background(), "b2", "hello before reset", SendOptions{Source: "web"}); err != nil {
 			t.Fatal(err)
@@ -1051,9 +1062,10 @@ func TestAuditFixesZeroHiddenFlushNoDoubleSeedModelSwitchAndProbeGuards(t *testi
 				{provider: "anthropic", model: "claude-opus-4-6", text: "t2", usage: harness.Usage{InputTokens: 10500, CacheReadTokens: 0, CacheWriteTokens: 10500}},
 			},
 		}
+		showOn := true
 		h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
 			{ID: "b3", Name: "B3", Harness: "pi", Model: "anthropic/claude-sonnet-4-5"},
-		}, nil)
+		}, &config.SessionContextConfig{ShowContextStats: &showOn})
 
 		if _, err := h.Send(context.Background(), "b3", "first", SendOptions{Source: "web"}); err != nil {
 			t.Fatal(err)
@@ -1133,6 +1145,44 @@ func TestAuditFixesZeroHiddenFlushNoDoubleSeedModelSwitchAndProbeGuards(t *testi
 		// Profile 1 must NOT be resurrected after probe goroutine exits.
 		if _, found, err := h.store.GetCacheWindowProfile(job1.ProfileKey); err != nil || found {
 			t.Fatalf("deleted profile %q was resurrected! found=%v err=%v", job1.ProfileKey, found, err)
+		}
+	})
+
+	t.Run("default_config_disables_auto_rotation_and_passive_cache_measurement", func(t *testing.T) {
+		mock := &cacheTestHarness{
+			kind: "claude",
+			nextSpecs: []cacheTestTurnSpec{
+				{provider: "anthropic", model: "claude-sonnet-4-5", text: "warm", usage: harness.Usage{InputTokens: 4000, CacheWriteTokens: 46000}},
+				{provider: "anthropic", model: "claude-sonnet-4-5", text: "after idle", usage: harness.Usage{InputTokens: 50000, CacheReadTokens: 0, CacheWriteTokens: 50000}},
+			},
+		}
+		h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
+			{ID: "default-bot", Name: "Default", Harness: "claude", Model: "claude-sonnet-4-5"},
+		}, nil)
+
+		if _, err := h.Send(context.Background(), "default-bot", "first", SendOptions{Source: "web"}); err != nil {
+			t.Fatal(err)
+		}
+		s1, _ := h.store.Get("default-bot")
+		clockMu.Lock()
+		t0 := *clock
+		*clock = t0.Add(15 * time.Minute)
+		clockMu.Unlock()
+		setSessionTouchAt(t, h.store, s1.ID, t0)
+
+		if _, err := h.Send(context.Background(), "default-bot", "second after 15m", SendOptions{Source: "web"}); err != nil {
+			t.Fatal(err)
+		}
+		s2, _ := h.store.Get("default-bot")
+		if s2.ID != s1.ID {
+			t.Fatalf("expected default config not to auto-rotate session, rotated %s -> %s", s1.ID, s2.ID)
+		}
+		target := cachewindow.NormalizeTarget("claude", "anthropic", "claude-sonnet-4-5", "claude-sonnet-4-5")
+		if obs, err := h.store.ListCacheWindowObservations(target.Key(), 10); err != nil || len(obs) != 0 {
+			t.Fatalf("expected zero passive cache observations in default config, got len=%d err=%v", len(obs), err)
+		}
+		if _, found, err := h.store.GetCacheWindowProfile(target.Key()); err != nil || found {
+			t.Fatalf("expected no cache profile created in default config, found=%v err=%v", found, err)
 		}
 	})
 }

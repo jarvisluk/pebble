@@ -279,7 +279,10 @@ func (h *Hub) collectDismissedHints(botID string) []string {
 }
 
 func (h *Hub) triggerSessionFlushAsync(botID, sessionID, reason string) {
-	if h.memory == nil || h.store == nil || !h.memoryEnabled() {
+	// Only run background LLM session flush when automatic memory consolidation
+	// (memory.dream.enabled) is explicitly enabled (off by default to prevent
+	// silent background token spend on /reset or session overflow).
+	if h.memory == nil || h.store == nil || !h.memoryDreamEnabled() {
 		return
 	}
 	h.closeMu.Lock()

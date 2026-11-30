@@ -341,7 +341,33 @@ func TestMemoryDreamAndSessionRotateFlushWiring(t *testing.T) {
 		t.Fatal("expected Dream run to pass configured dream.Model to RunIsolated")
 	}
 
-	// RotateSession without handoff note on TurnCount>=3 triggers async flush into memory/daily/YYYY-MM-DD.md.
+	// With Dream disabled by default, RotateSession must NOT trigger hidden background memory_flush LLM calls.
+	capH.mu.Lock()
+	callsBeforeDefaultRotate := len(capH.calls)
+	capH.mu.Unlock()
+	if _, err := h.RotateSession("a", "", false); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	capH.mu.Lock()
+	callsAfterDefaultRotate := len(capH.calls)
+	capH.mu.Unlock()
+	if callsAfterDefaultRotate != callsBeforeDefaultRotate {
+		t.Fatalf("expected zero background memory_flush calls when Dream is disabled by default, got %d extra calls", callsAfterDefaultRotate-callsBeforeDefaultRotate)
+	}
+
+	// Explicitly opt in to Dream consolidation; then RotateSession (>=3 turns) triggers async flush.
+	dreamOn := true
+	if err := h.SetMemoryConfig(MemoryConfigPatch{
+		Dream: &MemoryDreamConfigPatch{Enabled: &dreamOn},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := h.Send(context.Background(), "a", "opted-in turn message", SendOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := h.RotateSession("a", "", false); err != nil {
 		t.Fatal(err)
 	}
