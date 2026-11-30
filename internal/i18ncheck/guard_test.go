@@ -3,6 +3,7 @@ package i18ncheck
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -279,6 +280,7 @@ func TestNoClientCodeCJKLeaks(t *testing.T) {
 func TestEnglishResourcesNoCJK(t *testing.T) {
 	root := repoRoot(t)
 	candidates := []string{
+		"i18n/en.json",
 		"apps/apple/Pebble/strings-en.json",
 		"apps/apple/Pebble/en.lproj/InfoPlist.strings",
 		"apps/apple/Pebble/en.lproj/Localizable.strings",
@@ -452,5 +454,69 @@ func assertSameKeys(t *testing.T, nameA string, a map[string]bool, nameB string,
 	if len(onlyA) > 0 || len(onlyB) > 0 {
 		t.Fatalf("key mismatch between %s and %s:\n  only in %s: %v\n  only in %s: %v",
 			nameA, nameB, nameA, onlyA, nameB, onlyB)
+	}
+}
+
+func TestCanonicalI18nSync(t *testing.T) {
+	root := repoRoot(t)
+
+	// Verify canonical scope key parity in pure Go as a fast baseline.
+	enScopes := readCanonicalScopes(t, filepath.Join(root, "i18n/en.json"))
+	zhScopes := readCanonicalScopes(t, filepath.Join(root, "i18n/zh-CN.json"))
+	for _, scope := range []string{"shared", "native", "web_apple", "web_android", "web", "apple", "android"} {
+		assertSameKeys(t, "i18n/en.json:"+scope, enScopes[scope], "i18n/zh-CN.json:"+scope, zhScopes[scope])
+	}
+
+	// Delegate full schema, duplicate-key, override, and byte-for-byte sync checks
+	// to the single-source generator script so renderer logic is never duplicated.
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		pyBin, err = exec.LookPath("python")
+		if err != nil {
+			t.Fatalf("python3 not found in PATH; required to verify canonical i18n sync")
+		}
+	}
+
+	scriptPath := filepath.Join(root, "scripts/sync_i18n.py")
+	cmd := exec.Command(pyBin, scriptPath, "--check", "--root", root)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("canonical i18n sync check failed (%v):\n%s", err, strings.TrimSpace(string(out)))
+	}
+}
+
+func readCanonicalScopes(t *testing.T, path string) map[string]map[string]bool {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var doc struct {
+		Shared     map[string]string `json:"shared"`
+		Native     map[string]string `json:"native"`
+		WebApple   map[string]string `json:"web_apple"`
+		WebAndroid map[string]string `json:"web_android"`
+		Web        map[string]string `json:"web"`
+		Apple      map[string]string `json:"apple"`
+		Android    map[string]string `json:"android"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	toSet := func(m map[string]string) map[string]bool {
+		out := make(map[string]bool, len(m))
+		for k := range m {
+			out[k] = true
+		}
+		return out
+	}
+	return map[string]map[string]bool{
+		"shared":      toSet(doc.Shared),
+		"native":      toSet(doc.Native),
+		"web_apple":   toSet(doc.WebApple),
+		"web_android": toSet(doc.WebAndroid),
+		"web":         toSet(doc.Web),
+		"apple":       toSet(doc.Apple),
+		"android":     toSet(doc.Android),
 	}
 }
