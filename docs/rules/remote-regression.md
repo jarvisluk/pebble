@@ -30,36 +30,51 @@
 ```bash
 PEBBLE_E2E_REMOTE_SSH="mac-mini"
 PEBBLE_E2E_HARNESS="opencode"
-PEBBLE_E2E_MODEL="opencode/hy4-flash-free"
+PEBBLE_E2E_MODEL="magpie/acer/auto/hy4flash-free"
 ```
+
+### 任务预设（`--task`）
+
+| 预设 | 说明 | 覆盖能力 |
+|---|---|---|
+| `desktop`（默认） | 打开 Mac 计算器、`agent-desktop` 点击屏幕按钮计算并截屏、关闭计算器、`send_message` 回传口令与截图 | 模型推理 + 工具调用 + 远端 Accessibility 与 Screen Recording TCC + 图片气泡渲染 |
+| `screen` | 打开 Mac 计算器、真实截屏回传并关闭（不依赖 Accessibility 按钮点击） | 模型推理 + 工具调用 + Screen Recording TCC + 图片气泡渲染 |
+| `tool` | 写入并读取临时工作区探针文件后经 `send_message` 回传 | 模型推理 + 文件/工作区工具调用（不碰桌面窗口） |
+| `smoke` | 轻量单轮确定性计算后经 `send_message` 回传 | 模型通路 + MCP `send_message` + SSE 渲染 |
 
 ### 常用命令
 
 ```bash
-# 快速冒烟（仅 macOS + Web，不重编，约几十秒）
-make e2e-remote E2E_ARGS="--remote-ssh mac-mini --platforms macos,web --harness opencode --model opencode/hy4-flash-free"
+# 快速冒烟（仅 macOS + Web，不重编，使用真工具 + 屏幕截屏）
+make e2e-remote E2E_ARGS="--remote-ssh mac-mini --platforms macos,web --harness opencode --model magpie/acer/auto/hy4flash-free --task screen"
 
-# 更新远端 Mac mini 后，对已构建的 macOS + Web 做真实回归
-make e2e-remote E2E_ARGS="--update-remote --remote-ssh mac-mini --platforms macos,web --harness opencode --model opencode/hy4-flash-free"
+# 更新远端 Mac mini 后，执行默认 desktop（含辅助功能点击屏幕）回归
+make e2e-remote E2E_ARGS="--update-remote --remote-ssh mac-mini --platforms macos,web --harness opencode --model magpie/acer/auto/hy4flash-free --task desktop"
 
 # 同时测试 App 内 ChatSettingsSheet 切换模型 UI
 python3 scripts/e2e/remote_regression.py \
   --remote-ssh mac-mini \
   --platforms macos \
   --harness opencode \
-  --model opencode/hy4-flash-free \
-  --ui-switch-model
-
-# 进阶工具调用链路（在临时 Bot 工作区写入探针文件并让模型读取回传）
-python3 scripts/e2e/remote_regression.py \
-  --remote-ssh mac-mini \
-  --platforms macos,web \
-  --harness opencode \
-  --model opencode/hy4-flash-free \
-  --task tool
+  --model magpie/acer/auto/hy4flash-free \
+  --ui-switch-model \
+  --task desktop
 ```
 
-## 3. 安全与防污染边界
+## 3. 实测耗时与分层触发建议
+
+基于 MacBook Pro（本地）→ Mac mini（远端 Tailcat）使用 `opencode` / `magpie/acer/auto/hy4flash-free` 执行 `--task screen` 的实测数据：
+
+| 档位 | 典型命令 / 范围 | 实测耗时 | 适用时机 |
+|---|---|---:|---|
+| 轻量双端验证（不重编） | `--platforms macos,web --task screen` | ~1.5–2 min | 验证远端连接、模型调用或单端修复 |
+| 更新远端 + 双端验证 | 增量 `make web && make app` + `--update-remote --platforms macos,web` | ~3 min | 合并重要改动并更新 Mac mini 后 |
+| 全量 5 端回归（不重编） | `--platforms macos,web,android,ios,ipad --task screen` | ~3.5–5.2 min | 协议 / 隧道 / Deep Link / 跨端聊天大改动 |
+| 全量冷编译 5 端 + 发版 + 5 端回归 | 含 iOS/Android 重编 + 远端部署 + 5 端验证 | ~8–9 min | 正式发版前或跨端大重构合入前 |
+
+> 说明：远端运行 `--task desktop`（通过 `agent-desktop` 点击屏幕按钮）前，需先在远端 Mac 的「系统设置 → 隐私与安全性 → 辅助功能」中勾选 `Pebble`；若仅开启了屏幕录制权限，请先使用 `--task screen`。
+
+## 4. 安全与防污染边界
 
 - 所有 `#token=...` 与 `Bearer ...` 在日志、`report.json`、`report.md` 中自动脱敏为 `***`，绝不写入仓库目录；
 - 删除 Bot 前严格校验 `e2e-reg-` 前缀白名单；

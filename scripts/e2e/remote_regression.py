@@ -130,6 +130,53 @@ def is_safe_temp_bot_id(bot_id: str) -> bool:
     return bool(re.fullmatch(r"e2e-reg-[a-z0-9-]+", bot_id.strip()))
 
 
+SCREEN_BOT_INSTRUCTIONS = (
+    "You are an ephemeral automated end-to-end regression test bot running on macOS. "
+    "When the user sends `RUN_E2E_SCREEN <A> + <B> TAG=<TAG>`, do NOT search for skills, "
+    "do NOT request takeover, and NEVER reuse a screenshot from an earlier turn; "
+    "immediately run these exact steps:\n"
+    "1. Run a fresh shell command to open Calculator on screen (`open -a Calculator && sleep 1.2`), "
+    "capture a NEW screenshot of Calculator to `calc_proof_<TAG>.png` in your current workspace "
+    "(`agent-desktop screenshot --app Calculator calc_proof_<TAG>.png || screencapture -x calc_proof_<TAG>.png`), "
+    "and close Calculator (`osascript -e 'tell application \"Calculator\" to quit' || pkill -x Calculator || true`).\n"
+    "2. Call the `send_message` MCP tool with `text` set to ONLY `PEBBLE_E2E_OK:<TAG>:<SUM>` "
+    "(replacing `<SUM>` with the exact integer `<A> + <B>`, no extra words) and `images` set to "
+    "`[\"calc_proof_<TAG>.png\"]`."
+)
+
+
+def make_screen_task(run_id: str) -> tuple[str, str]:
+    a = random.randint(14, 48)
+    b = random.randint(12, 49)
+    expected = f"PEBBLE_E2E_OK:{run_id}:{a + b}"
+    prompt = f"RUN_E2E_SCREEN {a} + {b} TAG={run_id}"
+    return prompt, expected
+
+
+DESKTOP_BOT_INSTRUCTIONS = (
+    "You are an ephemeral automated end-to-end regression test bot running on macOS. "
+    "When the user sends `RUN_E2E_DESKTOP <A> + <B> TAG=<TAG>`, do NOT search for skills "
+    "and NEVER reuse a screenshot from an earlier turn; immediately run these exact steps:\n"
+    "1. Use shell with `agent-desktop` to launch Calculator (`agent-desktop launch Calculator`), "
+    "snapshot its window (`agent-desktop snapshot --app Calculator -i --compact`), "
+    "and click the on-screen Calculator buttons to compute `<A> + <B> =`.\n"
+    "2. Save a NEW screenshot of Calculator to `calc_proof_<TAG>.png` in your current workspace "
+    "(`agent-desktop screenshot --app Calculator calc_proof_<TAG>.png`).\n"
+    "3. Close Calculator cleanly (`agent-desktop close-app Calculator`).\n"
+    "4. Call the `send_message` MCP tool with `text` set to ONLY `PEBBLE_E2E_OK:<TAG>:<SUM>` "
+    "(replacing `<SUM>` with the exact integer `<A> + <B>`, no extra words) and `images` set to "
+    "`[\"calc_proof_<TAG>.png\"]` if the file was created."
+)
+
+
+def make_desktop_task(run_id: str) -> tuple[str, str]:
+    a = random.randint(14, 48)
+    b = random.randint(12, 49)
+    expected = f"PEBBLE_E2E_OK:{run_id}:{a + b}"
+    prompt = f"RUN_E2E_DESKTOP {a} + {b} TAG={run_id}"
+    return prompt, expected
+
+
 def make_smoke_task(run_id: str) -> tuple[str, str]:
     a = random.randint(13, 47)
     b = random.randint(11, 39)
@@ -281,6 +328,10 @@ class HubClient:
             timeout=15,
         )
         return list(res.get("messages") or [])
+
+    def takeovers(self) -> list[dict[str, Any]]:
+        res = self.request("GET", "/api/desktop/takeovers", timeout=10)
+        return list(res.get("items") or [])
 
     def write_workspace_file(self, bot_id: str, rel_path: str, content: str) -> None:
         q = urllib.parse.urlencode({"path": rel_path})
@@ -572,10 +623,13 @@ def wait_for_model_reply(
     expected_model: str,
     min_msg_count: int,
     timeout_sec: int,
+    require_tools: bool = False,
 ) -> dict[str, Any]:
     """Poll remote Hub until the bot finishes the turn and verify server-side outcome."""
     deadline = time.monotonic() + timeout_sec
     saw_user_msg = False
+    mismatch_since: float | None = None
+    tools_missing_since: float | None = None
     while time.monotonic() < deadline:
         msgs = client.messages(bot_id, limit=50)
         bot = client.bot_detail(bot_id)
@@ -592,6 +646,15 @@ def wait_for_model_reply(
         if stopped and not bool(bot.get("busy") or bot.get("isBusy")):
             raise RegressionError("Bot turn ended with system 'Stopped' message before producing reply")
 
+        # Fail fast if the bot requested human takeover (e.g. macOS Accessibility TCC gate).
+        try:
+            active_takeovers = [t for t in client.takeovers() if t.get("botId") == bot_id]
+        except Exception:
+            active_takeovers = []
+        if active_takeovers:
+            reason = active_takeovers[-1].get("reason") or "human takeover requested"
+            raise RegressionError(f"Blocked by human takeover request on remote host: {reason}")
+
         assistant_hits = [
             m for m in new_msgs
             if m.get("role") == "assistant" and expected_token in (m.get("text") or m.get("body") or "")
@@ -604,24 +667,66 @@ def wait_for_model_reply(
 
         if assistant_hits and not is_busy:
             hit = assistant_hits[-1]
+            all_tools: list[str] = []
+            for m in new_msgs:
+                for t in (m.get("tools") or []):
+                    if t not in all_tools:
+                        all_tools.append(str(t))
+            if require_tools and not all_tools:
+                if tools_missing_since is None:
+                    tools_missing_since = time.monotonic()
+                if time.monotonic() - tools_missing_since < 3.0:
+                    time.sleep(0.5)
+                    continue
             return verify_bot_binding_and_reply(
                 bot=bot,
                 reply=hit,
                 role="assistant",
                 expected_harness=expected_harness,
                 expected_model=expected_model,
+                tools_override=all_tools,
+                require_tools=require_tools,
             )
 
         if saw_user_msg and not is_busy and agent_reply_hits:
             hit = agent_reply_hits[-1]
+            all_tools = []
+            for m in new_msgs:
+                for t in (m.get("tools") or []):
+                    if t not in all_tools:
+                        all_tools.append(str(t))
+            if require_tools and not all_tools:
+                if tools_missing_since is None:
+                    tools_missing_since = time.monotonic()
+                if time.monotonic() - tools_missing_since < 3.0:
+                    time.sleep(0.5)
+                    continue
             return verify_bot_binding_and_reply(
                 bot=bot,
                 reply=hit,
                 role="agent_reply",
                 expected_harness=expected_harness,
                 expected_model=expected_model,
+                tools_override=all_tools,
+                require_tools=require_tools,
                 warning="Model replied via collapsed agent_reply instead of MCP send_message",
             )
+        tools_missing_since = None
+
+        # Fail fast if the bot finished its turn with a reply that does NOT contain expected_token.
+        non_matching_replies = [
+            m for m in new_msgs if m.get("role") in ("assistant", "agent_reply")
+        ]
+        if saw_user_msg and not is_busy and non_matching_replies:
+            if mismatch_since is None:
+                mismatch_since = time.monotonic()
+            elif time.monotonic() - mismatch_since >= 2.5:
+                snippet = (non_matching_replies[-1].get("text") or non_matching_replies[-1].get("body") or "").strip()[:240]
+                raise RegressionError(
+                    f"Turn finished without expected token {expected_token!r}; bot replied: {snippet}"
+                )
+        else:
+            mismatch_since = None
 
         time.sleep(0.6)
 
@@ -637,6 +742,8 @@ def verify_bot_binding_and_reply(
     role: str,
     expected_harness: str,
     expected_model: str,
+    tools_override: list[str] | None = None,
+    require_tools: bool = False,
     warning: str = "",
 ) -> dict[str, Any]:
     actual_harness = (bot.get("harness") or "").strip()
@@ -649,13 +756,18 @@ def verify_bot_binding_and_reply(
         raise RegressionError(
             f"Model mismatch on bot: got {actual_model!r}, expected {expected_model!r}"
         )
+    tools = tools_override if tools_override is not None else list(reply.get("tools") or [])
+    if require_tools and not tools:
+        raise RegressionError("Task required tool execution, but no tool calls were recorded in the turn")
+    media = reply.get("media") or []
     return {
         "replyRole": role,
         "harness": actual_harness,
         "model": actual_model,
         "durationMs": reply.get("durationMs") or 0,
         "costUsd": reply.get("costUsd") or 0.0,
-        "tools": reply.get("tools") or [],
+        "tools": tools,
+        "mediaCount": len(media),
         "sessionId": (bot.get("session") or {}).get("sessionId") or "",
         "turnCount": (bot.get("session") or {}).get("turnCount") or 0,
         "warning": warning,
@@ -719,6 +831,7 @@ def run_macos_platform(
     timeout_sec: int,
     report_dir: Path,
     secrets: list[str],
+    require_tools: bool = False,
 ) -> dict[str, Any]:
     agent_desktop = resolve_binary(
         "agent-desktop",
@@ -840,10 +953,11 @@ def run_macos_platform(
 
         min_count = len(client.messages(bot_id, limit=50))
         with StageTimer(timers, "send_and_model_turn"):
-            run_cmd([agent_desktop, "set-value", "--session", ad_session, composer_ref, prompt], env=ad_env, check=False, timeout=20, secrets=secrets)
-            time.sleep(0.35)
+            sv = run_cmd([agent_desktop, "set-value", "--session", ad_session, composer_ref, prompt], env=ad_env, check=False, timeout=20, secrets=secrets)
+            print(f"[e2e] macos set-value rc={sv.returncode} ref={composer_ref}", file=sys.stderr, flush=True)
+            time.sleep(0.4)
 
-            def _find_send_node() -> tuple[str, bool]:
+            def _find_send_node() -> tuple[str, bool, str]:
                 sn = run_cmd(
                     [agent_desktop, "snapshot", "--session", ad_session, "--window-id", wid, "--max-depth", "25", "-i", "--compact"],
                     env=ad_env,
@@ -851,7 +965,7 @@ def run_macos_platform(
                     timeout=15,
                 )
                 if sn.returncode != 0 or not sn.stdout.strip():
-                    return "", False
+                    return "", False, ""
                 rlist: list[dict[str, Any]] = []
                 extract_refs_from_agent_desktop(json.loads(sn.stdout), rlist)
                 for nd in rlist:
@@ -860,20 +974,32 @@ def run_macos_platform(
                     if ident == "chat.composer.send" or nm in ("Send", "发送", "Send message", "发送消息"):
                         states = nd.get("states") or []
                         disabled = ("disabled" in states) or (nd.get("enabled") is False)
-                        return node_ref(nd), (not disabled)
-                return "", False
+                        return node_ref(nd), (not disabled), f"ident={ident} name={nm} states={states}"
+                return "", False, f"not_found_among_{len(rlist)}_refs"
 
-            fresh_send, send_enabled = _find_send_node()
+            fresh_send, send_enabled, dbg = _find_send_node()
+            print(f"[e2e] macos send_node ref={fresh_send} enabled={send_enabled} ({dbg})", file=sys.stderr, flush=True)
             if not send_enabled:
-                # Fallback if SwiftUI NSTextView didn't observe AXValue mutation: use semantic type.
-                run_cmd([agent_desktop, "type", "--session", ad_session, composer_ref, prompt], env=ad_env, check=False, timeout=20, secrets=secrets)
-                time.sleep(0.35)
-                fresh_send, send_enabled = _find_send_node()
+                # SwiftUI TextField(..., axis: .vertical) on macOS may ignore raw AXValue set-value;
+                # fall back to headed physical typing on the exact composer ref (takes ~0.2s for short prompt).
+                tp = run_cmd(
+                    [agent_desktop, "--headed", "type", "--session", ad_session, composer_ref, prompt],
+                    env=ad_env,
+                    check=False,
+                    timeout=25,
+                    secrets=secrets,
+                )
+                print(f"[e2e] macos headed type fallback rc={tp.returncode}", file=sys.stderr, flush=True)
+                time.sleep(0.4)
+                fresh_send, send_enabled, dbg = _find_send_node()
+                print(f"[e2e] macos send_node after type ref={fresh_send} enabled={send_enabled} ({dbg})", file=sys.stderr, flush=True)
 
             if fresh_send and send_enabled:
                 run_cmd([agent_desktop, "click", "--session", ad_session, fresh_send], env=ad_env, timeout=15)
+            elif fresh_send:
+                run_cmd([agent_desktop, "--headed", "press", "return", "--window-id", wid], env=ad_env, timeout=15)
             else:
-                run_cmd([agent_desktop, "press", "return", "--window-id", wid], env=ad_env, timeout=15)
+                raise RegressionError(f"Could not find chat.composer.send on macOS ({dbg})")
 
             server_result = wait_for_model_reply(
                 client=client,
@@ -883,6 +1009,7 @@ def run_macos_platform(
                 expected_model=model,
                 min_msg_count=min_count,
                 timeout_sec=timeout_sec,
+                require_tools=require_tools,
             )
 
         with StageTimer(timers, "ui_assert_and_screenshot"):
@@ -894,6 +1021,8 @@ def run_macos_platform(
                     ui_seen = True
                     break
                 time.sleep(0.5)
+            if ui_seen and server_result.get("mediaCount", 0) > 0:
+                time.sleep(3.0)
             done_shot = report_dir / "macos_done.png"
             run_cmd([agent_desktop, "screenshot", "--window-id", wid, str(done_shot)], env=ad_env, check=False)
             screenshots["done"] = str(done_shot)
@@ -967,6 +1096,7 @@ def run_web_platform(
     timeout_sec: int,
     report_dir: Path,
     secrets: list[str],
+    require_tools: bool = False,
 ) -> dict[str, Any]:
     agent_browser = resolve_binary("agent-browser")
     if not agent_browser:
@@ -1035,6 +1165,7 @@ def run_web_platform(
                 expected_model=model,
                 min_msg_count=min_count,
                 timeout_sec=timeout_sec,
+                require_tools=require_tools,
             )
 
         with StageTimer(timers, "ui_assert_and_screenshot"):
@@ -1051,6 +1182,22 @@ def run_web_platform(
                     ui_seen = True
                     break
                 time.sleep(0.5)
+            if ui_seen and server_result.get("mediaCount", 0) > 0:
+                img_deadline = time.monotonic() + 8
+                while time.monotonic() < img_deadline:
+                    ev_img = run_cmd(
+                        [
+                            agent_browser,
+                            "eval",
+                            "(() => { const imgs = Array.from(document.querySelectorAll('img')); return imgs.length > 0 && imgs.every(i => i.complete && i.naturalWidth > 0); })()",
+                        ],
+                        env=env,
+                        check=False,
+                        timeout=10,
+                    )
+                    if ev_img.returncode == 0 and "true" in ev_img.stdout.lower():
+                        break
+                    time.sleep(0.4)
             done_shot = report_dir / "web_done.png"
             run_cmd([agent_browser, "screenshot", str(done_shot)], env=env, check=False, timeout=20)
             screenshots["done"] = str(done_shot)
@@ -1084,6 +1231,7 @@ def run_ios_platform(
     timeout_sec: int,
     report_dir: Path,
     secrets: list[str],
+    require_tools: bool = False,
 ) -> dict[str, Any]:
     """Drive iOS or iPadOS Simulator via an agent-device CLI command bound to the target device."""
     if not agent_device_cmd.strip():
@@ -1120,7 +1268,7 @@ def run_ios_platform(
 
     min_count = len(client.messages(bot_id, limit=50))
     with StageTimer(timers, "send_and_model_turn"):
-        run_cmd(base_cmd + ["fill", input_ref, prompt, "--settle"], timeout=30, secrets=secrets)
+        run_cmd(base_cmd + ["fill", input_ref, prompt, "--delay-ms", "40", "--settle"], timeout=60, secrets=secrets)
         time.sleep(0.4)
         snap = run_cmd(base_cmd + ["snapshot", "-i"], check=False, timeout=30)
         send_ref = _find_agent_device_ref(
@@ -1141,6 +1289,7 @@ def run_ios_platform(
             expected_model=model,
             min_msg_count=min_count,
             timeout_sec=timeout_sec,
+            require_tools=require_tools,
         )
 
     with StageTimer(timers, "ui_assert_and_screenshot"):
@@ -1152,6 +1301,8 @@ def run_ios_platform(
                 ui_seen = True
                 break
             time.sleep(0.75)
+        if ui_seen and server_result.get("mediaCount", 0) > 0:
+            time.sleep(3.0)
         done_shot = report_dir / f"{platform_label}_done.png"
         run_cmd(base_cmd + ["screenshot", str(done_shot)], check=False, timeout=20)
         screenshots["done"] = str(done_shot)
@@ -1239,6 +1390,7 @@ def run_android_platform(
     timeout_sec: int,
     report_dir: Path,
     secrets: list[str],
+    require_tools: bool = False,
 ) -> dict[str, Any]:
     adb = resolve_adb()
     if not adb:
@@ -1303,6 +1455,7 @@ def run_android_platform(
             expected_model=model,
             min_msg_count=min_count,
             timeout_sec=timeout_sec,
+            require_tools=require_tools,
         )
 
     with StageTimer(timers, "ui_assert_and_screenshot"):
@@ -1314,6 +1467,8 @@ def run_android_platform(
                 ui_seen = True
                 break
             time.sleep(0.75)
+        if ui_seen and server_result.get("mediaCount", 0) > 0:
+            time.sleep(2.5)
         done_shot = report_dir / "android_done.png"
         _adb_screencap(adb, serial, done_shot)
         screenshots["done"] = str(done_shot)
@@ -1353,18 +1508,19 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## Per-Platform Results")
     lines.append("")
-    lines.append("| Platform | Status | UI Rendered | Reply Role | Model Turn (ms) | Platform Timings (s) |")
-    lines.append("|---|---|---|---|---:|---|")
+    lines.append("| Platform | Status | UI Rendered | Reply Role | Tools | Media | Model Turn (ms) | Platform Timings (s) |")
+    lines.append("|---|---|---|---|---|---:|---:|---|")
     for res in report.get("platforms") or []:
         srv = res.get("server") or {}
         tmap = res.get("timings") or {}
         t_str = ", ".join(f"{k}={v:.2f}s" for k, v in tmap.items())
+        tools_str = ", ".join(srv.get("tools") or []) or "-"
         status = res.get("status", "unknown")
         if res.get("error"):
             status = f"{status}: {res['error'][:80]}"
         lines.append(
             f"| `{res.get('platform')}` | {status} | {res.get('uiRendered', False)} | "
-            f"`{srv.get('replyRole', '-')}` | {srv.get('durationMs', 0)} | {t_str} |"
+            f"`{srv.get('replyRole', '-')}` | `{tools_str}` | {srv.get('mediaCount', 0)} | {srv.get('durationMs', 0)} | {t_str} |"
         )
     lines.append("")
     lines.append("## Screenshots")
@@ -1484,9 +1640,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--task",
-        choices=["smoke", "tool"],
-        default="smoke",
-        help="Deterministic regression task preset",
+        choices=["smoke", "tool", "screen", "desktop"],
+        default="desktop",
+        help="Deterministic regression task preset: desktop (AX click + screenshot), screen (launch app + screenshot), tool (workspace file), smoke",
     )
     p.add_argument(
         "--timeout",
@@ -1622,6 +1778,16 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
         with StageTimer(global_timers, "create_temp_bot"):
+            if args.task == "desktop":
+                bot_instructions = DESKTOP_BOT_INSTRUCTIONS
+            elif args.task == "screen":
+                bot_instructions = SCREEN_BOT_INSTRUCTIONS
+            else:
+                bot_instructions = (
+                    "You are an ephemeral automated regression test bot. "
+                    "Follow the user's request verbatim and always invoke send_message "
+                    "with ONLY the exact requested output string."
+                )
             create_payload: dict[str, Any] = {
                 "id": bot_id,
                 "name": f"E2E Reg {run_id}",
@@ -1629,11 +1795,7 @@ def main(argv: list[str] | None = None) -> int:
                 "harness": args.harness,
                 "permissionMode": "auto",
                 "privateSessions": True,
-                "instructions": (
-                    "You are an ephemeral automated regression test bot. "
-                    "Follow the user's request verbatim and always invoke send_message "
-                    "with ONLY the exact requested output string."
-                ),
+                "instructions": bot_instructions,
             }
             if args.model and not args.ui_switch_model:
                 create_payload["model"] = args.model
@@ -1654,10 +1816,15 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 web_proxy_url = control_base_url
 
+        require_tools = args.task in ("tool", "screen", "desktop")
         for idx, plat in enumerate(platforms):
-            print(f"[e2e] starting platform={plat} bot={bot_id} model={args.harness}/{args.model}", file=sys.stderr, flush=True)
+            print(f"[e2e] starting platform={plat} bot={bot_id} model={args.harness}/{args.model} task={args.task}", file=sys.stderr, flush=True)
             plat_run_id = f"{run_id}-{plat}"
-            if args.task == "tool":
+            if args.task == "desktop":
+                prompt, expected_token = make_desktop_task(plat_run_id)
+            elif args.task == "screen":
+                prompt, expected_token = make_screen_task(plat_run_id)
+            elif args.task == "tool":
                 probe_code = f"PROBE_{plat_run_id}"
                 client.write_workspace_file(bot_id, ".e2e-probe.txt", probe_code + "\n")
                 expected_token = f"PEBBLE_E2E_OK:{plat_run_id}:{probe_code}"
@@ -1683,6 +1850,7 @@ def main(argv: list[str] | None = None) -> int:
                         timeout_sec=args.timeout,
                         report_dir=report_dir,
                         secrets=secrets,
+                        require_tools=require_tools,
                     )
                 elif plat == "web":
                     res = run_web_platform(
@@ -1697,6 +1865,7 @@ def main(argv: list[str] | None = None) -> int:
                         timeout_sec=args.timeout,
                         report_dir=report_dir,
                         secrets=secrets,
+                        require_tools=require_tools,
                     )
                 elif plat in ("ios", "ipad"):
                     cmd_str = args.ios_agent_device_cmd if plat == "ios" else args.ipad_agent_device_cmd
@@ -1714,6 +1883,7 @@ def main(argv: list[str] | None = None) -> int:
                         timeout_sec=args.timeout,
                         report_dir=report_dir,
                         secrets=secrets,
+                        require_tools=require_tools,
                     )
                 elif plat == "android":
                     if not args.android_serial:
@@ -1731,6 +1901,7 @@ def main(argv: list[str] | None = None) -> int:
                         timeout_sec=args.timeout,
                         report_dir=report_dir,
                         secrets=secrets,
+                        require_tools=require_tools,
                     )
                 else:
                     raise RegressionError(f"Unsupported platform: {plat!r}")

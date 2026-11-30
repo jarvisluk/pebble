@@ -44,6 +44,37 @@ class RemoteRegressionTests(unittest.TestCase):
         self.assertTrue(expected.startswith("PEBBLE_E2E_OK:run42:"))
         self.assertIn("send_message", prompt)
 
+    def test_make_screen_task_is_deterministic_and_short(self) -> None:
+        prompt, expected = rr.make_screen_task("run88")
+        self.assertNotIn(expected, prompt)
+        self.assertLess(len(prompt), 80)
+        self.assertIn("RUN_E2E_SCREEN", prompt)
+        self.assertIn("Calculator", rr.SCREEN_BOT_INSTRUCTIONS)
+        self.assertIn("calc_proof_<TAG>.png", rr.SCREEN_BOT_INSTRUCTIONS)
+        self.assertTrue(expected.startswith("PEBBLE_E2E_OK:run88:"))
+
+    def test_make_desktop_task_is_deterministic_and_uses_screen(self) -> None:
+        prompt, expected = rr.make_desktop_task("run99")
+        self.assertNotIn(expected, prompt)
+        self.assertLess(len(prompt), 80)
+        self.assertIn("RUN_E2E_DESKTOP", prompt)
+        self.assertIn("Calculator", rr.DESKTOP_BOT_INSTRUCTIONS)
+        self.assertIn("calc_proof_<TAG>.png", rr.DESKTOP_BOT_INSTRUCTIONS)
+        self.assertIn("agent-desktop", rr.DESKTOP_BOT_INSTRUCTIONS)
+        self.assertIn("send_message", rr.DESKTOP_BOT_INSTRUCTIONS)
+        self.assertTrue(expected.startswith("PEBBLE_E2E_OK:run99:"))
+
+    def test_require_tools_rejects_empty_tools(self) -> None:
+        with self.assertRaises(rr.RegressionError):
+            rr.verify_bot_binding_and_reply(
+                bot={"harness": "opencode", "model": "m1"},
+                reply={"tools": []},
+                role="assistant",
+                expected_harness="opencode",
+                expected_model="m1",
+                require_tools=True,
+            )
+
     def test_agent_desktop_node_helpers(self) -> None:
         node = {
             "ref_id": "@s123:e9",
