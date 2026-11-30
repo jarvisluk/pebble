@@ -2,62 +2,803 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"image/png"
+	"io"
+	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"bot-hub/internal/desktophost"
+	webassets "bot-hub/internal/web"
 )
+
+type desktopStatePayload struct {
+	Mode        string `json:"mode"`
+	Link        string `json:"link"`
+	Status      string `json:"status"`
+	StatusState string `json:"statusState"`
+	StatusError string `json:"statusError"`
+	DataDir     string `json:"dataDir"`
+}
+
+type trayMenuSnapshot struct {
+	snap           desktophost.Snapshot
+	nodeHidden     bool
+	nodeChecked    bool
+	takeoverHidden bool
+	pushbackHidden bool
+}
+
+func newTestDesktopWithHooks(t *testing.T, dir string, hooks desktophost.Hooks) *desktop {
+	t.Helper()
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	h := desktophost.New(dir, hooks)
+	h.Load()
+	d := &desktop{dir: dir, host: h}
+	t.Cleanup(func() {
+		h.Halt()
+		h.CloseTailscale()
+	})
+	return d
+}
 
 func newTestDesktop(t *testing.T) *desktop {
 	t.Helper()
-	dir := t.TempDir()
-	h := desktophost.New(dir, desktophost.Hooks{})
-	h.Load()
-	return &desktop{dir: dir, host: h}
+	return newTestDesktopWithHooks(t, "", desktophost.Hooks{})
 }
 
-func TestServeSetupAssetsAndAPI(t *testing.T) {
+func attachTestTrayMenu(d *desktop) {
+	menu := application.NewMenu()
+	d.nodeItem = menu.AddCheckbox("Allow Primary Host to Control This Mac", false)
+	d.nodeItem.SetHidden(true)
+	d.takeoverItem = menu.Add("Take Over Locally (Failover)")
+	d.takeoverItem.SetHidden(true)
+	d.pushbackItem = menu.Add("Sync Changes & Return to Primary Host")
+	d.pushbackItem.SetHidden(true)
+	d.menu = menu
+}
+
+func getDesktopAPI(t *testing.T, d *desktop) desktopStatePayload {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/desktop", nil)
+	rec := httptest.NewRecorder()
+	d.serveSetup(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/desktop status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+	var out desktopStatePayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode /api/desktop json: %v (body=%q)", err, rec.Body.String())
+	}
+	return out
+}
+
+func waitSnapshot(t *testing.T, ch <-chan desktophost.Snapshot, pred func(desktophost.Snapshot) bool, desc string) desktophost.Snapshot {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case snap := <-ch:
+			if pred(snap) {
+				return snap
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for snapshot condition: %s", desc)
+		}
+	}
+}
+
+func waitTraySnapshot(t *testing.T, ch <-chan trayMenuSnapshot, pred func(trayMenuSnapshot) bool, desc string) trayMenuSnapshot {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ts := <-ch:
+			if pred(ts) {
+				return ts
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for tray snapshot condition: %s", desc)
+		}
+	}
+}
+
+func TestServeSetupAssetsAndSPAFallback(t *testing.T) {
 	d := newTestDesktop(t)
+	distFS := webassets.DistFS()
 
-	reqPage := httptest.NewRequest(http.MethodGet, "/desktop-setup", nil)
-	recPage := httptest.NewRecorder()
-	d.serveSetup(recPage, reqPage)
-	if recPage.Code != http.StatusOK {
-		t.Fatalf("GET /desktop-setup status = %d, want 200", recPage.Code)
+	// 1. SPA routes (including /desktop-setup, directory paths, and traversal attempts) serve index.html.
+	spaPaths := []string{
+		"/desktop-setup",
+		"/",
+		"/bots/assistant/settings",
+		"/assets/",
+		"/nonexistent-spa-route",
+		"/../../etc/passwd",
 	}
-	if ct := recPage.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
-		t.Fatalf("GET /desktop-setup Content-Type = %q, want text/html", ct)
-	}
-	if !strings.Contains(recPage.Body.String(), `<div id="root"></div>`) {
-		t.Fatalf("GET /desktop-setup expected React index.html root mount")
+	for _, p := range spaPaths {
+		t.Run("spa:"+p, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			rec := httptest.NewRecorder()
+			d.serveSetup(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200", p, rec.Code)
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+				t.Fatalf("GET %s Content-Type = %q, want text/html", p, ct)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, `<div id="root"></div>`) {
+				t.Fatalf("GET %s expected React index.html root mount", p)
+			}
+			if !strings.Contains(body, "__bothubMacShell") || !strings.Contains(body, "mac-app") {
+				t.Fatalf("GET %s expected Wails macOS shell bootstrap markers in index.html", p)
+			}
+		})
 	}
 
-	reqAPI := httptest.NewRequest(http.MethodGet, "/api/desktop", nil)
-	recAPI := httptest.NewRecorder()
-	d.serveSetup(recAPI, reqAPI)
-	if recAPI.Code != http.StatusOK {
-		t.Fatalf("GET /api/desktop status = %d, want 200", recAPI.Code)
+	// 2. Root static asset (/favicon.svg) serves exact embedded bytes, not index.html.
+	t.Run("static:favicon.svg", func(t *testing.T) {
+		want, err := fs.ReadFile(distFS, "favicon.svg")
+		if err != nil {
+			t.Fatalf("read embedded favicon.svg: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/favicon.svg", nil)
+		rec := httptest.NewRecorder()
+		d.serveSetup(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /favicon.svg status = %d, want 200", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "image/svg+xml") {
+			t.Fatalf("GET /favicon.svg Content-Type = %q, want image/svg+xml", ct)
+		}
+		if !bytes.Equal(rec.Body.Bytes(), want) {
+			t.Fatalf("GET /favicon.svg body mismatch (got %d bytes, want %d)", rec.Body.Len(), len(want))
+		}
+	})
+
+	// 3. Embedded /assets/* file serves exact bytes without SPA fallback.
+	t.Run("static:assets", func(t *testing.T) {
+		entries, err := fs.ReadDir(distFS, "assets")
+		if err != nil {
+			t.Fatalf("readdir embedded assets/: %v", err)
+		}
+		var assetName string
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				assetName = entry.Name()
+				break
+			}
+		}
+		if assetName == "" {
+			t.Fatal("expected at least one embedded file in internal/web/dist/assets/")
+		}
+		want, err := fs.ReadFile(distFS, "assets/"+assetName)
+		if err != nil {
+			t.Fatalf("read embedded assets/%s: %v", assetName, err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/assets/"+assetName, nil)
+		rec := httptest.NewRecorder()
+		d.serveSetup(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /assets/%s status = %d, want 200", assetName, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); strings.Contains(ct, "text/html") {
+			t.Fatalf("GET /assets/%s unexpectedly fell back to text/html (%q)", assetName, ct)
+		}
+		if !bytes.Equal(rec.Body.Bytes(), want) {
+			t.Fatalf("GET /assets/%s body mismatch (got %d bytes, want %d)", assetName, rec.Body.Len(), len(want))
+		}
+	})
+}
+
+func TestServeSetupAPIInitialStateAndMethodGuards(t *testing.T) {
+	dir := t.TempDir()
+	// Pre-populate tailscale state so we can confirm GET /api/desktop/tailscale/logout does not mutate it.
+	if err := os.WriteFile(filepath.Join(dir, "desktop.json"), []byte(`{"tailscaleBound":true}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	var body map[string]any
-	if err := json.Unmarshal(recAPI.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode /api/desktop json: %v", err)
+	tsDir := filepath.Join(dir, "tailscale-client")
+	if err := os.MkdirAll(tsDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if body["dataDir"] != d.dir {
-		t.Fatalf("dataDir = %v, want %q", body["dataDir"], d.dir)
+	d := newTestDesktopWithHooks(t, dir, desktophost.Hooks{})
+
+	// GET /api/desktop returns initial idle state with dataDir.
+	state := getDesktopAPI(t, d)
+	if state.DataDir != dir || state.Mode != "" || state.StatusState != "" || state.StatusError != "" {
+		t.Fatalf("unexpected initial /api/desktop state: %+v", state)
 	}
 
-	reqTS := httptest.NewRequest(http.MethodGet, "/api/desktop/tailscale", nil)
-	recTS := httptest.NewRecorder()
-	d.serveSetup(recTS, reqTS)
-	if recTS.Code != http.StatusOK {
-		t.Fatalf("GET /api/desktop/tailscale status = %d, want 200", recTS.Code)
+	// Mismatched methods on API paths must NOT execute API handlers or mutate state.
+	methodCases := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{method: http.MethodPost, path: "/api/desktop", body: `{}`},
+		{method: http.MethodDelete, path: "/api/desktop"},
+		{method: http.MethodGet, path: "/api/desktop/start"},
+		{method: http.MethodPut, path: "/api/desktop/start", body: `{"mode":"local"}`},
+		{method: http.MethodPost, path: "/api/desktop/tailscale", body: `{}`},
+		{method: http.MethodGet, path: "/api/desktop/tailscale/start"},
+		{method: http.MethodGet, path: "/api/desktop/tailscale/logout"},
+		{method: http.MethodDelete, path: "/api/desktop/tailscale/logout"},
 	}
-	if !strings.Contains(recTS.Body.String(), `"state":"disabled"`) {
-		t.Fatalf("unexpected tailscale status body: %s", recTS.Body.String())
+	for _, tc := range methodCases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			var r io.Reader
+			if tc.body != "" {
+				r = strings.NewReader(tc.body)
+			}
+			req := httptest.NewRequest(tc.method, tc.path, r)
+			rec := httptest.NewRecorder()
+			d.serveSetup(rec, req)
+			if strings.Contains(rec.Header().Get("Content-Type"), "application/json") {
+				t.Fatalf("%s %s unexpectedly executed JSON API handler: status=%d body=%q", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// Confirm GET/DELETE /api/desktop/tailscale/logout did not clear tailscaleBound or remove tailscale-client.
+	if !d.host.Prefs().TailscaleBound {
+		t.Fatal("mismatched HTTP method mutated TailscaleBound")
+	}
+	if _, err := os.Stat(tsDir); err != nil {
+		t.Fatalf("mismatched HTTP method removed tailscale-client dir: %v", err)
+	}
+}
+
+func TestServeSetupStartValidationAndErrorPaths(t *testing.T) {
+	t.Run("bad-json-and-oversized-body", func(t *testing.T) {
+		d := newTestDesktop(t)
+		cases := []struct {
+			name string
+			body string
+		}{
+			{name: "invalid-json", body: `{not-json`},
+			{name: "empty-body", body: ``},
+			{name: "oversized-body", body: `{"mode":"local","link":"` + strings.Repeat("a", 70<<10) + `"}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/desktop/start", strings.NewReader(tc.body))
+				rec := httptest.NewRecorder()
+				d.serveSetup(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("POST /api/desktop/start (%s) status = %d, want 400 (body=%q)", tc.name, rec.Code, rec.Body.String())
+				}
+			})
+		}
+	})
+
+	// Reserve a closed ephemeral loopback port for an immediate connection-refused remote error test.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate closed port: %v", err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	asyncErrCases := []struct {
+		name        string
+		payload     string
+		wantErrPart string
+	}{
+		{
+			name:        "unknown-mode",
+			payload:     `{"mode":"bogus"}`,
+			wantErrPart: "unknown mode",
+		},
+		{
+			name:        "local-without-serve-hook",
+			payload:     `{"mode":"local"}`,
+			wantErrPart: "local server handler not configured",
+		},
+		{
+			name:        "remote-empty-link",
+			payload:     `{"mode":"remote","link":"   "}`,
+			wantErrPart: "remote address is required",
+		},
+		{
+			name:        "remote-invalid-scheme",
+			payload:     `{"mode":"remote","link":"ftp://example.com"}`,
+			wantErrPart: "expected tailcat://",
+		},
+		{
+			name:        "remote-invalid-tailcat",
+			payload:     `{"mode":"remote","link":"tailcat://bad-host"}`,
+			wantErrPart: "invalid tailcat link",
+		},
+		{
+			name:        "remote-invalid-http-host",
+			payload:     `{"mode":"remote","link":"http:///missing-host"}`,
+			wantErrPart: "invalid remote address",
+		},
+		{
+			name:        "remote-unreachable-http",
+			payload:     fmt.Sprintf(`{"mode":"remote","link":"http://%s"}`, closedAddr),
+			wantErrPart: "cannot reach",
+		},
+	}
+
+	for _, tc := range asyncErrCases {
+		t.Run(tc.name, func(t *testing.T) {
+			changes := make(chan desktophost.Snapshot, 16)
+			d := newTestDesktopWithHooks(t, "", desktophost.Hooks{
+				OnChange: func(snap desktophost.Snapshot) {
+					changes <- snap
+				},
+			})
+
+			req := httptest.NewRequest(http.MethodPost, "/api/desktop/start", strings.NewReader(tc.payload))
+			rec := httptest.NewRecorder()
+			d.serveSetup(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST /api/desktop/start status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+			}
+			var ack map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &ack); err != nil || ack["ok"] != true {
+				t.Fatalf("unexpected /api/desktop/start ack: %q (err=%v)", rec.Body.String(), err)
+			}
+
+			errSnap := waitSnapshot(t, changes, func(s desktophost.Snapshot) bool {
+				return s.StatusState == "error"
+			}, tc.name+" error state")
+			if !strings.Contains(errSnap.StatusError, tc.wantErrPart) {
+				t.Fatalf("StatusError = %q, want substring %q", errSnap.StatusError, tc.wantErrPart)
+			}
+
+			state := getDesktopAPI(t, d)
+			if state.StatusState != "error" || !strings.Contains(state.StatusError, tc.wantErrPart) {
+				t.Fatalf("GET /api/desktop after error = %+v, want statusState=error containing %q", state, tc.wantErrPart)
+			}
+		})
+	}
+}
+
+func TestServeSetupLocalStartTokenRotationAndReset(t *testing.T) {
+	dir := t.TempDir()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ephemeral port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	cfgPath := filepath.Join(dir, "config", "bots.json")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const localToken = "test-local-token"
+	cfgJSON := fmt.Sprintf(`{"http":{"host":"127.0.0.1","port":%d,"apiToken":%q},"bots":[{"id":"assistant","name":"Pebble"}]}`, port, localToken)
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	modeURLCh := make(chan string, 4)
+	resetCh := make(chan struct{}, 4)
+	serveStoppedCh := make(chan struct{}, 1)
+	var settingsHit sync.Mutex
+	sawSettings := false
+
+	d := newTestDesktopWithHooks(t, dir, desktophost.Hooks{
+		ServeLocal: func(ctx context.Context, _ string) error {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/meta", func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+localToken {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("X-Pebble-PID", fmt.Sprintf("%d", os.Getpid()))
+				desktophost.WriteJSON(w, map[string]any{"protocolVersion": 2})
+			})
+			mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+localToken {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				settingsHit.Lock()
+				sawSettings = true
+				settingsHit.Unlock()
+				desktophost.WriteJSON(w, map[string]any{"ok": true})
+			})
+			srv := &http.Server{Handler: mux}
+			go func() {
+				<-ctx.Done()
+				sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(sctx)
+			}()
+			err := srv.Serve(ln)
+			serveStoppedCh <- struct{}{}
+			if err == http.ErrServerClosed {
+				return nil
+			}
+			return err
+		},
+		OnModeURL: func(u string) { modeURLCh <- u },
+		OnReset:   func() { resetCh <- struct{}{} },
+	})
+
+	// Start local mode with padded whitespace to verify TrimSpace handling.
+	req := httptest.NewRequest(http.MethodPost, "/api/desktop/start", strings.NewReader(`{"mode":"  local  "}`))
+	rec := httptest.NewRecorder()
+	d.serveSetup(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/desktop/start local status = %d, want 200", rec.Code)
+	}
+
+	wantURL := fmt.Sprintf("http://127.0.0.1:%d/", port)
+	select {
+	case gotURL := <-modeURLCh:
+		if gotURL != wantURL {
+			t.Fatalf("OnModeURL = %q, want %q", gotURL, wantURL)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for local mode URL (state=%+v)", d.host.Snapshot())
+	}
+
+	settingsHit.Lock()
+	warmed := sawSettings
+	settingsHit.Unlock()
+	if !warmed {
+		t.Fatal("expected startLocal warmup probe to hit /api/settings")
+	}
+
+	state := getDesktopAPI(t, d)
+	if state.Mode != "local" || state.StatusState != "" || state.StatusError != "" || state.DataDir != dir {
+		t.Fatalf("unexpected /api/desktop in local mode: %+v", state)
+	}
+	if got := d.host.Snapshot().ActiveToken; got != localToken {
+		t.Fatalf("ActiveToken = %q, want %q", got, localToken)
+	}
+
+	// Token rotation hook propagates to host snapshot.
+	d.host.SetLocalToken("rotated-local-token")
+	if got := d.host.Snapshot().ActiveToken; got != "rotated-local-token" {
+		t.Fatalf("rotated ActiveToken = %q, want %q", got, "rotated-local-token")
+	}
+
+	// Reset stops local server, triggers OnReset (returning window to /desktop-setup), and persists empty mode.
+	d.host.Reset()
+	select {
+	case <-resetCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnReset callback")
+	}
+	select {
+	case <-serveStoppedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ServeLocal shutdown on Reset")
+	}
+
+	afterReset := getDesktopAPI(t, d)
+	if afterReset.Mode != "" || afterReset.StatusState != "" || afterReset.StatusError != "" {
+		t.Fatalf("unexpected /api/desktop after Reset: %+v", afterReset)
+	}
+	rawPrefs, err := os.ReadFile(filepath.Join(dir, "desktop.json"))
+	if err != nil {
+		t.Fatalf("read persisted desktop.json: %v", err)
+	}
+	var saved desktophost.Prefs
+	if err := json.Unmarshal(rawPrefs, &saved); err != nil {
+		t.Fatalf("decode persisted desktop.json: %v", err)
+	}
+	if saved.Mode != "" {
+		t.Fatalf("persisted Mode after Reset = %q, want empty", saved.Mode)
+	}
+}
+
+func TestServeSetupRemoteStartProxyAndTraySync(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			desktophost.WriteJSON(w, map[string]any{"ok": true})
+		case "/api/ping":
+			desktophost.WriteJSON(w, map[string]any{"pong": true, "auth": r.Header.Get("Authorization")})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	var trayMu sync.Mutex
+	trayEvents := make(chan trayMenuSnapshot, 32)
+	modeURLCh := make(chan string, 4)
+	resetCh := make(chan struct{}, 4)
+
+	var d *desktop
+	d = newTestDesktopWithHooks(t, "", desktophost.Hooks{
+		OnChange: func(snap desktophost.Snapshot) {
+			trayMu.Lock()
+			d.syncTrayFromSnapshot(snap)
+			ev := trayMenuSnapshot{
+				snap:           snap,
+				nodeHidden:     d.nodeItem.Hidden(),
+				nodeChecked:    d.nodeItem.Checked(),
+				takeoverHidden: d.takeoverItem.Hidden(),
+				pushbackHidden: d.pushbackItem.Hidden(),
+			}
+			trayMu.Unlock()
+			select {
+			case trayEvents <- ev:
+			default:
+			}
+		},
+		OnModeURL: func(u string) { modeURLCh <- u },
+		OnReset:   func() { resetCh <- struct{}{} },
+	})
+	attachTestTrayMenu(d)
+
+	// 1. Start remote mode with link containing #token= fragment and surrounding whitespace.
+	startBody := fmt.Sprintf(`{"mode":"remote","link":"  %s#token=tok-from-link  "}`, upstream.URL)
+	req := httptest.NewRequest(http.MethodPost, "/api/desktop/start", strings.NewReader(startBody))
+	rec := httptest.NewRecorder()
+	d.serveSetup(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/desktop/start remote status = %d, want 200", rec.Code)
+	}
+
+	var proxyURL string
+	select {
+	case proxyURL = <-modeURLCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for remote proxy URL (state=%+v)", d.host.Snapshot())
+	}
+	if !strings.HasPrefix(proxyURL, "http://127.0.0.1:") || !strings.HasSuffix(proxyURL, "/") {
+		t.Fatalf("unexpected remote proxy URL: %q", proxyURL)
+	}
+
+	// Token must be stripped from persisted/exposed link and stored in RemoteToken.
+	state := getDesktopAPI(t, d)
+	if state.Mode != "remote" || state.Link != upstream.URL || state.StatusState != "" {
+		t.Fatalf("unexpected /api/desktop in remote mode: %+v", state)
+	}
+	if got := d.host.Prefs().RemoteToken; got != "tok-from-link" {
+		t.Fatalf("RemoteToken = %q, want %q", got, "tok-from-link")
+	}
+
+	// Verify reverse proxy forwards upstream traffic and serves /api/local-node.
+	resp, err := http.Get(proxyURL + "api/ping")
+	if err != nil {
+		t.Fatalf("GET proxy /api/ping: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(bodyBytes), `"pong":true`) {
+		t.Fatalf("unexpected proxy /api/ping response: %d %s", resp.StatusCode, string(bodyBytes))
+	}
+
+	nodeResp, err := http.Get(proxyURL + "api/local-node")
+	if err != nil {
+		t.Fatalf("GET proxy /api/local-node: %v", err)
+	}
+	nodeBody, _ := io.ReadAll(nodeResp.Body)
+	nodeResp.Body.Close()
+	if nodeResp.StatusCode != http.StatusOK || !strings.Contains(string(nodeBody), `"available":true`) {
+		t.Fatalf("unexpected proxy /api/local-node response: %d %s", nodeResp.StatusCode, string(nodeBody))
+	}
+
+	// Verify tray menu synced for active remote mode (node toggle + failover visible, failback hidden).
+	remoteTray := waitTraySnapshot(t, trayEvents, func(ts trayMenuSnapshot) bool {
+		return ts.snap.Mode == "remote" && ts.snap.StatusState == "" && !ts.nodeHidden && !ts.takeoverHidden
+	}, "remote mode tray items visible")
+	if remoteTray.nodeChecked {
+		t.Fatal("expected nodeItem initially unchecked")
+	}
+	if !remoteTray.pushbackHidden {
+		t.Fatal("expected pushbackItem hidden in remote mode")
+	}
+
+	// 2. Enabling local node updates tray checkbox via OnChange -> syncTrayFromSnapshot.
+	allow := true
+	d.host.SetLocalNode(&allow, nil, nil)
+	checkedTray := waitTraySnapshot(t, trayEvents, func(ts trayMenuSnapshot) bool {
+		return ts.snap.Mode == "remote" && ts.nodeChecked
+	}, "nodeItem checked after SetLocalNode(true)")
+	if checkedTray.nodeHidden {
+		t.Fatal("expected nodeItem visible while in remote mode")
+	}
+
+	// 3. Explicit remoteToken in /api/desktop/start overrides saved token; omitting it preserves it.
+	reqOverride := httptest.NewRequest(
+		http.MethodPost,
+		"/api/desktop/start",
+		strings.NewReader(fmt.Sprintf(`{"mode":"remote","link":%q,"remoteToken":"  override-tok  "}`, upstream.URL)),
+	)
+	recOverride := httptest.NewRecorder()
+	d.serveSetup(recOverride, reqOverride)
+	if recOverride.Code != http.StatusOK {
+		t.Fatalf("POST /api/desktop/start override status = %d, want 200", recOverride.Code)
+	}
+	select {
+	case <-modeURLCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for remote restart with override token")
+	}
+	if got := d.host.Prefs().RemoteToken; got != "override-tok" {
+		t.Fatalf("RemoteToken after override = %q, want %q", got, "override-tok")
+	}
+
+	// 4. Reset hides all mode-specific tray items and fires OnReset.
+	d.host.Reset()
+	select {
+	case <-resetCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnReset in remote mode")
+	}
+	resetTray := waitTraySnapshot(t, trayEvents, func(ts trayMenuSnapshot) bool {
+		return ts.snap.Mode == "" && ts.nodeHidden && ts.takeoverHidden && ts.pushbackHidden
+	}, "tray items hidden after Reset")
+	if !resetTray.nodeHidden || !resetTray.takeoverHidden || !resetTray.pushbackHidden {
+		t.Fatalf("unexpected tray state after Reset: %+v", resetTray)
+	}
+}
+
+func TestServeSetupTailscaleStatusAndLogout(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "desktop.json"), []byte(`{"tailscaleBound":true,"tailscaleControlUrl":"https://hs.example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tsDir := filepath.Join(dir, "tailscale-client")
+	if err := os.MkdirAll(tsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tsDir, "state.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	changes := make(chan desktophost.Snapshot, 8)
+	d := newTestDesktopWithHooks(t, dir, desktophost.Hooks{
+		OnChange: func(snap desktophost.Snapshot) {
+			changes <- snap
+		},
+	})
+
+	// Both peers=0 and peers=1 return disabled when node is not running.
+	for _, target := range []string{"/api/desktop/tailscale", "/api/desktop/tailscale?peers=1"} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		rec := httptest.NewRecorder()
+		d.serveSetup(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", target, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), `"state":"disabled"`) {
+			t.Fatalf("GET %s unexpected body: %s", target, rec.Body.String())
+		}
+	}
+
+	// POST /api/desktop/tailscale/logout clears TailscaleBound, deletes tailscale-client/, and persists desktop.json.
+	reqLogout := httptest.NewRequest(http.MethodPost, "/api/desktop/tailscale/logout", nil)
+	recLogout := httptest.NewRecorder()
+	d.serveSetup(recLogout, reqLogout)
+	if recLogout.Code != http.StatusOK {
+		t.Fatalf("POST /api/desktop/tailscale/logout status = %d, want 200", recLogout.Code)
+	}
+	if !strings.Contains(recLogout.Body.String(), `"state":"disabled"`) {
+		t.Fatalf("POST /api/desktop/tailscale/logout unexpected body: %s", recLogout.Body.String())
+	}
+
+	snap := waitSnapshot(t, changes, func(s desktophost.Snapshot) bool {
+		return !s.TailscaleBound
+	}, "TailscaleBound cleared after logout")
+	if snap.TailscaleBound {
+		t.Fatal("expected TailscaleBound=false in snapshot")
+	}
+	if _, err := os.Stat(tsDir); !os.IsNotExist(err) {
+		t.Fatalf("expected tailscale-client dir removed after logout, stat err = %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "desktop.json"))
+	if err != nil {
+		t.Fatalf("read desktop.json after logout: %v", err)
+	}
+	var prefs desktophost.Prefs
+	if err := json.Unmarshal(raw, &prefs); err != nil {
+		t.Fatalf("decode desktop.json: %v", err)
+	}
+	if prefs.TailscaleBound {
+		t.Fatal("expected persisted TailscaleBound=false after logout")
+	}
+}
+
+func TestSyncTrayFromSnapshotStateMatrix(t *testing.T) {
+	// Nil-safe when tray menu and items have not been initialized.
+	empty := &desktop{}
+	empty.syncTrayFromSnapshot(desktophost.Snapshot{Mode: "remote", AllowNode: true, CanFailover: true, CanFailback: true})
+	empty.setWindowURL("/desktop-setup")
+	configureMacWindow(nil)
+
+	d := newTestDesktop(t)
+	attachTestTrayMenu(d)
+
+	cases := []struct {
+		name               string
+		snap               desktophost.Snapshot
+		wantNodeHidden     bool
+		wantNodeChecked    bool
+		wantTakeoverHidden bool
+		wantPushbackHidden bool
+	}{
+		{
+			name:               "initial-setup",
+			snap:               desktophost.Snapshot{Mode: "", AllowNode: false, CanFailover: false, CanFailback: false},
+			wantNodeHidden:     true,
+			wantNodeChecked:    false,
+			wantTakeoverHidden: true,
+			wantPushbackHidden: true,
+		},
+		{
+			name:               "standalone-local",
+			snap:               desktophost.Snapshot{Mode: "local", AllowNode: false, CanFailover: false, CanFailback: false},
+			wantNodeHidden:     true,
+			wantNodeChecked:    false,
+			wantTakeoverHidden: true,
+			wantPushbackHidden: true,
+		},
+		{
+			name:               "remote-without-link",
+			snap:               desktophost.Snapshot{Mode: "remote", AllowNode: false, CanFailover: false, CanFailback: false},
+			wantNodeHidden:     false,
+			wantNodeChecked:    false,
+			wantTakeoverHidden: true,
+			wantPushbackHidden: true,
+		},
+		{
+			name:               "remote-with-link-and-node-enabled",
+			snap:               desktophost.Snapshot{Mode: "remote", Link: "tailcat://connect/tc1?port=3789", AllowNode: true, CanFailover: true, CanFailback: false},
+			wantNodeHidden:     false,
+			wantNodeChecked:    true,
+			wantTakeoverHidden: false,
+			wantPushbackHidden: true,
+		},
+		{
+			name:               "local-failover-with-primary-link",
+			snap:               desktophost.Snapshot{Mode: "local", Link: "tailcat://connect/tc1?port=3789", AllowNode: true, CanFailover: false, CanFailback: true},
+			wantNodeHidden:     true,
+			wantNodeChecked:    true,
+			wantTakeoverHidden: true,
+			wantPushbackHidden: false,
+		},
+		{
+			name:               "reset-back-to-setup",
+			snap:               desktophost.Snapshot{Mode: "", Link: "tailcat://connect/tc1?port=3789", AllowNode: false, CanFailover: false, CanFailback: false},
+			wantNodeHidden:     true,
+			wantNodeChecked:    false,
+			wantTakeoverHidden: true,
+			wantPushbackHidden: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d.syncTrayFromSnapshot(tc.snap)
+			if got := d.nodeItem.Hidden(); got != tc.wantNodeHidden {
+				t.Fatalf("nodeItem.Hidden() = %v, want %v", got, tc.wantNodeHidden)
+			}
+			if got := d.nodeItem.Checked(); got != tc.wantNodeChecked {
+				t.Fatalf("nodeItem.Checked() = %v, want %v", got, tc.wantNodeChecked)
+			}
+			if got := d.takeoverItem.Hidden(); got != tc.wantTakeoverHidden {
+				t.Fatalf("takeoverItem.Hidden() = %v, want %v", got, tc.wantTakeoverHidden)
+			}
+			if got := d.pushbackItem.Hidden(); got != tc.wantPushbackHidden {
+				t.Fatalf("pushbackItem.Hidden() = %v, want %v", got, tc.wantPushbackHidden)
+			}
+		})
 	}
 }
 
