@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -168,5 +169,98 @@ done
 	}
 	if !foundHello {
 		t.Fatalf("expected cached get_commands result, got %+v", cmds)
+	}
+}
+
+func TestPiPreservesUpstreamErrorWhenInterruptedDuringRetry(t *testing.T) {
+	dir := t.TempDir()
+	readyFile := filepath.Join(dir, "retry-started")
+	script := filepath.Join(dir, "fake-pi-retry.sh")
+	sh := fmt.Sprintf(`#!/bin/sh
+READY=%q
+while IFS= read -r line; do
+  id=$(printf '%%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%%s","command":"prompt","success":true}\n' "$id"
+      printf '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"HTTP 429 rate limit","content":[]}}\n'
+      printf '{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":15000,"errorMessage":"HTTP 429 rate limit"}\n'
+      : > "$READY"
+      ;;
+    *'"type":"abort"'*)
+      printf '{"type":"response","id":"%%s","command":"abort","success":true}\n' "$id"
+      printf '{"type":"agent_settled","aborted":true}\n'
+      ;;
+  esac
+done
+`, readyFile)
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &PiHarness{binary: script, commands: make(map[string][]SlashCommand)}
+	defer h.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(readyFile); err == nil {
+				// Give PiHarness loop a brief moment to read the retry lines before abort.
+				time.Sleep(50 * time.Millisecond)
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+	}()
+
+	_, err := h.RunTurn(ctx, RunOptions{
+		Bot:       config.BotConfig{ID: "pi-retry", Workspace: dir},
+		Ephemeral: true,
+		Prompt:    "hi",
+	})
+	if err == nil {
+		t.Fatal("expected error when interrupted during retry")
+	}
+	var iae *InterruptedAfterError
+	if !errors.As(err, &iae) || !strings.Contains(iae.Cause, "HTTP 429 rate limit") {
+		t.Fatalf("expected InterruptedAfterError preserving upstream cause, got %T: %v", err, err)
+	}
+}
+
+func TestPiEmptyErrorMessageStillFails(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-pi-empty-err.sh")
+	sh := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+      printf '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"","content":[]}}\n'
+      printf '{"type":"agent_settled","aborted":false}\n'
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &PiHarness{binary: script, commands: make(map[string][]SlashCommand)}
+	defer h.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := h.RunTurn(ctx, RunOptions{
+		Bot:       config.BotConfig{ID: "pi-empty-err", Workspace: dir},
+		Ephemeral: true,
+		Prompt:    "hi",
+	})
+	if err == nil || !strings.Contains(err.Error(), "stopReason=error") {
+		t.Fatalf("expected fallback error when stopReason=error has empty errorMessage, got %v", err)
 	}
 }

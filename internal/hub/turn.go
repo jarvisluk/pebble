@@ -19,6 +19,11 @@ import (
 	"unicode/utf8"
 )
 
+var (
+	errTurnUserStopped = errors.New("stopped by user")
+	errTurnHubShutdown = errors.New("hub shutting down")
+)
+
 type turnJob struct {
 	ctx                     context.Context
 	prompt                  string
@@ -72,7 +77,7 @@ type botLane struct {
 	pendingCompactRecord    state.ContextRotationRecord
 
 	cancelMu sync.Mutex
-	cancel   context.CancelFunc // interrupts the running turn
+	cancel   context.CancelCauseFunc // interrupts the running turn
 }
 
 func (l *botLane) stop() {
@@ -118,7 +123,11 @@ func (h *Hub) runLane(lane *botLane) {
 			}
 			lane.busy.Store(true)
 			h.emitStatus(lane)
-			ctx, cancel := context.WithCancel(job.ctx)
+			baseCtx := job.ctx
+			if baseCtx == nil {
+				baseCtx = h.TurnContext()
+			}
+			ctx, cancel := context.WithCancelCause(baseCtx)
 			lane.cancelMu.Lock()
 			lane.cancel = cancel
 			lane.cancelMu.Unlock()
@@ -129,14 +138,16 @@ func (h *Hub) runLane(lane *botLane) {
 			lane.cancelMu.Lock()
 			lane.cancel = nil
 			lane.cancelMu.Unlock()
-			cancel()
+			cancel(nil)
 			lane.busy.Store(false)
 			if isAutoCompact {
 				lane.compacting.Store(false)
 			}
 			h.flushPendingReload(bot.Harness)
 			h.emitStatus(lane)
-			job.respCh <- turnResponse{res: res, err: err}
+			if job.respCh != nil {
+				job.respCh <- turnResponse{res: res, err: err}
+			}
 		}
 	}
 }
@@ -537,6 +548,19 @@ func isFatalSessionError(err error) bool {
 	return false
 }
 
+func formatCancelReason(ctx context.Context, err error) string {
+	if errors.Is(context.Cause(ctx), errTurnHubShutdown) {
+		return "interrupted by hub shutdown"
+	}
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause.Error()
+	}
+	if err != nil && strings.TrimSpace(err.Error()) != "" {
+		return err.Error()
+	}
+	return "request canceled"
+}
+
 func firstLineSummary(s string, max int) string {
 	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
 	r := []rune(s)
@@ -829,6 +853,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				}
 				return nil, err
 			}
+			userStopped := errors.Is(context.Cause(ctx), errTurnUserStopped)
 			resetMidFlight := gen != lane.sessionGen.Load()
 			if resetMidFlight {
 				if res != nil && res.SessionID != "" && h.store != nil {
@@ -839,10 +864,15 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 						PromptTitle:      prompt,
 					})
 				}
-				if errors.Is(ctx.Err(), context.Canceled) {
+				if userStopped {
 					h.appendMessage(state.ChatMessage{
 						BotID: bot.ID, SessionID: sess.ID, Turn: turnNum, Tools: tools,
 						Role: "system", From: "system", Text: "Stopped",
+					})
+				} else if errors.Is(ctx.Err(), context.Canceled) {
+					h.appendMessage(state.ChatMessage{
+						BotID: bot.ID, SessionID: sess.ID, Turn: turnNum, Tools: tools,
+						Role: "system", From: "error", Text: fmt.Sprintf("Execution failed: %s", formatCancelReason(ctx, err)),
 					})
 				}
 				return nil, err
@@ -863,10 +893,24 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 						From: "bot:" + bot.ID, Text: res.Text,
 					})
 				}
-				h.appendMessage(state.ChatMessage{
-					BotID: bot.ID, SessionID: sess.ID, Turn: turnNum, Tools: tools,
-					Role: "system", From: "system", Text: "Stopped",
-				})
+				if userStopped {
+					var iae *harness.InterruptedAfterError
+					if errors.As(err, &iae) && strings.TrimSpace(iae.Cause) != "" {
+						h.appendMessage(state.ChatMessage{
+							BotID: bot.ID, SessionID: sess.ID, Turn: turnNum, Tools: tools,
+							Role: "system", From: "error", Text: fmt.Sprintf("Execution failed: %s", iae.Cause),
+						})
+					}
+					h.appendMessage(state.ChatMessage{
+						BotID: bot.ID, SessionID: sess.ID, Turn: turnNum, Tools: tools,
+						Role: "system", From: "system", Text: "Stopped",
+					})
+				} else {
+					h.appendMessage(state.ChatMessage{
+						BotID: bot.ID, SessionID: sess.ID, Turn: turnNum, Tools: tools,
+						Role: "system", From: "error", Text: fmt.Sprintf("Execution failed: %s", formatCancelReason(ctx, err)),
+					})
+				}
 				return nil, err
 			}
 
@@ -1131,6 +1175,24 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 						CacheHitRate:     cacheHitRate,
 					})
 				}
+			} else if sentCount == 0 && isUserDirectSource(opts) && !isSlashCmd {
+				h.appendMessage(state.ChatMessage{
+					BotID:            bot.ID,
+					SessionID:        sess.ID,
+					Turn:             turnNum,
+					Role:             "system",
+					From:             "system",
+					Text:             "No response returned.",
+					Tools:            tools,
+					DurationMs:       res.DurationMs,
+					CostUSD:          res.Usage.CostUSD,
+					InputTokens:      res.Usage.InputTokens,
+					OutputTokens:     res.Usage.OutputTokens,
+					CacheReadTokens:  res.Usage.CacheReadTokens,
+					CacheWriteTokens: res.Usage.CacheWriteTokens,
+					ContextTokens:    actualContextTokens,
+					CacheHitRate:     cacheHitRate,
+				})
 			}
 		}
 

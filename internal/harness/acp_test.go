@@ -367,3 +367,50 @@ done
 		t.Fatalf("ContextTokens() = %d, want 184000 (preferring usage_update.used over cumulative inputTokens)", got)
 	}
 }
+
+func TestACPStopReasonCancelledAndRefusal(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-acp-stop.sh")
+	body := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-s1"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      if printf '%s' "$line" | grep -q "trigger_cancel"; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"refusal"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_STOP_TEST"})
+	defer h.Close()
+
+	_, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir},
+		Prompt: "trigger_cancel",
+	})
+	if err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("expected interrupted error for stopReason=cancelled, got %v", err)
+	}
+
+	_, err = h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir},
+		Prompt: "trigger_refusal",
+	})
+	if err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("expected refusal error for stopReason=refusal, got %v", err)
+	}
+}

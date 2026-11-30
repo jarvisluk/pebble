@@ -449,8 +449,11 @@ struct ChatComposerView: View {
         sending = true
         Task {
             do { try await hub.sendMessage(botId, trimmed, mediaIds: mediaIds) } catch {
-                if restore { input = raw }
-                sendErr = errText(error, hub.t("sendFailed"))
+                let msg = errText(error, hub.t("sendFailed"))
+                if !msg.hasSuffix("interrupted") {
+                    if restore { input = raw }
+                    sendErr = msg
+                }
             }
             sending = false
         }

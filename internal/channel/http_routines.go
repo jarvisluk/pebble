@@ -173,12 +173,17 @@ func (s *HTTPServer) handleRunRoutine(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		go func() {
-			_, _ = sched.RunNow(context.Background(), botID, routineID)
+			_, _ = sched.RunNow(s.hub.TurnContext(), botID, routineID)
 		}()
 		writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "botId": botID, "routineId": routineID})
 		return
 	}
-	run, err := sched.RunNow(r.Context(), botID, routineID)
+	run, err, disconnected := runDetached(r.Context(), s.hub.TurnContext(), func(ctx context.Context) (*state.RoutineRun, error) {
+		return sched.RunNow(ctx, botID, routineID)
+	})
+	if disconnected {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, hub.ErrBotNotFound) || errors.Is(err, hub.ErrRoutineNotFound) || errors.Is(err, scheduler.ErrRoutineAlreadyRunning) {
 			writeHubErr(w, err)
@@ -278,13 +283,18 @@ func (s *HTTPServer) handleRoutineWebhook(w http.ResponseWriter, r *http.Request
 			return
 		}
 		go func() {
-			_, _ = sched.TriggerWebhook(context.Background(), botID, routineID, payloadText)
+			_, _ = sched.TriggerWebhook(s.hub.TurnContext(), botID, routineID, payloadText)
 		}()
 		writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "botId": botID, "routineId": routineID})
 		return
 	}
 
-	run, err := sched.TriggerWebhook(r.Context(), botID, routineID, payloadText)
+	run, err, disconnected := runDetached(r.Context(), s.hub.TurnContext(), func(ctx context.Context) (*state.RoutineRun, error) {
+		return sched.TriggerWebhook(ctx, botID, routineID, payloadText)
+	})
+	if disconnected {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, hub.ErrBotNotFound) || errors.Is(err, hub.ErrRoutineNotFound) || errors.Is(err, scheduler.ErrRoutineAlreadyRunning) {
 			writeHubErr(w, err)

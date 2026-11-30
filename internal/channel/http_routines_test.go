@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type routineEchoHarness struct{}
@@ -204,5 +205,86 @@ func TestRoutineWebhookEndpointAndSecretRedaction(t *testing.T) {
 	mux.ServeHTTP(rec200, req200)
 	if rec200.Code != http.StatusOK || !strings.Contains(rec200.Body.String(), `"trigger":"webhook"`) {
 		t.Fatalf("expected 200 webhook run, got %d %s", rec200.Code, rec200.Body.String())
+	}
+}
+
+func TestRoutineWebhookDetachesFromRequestContext(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bh := &blockingTestHarness{
+		kind:    "opencode",
+		started: make(chan struct{}, 2),
+		release: make(chan struct{}, 2),
+		done:    make(chan error, 2),
+	}
+	reg := harness.NewRegistry()
+	reg.Register(bh)
+	cfg := &config.HubConfig{
+		ProjectRoot: tmp,
+		SharedDir:   filepath.Join(tmp, "workspaces", "_shared"),
+		StateFile:   filepath.Join(tmp, "sessions.json"),
+		Bots: []config.BotConfig{
+			{
+				ID:        "ops",
+				Name:      "Ops",
+				Workspace: filepath.Join(tmp, "workspaces", "ops"),
+				Harness:   "opencode",
+				Schedules: []config.ScheduleConfig{
+					{
+						ID:             "deploy-hook",
+						Name:           "Deploy Hook",
+						Prompt:         "handle deploy",
+						WebhookTrigger: true,
+					},
+				},
+			},
+		},
+	}
+	h := hub.New(cfg, store, nil, reg)
+	defer h.Close()
+
+	sched := scheduler.New(h)
+	sctx, scancel := context.WithCancel(context.Background())
+	defer scancel()
+	sched.Start(sctx)
+
+	srv := NewHTTPServer(h, config.HTTPConfig{Host: "127.0.0.1"})
+	srv.SetScheduler(sched)
+	defer srv.Shutdown(t.Context())
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/hooks/ops/routines/deploy-hook", bytes.NewBufferString(`{"ref":"main"}`)).WithContext(reqCtx)
+	req.Host = "127.0.0.1:3789"
+	rec := httptest.NewRecorder()
+	httpDone := make(chan struct{})
+	go func() {
+		srv.srv.Handler.ServeHTTP(rec, req)
+		close(httpDone)
+	}()
+
+	select {
+	case <-bh.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for routine webhook turn to start")
+	}
+
+	reqCancel()
+	select {
+	case <-httpDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("routine webhook handler did not exit after client disconnect")
+	}
+
+	bh.release <- struct{}{}
+	select {
+	case runErr := <-bh.done:
+		if runErr != nil {
+			t.Fatalf("expected detached routine webhook to finish cleanly after caller disconnect, got %v", runErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for detached routine webhook to complete")
 	}
 }

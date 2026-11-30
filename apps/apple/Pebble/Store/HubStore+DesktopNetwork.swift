@@ -228,7 +228,7 @@ extension HubStore {
     }
 
     func syncClusterNow() async throws {
-        _ = try await rawAPI("/api/sync/now", method: "POST")
+        _ = try await rawAPI("/api/sync/now", method: "POST", timeout: 120)
     }
 
     func fetchSyncConflicts(diff: Bool = true) async throws -> [SyncConflictDetail] {

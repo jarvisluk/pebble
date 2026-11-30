@@ -296,8 +296,11 @@ fun ChatScreen(
             try {
                 store.sendMessage(botId, trimmed, readyMediaIds)
             } catch (e: Throwable) {
-                input = text
-                sendErr = errText(e, store.t("sendFailed"))
+                val msg = errText(e, store.t("sendFailed"))
+                if (!msg.endsWith("interrupted")) {
+                    input = text
+                    sendErr = msg
+                }
             } finally {
                 sending = false
             }

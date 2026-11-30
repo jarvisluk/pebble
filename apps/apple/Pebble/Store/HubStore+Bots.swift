@@ -53,11 +53,13 @@ extension HubStore {
     }
 
     func sendMessage(_ botId: String, _ text: String, mediaIds: [String] = []) async throws {
-        var body: [String: Any] = ["message": text, "source": "mobile"]
+        var body: [String: Any] = ["message": text, "source": "mobile", "async": true]
         if !mediaIds.isEmpty {
             body["mediaIds"] = mediaIds
         }
-        let d: TextResp = try await callAPI("/api/bots/\(enc(botId))/message", method: "POST", body: body)
+        // Keep a long fallback timeout in case we are connected to an older hub
+        // that ignores async=true for user messages and blocks until completion.
+        let d: TextResp = try await callAPI("/api/bots/\(enc(botId))/message", method: "POST", body: body, timeout: 3600)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if (["/bots", "/status", "/reset", "/mode"].contains(trimmed) || trimmed.hasPrefix("/mode ")),
            let out = d.text, !out.isEmpty {

@@ -189,7 +189,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
         setMsgsMap((prev) => ({ ...prev, [activeBotId]: [...(prev[activeBotId] || []), msg] }));
       };
       try {
-        const body: Record<string, unknown> = { message: text, source: 'web' };
+        const body: Record<string, unknown> = { message: text, source: 'web', async: true };
         if (mediaIds && mediaIds.length > 0) {
           body.mediaIds = mediaIds;
         }

@@ -54,9 +54,11 @@ type piEvent struct {
 	Options     []string        `json:"options"`
 	Placeholder string          `json:"placeholder"`
 	Prefill     string          `json:"prefill"`
-	ToolName    string          `json:"toolName"`
-	Aborted     bool            `json:"aborted"`
-	Message     json.RawMessage `json:"message"`
+	ToolName     string          `json:"toolName"`
+	Aborted      bool            `json:"aborted"`
+	ErrorMessage string          `json:"errorMessage"`
+	FinalError   string          `json:"finalError"`
+	Message      json.RawMessage `json:"message"`
 	AME         *struct {
 		Type  string `json:"type"`
 		Delta string `json:"delta"`
@@ -410,6 +412,9 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 		case <-abortDeadline:
 			partial.Text = strings.Join(texts, "\n")
 			dropProc()
+			if lastErr != "" {
+				return partial, &InterruptedAfterError{Cause: fmt.Sprintf("pi interrupted after error for bot %q: %s", bot.ID, lastErr)}
+			}
 			return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
 		case line, ok := <-p.lines:
 			if !ok {
@@ -430,6 +435,16 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 				if opts.OnToolUse != nil {
 					opts.OnToolUse(evt.ToolName)
 				}
+			case "auto_retry_start":
+				if msg := strings.TrimSpace(evt.ErrorMessage); msg != "" {
+					lastErr = msg
+				}
+			case "auto_retry_end":
+				if !evt.Success {
+					if msg := strings.TrimSpace(evt.FinalError); msg != "" {
+						lastErr = msg
+					}
+				}
 			case "message_end":
 				var m piEventMessage
 				if len(evt.Message) == 0 || json.Unmarshal(evt.Message, &m) != nil || m.Role != "assistant" {
@@ -439,7 +454,11 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 					texts = append(texts, t)
 				}
 				if m.Stop == "error" {
-					lastErr = m.ErrMsg
+					if msg := strings.TrimSpace(m.ErrMsg); msg != "" {
+						lastErr = msg
+					} else if lastErr == "" {
+						lastErr = "assistant turn failed with stopReason=error"
+					}
 				} else if m.Stop != "aborted" {
 					lastErr = ""
 				}
@@ -509,6 +528,12 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 				partial.Usage = usage
 				if interrupted || evt.Aborted {
 					partial.Text = strings.Join(texts, "\n")
+					if lastErr != "" {
+						if interrupted {
+							return partial, &InterruptedAfterError{Cause: fmt.Sprintf("pi interrupted after error for bot %q: %s", bot.ID, lastErr)}
+						}
+						return partial, fmt.Errorf("pi aborted after error for bot %q: %s", bot.ID, lastErr)
+					}
 					return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
 				}
 				if lastErr != "" {

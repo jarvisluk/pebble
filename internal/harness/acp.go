@@ -796,7 +796,8 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 	}
 
 	var promptOut struct {
-		Usage *struct {
+		StopReason string `json:"stopReason"`
+		Usage      *struct {
 			TotalTokens         int `json:"totalTokens"`
 			InputTokens         int `json:"inputTokens"`
 			OutputTokens        int `json:"outputTokens"`
@@ -806,6 +807,24 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 		} `json:"usage"`
 	}
 	_ = json.Unmarshal(rawRes, &promptOut)
+	text := strings.TrimSpace(textBuf.String())
+	if promptOut.StopReason == "cancelled" {
+		partial := &TurnResult{
+			BotID:     opts.Bot.ID,
+			SessionID: p.sessionID,
+			Text:      text,
+			Tools:     tools,
+		}
+		return partial, ctxErr(ctx, opts.Bot.ID, opts.Bot.TimeoutSec)
+	}
+	if promptOut.StopReason == "refusal" && text == "" {
+		partial := &TurnResult{
+			BotID:     opts.Bot.ID,
+			SessionID: p.sessionID,
+			Tools:     tools,
+		}
+		return partial, fmt.Errorf("%s refused the prompt for bot %q", h.opts.Kind, opts.Bot.ID)
+	}
 	var usage Usage
 	if promptOut.Usage != nil {
 		usage.InputTokens = promptOut.Usage.InputTokens
@@ -838,7 +857,7 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 		SessionID: p.sessionID,
 		Provider:  prov,
 		Model:     mod,
-	}, strings.TrimSpace(textBuf.String()), usage, started)
+	}, text, usage, started)
 	res.Tools = tools
 	return res, nil
 }

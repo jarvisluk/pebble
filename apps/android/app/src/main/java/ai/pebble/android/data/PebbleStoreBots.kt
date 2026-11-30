@@ -104,9 +104,15 @@ internal suspend fun PebbleStore.uploadAttachmentImpl(
     api.uploadAttachment("/api/bots/${encodeURIComponent(botId)}/attachments", bytes, filename, mimeType)
 
 internal suspend fun PebbleStore.sendMessageImpl(botId: String, text: String, mediaIds: List<String> = emptyList()) {
-    val body = mutableMapOf<String, Any?>("message" to text, "source" to "mobile")
+    val body = mutableMapOf<String, Any?>("message" to text, "source" to "mobile", "async" to true)
     if (mediaIds.isNotEmpty()) body["mediaIds"] = mediaIds
-    val d = api.call<TextResp>("/api/bots/${encodeURIComponent(botId)}/message", method = "POST", body = body)
+    // Use no read timeout as fallback against older hubs that block synchronously on POST /message.
+    val d = api.call<TextResp>(
+        "/api/bots/${encodeURIComponent(botId)}/message",
+        method = "POST",
+        body = body,
+        longTimeout = true,
+    )
     val trimmed = text.trim()
     if ((trimmed in listOf("/bots", "/status", "/reset", "/mode") || trimmed.startsWith("/mode ")) && !d.text.isNullOrEmpty()) {
         pushIncoming(

@@ -66,7 +66,7 @@ type Hub struct {
 	desktop       *desktop.Coordinator
 
 	bgCtx       context.Context
-	bgCancel    context.CancelFunc
+	bgCancel    context.CancelCauseFunc
 	bgWG        sync.WaitGroup
 	dreamMu     sync.Mutex
 	dreamActive map[string]bool
@@ -175,7 +175,7 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 	} else if cfg != nil && cfg.ProjectRoot != "" {
 		localEmbedDir = filepath.Join(cfg.ProjectRoot, "state", "local-embed")
 	}
-	bgCtx, bgCancel := context.WithCancel(context.Background())
+	bgCtx, bgCancel := context.WithCancelCause(context.Background())
 	var memStore *memory.Store
 	if wsDir := resolveWorkspacesDir(cfg); wsDir != "" {
 		if ms, err := memory.NewStore(wsDir, store, buildMemoryEngineConfig(cfg.Memory, localEmbedDir)); err == nil {
@@ -264,6 +264,17 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 	return h
 }
 
+// TurnContext returns a hub-scoped context for bot turns decoupled from
+// transient caller connections (such as HTTP client timeouts or disconnects).
+// Turns using this context are cancelled on explicit Interrupt/Reset/Delete,
+// bot TimeoutSec, or hub shutdown.
+func (h *Hub) TurnContext() context.Context {
+	if h == nil || h.bgCtx == nil {
+		return context.Background()
+	}
+	return h.bgCtx
+}
+
 func (h *Hub) Close() {
 	h.closeMu.Lock()
 	if h.closed {
@@ -275,7 +286,7 @@ func (h *Hub) Close() {
 	h.closeMu.Unlock()
 
 	if bgCancel != nil {
-		bgCancel()
+		bgCancel(errTurnHubShutdown)
 	}
 	h.cancelAllCacheProbes()
 

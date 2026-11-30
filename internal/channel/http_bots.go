@@ -125,6 +125,36 @@ type messageReq struct {
 	Async     bool     `json:"async,omitempty"`
 }
 
+// runDetached runs fn with workCtx (decoupled from the HTTP request context)
+// so a client timeout or disconnect does not abort long-running hub work, while
+// letting the HTTP handler return promptly if reqCtx closes first.
+func runDetached[T any](reqCtx, workCtx context.Context, fn func(context.Context) (T, error)) (res T, err error, disconnected bool) {
+	type result struct {
+		val T
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		v, e := fn(workCtx)
+		done <- result{val: v, err: e}
+	}()
+	select {
+	case out := <-done:
+		return out.val, out.err, false
+	case <-reqCtx.Done():
+		var zero T
+		return zero, nil, true
+	}
+}
+
+func runDetachedWithTimeout[T any](reqCtx, baseCtx context.Context, timeout time.Duration, fn func(context.Context) (T, error)) (T, error, bool) {
+	return runDetached(reqCtx, baseCtx, func(ctx context.Context) (T, error) {
+		tctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return fn(tctx)
+	})
+}
+
 func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
 	var req messageReq
@@ -139,7 +169,7 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 
 	if req.FromBotID != "" {
 		if req.Async {
-			task, err := s.hub.MessageBotAsync(r.Context(), req.FromBotID, botID, req.Message, req.Hop)
+			task, err := s.hub.MessageBotAsync(s.hub.TurnContext(), req.FromBotID, botID, req.Message, req.Hop)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
@@ -147,7 +177,12 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusAccepted, map[string]any{"async": true, "task": task})
 			return
 		}
-		res, err := s.hub.MessageBot(r.Context(), req.FromBotID, botID, req.Message, req.Hop)
+		res, err, disconnected := runDetached(r.Context(), s.hub.TurnContext(), func(ctx context.Context) (*harness.TurnResult, error) {
+			return s.hub.MessageBot(ctx, req.FromBotID, botID, req.Message, req.Hop)
+		})
+		if disconnected {
+			return
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -160,12 +195,49 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 	if src == "" {
 		src = "web"
 	}
-	res, err := s.hub.HandleInput(r.Context(), botID, req.Message, hub.SendOptions{
+	opts := hub.SendOptions{
 		Source:   src,
 		MediaIDs: req.MediaIDs,
+	}
+	if req.Async {
+		res, msgID, accepted, err := s.hub.HandleInputAsync(botID, req.Message, opts)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, hub.ErrBotNotFound) {
+				status = http.StatusNotFound
+			} else if errors.Is(err, hub.ErrBotQueueFull) {
+				status = http.StatusTooManyRequests
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		if accepted {
+			payload := map[string]any{"async": true, "accepted": true}
+			if msgID != "" {
+				payload["messageId"] = msgID
+			}
+			writeJSON(w, http.StatusAccepted, payload)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+
+	// Detach turn execution from r.Context() so a client timeout, app
+	// backgrounding, or network drop does not kill the running turn and record
+	// a misleading "Stopped" system message. Explicit stops use /interrupt.
+	res, err, disconnected := runDetached(r.Context(), s.hub.TurnContext(), func(ctx context.Context) (*harness.TurnResult, error) {
+		return s.hub.HandleInput(ctx, botID, req.Message, opts)
 	})
+	if disconnected {
+		return
+	}
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		status := http.StatusBadGateway
+		if errors.Is(err, hub.ErrBotNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -292,9 +364,18 @@ func (s *HTTPServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	pretty, _ := json.MarshalIndent(payload, "", "  ")
 	prompt := fmt.Sprintf("[Webhook Event]\n```json\n%s\n```", string(pretty))
 
-	res, err := s.hub.Send(r.Context(), botID, prompt, hub.SendOptions{Source: "webhook"})
+	res, err, disconnected := runDetached(r.Context(), s.hub.TurnContext(), func(ctx context.Context) (*harness.TurnResult, error) {
+		return s.hub.Send(ctx, botID, prompt, hub.SendOptions{Source: "webhook"})
+	})
+	if disconnected {
+		return
+	}
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		status := http.StatusBadGateway
+		if errors.Is(err, hub.ErrBotNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
