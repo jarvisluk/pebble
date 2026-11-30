@@ -18,6 +18,7 @@ import (
 )
 
 func TestQuestionsHTTPAPI(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, _ := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	msgStore, _ := state.NewMessageStore(filepath.Join(tmp, "messages"))
@@ -103,6 +104,7 @@ func TestQuestionsHTTPAPI(t *testing.T) {
 }
 
 func TestApprovalsAndDefaultPermissionModeHTTPRoutes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "workspaces", "assistant")
 	_ = os.MkdirAll(ws, 0o755)

@@ -9,6 +9,7 @@ import type {
   ServerInfo,
   SettingsData,
   SettingsTab,
+  ThemePref,
   UpdateStatus,
 } from '../../types';
 import { translate } from '../../lib/i18n';
@@ -40,7 +41,9 @@ interface SettingsViewProps {
   localEmbedEvent: LocalEmbedStatusEvent | null;
   lang: ResolvedLang;
   langPref: LangPref;
+  themePref: ThemePref;
   onOpenMenu: () => void;
+  onThemeChange: (pref: ThemePref) => void;
   onLangChange: (pref: LangPref) => void;
   onCheckUpdates: () => Promise<void>;
   onApplyUpdate: () => Promise<void>;
@@ -79,7 +82,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   localEmbedEvent,
   lang,
   langPref,
+  themePref,
   onOpenMenu,
+  onThemeChange,
   onLangChange,
   onCheckUpdates,
   onApplyUpdate,
@@ -268,11 +273,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <GeneralTab
               lang={lang}
               langPref={langPref}
+              themePref={themePref}
               serverInfo={serverInfo}
               updateStatus={updateStatus}
               updateChecking={updateChecking}
               canCheckUpdate={canCheckUpdate}
               canApplyUpdate={canApplyUpdate}
+              onThemeChange={onThemeChange}
               onLangChange={onLangChange}
               onCheckUpdates={onCheckUpdates}
               onApplyUpdate={onApplyUpdate}

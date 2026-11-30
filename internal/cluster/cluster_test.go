@@ -9,6 +9,7 @@ import (
 )
 
 func TestManifestHashChainAndStolenHostRejection(t *testing.T) {
+	t.Parallel()
 	_, rootPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +75,7 @@ func TestManifestHashChainAndStolenHostRejection(t *testing.T) {
 }
 
 func TestEvaluateOwnershipPartialPartitionAndOfflineLocal(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	grace := 25 * time.Second
 
@@ -119,6 +121,7 @@ func TestEvaluateOwnershipPartialPartitionAndOfflineLocal(t *testing.T) {
 }
 
 func TestLoadOrCreateIdentityPersists(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "host-identity.key")
 	id1, err := LoadOrCreateIdentity(p, "macbook")
 	if err != nil {

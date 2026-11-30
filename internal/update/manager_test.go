@@ -12,6 +12,7 @@ import (
 )
 
 func TestManagerCheckConfigAndPersistence(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/repos/jarvisluk/pebble/releases/latest" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -85,6 +86,7 @@ func TestManagerCheckConfigAndPersistence(t *testing.T) {
 }
 
 func TestManagerBackgroundStartAndStop(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"tag_name": "v0.2.0",
@@ -126,6 +128,7 @@ func TestManagerBackgroundStartAndStop(t *testing.T) {
 }
 
 func TestManagerCheckNowCoalescesConcurrentRequests(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	gate := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

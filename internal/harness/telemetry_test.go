@@ -16,6 +16,7 @@ import (
 )
 
 func TestUsageTotalInputTokens(t *testing.T) {
+	t.Parallel()
 	uExclusive := Usage{
 		InputTokens:      1200,
 		CacheReadTokens:  18000,
@@ -45,6 +46,7 @@ func TestUsageTotalInputTokens(t *testing.T) {
 }
 
 func TestClassifyToolKindSearchHistory(t *testing.T) {
+	t.Parallel()
 	if got := ClassifyToolKind("search_history"); got != "read" {
 		t.Fatalf("ClassifyToolKind(search_history) = %q, want read", got)
 	}
@@ -141,6 +143,8 @@ done
 }
 
 func TestPiMultiProviderTelemetryAndNoPool(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	argsLog := filepath.Join(dir, "args.log")
 	script := filepath.Join(dir, "fake-pi.sh")
@@ -216,6 +220,7 @@ done
 }
 
 func TestOpenCodeCacheWriteProviderAndCleanupSession(t *testing.T) {
+	t.Parallel()
 	evCh := make(chan string, 16)
 	var (
 		mu      sync.Mutex
@@ -291,6 +296,8 @@ func TestOpenCodeCacheWriteProviderAndCleanupSession(t *testing.T) {
 }
 
 func TestCodexInputIncludesCacheAndProvider(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	script := filepath.Join(dir, "mock-codex")
 	body := `#!/bin/sh
@@ -303,7 +310,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":5000,"output_tokens":12,"
 		t.Fatal(err)
 	}
 
-	h := &CodexHarness{binary: script}
+	h := &CodexHarness{binary: script, appServerSupported: map[string]bool{script: false}}
 	res, err := h.RunTurn(context.Background(), RunOptions{
 		Bot: config.BotConfig{
 			ID:        "cx-1",
@@ -327,6 +334,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":5000,"output_tokens":12,"
 }
 
 func TestAgyAndDshTelemetryAndCleanup(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -447,6 +456,7 @@ done
 }
 
 func TestUsageMultiStepContextAndFirstStepTelemetry(t *testing.T) {
+	t.Parallel()
 	var u Usage
 	// Step 1: cache MISS after idle (20,000 written, 0 read)
 	u.RecordStep(500, 100, 0, 20000)
@@ -485,6 +495,7 @@ func TestUsageMultiStepContextAndFirstStepTelemetry(t *testing.T) {
 
 func TestMultiStepToolCallTelemetryAcrossHarnesses(t *testing.T) {
 	t.Run("opencode", func(t *testing.T) {
+		t.Parallel()
 		evCh := make(chan string, 16)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
@@ -546,6 +557,8 @@ func TestMultiStepToolCallTelemetryAcrossHarnesses(t *testing.T) {
 	})
 
 	t.Run("pi", func(t *testing.T) {
+		t.Parallel()
+		acquireShellSlot(t)
 		dir := t.TempDir()
 		script := filepath.Join(dir, "fake-pi.sh")
 		sh := `#!/bin/sh
@@ -587,6 +600,8 @@ done
 	})
 
 	t.Run("claude_dedup_and_fallback", func(t *testing.T) {
+		t.Parallel()
+		acquireShellSlot(t)
 		tmp := t.TempDir()
 		ws := filepath.Join(tmp, "ws")
 		_ = os.MkdirAll(ws, 0o755)
@@ -658,6 +673,8 @@ done
 	})
 
 	t.Run("codex_app_server_and_exec", func(t *testing.T) {
+		t.Parallel()
+		acquireShellSlot(t)
 		dir := t.TempDir()
 		ws := filepath.Join(dir, "ws")
 		_ = os.MkdirAll(ws, 0o755)
@@ -690,7 +707,7 @@ done
 		if err := os.WriteFile(appScript, []byte(appBody), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		ch := &CodexHarness{binary: appScript}
+		ch := &CodexHarness{binary: appScript, appServerSupported: map[string]bool{appScript: true}}
 		defer ch.Close()
 		res, err := ch.RunTurn(context.Background(), RunOptions{
 			Bot:    config.BotConfig{ID: "cx-app", Workspace: ws, Model: "gpt-5.4"},
@@ -720,7 +737,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":42000,"output_tokens":100
 		if err := os.WriteFile(execScript, []byte(execBody), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		chExec := &CodexHarness{binary: execScript}
+		chExec := &CodexHarness{binary: execScript, appServerSupported: map[string]bool{execScript: false}}
 		resExec, err := chExec.RunTurn(context.Background(), RunOptions{
 			Bot:    config.BotConfig{ID: "cx-ex", Workspace: ws, Model: "gpt-5.4"},
 			Prompt: "ls",
@@ -737,6 +754,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":42000,"output_tokens":100
 	})
 
 	t.Run("agy_stream_and_acp_tools", func(t *testing.T) {
+		t.Parallel()
+		acquireShellSlot(t)
 		tmp := t.TempDir()
 		ws := filepath.Join(tmp, "ws")
 		_ = os.MkdirAll(ws, 0o755)
@@ -977,7 +996,7 @@ done
 		if err := os.WriteFile(appScript, []byte(appBody), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		ch := &CodexHarness{binary: appScript}
+		ch := &CodexHarness{binary: appScript, appServerSupported: map[string]bool{appScript: true}}
 		defer ch.Close()
 
 		r1, err := ch.RunTurn(context.Background(), RunOptions{

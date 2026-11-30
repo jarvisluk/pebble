@@ -62,6 +62,7 @@ func (f *fatalSessionHarness) RunTurn(_ context.Context, opts harness.RunOptions
 }
 
 func TestFatalErrorAutoArchiveRetryAndRecall(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {
@@ -187,6 +188,7 @@ func (s *slowRotateHarness) RunTurn(ctx context.Context, opts harness.RunOptions
 }
 
 func TestDeferredRotateAndMidFlightResetIsolation(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {

@@ -26,6 +26,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, fn func() bool, desc 
 }
 
 func TestEffectiveContextWindowTokens(t *testing.T) {
+	t.Parallel()
 	// Default is 300K even when model reports a 1M hard context limit.
 	if got := effectiveContextWindowTokens(nil, 1000000); got != 300000 {
 		t.Fatalf("default on 1M model = %d, want 300000", got)
@@ -45,6 +46,7 @@ func TestEffectiveContextWindowTokens(t *testing.T) {
 }
 
 func TestAutoCompactQueuesSilentlyAndEmitsDivider(t *testing.T) {
+	t.Parallel()
 	th := &cacheTestHarness{
 		kind: "agy",
 		nextSpecs: []cacheTestTurnSpec{
@@ -164,6 +166,7 @@ func TestAutoCompactQueuesSilentlyAndEmitsDivider(t *testing.T) {
 }
 
 func TestAutoCompactBackfillsDividerOnNextNormalTurn(t *testing.T) {
+	t.Parallel()
 	th := &cacheTestHarness{
 		kind: "agy",
 		nextSpecs: []cacheTestTurnSpec{
@@ -271,6 +274,7 @@ func TestAutoCompactBackfillsDividerOnNextNormalTurn(t *testing.T) {
 }
 
 func TestAutoCompactGuardrailsAndErrorBackoff(t *testing.T) {
+	t.Parallel()
 	// 1. Default OFF: never triggers even at 90% usage.
 	thOff := &cacheTestHarness{
 		kind: "agy",
@@ -285,7 +289,7 @@ func TestAutoCompactGuardrailsAndErrorBackoff(t *testing.T) {
 	if _, err := hOff.HandleInput(context.Background(), "coder", "hi", SendOptions{Source: "web"}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
 	if len(thOff.getCalls()) != 1 {
 		t.Fatalf("autoCompact default OFF must not queue /compact, got %d calls", len(thOff.getCalls()))
 	}
@@ -304,7 +308,7 @@ func TestAutoCompactGuardrailsAndErrorBackoff(t *testing.T) {
 	if _, err := hClaude.HandleInput(context.Background(), "coder", "hi", SendOptions{Source: "web"}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
 	if len(thClaude.getCalls()) != 1 {
 		t.Fatalf("non-target harness must not queue /compact, got %d calls", len(thClaude.getCalls()))
 	}
@@ -345,7 +349,7 @@ func TestAutoCompactGuardrailsAndErrorBackoff(t *testing.T) {
 	if _, err := hErr.HandleInput(context.Background(), "coder", "second", SendOptions{Source: "web"}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 	if len(thErr.getCalls()) != 3 {
 		t.Fatalf("expected failure backoff to skip immediate /compact retry, got %d calls", len(thErr.getCalls()))
 	}

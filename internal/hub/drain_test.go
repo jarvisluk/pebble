@@ -75,6 +75,7 @@ func newDrainTestHub(t *testing.T, r harness.Harness) *Hub {
 }
 
 func TestHubDrainWaitsForInFlightTurnAndBlocksNewExternalWork(t *testing.T) {
+	t.Parallel()
 	runner := &blockingDrainHarness{
 		started: make(chan string, 4),
 		release: make(chan struct{}),
@@ -161,6 +162,7 @@ func TestHubDrainWaitsForInFlightTurnAndBlocksNewExternalWork(t *testing.T) {
 }
 
 func TestHubDrainWaitsForTaskAndSkipsWakeReceipt(t *testing.T) {
+	t.Parallel()
 	runner := &blockingDrainHarness{
 		started: make(chan string, 4),
 		release: make(chan struct{}),
@@ -232,6 +234,7 @@ func TestHubDrainWaitsForTaskAndSkipsWakeReceipt(t *testing.T) {
 }
 
 func TestHubEndDrainCancelsWaitAndResumesWork(t *testing.T) {
+	t.Parallel()
 	runner := &blockingDrainHarness{
 		started: make(chan string, 4),
 		release: make(chan struct{}),
@@ -269,6 +272,7 @@ func TestHubEndDrainCancelsWaitAndResumesWork(t *testing.T) {
 }
 
 func TestHubWaitIdleAcceptsTrafficAndResetsQuietTimer(t *testing.T) {
+	t.Parallel()
 	runner := &blockingDrainHarness{
 		started: make(chan string, 8),
 		release: make(chan struct{}),
@@ -277,11 +281,11 @@ func TestHubWaitIdleAcceptsTrafficAndResetsQuietTimer(t *testing.T) {
 
 	idleDone := make(chan error, 1)
 	go func() {
-		idleDone <- h.WaitIdle(context.Background(), 220*time.Millisecond, nil)
+		idleDone <- h.WaitIdle(context.Background(), 120*time.Millisecond, nil)
 	}()
 
 	// Wait partially into the quiet window, then send a real turn.
-	time.Sleep(110 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 	if h.IsDraining() {
 		t.Fatal("WaitIdle must not put hub into draining mode")
 	}
@@ -301,7 +305,7 @@ func TestHubWaitIdleAcceptsTrafficAndResetsQuietTimer(t *testing.T) {
 	select {
 	case err := <-idleDone:
 		t.Fatalf("WaitIdle returned prematurely while turn active: %v", err)
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(160 * time.Millisecond):
 	}
 
 	// Release the turn; WaitIdle should now succeed after the quiet window elapses.

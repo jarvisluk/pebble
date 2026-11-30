@@ -21,6 +21,7 @@ import type {
   StageRef,
   StageTab,
   TakeoverRequest,
+  ThemePref,
   UpdateStatus,
 } from './types';
 import {
@@ -35,8 +36,10 @@ import {
   setUnauthorizedHandler,
 } from './lib/api';
 import { DEFAULT_CONTEXT_WINDOW_TOKENS } from './lib/contextStats';
+import { type HashRoute, parseHashRoute } from './lib/hashRoute';
 import { getLangPref, resolveLang, setLangPref, translate } from './lib/i18n';
 import { installMacWindowDragBridge } from './lib/macShell';
+import { applyThemePref, getThemePref } from './lib/theme';
 import { useViewTransition } from './lib/useViewTransition';
 import { useAppLayout } from './hooks/useAppLayout';
 import { useHubData } from './hooks/useHubData';
@@ -66,6 +69,7 @@ import { UnboxPage } from './components/onboarding/UnboxPage';
 const VIEW_ORDER = ['chat', 'settings'] as const;
 
 export default function App() {
+  const [themePref, setThemePrefState] = useState<ThemePref>(() => getThemePref());
   const [langPref, setLangPrefState] = useState<LangPref>(() => getLangPref());
   const [lang, setLang] = useState<ResolvedLang>(() => resolveLang());
   const t = useCallback(
@@ -160,6 +164,7 @@ export default function App() {
   const [unboxStep, setUnboxStep] = useState<1 | 2 | 3>(1);
   const [bootReady, setBootReady] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
+  const [loginPendingBots, setLoginPendingBots] = useState(false);
   const [confirmOpts, setConfirmOpts] = useState<ConfirmOptions | null>(null);
   const [toastMsg, setToastMsg] = useState('');
 
@@ -168,6 +173,8 @@ export default function App() {
   const unboxAutoPromptedRef = useRef(false);
   const esRef = useRef<EventSource | null>(null);
   const lastEventIdRef = useRef<number>(0);
+  const langRef = useRef(lang);
+  const botsRef = useRef(bots);
   const activeBotIdRef = useRef(activeBotId);
   const msgsMapRef = useRef(msgsMap);
   const lastMapRef = useRef(lastMap);
@@ -178,12 +185,17 @@ export default function App() {
   const activeBotDesktopTargetRef = useRef('');
   const panelOpenRef = useRef(panelOpen);
   const panelDetailRef = useRef(panelDetail);
+  const bootReadyRef = useRef(bootReady);
   const loginOpenRef = useRef(loginOpen);
+  const loginPendingBotsRef = useRef(loginPendingBots);
+  const pendingHashRouteRef = useRef<HashRoute | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const deskInputRef = useRef<HTMLTextAreaElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
 
+  langRef.current = lang;
+  botsRef.current = bots;
   activeBotIdRef.current = activeBotId;
   msgsMapRef.current = msgsMap;
   lastMapRef.current = lastMap;
@@ -193,7 +205,9 @@ export default function App() {
   activeDeskTargetRef.current = activeDeskTarget;
   panelOpenRef.current = panelOpen;
   panelDetailRef.current = panelDetail;
+  bootReadyRef.current = bootReady;
   loginOpenRef.current = loginOpen;
+  loginPendingBotsRef.current = loginPendingBots;
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -313,12 +327,15 @@ export default function App() {
   }, [canUseFiles, t]);
 
   useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
+  useEffect(() => {
     document.documentElement.style.removeProperty('--accent');
     document.documentElement.style.removeProperty('--accent-text');
     try {
       localStorage.removeItem('bothub.accent');
     } catch {}
-    document.documentElement.lang = lang;
     setUnauthorizedHandler(() => {
       setUnsupportedCaps(new Set());
       setCompatDismissedProto(0);
@@ -549,11 +566,11 @@ export default function App() {
   );
 
   const openLatestStageForBot = useCallback(
-    (botId: string) => {
+    (botId: string, translateFn: (k: string, vars?: Record<string, string | number>) => string = t) => {
       const bot = bots.find((b) => b.id === botId);
       const cur = botStages[botId];
       if (bot?.latestStage) {
-        const tab = stageTabFromRef(bot.latestStage, t, botId);
+        const tab = stageTabFromRef(bot.latestStage, translateFn, botId);
         if (canUseFiles || (tab.kind !== 'files' && tab.kind !== 'file')) {
           openStageWithTab(botId, tab, false);
           return;
@@ -564,7 +581,7 @@ export default function App() {
         openStageShell();
         return;
       }
-      openStageWithTab(botId, createNewTab(t), false);
+      openStageWithTab(botId, createNewTab(translateFn), false);
     },
     [botStages, bots, canUseFiles, clearUnreadLatestStage, openStageShell, openStageWithTab, t]
   );
@@ -677,6 +694,200 @@ export default function App() {
     setSideWidth,
     setSideResizing,
   });
+
+  const handleThemeChange = useCallback((pref: ThemePref) => {
+    setThemePrefState(pref);
+    applyThemePref(pref);
+  }, []);
+
+  const handleLangChange = useCallback((pref: LangPref): ResolvedLang => {
+    setLangPrefState(pref);
+    const resolved = setLangPref(pref);
+    setLang(resolved);
+    return resolved;
+  }, []);
+
+  const applyHashAppearance = useCallback(
+    (route: HashRoute | null): ResolvedLang => {
+      if (!route) return langRef.current;
+      if (route.theme) {
+        handleThemeChange(route.theme);
+      }
+      if (route.lang) {
+        return handleLangChange(route.lang);
+      }
+      return langRef.current;
+    },
+    [handleLangChange, handleThemeChange]
+  );
+
+  const applyHashNavigation = useCallback(
+    (route: HashRoute, resolvedLang: ResolvedLang) => {
+      if (route.kind === 'appearance') return;
+
+      const routeT = (k: string, vars?: Record<string, string | number>) =>
+        translate(resolvedLang, k, vars);
+
+      const clearSettingsDirtyForNav = () => {
+        if (settingsDirtyRef.current) {
+          settingsResetRef.current?.();
+          settingsDirtyRef.current = false;
+        }
+      };
+
+      switch (route.kind) {
+        case 'chat':
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          closeAllOverlays();
+          setDeskOpen(false);
+          setView('chat');
+          return;
+
+        case 'bot': {
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          closeAllOverlays();
+          setView('chat');
+          const exists = botsRef.current.some((b) => b.id === route.botId);
+          if (!exists) {
+            setDeskOpen(false);
+            return;
+          }
+          if (route.panel === 'chat') {
+            setDeskOpen(false);
+            void selectBot(route.botId);
+            return;
+          }
+          if (route.panel === 'detail' || route.panel === 'info') {
+            setDeskOpen(false);
+            void selectBot(route.botId);
+            void openPanel(route.botId);
+            return;
+          }
+          if (route.panel === 'files') {
+            void selectBot(route.botId);
+            if (canUseFiles) {
+              openStageWithTab(route.botId, createFilesTab(routeT), false);
+            } else {
+              setDeskOpen(false);
+            }
+            return;
+          }
+          if (route.panel === 'stage') {
+            void selectBot(route.botId);
+            openLatestStageForBot(route.botId, routeT);
+            return;
+          }
+          return;
+        }
+
+        case 'settings':
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          closeAllOverlays();
+          setDeskOpen(false);
+          setSettingsTab(route.tab);
+          setView('settings');
+          void loadSettings().catch(() => {});
+          return;
+
+        case 'close-settings':
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          setView('chat');
+          return;
+
+        case 'create-bot':
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          closeAllOverlays();
+          setDeskOpen(false);
+          setView('chat');
+          setCreateOpen(true);
+          void loadSettings().catch(() => {});
+          return;
+
+        case 'desktop': {
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          closeAllOverlays();
+          setView('chat');
+          const targetBot =
+            (route.botId && botsRef.current.find((b) => b.id === route.botId)) ||
+            (activeBotIdRef.current && botsRef.current.find((b) => b.id === activeBotIdRef.current)) ||
+            botsRef.current[0];
+          if (targetBot && targetBot.id !== activeBotIdRef.current) {
+            void selectBot(targetBot.id);
+          }
+          const resolvedTarget =
+            route.target || targetBot?.desktopTarget || activeDeskTargetRef.current.target || 'local';
+          if (targetBot) {
+            openStageWithTab(targetBot.id, createDesktopTab(routeT, resolvedTarget), false);
+          } else {
+            setDeskTarget(resolvedTarget);
+            openStageShell();
+          }
+          return;
+        }
+      }
+    },
+    [
+      canUseFiles,
+      closeAllOverlays,
+      loadSettings,
+      openLatestStageForBot,
+      openPanel,
+      openStageShell,
+      openStageWithTab,
+      selectBot,
+    ]
+  );
+
+  const hashHandlersRef = useRef({ applyHashAppearance, applyHashNavigation });
+  hashHandlersRef.current = { applyHashAppearance, applyHashNavigation };
+
+  useEffect(() => {
+    const initial = parseHashRoute(window.location.hash);
+    if (initial) {
+      hashHandlersRef.current.applyHashAppearance(initial);
+      if (initial.kind !== 'appearance') {
+        pendingHashRouteRef.current = initial;
+      }
+    }
+
+    const onHashChange = () => {
+      const next = parseHashRoute(window.location.hash);
+      if (!next) return;
+      const resolvedLang = hashHandlersRef.current.applyHashAppearance(next);
+      if (next.kind === 'appearance') return;
+      if (bootReadyRef.current && !loginOpenRef.current && !loginPendingBotsRef.current) {
+        pendingHashRouteRef.current = null;
+        hashHandlersRef.current.applyHashNavigation(next, resolvedLang);
+      } else {
+        pendingHashRouteRef.current = next;
+      }
+    };
+
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      window.removeEventListener('hashchange', onHashChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!bootReady || loginOpen || loginPendingBots) return;
+    const pending = pendingHashRouteRef.current;
+    if (!pending) return;
+    pendingHashRouteRef.current = null;
+    hashHandlersRef.current.applyHashNavigation(pending, langRef.current);
+  }, [bootReady, loginOpen, loginPendingBots]);
 
   if (unboxOpen) {
     return (
@@ -934,10 +1145,11 @@ export default function App() {
             localEmbedEvent={localEmbedEvent}
             lang={lang}
             langPref={langPref}
+            themePref={themePref}
             onOpenMenu={() => setMobileSideOpen(true)}
+            onThemeChange={handleThemeChange}
             onLangChange={(pref) => {
-              setLangPrefState(pref);
-              setLang(setLangPref(pref));
+              handleLangChange(pref);
             }}
             onCheckUpdates={handleCheckUpdates}
             onApplyUpdate={handleApplyUpdate}
@@ -1121,11 +1333,16 @@ export default function App() {
         setCollabPeerId={setCollabPeerId}
         setCreateOpen={setCreateOpen}
         onLoginSuccess={async () => {
+          setLoginPendingBots(true);
           setLoginOpen(false);
           setUnsupportedCaps(new Set());
           setCompatDismissedProto(0);
           connectEvents();
-          await loadBots();
+          try {
+            await loadBots();
+          } finally {
+            setLoginPendingBots(false);
+          }
           void refreshNodes();
           void refreshTakeovers();
           void refreshActiveDesktopTarget();

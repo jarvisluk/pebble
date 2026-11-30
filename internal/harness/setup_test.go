@@ -9,6 +9,7 @@ import (
 )
 
 func TestInstallWhitelistValidation(t *testing.T) {
+	t.Parallel()
 	if _, err := StartInstall("unknown-agent"); err == nil {
 		t.Fatal("expected error for unsupported install target")
 	}

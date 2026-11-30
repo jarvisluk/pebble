@@ -18,6 +18,7 @@ import (
 )
 
 func TestOpenCodeQuestionCardFlow(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		replies  []map[string]any
@@ -150,6 +151,7 @@ func TestOpenCodeQuestionCardFlow(t *testing.T) {
 }
 
 func TestOpenCodeSlashCommandAndCompactAndFiles(t *testing.T) {
+	t.Parallel()
 	evCh := make(chan string, 16)
 	var mu sync.Mutex
 	var hits []string
@@ -281,6 +283,7 @@ func TestOpenCodeListCommandsSkipsColdStart(t *testing.T) {
 }
 
 func TestOpenCodeSkipsPreflightAndRecoversOn404(t *testing.T) {
+	t.Parallel()
 	evCh := make(chan string, 16)
 	var sessionGetCount atomic.Int32
 	var sessionCreateCount atomic.Int32
@@ -420,6 +423,7 @@ func TestOpenCodeListCommandsAndAgentsArrayAndLocalFallback(t *testing.T) {
 }
 
 func TestOpenCodePermissionFlowAndAgentSwitch(t *testing.T) {
+	t.Parallel()
 	evCh := make(chan string, 16)
 	var (
 		mu          sync.Mutex
@@ -614,6 +618,7 @@ func envLookup(env []string, key string) (string, bool) {
 }
 
 func TestResolveOpenCodeDBPath(t *testing.T) {
+	t.Parallel()
 	if got, want := resolveOpenCodeDBPath(&config.HubConfig{StateFile: "/tmp/hub/state/hub.db"}), filepath.Join("/tmp/hub/state", "opencode.db"); got != want {
 		t.Fatalf("StateFile resolved %q, want %q", got, want)
 	}

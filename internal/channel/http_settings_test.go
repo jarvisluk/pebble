@@ -31,6 +31,7 @@ func (n noopHarness) Models(context.Context) ([]string, error) { return nil, nil
 func (n noopHarness) Close() {}
 
 func TestSettingsPreserveDefaultsAndDeleteBotRoute(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, _ := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	msgStore, _ := state.NewMessageStore(filepath.Join(tmp, "messages"))
@@ -109,6 +110,7 @@ func TestSettingsPreserveDefaultsAndDeleteBotRoute(t *testing.T) {
 }
 
 func TestOnboardingSettingsRoute(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	if _, _, err := config.EnsureStarterConfig(tmp, "opencode"); err != nil {
 		t.Fatal(err)
@@ -181,6 +183,7 @@ func TestOnboardingSettingsRoute(t *testing.T) {
 }
 
 func TestSetupInstallAndLoginRoutes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	if _, _, err := config.EnsureStarterConfig(tmp, "opencode"); err != nil {
 		t.Fatal(err)
@@ -260,6 +263,7 @@ func TestSettingsPatchDryRunValidationAndBotRoutes(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", binDir)
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
 	harness.InvalidateAuthCache()
 	t.Cleanup(harness.InvalidateAuthCache)
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
@@ -426,6 +430,7 @@ func TestSettingsPatchDryRunValidationAndBotRoutes(t *testing.T) {
 
 func TestSettingsDefaultHarnessFallbackToInstalled(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
 	harness.InvalidateAuthCache()
 	t.Cleanup(harness.InvalidateAuthCache)
 	t.Cleanup(hub.SetHarnessDetectorForTest(func(kind string) (bool, string) {

@@ -7,6 +7,7 @@ import (
 )
 
 func TestOpenSQLiteMigratesLegacyRoutineRunsSlotKey(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "state.db")
 	legacyDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -89,6 +90,7 @@ CREATE TABLE routine_runs (
 }
 
 func TestPushDeviceStore(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(filepath.Join(t.TempDir(), "sessions.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -158,6 +160,7 @@ func TestPushDeviceStore(t *testing.T) {
 }
 
 func TestOpenSQLiteCreatesMemoryTablesIdempotently(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 	// Simulate an older hub.db without memory tables.
 	legacy, err := sql.Open("sqlite", dbPath)
@@ -206,6 +209,7 @@ func TestOpenSQLiteCreatesMemoryTablesIdempotently(t *testing.T) {
 }
 
 func TestOpenSQLiteMigratesLegacyBotTasksWorktreeColumns(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "state.db")
 	legacyDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -280,6 +284,7 @@ CREATE TABLE bot_tasks (
 }
 
 func TestStageMessageAndBotLatestStagePersistence(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "sessions.json")
 	store, err := NewStore(dbPath)
 	if err != nil {

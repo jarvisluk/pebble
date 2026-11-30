@@ -34,6 +34,7 @@ func newTestStore(t *testing.T, cfg Config) (*Store, *state.Store, string) {
 }
 
 func TestFrontmatterRoundTrip(t *testing.T) {
+	t.Parallel()
 	origFM := Frontmatter{
 		ID:            "mem_abcd1234",
 		Scope:         ScopeBot,
@@ -81,6 +82,7 @@ func TestFrontmatterRoundTrip(t *testing.T) {
 }
 
 func TestSecretGuard(t *testing.T) {
+	t.Parallel()
 	ms, _, _ := newTestStore(t, Config{})
 	ctx := context.Background()
 
@@ -134,6 +136,7 @@ func TestSecretGuard(t *testing.T) {
 }
 
 func TestCRUDIndexJailZeroChurnAndReindex(t *testing.T) {
+	t.Parallel()
 	ms, st, wsDir := newTestStore(t, Config{})
 	ctx := context.Background()
 
@@ -270,6 +273,7 @@ func TestCRUDIndexJailZeroChurnAndReindex(t *testing.T) {
 }
 
 func TestSaveSimilarExistingDetection(t *testing.T) {
+	t.Parallel()
 	ms, _, _ := newTestStore(t, Config{})
 	ctx := context.Background()
 
@@ -323,6 +327,7 @@ func TestSaveSimilarExistingDetection(t *testing.T) {
 }
 
 func TestConcurrentUpdateConfigAndReads(t *testing.T) {
+	t.Parallel()
 	ms, _, _ := newTestStore(t, Config{Coexistence: CoexistenceAuto})
 	ctx := context.Background()
 

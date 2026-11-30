@@ -96,6 +96,7 @@ func TestResolveOptionsPrecedence(t *testing.T) {
 }
 
 func TestUnifiedPolicyAllowlistAndCoordinatorApprove(t *testing.T) {
+	t.Parallel()
 	cu := Policy{Role: RoleComputerUse, CoordinatorCanApprove: true, SelfBotID: "assistant"}
 	allowed := map[Capability]bool{}
 	for _, cap := range ComputerUseCapabilities() {
@@ -142,6 +143,7 @@ func TestUnifiedPolicyAllowlistAndCoordinatorApprove(t *testing.T) {
 }
 
 func TestTypedClientRequestsAndDefenseInDepth(t *testing.T) {
+	t.Parallel()
 	var (
 		gotMsgBody      map[string]any
 		gotStageBody    map[string]any

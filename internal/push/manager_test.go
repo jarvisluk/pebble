@@ -34,6 +34,7 @@ func (m *mockSender) list() []SendRequest {
 }
 
 func TestManagerLiveActivityThrottleAndTakeover(t *testing.T) {
+	t.Parallel()
 	store, err := state.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +137,7 @@ func TestManagerLiveActivityThrottleAndTakeover(t *testing.T) {
 }
 
 func TestCompactPreviewStripsMarkdown(t *testing.T) {
+	t.Parallel()
 	raw := `## 周报汇总
 
 | 模块 | 状态 |
@@ -190,6 +192,7 @@ $$
 
 
 func TestManagerApprovalsAndQuestionTitle(t *testing.T) {
+	t.Parallel()
 	store, err := state.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
 	if err != nil {
 		t.Fatal(err)

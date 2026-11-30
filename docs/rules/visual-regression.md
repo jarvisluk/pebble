@@ -1,16 +1,17 @@
 # UI 改动截图报告与多端视觉回归手册
 
-> **触发条件**：**仅当改动涉及 `web/` 或原生客户端（`apps/apple` / `apps/android`）的 UI、布局、样式、主题、导航、弹窗或可见交互时，按受影响端与改动范围执行。**
+> **触发条件**：**仅当改动涉及 `web/` 或原生客户端（`apps/apple` / `apps/android`）的 UI、布局、样式、主题、导航、弹窗或可见交互，或涉及 Wails 桌面壳时，按受影响端与改动范围执行。**
 >
 > **免除范围**：纯后端、协议、构建脚本、性能优化、纯文档改动，以及零布局/样式/交互变动的单端底层改动，**一律不做视觉回归，也不生成截图报告**。
 
-## 1. 总原则：只截改动部分，不做无关页面的全量截图
+## 1. 总原则：只截改动部分，先单端定稿、再并行扫全端
 
-发生 UI 改动时，在**隔离测试环境**下基于当前最新构建产物，**仅对本次改动直接涉及的页面、组件状态及受影响的主题/视口做实机截图**，逐张自审修复缺陷后，向用户交付一份图文画廊报告 Artifact（参考 `macos_swift_client_planning` 分支的画廊报告做法）。
+发生 UI 改动时，在**隔离测试环境**下基于当前最新构建产物，**仅对本次改动直接涉及的页面、组件状态及受影响的主题/视口做实机截图**，批量自审修复缺陷后，向用户交付一份图文画廊报告 Artifact（参考 `macos_swift_client_planning` 分支的画廊报告做法）。
 
+- **先单端定稿、再并行扫全端**：多端 UI 迭代时，先在单一最快端（如 Web + `PEBBLE_WEB_DIST_DIR`，或 macOS `make app-ui`）把布局与样式一次调稳，再用 [`scripts/ui-regress.sh`](../../scripts/ui-regress.sh) 对所有受影响端一次性并行截屏与收口，避免每修一个小像素就重跑全端编译与截屏。
 - **按改动范围裁剪**：单页、单组件或局部交互改动，只需截取该页面及对应的关键状态（如展开/收起、弹窗、浅/深色或受影响的宽/窄屏边界），**不要顺手截取未改动页面**。
 - **何时扩大范围**：仅当改动影响全局主题 Token、通用字号体系、顶层导航壳层或公共表单/列表原语，或用户明确要求全量回归时，才按受影响面扩展到代表性页面或完整清单。
-- **隔离运行前提**：在临时目录使用独立配置与非默认端口拉起测试服务（避开默认常驻端口 `3789`），按本次截屏页面所需准备代表性测试数据（如 Bot、对话消息、Markdown/代码块或工作区文件），确保被核对区域有真实内容。
+- **隔离运行前提**：优先使用 [`scripts/regression-sandbox.sh`](../../scripts/regression-sandbox.sh)（预设 `chat | settings | stage | full`）在临时目录以 `127.0.0.1` 随机空闲端口拉起隔离服务（严禁占用 `3789`），自动写入代表性 Bot、Markdown 表格/代码块、错误胶囊、折叠 `agent_reply`、上下文轮转统计、记忆条目与工作区文件，确保被核对区域有真实内容。
 
 ## 2. 按改动匹配的页面核对参考
 
@@ -24,33 +25,65 @@
 6. **设置页各主要分页与退出恢复态**：覆盖改动涉及的设置分页；若改动涉及设置导航、顶栏或侧栏，再补截**退出设置页后的主界面**，核对侧栏宽度保持、工具栏无异常折叠或多余标题残留。
 7. **设备管理 / 配对页**：改动涉及设备管理或扫码/手动配对时覆盖。
 
-## 3. 各端驱动与截屏方法
+## 3. 并行回归编排、统一路由与各端驱动方法
+
+### 一键并行编排与统一路由约定
+
+多端回归优先通过 [`scripts/ui-regress.sh`](../../scripts/ui-regress.sh)（或 `make regress-ui`）并行驱动所选端并自动输出符合 §4 规范的画廊报告：
+
+```bash
+./scripts/ui-regress.sh --auto-sandbox \
+  --out <Artifact>/scratch \
+  --gallery <Artifact>/ui_regression_gallery.md \
+  --targets web,macos,ios,ipad,android \
+  --routes bot/assistant,settings/general \
+  --themes dark,light --lang zh-CN
+```
+
+各端共享统一回归路由词表（均支持可选 `theme=dark|light|system` 与 `lang=zh-CN|en|system` 参数）：
+
+- **原生端 Deep Link（macOS / iOS / iPadOS / Android）**：
+  - `pebble://connect?link=<url>[&token=<tok>]`
+  - `pebble://bot/<botId>[?panel=chat|detail|info|files|stage&theme=...&lang=...]`
+  - `pebble://settings[/<tab>][?theme=...&lang=...]`（`tab`：`general|models|context|memory|desktop|remote`）
+  - `pebble://close-settings`、`pebble://create-bot`、`pebble://desktop[?target=local&bot=<botId>]`、`pebble://appearance?theme=...&lang=...`
+- **Web 端 Hash 路由**：
+  - `#/<route>[?theme=dark|light&lang=zh-CN|en]`（如 `#/bot/assistant?panel=detail&theme=dark`、`#/settings/context?theme=light`、`#/create-bot`、`#/chat`）。
+  - **安全约束**：Web 鉴权一律走 `POST /api/login` 设置 Cookie，**严禁将 token 放入 URL 或 Hash**。
 
 ### Web 端（仅 `web/` UI 改动）
 
-- 先执行 `make web && make build`（产出最新 `internal/web/dist` 并编入二进制）。
-- 使用无头浏览器 `agent-browser` 配合独立 `AGENT_BROWSER_SESSION` 覆盖改动涉及页面的浅色/深色模式，以及受影响的桌面宽屏（`1440`）与窄屏（`≤820`）。
-- 默认 `make app` 构建的是原生 SwiftUI `PebbleMac`，不加载 `web/`；**仅当改动涉及 legacy Wails 桌面壳（`make app-wails`）时**，才需额外启动 Wails 桌面应用包检查窗口标题栏与红绿灯内嵌区。
+- 日常快速迭代可执行 `make web`（产出 `internal/web/dist`），启动隔离服务时设 `PEBBLE_WEB_DIST_DIR=internal/web/dist`（或 `--web-dir=internal/web/dist`）直接读盘提供静态资源，免重编 Go；最终交付前仍执行 `make web && make build` 将产物编入二进制。
+- 使用无头浏览器 `agent-browser` 配合独立 `AGENT_BROWSER_SESSION`，通过 `POST /api/login` 登录并切换 `#/<route>` 覆盖改动涉及页面的浅色/深色模式，以及受影响的桌面宽屏（`1440×900`）与窄屏（`390×844` / `≤820`）。
+
+### Wails 桌面壳回归（`cmd/bot-hub-desktop/` 及桌面壳交互改动）
+
+- **触发条件**：仅当改动涉及 `cmd/bot-hub-desktop/`、`web/src/components/DesktopSetup.tsx`、`DragBar.tsx`、`macShell.ts`、`build/darwin/`，或 `desktop` / `app-wails` 构建链路时执行（默认 `make app` 构建原生 SwiftUI `PebbleMac`，不加载 `web/`）。
+- **无头门禁**：先执行 `make verify-wails`（若存在 `scripts/verify-wails.sh` 将自动调用，运行 Wails 单测与临时构建检查）。
+- **隔离 macOS 窗口回归步骤**：
+  1. 使用临时数据目录隔离：`BOT_HUB_DATA_DIR=<tmp> PEBBLE_DATA_DIR=<tmp>`（严禁触碰真实数据与 `3789` 端口）；
+  2. 隔离打包：`make web && make app-wails APP=<tmp>/Pebble-wails.app`（**严禁覆盖 `bin/Pebble.app`**）；
+  3. 后台无焦点启动并截屏：`open -g -n <tmp>/Pebble-wails.app` 配合 `agent-desktop` 截取窗口（或 `./scripts/ui-regress.sh --targets wails --wails-app <tmp>/Pebble-wails.app ...`），重点核对 `/desktop-setup` 引导向导、`DragBar` 与 macOS 红绿灯安全区，以及系统托盘图标状态；
+  4. 收尾时**仅终止该临时 Wails 进程**并删除 `<tmp>` 目录。
 
 ### macOS 原生端（`apps/apple` UI 改动）
 
-- 以后台不抢焦点、不抢鼠标的方式启动测试包（如 `open -g`），使用无头语义与窗口截图工具驱动：
-  - `agent-desktop list-windows` 定位目标窗口 ID；
-  - `agent-desktop snapshot --window-id <id> -i --compact` + `agent-desktop click @ref` 语义切换页面与主题；
-  - `agent-desktop screenshot --window-id <id> <path>` 保存窗口截图；
-  - 改动涉及顶栏或窗口壳层时，目视核对标题栏与红绿灯内嵌区表现。
+- 本地 UI 迭代优先用 `make app-ui` 增量更新 `bin/Pebble.app`（首次或完整验证用 `make app-fast` / `make app`）。
+- 以后台不抢焦点、不抢鼠标的方式启动隔离回归实例：`open -g -n -F bin/Pebble.app` 并传入隔离环境变量 `PEBBLE_REGRESSION_URL`（仅允许 loopback）、`PEBBLE_REGRESSION_TOKEN`、`PEBBLE_REGRESSION_THEME`、`PEBBLE_REGRESSION_LANG`、`PEBBLE_REGRESSION_ROUTE`（跳过 `host-daemon` / 引导页且不污染 `UserDefaults`）。
+- 使用 `open -g -a bin/Pebble.app "pebble://..."` 直达目标页面与主题，使用 `agent-desktop list-windows` 与 `agent-desktop screenshot --window-id <id> <path>` 保存窗口截图（交互操作按需用 `agent-desktop snapshot -i --compact` + `click @ref`）。
+- 改动涉及顶栏或窗口壳层时，目视核对标题栏与红绿灯内嵌区表现；收尾仅终止本次拉起的回归实例 PID，不误伤宿主机常驻 `Pebble.app`。
 
 ### iPhone & iPad 模拟器（`apps/apple` UI 改动）
 
-- 使用 `xcrun simctl list devices booted`、`xcrun simctl install`、`xcrun simctl launch` 安装并启动最新编译的 `Pebble.app`。
-- 可配合 `xcrun simctl openurl <udid> "pebble://..."` 直达目标改动页面，或通过 `agent-desktop` 语义操作 Simulator 窗口切换状态，使用 `xcrun simctl io <udid> screenshot <path>` 截屏。
+- 使用 `make ios-sim` 增量编译模拟器包，配合 `xcrun simctl list devices booted`、`xcrun simctl install`、`xcrun simctl launch` 安装并启动最新 `Pebble.app`。
+- 通过 `xcrun simctl openurl <udid> "pebble://..."` 连接沙盒并直达目标改动页面/主题，使用 `xcrun simctl io <udid> screenshot <path>` 截屏。
 - 若连有 `xcrun devicectl list devices` 可见的 iOS 真机，同步通过 `xcrun devicectl device install app` 覆盖验证。
 - 涉及侧栏、表单、弹窗或顶栏改动时，执行 **macOS vs iPadOS 改动页同主题并排核对**（核对选中气泡圆角、左右边距对齐、顶栏/弹窗壳层一致）。
 
 ### Android 蓝叠与真机（`apps/android` UI 改动）
 
-- 回归前**必须基于当前最新代码重新构建原生 Release APK**（`make android-native` 或 `cd apps/android && ./gradlew :app:assembleRelease`），严禁安装 `.debug` 变体或复用过期时间戳的旧 APK。
-- 本机 Android SDK 路径为 `/opt/homebrew/share/android-commandlinetools`（`ANDROID_HOME`），通过 `adb devices`、`adb install -r`、`adb exec-out screencap -p` 驱动蓝叠与已连调试真机。
+- 本地视觉/功能回归优先使用 **`make android-fast`**（`fastRelease` 变体：与正式 `release` 相同的 `ai.pebble.android` 包名与签名，可直接 `adb install -r` 覆盖安装，关闭 R8 与资源压缩、默认单 ABI `arm64-v8a`）；**仍严禁安装 `.debug` 变体或复用过期时间戳的旧 APK**。合入 `main` 分支与对外发包仍必须执行全量 `make android-native`（`:app:assembleRelease`）。
+- 本机 Android SDK 路径为 `/opt/homebrew/share/android-commandlinetools`（`ANDROID_HOME`），通过 `adb devices`、`adb install -r`、`adb reverse tcp:<port> tcp:<port>`（收尾务必 `adb reverse --remove`）、`adb shell am start -a android.intent.action.VIEW -d "pebble://..." ai.pebble.android/.MainActivity` 与 `adb exec-out screencap -p` 驱动蓝叠与已连调试真机。
 - 按改动影响范围覆盖**蓝叠手机竖屏浮窗（`364×640 dp`）**与/或**蓝叠平板宽屏（`1280×676 dp`）**的对应浅色/深色模式，并检查系统状态栏、导航栏与安全区表现。
 
 ## 4. 截图画廊报告格式与强制自审流程
@@ -59,7 +92,7 @@
 
 1. 所有截图文件统一保存到当前会话的 Artifact 目录（如 `<Artifact Directory Path>/scratch/`），**严禁写入仓库目录**；并在 Artifact 目录创建面向用户的画廊报告（如 `ui_regression_gallery.md`）。
 2. 报告顶部写明：隔离测试服务端口、对应端字号档位、本次改动覆盖的页面/状态范围及清理状态。
-3. 按端分节（macOS / iPadOS / iOS / Android / Web），使用标准 Markdown 图片语法直接嵌入本地绝对路径截图（**禁止使用 `carousel` 代码块**，以免部分客户端不可见）：
+3. 按端分节（macOS / iPadOS / iOS / Android / Web / Wails），使用标准 Markdown 图片语法直接嵌入本地绝对路径截图（**禁止使用 `carousel` 代码块**，以免部分客户端不可见）：
    ```markdown
    ![页面说明（深色）](/abs/path/to/dark.png)
    ![页面说明（浅色）](/abs/path/to/light.png)
@@ -67,9 +100,9 @@
 4. 跨端对比页面（如 macOS vs iPadOS 同页同主题）按顺序紧邻排布，方便直观对比。
 5. 若本次改动范围内的某项因客观环境限制未能截取，**必须在报告中显式列出未覆盖项与原因**，不得静默省略。
 
-### 先逐张自审、再交付（强制）
+### 先批量自审、再交付（强制）
 
-生成画廊报告并交给用户前，Agent 必须先用 `read_file` **逐张打开并审阅本次全部截图**，对照 `DESIGN.md` 检查与本次改动相关的条目，发现问题立即修复并重截，绝不带病交付：
+生成画廊报告并交给用户前，Agent 必须在**单轮内并行调用 `read_file` 批量打开并审阅本次全部截图**（避免逐张串行轮询拖慢节奏），对照 `DESIGN.md` 检查与本次改动相关的条目，发现问题立即修复并重截，绝不带病交付：
 
 - 浅/深色背景与卡片层次、`--page` / `--card` / 中性灰边界是否正确，无全局误染彩色；
 - 6 档字号是否与端别一致，无异常过大/过小或混用；
@@ -80,4 +113,4 @@
 ### 收尾与人工门禁
 
 - 遇到系统锁屏、系统隐私授权弹窗等门禁时停下交由人工处理。
-- 回归完成后，必须终止隔离测试服务、清理临时数据、确认测试端口已释放，并将测试期间临时调整的设备常亮或端口转发恢复原状。
+- 回归完成后，必须终止隔离测试服务（及临时 macOS/Wails 回归进程）、清理临时数据、确认测试端口已释放，并将测试期间临时调整的设备常亮或 `adb reverse` 端口转发恢复原状。

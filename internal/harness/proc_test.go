@@ -27,6 +27,7 @@ func (p *fakePoolProc) kill() {
 }
 
 func TestProcPoolDefaultNoIdleReap(t *testing.T) {
+	t.Parallel()
 	pool := &procPool[*fakePoolProc]{}
 	defer pool.close()
 
@@ -47,6 +48,7 @@ func TestProcPoolDefaultNoIdleReap(t *testing.T) {
 }
 
 func TestProcPoolIdleReapRespectsInUseAndTTL(t *testing.T) {
+	t.Parallel()
 	ttl := 50 * time.Millisecond
 	pool := &procPool[*fakePoolProc]{
 		idleTTL:      &ttl,
@@ -82,6 +84,7 @@ func TestProcPoolIdleReapRespectsInUseAndTTL(t *testing.T) {
 }
 
 func TestUpsertMCPConfigAtomicAndIdempotent(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sub", "mcp.json")
 	opts := RunOptions{
@@ -110,6 +113,7 @@ func TestUpsertMCPConfigAtomicAndIdempotent(t *testing.T) {
 }
 
 func TestReadFrontmatterHead(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	p := filepath.Join(dir, "SKILL.md")
 	content := "---\nname: my-skill\ndescription: short desc\n---\n" + strings.Repeat("x", 8192)

@@ -17,8 +17,37 @@ jobs:
       - name: Check version consistency
         run: python3 scripts/version.py check
 
-      - name: Run release script unit tests
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build Web UI
+        run: cd web && npm ci && npm run build
+
+      - name: Run Web unit tests
+        run: cd web && npm test
+
+      - name: Build and test Go
+        run: make build && make test-fast
+
+      - name: Verify Wails desktop shell
+        run: make verify-wails
+
+      - name: Run release and regression script unit tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+  verify-wails:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,5 +64,5 @@ jobs:
       - name: Build Web UI
         run: cd web && npm ci && npm run build
 
-      - name: Build and test Go
-        run: make build && make test
+      - name: Verify Wails desktop shell
+        run: make verify-wails

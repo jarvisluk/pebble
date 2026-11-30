@@ -8,73 +8,113 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
-func buildFakeLlamaServerScript() []byte {
-	return []byte(`#!/usr/bin/env python3
-import http.server, json, os, sys
+func TestFakeLlamaServerHelper(t *testing.T) {
+	if os.Getenv("GO_WANT_FAKE_LLAMA_HELPER") != "1" {
+		return
+	}
+	var args []string
+	for i, a := range os.Args {
+		if a == "--" {
+			args = os.Args[i+1:]
+			break
+		}
+	}
+	port := ""
+	for i, a := range args {
+		if a == "--port" && i+1 < len(args) {
+			port = args[i+1]
+		}
+	}
+	if argsLog := os.Getenv("FAKE_LLAMA_ARGS_FILE"); argsLog != "" {
+		_ = os.WriteFile(argsLog, []byte(strings.Join(args, "\n")), 0o600)
+	}
 
-port = 0
-args = sys.argv[1:]
-for i, a in enumerate(args):
-    if a == "--port" and i + 1 < len(args):
-        port = int(args[i + 1])
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, os.Interrupt)
+	go func() {
+		<-sigCh
+		os.Exit(0)
+	}()
 
-args_log = os.environ.get("FAKE_LLAMA_ARGS_FILE")
-if args_log:
-    with open(args_log, "w") as f:
-        f.write("\n".join(args))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input any `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var inputs []string
+		switch v := req.Input.(type) {
+		case string:
+			inputs = []string{v}
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					inputs = append(inputs, s)
+				}
+			}
+		}
+		type item struct {
+			Object    string    `json:"object"`
+			Index     int       `json:"index"`
+			Embedding []float64 `json:"embedding"`
+		}
+		data := make([]item, 0, len(inputs))
+		for idx, txt := range inputs {
+			low := strings.ToLower(txt)
+			v0 := 0.1
+			if strings.Contains(low, "quantum") || strings.Contains(low, "physics") {
+				v0 = 1.0
+			}
+			v1 := 0.1
+			if strings.Contains(low, "recipe") || strings.Contains(low, "pasta") {
+				v1 = 1.0
+			}
+			data = append(data, item{
+				Object:    "embedding",
+				Index:     idx,
+				Embedding: []float64{v0, v1, 0.5, 0.25},
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"object": "list",
+			"data":   data,
+		})
+	})
 
-class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        pass
-    def do_GET(self):
-        if self.path == "/health":
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b'{"status":"ok"}')
-            return
-        self.send_response(404)
-        self.end_headers()
-    def do_POST(self):
-        if self.path == "/v1/embeddings":
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length)
-            req = json.loads(raw.decode("utf-8"))
-            inputs = req.get("input", [])
-            if isinstance(inputs, str):
-                inputs = [inputs]
-            data = []
-            for idx, txt in enumerate(inputs):
-                low = txt.lower()
-                vec = [
-                    1.0 if ("quantum" in low or "physics" in low) else 0.1,
-                    1.0 if ("recipe" in low or "pasta" in low) else 0.1,
-                    0.5,
-                    0.25,
-                ]
-                data.append({"object": "embedding", "index": idx, "embedding": vec})
-            body = json.dumps({"object": "list", "data": data}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        self.send_response(404)
-        self.end_headers()
+	_ = http.ListenAndServe("127.0.0.1:"+port, mux)
+	os.Exit(0)
+}
 
-http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
-`)
+func buildFakeLlamaServerScript(t *testing.T) []byte {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	escaped := strings.ReplaceAll(exe, "'", `'\''`)
+	return []byte("#!/bin/sh\nexec '" + escaped + "' -test.run=^TestFakeLlamaServerHelper$ -- \"$@\"\n")
 }
 
 func makeFakeRuntimeTarGz(t *testing.T, script []byte) []byte {
@@ -117,16 +157,17 @@ func makeFakeRuntimeTarGz(t *testing.T, script []byte) []byte {
 
 func TestLocalLlamaInstallLazyStartEmbedIdleUnloadAndUninstall(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("python3 shebang fake llama-server test is unix-only")
+		t.Skip("sh shebang fake llama-server test is unix-only")
 	}
 
 	root := t.TempDir()
 	wsDir := filepath.Join(root, "workspaces")
 	embedDir := filepath.Join(root, "local-embed")
 	argsFile := filepath.Join(root, "llama-args.txt")
+	t.Setenv("GO_WANT_FAKE_LLAMA_HELPER", "1")
 	t.Setenv("FAKE_LLAMA_ARGS_FILE", argsFile)
 
-	archiveBytes := makeFakeRuntimeTarGz(t, buildFakeLlamaServerScript())
+	archiveBytes := makeFakeRuntimeTarGz(t, buildFakeLlamaServerScript(t))
 	modelBytes := []byte("GGUF-fake-qwen3-weights-content")
 	var primaryHits atomic.Int32
 
@@ -236,7 +277,7 @@ func TestLocalLlamaInstallLazyStartEmbedIdleUnloadAndUninstall(t *testing.T) {
 
 	// Shorten idle timeout to verify automatic idle shutdown after embedding completes.
 	mgr.mu.Lock()
-	mgr.idleTimeout = 450 * time.Millisecond
+	mgr.idleTimeout = 200 * time.Millisecond
 	mgr.mu.Unlock()
 
 	n, err := store.SyncEmbeddings(context.Background())
@@ -274,7 +315,7 @@ func TestLocalLlamaInstallLazyStartEmbedIdleUnloadAndUninstall(t *testing.T) {
 		if !mgr.Status("qwen3-embedding-0.6b").Running {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 	if mgr.Status("qwen3-embedding-0.6b").Running {
 		t.Fatal("expected llama-server to auto-unload after idle timeout")
@@ -291,6 +332,7 @@ func TestLocalLlamaInstallLazyStartEmbedIdleUnloadAndUninstall(t *testing.T) {
 }
 
 func TestLocalLlamaDownloadVerifiesSHA256AndRejectsMismatch(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	mgr := NewLocalLlamaManager(root)
 	defer mgr.Close()

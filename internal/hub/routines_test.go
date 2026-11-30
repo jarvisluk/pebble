@@ -64,6 +64,7 @@ func (i *isolatedTestHarness) RunTurn(ctx context.Context, opts harness.RunOptio
 }
 
 func TestRunIsolatedConcurrentAndReceiptInjection(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {

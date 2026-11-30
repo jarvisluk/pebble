@@ -50,6 +50,7 @@ func buildFakeBinaryTarGz(t *testing.T, ver, scriptBody string) ([]byte, string)
 }
 
 func TestParseSHA256SumsAndSelectAsset(t *testing.T) {
+	t.Parallel()
 	raw := `
 # release checksums
 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  pebble_0.3.0_linux_amd64.tar.gz
@@ -232,6 +233,7 @@ func TestManagerApplyBinaryWithGracefulDrain(t *testing.T) {
 }
 
 func TestManagerApplyChecksumMismatchNeverDrains(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	targetBin := filepath.Join(tmp, "pebble")
 	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\necho '{\"version\":\"0.1.0\"}'\n"), 0o755); err != nil {
@@ -362,6 +364,7 @@ func TestManagerCancelDuringDrainRestoresHub(t *testing.T) {
 }
 
 func TestApplyAppSwapHelperAtomicSwap(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	targetApp := filepath.Join(tmp, "Pebble.app")
 	stageDir := filepath.Join(tmp, ".pebble-app-update-test")

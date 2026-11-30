@@ -29,6 +29,7 @@ func generateTestP8PEM(t *testing.T) string {
 }
 
 func TestAPNsSenderHeadersJWTAnd410(t *testing.T) {
+	t.Parallel()
 	var (
 		gotPath     string
 		gotAuth     string
