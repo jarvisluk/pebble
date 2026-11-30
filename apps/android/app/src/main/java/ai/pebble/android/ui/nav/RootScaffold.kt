@@ -52,6 +52,7 @@ import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.PebbleFont
 import androidx.compose.ui.res.painterResource
 import ai.pebble.android.ui.theme.PebbleIcons
+import kotlinx.coroutines.launch
 
 sealed interface SheetRoute {
     data class Connect(val scan: Boolean = false) : SheetRoute
@@ -81,6 +82,8 @@ class PebbleRouter {
     private var settingsHandlerOwner: SettingsTab? = null
     var settingsSaveAction: (suspend () -> Boolean)? = null
     var settingsDiscardAction: (() -> Unit)? = null
+    var isCompact: Boolean = false
+    var pendingDeepLink by mutableStateOf<DeepLinkAction?>(null)
     val desktopStream = DesktopStreamHub()
 
     fun openBot(id: String) {
@@ -266,6 +269,9 @@ class PebbleRouter {
             sheet = null
             leaveSettings()
             detailOpen = false
+            if (selectedBotId != botId) {
+                selectedBotId = botId
+            }
             if (desktop == null || desktop?.botId != botId) {
                 desktop = DesktopPresentation(target = existing.activeTab?.target ?: "local", botId = botId)
             }
@@ -274,10 +280,10 @@ class PebbleRouter {
         openStage(botId = botId, tab = StageStateOps.newTab(title = translate("stageNewTab")), replaceNew = false)
     }
 
-    fun openDesktop(target: String = "local") {
+    fun openDesktop(target: String = "local", botId: String? = null) {
         val resolved = target.trim().ifEmpty { "local" }
         val tab = StageStateOps.desktopTab(target = resolved, title = translate("stageDesktopTab"))
-        openStage(botId = selectedBotId, tab = tab, replaceNew = false)
+        openStage(botId = botId ?: selectedBotId, tab = tab, replaceNew = false)
     }
 
     fun openFiles(botId: String, path: String? = null) {
@@ -316,6 +322,102 @@ class PebbleRouter {
             }
         } else if (ev.autoOpen == true) {
             openStage(botId = bid.ifEmpty { null }, tab = tab, replaceNew = false)
+        }
+    }
+
+    fun applyDeepLink(
+        action: DeepLinkAction,
+        compact: Boolean = isCompact,
+        latestStageForBot: (String) -> StageRef? = { null },
+    ): Boolean {
+        when (action) {
+            is DeepLinkAction.Bot -> {
+                when (action.panel) {
+                    DeepLinkBotPanel.CHAT -> {
+                        leaveSettings()
+                        desktop = null
+                        sheet = null
+                        detailOpen = false
+                        selectedBotId = action.botId
+                    }
+                    DeepLinkBotPanel.DETAIL -> {
+                        leaveSettings()
+                        desktop = null
+                        sheet = null
+                        selectedBotId = action.botId
+                        detailOpen = true
+                    }
+                    DeepLinkBotPanel.INFO -> {
+                        leaveSettings()
+                        desktop = null
+                        detailOpen = false
+                        selectedBotId = action.botId
+                        sheet = SheetRoute.BotInfo(action.botId)
+                    }
+                    DeepLinkBotPanel.FILES -> {
+                        openFiles(action.botId)
+                    }
+                    DeepLinkBotPanel.STAGE -> {
+                        selectedBotId = action.botId
+                        openLatestStage(action.botId, latestStageForBot(action.botId))
+                    }
+                }
+                return true
+            }
+            is DeepLinkAction.Settings -> {
+                sheet = null
+                desktop = null
+                detailOpen = false
+                clearSettingsDirty()
+                if (action.tab != null) {
+                    inSettings = true
+                    settingsTab = action.tab
+                } else {
+                    openSettings(compact = compact)
+                }
+                return true
+            }
+            DeepLinkAction.CloseSettings -> {
+                leaveSettings()
+                return true
+            }
+            DeepLinkAction.CreateBot -> {
+                leaveSettings()
+                desktop = null
+                detailOpen = false
+                sheet = SheetRoute.CreateBot
+                return true
+            }
+            is DeepLinkAction.Desktop -> {
+                openDesktop(target = action.target, botId = action.botId)
+                return true
+            }
+            is DeepLinkAction.Connect,
+            is DeepLinkAction.Interrupt,
+            DeepLinkAction.Appearance -> return false
+        }
+    }
+}
+
+internal fun dispatchConnectedDeepLink(
+    action: DeepLinkAction,
+    store: PebbleStore,
+    router: PebbleRouter,
+) {
+    when (action) {
+        is DeepLinkAction.Interrupt -> {
+            store.scope.launch {
+                runCatching { store.interruptBot(action.botId) }
+            }
+        }
+        else -> {
+            router.applyDeepLink(
+                action = action,
+                compact = router.isCompact,
+                latestStageForBot = { botId ->
+                    store.bots.firstOrNull { it.id == botId }?.latestStage
+                },
+            )
         }
     }
 }
@@ -361,12 +463,20 @@ fun RootScaffold(
         }
     }
 
+    LaunchedEffect(store.isConnected, showGate, router.pendingDeepLink) {
+        if (!store.isConnected || showGate) return@LaunchedEffect
+        val pending = router.pendingDeepLink ?: return@LaunchedEffect
+        router.pendingDeepLink = null
+        dispatchConnectedDeepLink(pending, store, router)
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(p.page),
     ) {
         val compact = maxWidth < 600.dp
+        SideEffect { router.isCompact = compact }
         val hasInspectorSpace = maxWidth >= 1000.dp
         val sidebarWidth = if (maxWidth >= 1000.dp) 280.dp else 260.dp
 

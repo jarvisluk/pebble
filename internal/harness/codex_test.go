@@ -11,6 +11,8 @@ import (
 )
 
 func TestCodexHarnessRunTurn(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	script := filepath.Join(dir, "mock-codex")
 	argsLog := filepath.Join(dir, "args.txt")
@@ -27,7 +29,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5,"cac
 		t.Fatal(err)
 	}
 
-	h := &CodexHarness{binary: script}
+	h := &CodexHarness{binary: script, appServerSupported: map[string]bool{script: false}}
 	var streamed strings.Builder
 	var tools []string
 	res, err := h.RunTurn(context.Background(), RunOptions{
@@ -62,6 +64,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5,"cac
 }
 
 func TestCodexEphemeralAndBotEnv(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	script := filepath.Join(dir, "mock-codex")
 	argsLog := filepath.Join(dir, "args.txt")
@@ -78,7 +82,7 @@ echo '{"type":"turn.completed"}'
 		t.Fatal(err)
 	}
 
-	h := &CodexHarness{binary: script}
+	h := &CodexHarness{binary: script, appServerSupported: map[string]bool{script: false}}
 	res, err := h.RunTurn(context.Background(), RunOptions{
 		Bot: config.BotConfig{
 			ID:        "b1",
@@ -142,6 +146,8 @@ func TestCodexListCommandsAndAgents(t *testing.T) {
 
 
 func TestCodexAppServerApprovalAndModes(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	ws := filepath.Join(dir, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -216,6 +222,7 @@ done
 
 	h := NewCodexHarness()
 	h.binary = script
+	h.appServerSupported = map[string]bool{script: true}
 	defer h.Close()
 
 	// Turn 1: ask mode -> command approval (allow_once), permissions approval (allow_always -> scope session), requestUserInput
@@ -322,6 +329,8 @@ done
 }
 
 func TestCodexExecFallbackModes(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	argsLog := filepath.Join(dir, "args.log")
 	script := filepath.Join(dir, "old-codex")

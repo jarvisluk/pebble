@@ -34,6 +34,7 @@ func (b *blockingProbeHarness) RunTurn(ctx context.Context, opts harness.RunOpti
 }
 
 func TestSettingsSessionContextBotPatchHistoryAndCacheWindowsEndpoints(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "pebble.db"))
 	if err != nil {

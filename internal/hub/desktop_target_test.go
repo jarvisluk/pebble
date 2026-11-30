@@ -71,6 +71,7 @@ func startFakeNodePoll(t *testing.T, h *Hub, id, name string, perms []string) co
 }
 
 func TestActiveDesktopTargetLifecycle(t *testing.T) {
+	t.Parallel()
 	h := newTestHubForDesktop(t)
 
 	// Default stays "local" even when a remote node connects.
@@ -158,6 +159,7 @@ func (f *desktopTestHarness) RunTurn(_ context.Context, opts harness.RunOptions)
 }
 
 func TestPerBotDesktopBindingOfflineProtectionAndConcurrency(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {
@@ -238,6 +240,7 @@ func TestPerBotDesktopBindingOfflineProtectionAndConcurrency(t *testing.T) {
 }
 
 func TestPerBotBrowserEnvIsolation(t *testing.T) {
+	t.Parallel()
 	h := newTestHubForDesktop(t)
 
 	// Default auto mode injects AGENT_BROWSER_SESSION=bot-<id> without profile.
@@ -277,6 +280,7 @@ func TestPerBotBrowserEnvIsolation(t *testing.T) {
 }
 
 func TestLegacyLinuxNodeRejectsVirtualSlotWithoutFallback(t *testing.T) {
+	t.Parallel()
 	h := newTestHubForDesktop(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

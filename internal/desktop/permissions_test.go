@@ -7,6 +7,7 @@ import (
 )
 
 func TestEnginePermissionsListAndUnknownRequest(t *testing.T) {
+	t.Parallel()
 	eng := NewEngine()
 	defer eng.Close()
 

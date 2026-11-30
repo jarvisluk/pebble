@@ -7,6 +7,7 @@ import (
 )
 
 func TestClassifyHit(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		prevCtx    int
@@ -120,6 +121,7 @@ func TestClassifyHit(t *testing.T) {
 }
 
 func TestRecomputeProfilePassiveRaisesAndLowersEstimate(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 
 	// 1. Empty profile -> unknown.
@@ -187,6 +189,7 @@ func TestRecomputeProfilePassiveRaisesAndLowersEstimate(t *testing.T) {
 }
 
 func TestRecomputeProfileResistsSingleLRUMissOutlier(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 
 	obs := []Observation{
@@ -209,6 +212,7 @@ func TestRecomputeProfileResistsSingleLRUMissOutlier(t *testing.T) {
 }
 
 func TestHitProbabilityMonotonicityAndMidpoint(t *testing.T) {
+	t.Parallel()
 	p := Profile{
 		Status:          StatusProbed,
 		LowerBoundSec:   240,
@@ -235,6 +239,7 @@ func TestHitProbabilityMonotonicityAndMidpoint(t *testing.T) {
 }
 
 func TestDecideRotationRules(t *testing.T) {
+	t.Parallel()
 	bracketed := Profile{
 		Status:          StatusProbed,
 		LowerBoundSec:   240,
@@ -398,6 +403,7 @@ func TestDecideRotationRules(t *testing.T) {
 }
 
 func TestZeroHitMissesNeverCollapseTTLOrOverwriteUnsupported(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 
 	// 1. Short-idle passive MISSes with zero HITs must classify as unsupported, NEVER 5s TTL.

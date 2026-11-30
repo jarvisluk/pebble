@@ -53,7 +53,7 @@ func newMemoryTestHub(t *testing.T, capH *memoryCaptureHarness, bots []config.Bo
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(cfgPath, []byte(`{"memory":{"embedding":{"enabled":true,"baseUrl":"https://embed.local/v1","apiKey":"${TEST_HUB_EMBED_KEY}","model":"emb-1"}},"bots":[{"id":"a"},{"id":"b"}]}`), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(`{"memory":{"embedding":{"enabled":true,"baseUrl":"http://127.0.0.1:1/v1","apiKey":"${TEST_HUB_EMBED_KEY}","model":"emb-1"}},"bots":[{"id":"a"},{"id":"b"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TEST_HUB_EMBED_KEY", "sk-live-secret")
@@ -73,7 +73,7 @@ func newMemoryTestHub(t *testing.T, capH *memoryCaptureHarness, bots []config.Bo
 		Memory: &config.MemoryConfig{
 			Embedding: &config.MemoryEmbedConfig{
 				Enabled: true,
-				BaseURL: "https://embed.local/v1",
+				BaseURL: "http://127.0.0.1:1/v1",
 				APIKey:  "sk-live-secret",
 				Model:   "emb-1",
 			},

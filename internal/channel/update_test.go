@@ -18,6 +18,7 @@ import (
 )
 
 func TestUpdateRoutesAndCapability(t *testing.T) {
+	t.Parallel()
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -121,6 +122,7 @@ func TestUpdateRoutesAndCapability(t *testing.T) {
 }
 
 func TestUpdateApplyAndCancelHTTPRoutes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	targetBin := tmp + "/pebble"
 	// Not creating fake archive yet; first test unsupported install target returns 501.

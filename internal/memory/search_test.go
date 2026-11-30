@@ -12,6 +12,7 @@ import (
 )
 
 func TestHybridSearchCJKAndEnglishAndSessionFusion(t *testing.T) {
+	t.Parallel()
 	ms, st, _ := newTestStore(t, Config{})
 	ctx := context.Background()
 
@@ -134,6 +135,7 @@ func TestHybridSearchCJKAndEnglishAndSessionFusion(t *testing.T) {
 }
 
 func TestRecencyDecayExemptionsAndFrequencyBoost(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	oldTime := now.Add(-240 * 24 * time.Hour)
 
@@ -169,6 +171,7 @@ func TestRecencyDecayExemptionsAndFrequencyBoost(t *testing.T) {
 }
 
 func TestTier1SemanticSearchAndGracefulFallback(t *testing.T) {
+	t.Parallel()
 	failMode := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if failMode {

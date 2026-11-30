@@ -240,6 +240,13 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         Task { @MainActor in
+            if let reg = RegressionLaunchConfig.fromProcessEnvironment() {
+                let effectiveTheme = reg.initialRoute?.theme
+                    ?? reg.theme
+                    ?? normalizeThemePref(UserDefaults.standard.string(forKey: "bothub.theme"))
+                PlatformAppearance.shared.apply(themePref: effectiveTheme)
+                return
+            }
             PlatformAppearance.shared.apply(themePref: normalizeThemePref(UserDefaults.standard.string(forKey: "bothub.theme")))
             DesktopHostManager.shared.startDaemonIfNeeded()
         }

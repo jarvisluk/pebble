@@ -13,6 +13,7 @@ import (
 )
 
 func TestStreamlineOutputAndMedia(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "hub.db"))
 	if err != nil {
@@ -147,6 +148,7 @@ func TestStreamlineOutputAndMedia(t *testing.T) {
 }
 
 func TestSendOutboundMessageBackfillsMeta(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "hub.db"))
 	if err != nil {
@@ -236,6 +238,7 @@ func (f *fakeCmdHarness) ListCommands(_ context.Context, _ config.BotConfig) ([]
 }
 
 func TestSlashPassthroughCommandsMentionsAndAttachments(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws-alpha")
 	shared := filepath.Join(tmp, "_shared")
