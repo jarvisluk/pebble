@@ -28,6 +28,12 @@ struct SettingsSidebarView: View {
             .navigationDestination(for: SettingsTab.self) { tab in
                 SettingsView(tab: tab)
             }
+            .navigationDestination(item: Binding(
+                get: { compact && router.inSettings ? router.settingsTab : nil },
+                set: { router.settingsTab = $0 }
+            )) { tab in
+                SettingsView(tab: tab)
+            }
             .hubColumnList(compact: true, page: p.page)
             .hubListSectionSpacing(12)
             .contentMargins(.top, 8, for: .scrollContent)
