@@ -46,10 +46,22 @@ verify-wails:
 		./scripts/verify-wails.sh; \
 	else \
 		set -e; \
-		go test $(GO_TAG_FLAGS) -v ./cmd/bot-hub-desktop; \
+		tags="$(GO_TAGS)"; \
+		if [ "$$(uname -s)" = "Linux" ] && ! pkg-config --exists gtk4 webkitgtk-6.0 2>/dev/null; then \
+			case ",$$tags," in \
+				*,purego,*) ;; \
+				*) if [ -n "$$tags" ]; then tags="$$tags,purego"; else tags="purego"; fi ;; \
+			esac; \
+		fi; \
 		tmp=$$(mktemp -d); \
 		trap 'rm -rf "$$tmp"' EXIT; \
-		go build -trimpath $(GO_TAG_FLAGS) -ldflags="$(GO_LDFLAGS)" -o "$$tmp/bot-hub-desktop" ./cmd/bot-hub-desktop; \
+		if [ -n "$$tags" ]; then \
+			go test -tags="$$tags" -v ./cmd/bot-hub-desktop; \
+			go build -trimpath -tags="$$tags" -ldflags="$(GO_LDFLAGS)" -o "$$tmp/bot-hub-desktop" ./cmd/bot-hub-desktop; \
+		else \
+			go test -v ./cmd/bot-hub-desktop; \
+			go build -trimpath -ldflags="$(GO_LDFLAGS)" -o "$$tmp/bot-hub-desktop" ./cmd/bot-hub-desktop; \
+		fi; \
 	fi
 
 APP ?= bin/Pebble.app
@@ -287,7 +299,7 @@ app-wails: desktop
 	cp build/darwin/AppIcon.icns "$(APP)/Contents/Resources/"
 	cp -R build/darwin/*.lproj "$(APP)/Contents/Resources/"
 	cp bin/bot-hub-desktop "$(APP)/Contents/MacOS/"
-	ln -sf ../MacOS/bot-hub-desktop "$(RES_BIN)/pebble"
+	ln -sf ../../MacOS/bot-hub-desktop "$(RES_BIN)/pebble"
 	ln -sf pebble "$(RES_BIN)/bot-hub"
 	@set -e; \
 	for tool in agent-desktop agent-browser; do \
@@ -339,6 +351,7 @@ app-wails: desktop
 		[ -f "$$f" ] && [ ! -L "$$f" ] && codesign --force --sign "$$IDENTITY" "$$f"; \
 	done; \
 	codesign --force --sign "$$IDENTITY" "$(APP)"
+	codesign --verify --deep --strict "$(APP)"
 
 serve:
 	go run ./cmd/pebble serve

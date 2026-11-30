@@ -17,9 +17,6 @@ jobs:
       - name: Check version consistency
         run: python3 scripts/version.py check
 
-      - name: Run release script unit tests
-        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -39,10 +36,16 @@ jobs:
         run: cd web && npm test
 
       - name: Build and test Go
-        run: make build && make test
+        run: make build && make test-fast
+
+      - name: Verify Wails desktop shell
+        run: make verify-wails
+
+      - name: Run release and regression script unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
   verify-wails:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
