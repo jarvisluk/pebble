@@ -17,8 +17,8 @@ jobs:
       - name: Check version consistency
         run: python3 scripts/version.py check
 
-      - name: Run version script unit tests
-        run: python3 -m unittest -v scripts/test_version.py
+      - name: Run release script unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

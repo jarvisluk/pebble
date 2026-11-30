@@ -70,3 +70,7 @@ if gh release view "$TAG" >/dev/null 2>&1; then
 else
   gh release create "${ARGS[@]}" "${ASSETS[@]}"
 fi
+
+if [ "$DRAFT" != "1" ]; then
+  "$ROOT/scripts/release/publish-manifest.sh"
+fi

@@ -66,13 +66,21 @@ func (e *CheckError) Unwrap() error {
 	return e.Err
 }
 
-// Checker queries GitHub Releases API for newer versions.
+// Checker queries release metadata for newer versions.
+// By default it prefers the static CDN manifest (update-manifest branch),
+// falls back to non-API GitHub web endpoints (releases/latest + releases.atom)
+// to avoid GitHub REST API unauthenticated rate limits, and uses the GitHub
+// REST API last (with optional token or gh CLI auth for private repos).
 type Checker struct {
 	Repo           string
+	ManifestURL    string
+	WebBase        string
 	APIBase        string
 	CurrentVersion string
 	Token          string
 	HTTPClient     *http.Client
+	DisableGHAuth  bool
+	ghTokenFn      func(context.Context) string
 }
 
 type githubRelease struct {
@@ -95,24 +103,53 @@ func (c *Checker) effectiveRepo() string {
 	return DefaultRepo
 }
 
-func (c *Checker) effectiveAPIBase() string {
+func (c *Checker) explicitManifestURL() string {
+	if v := strings.TrimSpace(os.Getenv("PEBBLE_UPDATE_MANIFEST_URL")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(c.ManifestURL)
+}
+
+func (c *Checker) explicitWebBase() string {
+	if v := strings.TrimSpace(os.Getenv("PEBBLE_UPDATE_WEB_URL")); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(c.WebBase); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return ""
+}
+
+func (c *Checker) explicitAPIBase() string {
 	if v := strings.TrimSpace(os.Getenv("PEBBLE_UPDATE_API_URL")); v != "" {
 		return strings.TrimRight(v, "/")
 	}
 	if v := strings.TrimSpace(c.APIBase); v != "" {
 		return strings.TrimRight(v, "/")
 	}
-	return DefaultAPIBase
+	return ""
 }
 
-func (c *Checker) effectiveToken() string {
+func (c *Checker) effectiveToken(ctx context.Context, apiBase string) string {
 	if v := strings.TrimSpace(c.Token); v != "" {
 		return v
 	}
 	if v := strings.TrimSpace(os.Getenv("PEBBLE_GITHUB_TOKEN")); v != "" {
 		return v
 	}
-	return strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+	if v := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); v != "" {
+		return v
+	}
+	if c.DisableGHAuth {
+		return ""
+	}
+	if c.ghTokenFn != nil {
+		return strings.TrimSpace(c.ghTokenFn(ctx))
+	}
+	if isOfficialGitHubAPI(apiBase) {
+		return resolveGHToken(ctx)
+	}
+	return ""
 }
 
 // ValidateProxyURL validates an optional proxy URL (http, https, socks5, socks5h).
@@ -133,30 +170,43 @@ func ValidateProxyURL(raw string) (string, error) {
 	}
 }
 
-func (c *Checker) httpClient(proxyURL string) (*http.Client, error) {
+var defaultUpdateHTTPClient = &http.Client{
+	Timeout: 15 * time.Second,
+	Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	},
+}
+
+func (c *Checker) httpClient(proxyURL string) (*http.Client, func(), error) {
 	cleanProxy, err := ValidateProxyURL(proxyURL)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if cleanProxy == "" && c.HTTPClient != nil {
-		return c.HTTPClient, nil
+	if cleanProxy == "" {
+		if c.HTTPClient != nil {
+			return c.HTTPClient, func() {}, nil
+		}
+		return defaultUpdateHTTPClient, func() {}, nil
 	}
+	u, _ := url.Parse(cleanProxy)
 	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-	}
-	if cleanProxy != "" {
-		u, _ := url.Parse(cleanProxy)
-		tr.Proxy = http.ProxyURL(u)
+		Proxy:               http.ProxyURL(u),
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     15 * time.Second,
 	}
 	return &http.Client{
 		Timeout:   15 * time.Second,
 		Transport: tr,
-	}, nil
+	}, tr.CloseIdleConnections, nil
 }
 
-// Check queries GitHub Releases for the latest release in channel.
-// When cachedETag is non-empty and the server returns 304 Not Modified, cached is returned.
-// When no release exists yet (404 or empty list), (nil, "", nil) is returned.
+// Check queries release sources for the latest release in channel.
+// When cachedETag is non-empty and the upstream returns 304 Not Modified, cached is returned.
+// When no release exists yet (404 or empty feed/channel), (nil, etag, nil) is returned.
 func (c *Checker) Check(ctx context.Context, channel, proxyURL, cachedETag string, cached *ReleaseInfo) (*ReleaseInfo, string, error) {
 	ch := strings.ToLower(strings.TrimSpace(channel))
 	if ch == "" {
@@ -166,13 +216,100 @@ func (c *Checker) Check(ctx context.Context, channel, proxyURL, cachedETag strin
 		return nil, "", fmt.Errorf("invalid update channel %q (expected stable or prerelease)", channel)
 	}
 
-	client, err := c.httpClient(proxyURL)
+	client, cleanupClient, err := c.httpClient(proxyURL)
 	if err != nil {
 		return nil, "", err
 	}
+	defer cleanupClient()
 
 	repo := c.effectiveRepo()
-	base := c.effectiveAPIBase()
+	expManifest := c.explicitManifestURL()
+	expWeb := c.explicitWebBase()
+	expAPI := c.explicitAPIBase()
+
+	// Single-source explicit overrides keep custom mirrors, GHE APIs, and unit tests isolated.
+	switch {
+	case expManifest != "" && expWeb == "" && expAPI == "":
+		info, etag, err := c.checkManifest(ctx, client, repo, ch, expManifest, DefaultWebBase, cachedETag, cached, false)
+		if errors.Is(err, errSourceNotFound) {
+			return nil, "", &CheckError{Code: ErrCodeInvalidResponse, Message: "update manifest returned HTTP 404"}
+		}
+		return info, etag, err
+
+	case expAPI != "" && expManifest == "" && expWeb == "":
+		return c.checkGitHubAPI(ctx, client, repo, ch, expAPI, cachedETag, cached, false)
+
+	case expWeb != "" && expManifest == "" && expAPI == "":
+		info, etag, err := c.checkGitHubWeb(ctx, client, repo, ch, expWeb, cachedETag, cached, false)
+		if errors.Is(err, errSourceNotFound) {
+			return nil, "", nil
+		}
+		return info, etag, err
+	}
+
+	// Multi-source fallback chain: Static Manifest -> GitHub Web -> GitHub REST API.
+	useDefaults := expManifest == "" && expWeb == "" && expAPI == ""
+	manifestURL := expManifest
+	if useDefaults {
+		manifestURL = defaultManifestURL(repo)
+	}
+	webBase := expWeb
+	if useDefaults {
+		webBase = DefaultWebBase
+	}
+	apiBase := expAPI
+	if useDefaults {
+		apiBase = DefaultAPIBase
+	}
+
+	var lastErr error
+	if manifestURL != "" {
+		mctx, cancel := stageContext(ctx, manifestStageTimeout)
+		wb := webBase
+		if wb == "" {
+			wb = DefaultWebBase
+		}
+		info, etag, err := c.checkManifest(mctx, client, repo, ch, manifestURL, wb, cachedETag, cached, true)
+		cancel()
+		if err == nil {
+			return info, etag, nil
+		}
+		if ctx.Err() != nil {
+			return nil, "", &CheckError{Code: ErrCodeNetwork, Message: ctx.Err().Error(), Err: ctx.Err()}
+		}
+		lastErr = err
+	}
+
+	if webBase != "" {
+		wctx, cancel := stageContext(ctx, webStageTimeout)
+		info, etag, err := c.checkGitHubWeb(wctx, client, repo, ch, webBase, cachedETag, cached, true)
+		cancel()
+		if err == nil {
+			return info, etag, nil
+		}
+		if ctx.Err() != nil {
+			return nil, "", &CheckError{Code: ErrCodeNetwork, Message: ctx.Err().Error(), Err: ctx.Err()}
+		}
+		lastErr = err
+	}
+
+	if apiBase != "" {
+		return c.checkGitHubAPI(ctx, client, repo, ch, apiBase, cachedETag, cached, true)
+	}
+
+	if errors.Is(lastErr, errSourceNotFound) {
+		return nil, "", nil
+	}
+	return nil, "", lastErr
+}
+
+func (c *Checker) checkGitHubAPI(
+	ctx context.Context,
+	client *http.Client,
+	repo, ch, base, cachedETag string,
+	cached *ReleaseInfo,
+	taggedETag bool,
+) (*ReleaseInfo, string, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", base, repo)
 	if ch == ChannelPrerelease {
 		endpoint = fmt.Sprintf("%s/repos/%s/releases?per_page=10", base, repo)
@@ -183,16 +320,12 @@ func (c *Checker) Check(ctx context.Context, channel, proxyURL, cachedETag strin
 		return nil, "", &CheckError{Code: ErrCodeNetwork, Message: err.Error(), Err: err}
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	uaVer := strings.TrimSpace(c.CurrentVersion)
-	if uaVer == "" {
-		uaVer = "dev"
-	}
-	req.Header.Set("User-Agent", "Pebble/"+uaVer)
-	if tok := c.effectiveToken(); tok != "" {
+	req.Header.Set("User-Agent", c.userAgent())
+	if tok := c.effectiveToken(ctx, base); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	if cachedETag != "" && cached != nil {
-		req.Header.Set("If-None-Match", cachedETag)
+	if et := matchETag(cachedETag, etagPrefixAPI, taggedETag); et != "" && cached != nil {
+		req.Header.Set("If-None-Match", et)
 	}
 
 	resp, err := client.Do(req)
@@ -208,10 +341,10 @@ func (c *Checker) Check(ctx context.Context, channel, proxyURL, cachedETag strin
 	if resp.StatusCode == http.StatusNotModified && cached != nil {
 		etag := strings.TrimSpace(resp.Header.Get("ETag"))
 		if etag == "" {
-			etag = cachedETag
+			etag = matchETag(cachedETag, etagPrefixAPI, taggedETag)
 		}
 		cp := *cached
-		return &cp, etag, nil
+		return &cp, tagETag(etag, etagPrefixAPI, taggedETag), nil
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
@@ -239,7 +372,7 @@ func (c *Checker) Check(ctx context.Context, channel, proxyURL, cachedETag strin
 		return nil, "", &CheckError{Code: ErrCodeInvalidResponse, Message: msg}
 	}
 
-	etag := strings.TrimSpace(resp.Header.Get("ETag"))
+	etag := tagETag(resp.Header.Get("ETag"), etagPrefixAPI, taggedETag)
 	if ch == ChannelStable {
 		var rel githubRelease
 		if err := json.Unmarshal(body, &rel); err != nil {
