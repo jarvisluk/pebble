@@ -60,6 +60,7 @@ func (f *fakeHarness) RunTurn(_ context.Context, opts harness.RunOptions) (*harn
 }
 
 func TestHubSerializationConcurrencyCollabAndCreate(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {
@@ -199,6 +200,7 @@ func (f *failOnceHarness) RunTurn(_ context.Context, opts harness.RunOptions) (*
 }
 
 func TestFailedTurnKeepsSession(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, _ := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	msgStore, _ := state.NewMessageStore(filepath.Join(tmp, "messages"))
@@ -226,6 +228,7 @@ func TestFailedTurnKeepsSession(t *testing.T) {
 }
 
 func TestRunTurnInjectsPebbleEnvAndMCP(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {

@@ -93,6 +93,7 @@ Unrelated project fact without bot tag.
 }
 
 func TestMagpieDetectImportAndCoexistenceSnapshot(t *testing.T) {
+	t.Parallel()
 	magpieDir := seedMockMagpieDir(t)
 	ms, _, wsDir := newTestStore(t, Config{
 		Coexistence:     CoexistenceAuto,
@@ -241,6 +242,7 @@ func TestMagpieDetectImportAndCoexistenceSnapshot(t *testing.T) {
 }
 
 func TestDreamConsolidationGuardsCursorAndFlush(t *testing.T) {
+	t.Parallel()
 	ms, _, _ := newTestStore(t, Config{})
 	ctx := context.Background()
 	now := time.Date(2026, 11, 27, 23, 0, 0, 0, time.UTC)
@@ -363,6 +365,7 @@ func TestDreamConsolidationGuardsCursorAndFlush(t *testing.T) {
 }
 
 func TestDreamCrossBotAndCrossScopeIsolation(t *testing.T) {
+	t.Parallel()
 	ms, _, _ := newTestStore(t, Config{})
 	ctx := context.Background()
 	now := time.Date(2026, 11, 27, 23, 30, 0, 0, time.UTC)

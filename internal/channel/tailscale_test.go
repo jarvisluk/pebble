@@ -13,6 +13,7 @@ import (
 )
 
 func TestGuardTailscaleRequiresToken(t *testing.T) {
+	t.Parallel()
 	s := &HTTPServer{cfg: config.HTTPConfig{Host: "127.0.0.1", APIToken: "secret"}}
 	h := s.guard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	do := func(host, token string) int {
@@ -35,6 +36,7 @@ func TestGuardTailscaleRequiresToken(t *testing.T) {
 }
 
 func TestTailscaleStartRefusesWithoutToken(t *testing.T) {
+	t.Parallel()
 	s := &HTTPServer{cfg: config.HTTPConfig{
 		Host:      "127.0.0.1",
 		Tailscale: &config.TailscaleConfig{Enabled: true},

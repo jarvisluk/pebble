@@ -11,6 +11,7 @@ import (
 )
 
 func TestUpdateDeleteBotAndSharedUserMD(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "config")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
@@ -105,6 +106,7 @@ func TestUpdateDeleteBotAndSharedUserMD(t *testing.T) {
 }
 
 func TestBotAvatarAndColorCreateUpdatePersist(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "config")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {

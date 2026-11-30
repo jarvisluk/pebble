@@ -77,6 +77,7 @@ func (m *mockVirtualBackend) Install(context.Context) (*SetupResult, error) {
 }
 
 func TestVirtualManagerAutoNativeNeverSleeps(t *testing.T) {
+	t.Parallel()
 	mb := &mockVirtualBackend{
 		probe: ProbeInfo{
 			HasNativeDisplay: true,
@@ -105,6 +106,7 @@ func TestVirtualManagerAutoNativeNeverSleeps(t *testing.T) {
 }
 
 func TestVirtualManagerHeadlessLifecycleAndLeases(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	mb := &mockVirtualBackend{
 		probe: ProbeInfo{
@@ -216,6 +218,7 @@ func TestVirtualManagerHeadlessLifecycleAndLeases(t *testing.T) {
 }
 
 func TestVirtualManagerForcedVirtualOverNativeAndSetup(t *testing.T) {
+	t.Parallel()
 	mb := &mockVirtualBackend{
 		probe: ProbeInfo{
 			HasNativeDisplay: true,
@@ -251,6 +254,7 @@ func TestVirtualManagerForcedVirtualOverNativeAndSetup(t *testing.T) {
 }
 
 func TestEnginePoolMultiSlotLifecycle(t *testing.T) {
+	t.Parallel()
 	var seq int
 	var mu sync.Mutex
 	factory := func() virtualBackend {

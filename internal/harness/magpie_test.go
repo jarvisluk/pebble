@@ -8,6 +8,7 @@ import (
 )
 
 func TestParseMemorySearchOutputAndTagFilter(t *testing.T) {
+	t.Parallel()
 	rawText := `[m_ref001] reference, everywhere, #vps #ops, 2026-11-13T19:50+08:00: 示例服务器节点编号为 100001。
 [m_abc123] fact, project:dir:/Users/me/repo, #bot:ops #deploy, 2026-11-21T14:00+08:00: 生产端口为 8443
 多行补充说明
@@ -39,6 +40,7 @@ func TestParseMemorySearchOutputAndTagFilter(t *testing.T) {
 }
 
 func TestParseMagpieDataDirs(t *testing.T) {
+	t.Parallel()
 	raw := "files: /Users/test/.config/magpie\ncache: /Users/test/.cache/magpie\n"
 	files, cache := parseMagpieDataDirs(raw)
 	if files != "/Users/test/.config/magpie" || cache != "/Users/test/.cache/magpie" {
@@ -47,6 +49,7 @@ func TestParseMagpieDataDirs(t *testing.T) {
 }
 
 func TestDetectMagpieMemorySemanticStatus(t *testing.T) {
+	t.Parallel()
 	t.Run("missing config", func(t *testing.T) {
 		tmp := t.TempDir()
 		st := detectMagpieMemorySemanticStatus(filepath.Join(tmp, "files"), filepath.Join(tmp, "cache"))

@@ -90,6 +90,7 @@ func setupMultiBotSwitchServer(t testing.TB, botCount int) (*HTTPServer, []strin
 }
 
 func TestStageBotSwitchConcurrentStress(t *testing.T) {
+	t.Parallel()
 	const (
 		botCount   = 6
 		workers    = 24

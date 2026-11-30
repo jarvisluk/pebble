@@ -3,6 +3,7 @@ package update
 import "testing"
 
 func TestParseAndCompareSemVer(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		a, b string
 		want int
@@ -31,6 +32,7 @@ func TestParseAndCompareSemVer(t *testing.T) {
 }
 
 func TestIsNewer(t *testing.T) {
+	t.Parallel()
 	if !IsNewer("v0.2.0", "0.1.0") {
 		t.Fatal("expected v0.2.0 > 0.1.0")
 	}

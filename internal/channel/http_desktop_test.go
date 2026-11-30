@@ -17,6 +17,7 @@ import (
 )
 
 func TestDesktopTakeoverRoutes(t *testing.T) {
+	t.Parallel()
 	s := NewHTTPServer(nil, config.HTTPConfig{Host: "127.0.0.1"})
 	defer s.Shutdown(t.Context())
 	mux := s.srv.Handler
@@ -94,6 +95,7 @@ func (b *blockingDesktopHarness) RunTurn(ctx context.Context, opts harness.RunOp
 }
 
 func TestDesktopTaskAndSettingsRoutes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {
@@ -138,6 +140,7 @@ func TestDesktopTaskAndSettingsRoutes(t *testing.T) {
 }
 
 func TestDesktopSetupAndPowerRoutes(t *testing.T) {
+	t.Parallel()
 	srv := NewHTTPServer(nil, config.HTTPConfig{Host: "127.0.0.1", Port: 3789, APIToken: "tok-123"})
 	mux := srv.srv.Handler
 
@@ -186,6 +189,7 @@ func (s *stubHTTPTestHarness) RunTurn(_ context.Context, o harness.RunOptions) (
 }
 
 func TestDesktopPermissionsRoutes(t *testing.T) {
+	t.Parallel()
 	srv := NewHTTPServer(nil, config.HTTPConfig{Host: "127.0.0.1", Port: 3789, APIToken: "secret-token"})
 
 	getReq := httptest.NewRequest(http.MethodGet, "/api/desktop/permissions?target=local", nil)

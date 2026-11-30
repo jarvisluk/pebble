@@ -22,6 +22,7 @@ import (
 )
 
 func TestRegistryAndAgentEndToEnd(t *testing.T) {
+	t.Parallel()
 	var changes atomic.Int32
 	reg := NewRegistry(func() { changes.Add(1) })
 
@@ -217,6 +218,7 @@ func waitForNodeCondition(t *testing.T, timeout time.Duration, cond func() bool,
 }
 
 func TestIntersectPermissionMode(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		req  string
 		ceil string
@@ -251,6 +253,7 @@ func TestIntersectPermissionMode(t *testing.T) {
 }
 
 func TestWSHandshakeStreamingApprovalsAndCancel(t *testing.T) {
+	t.Parallel()
 	reg := NewRegistry(nil)
 	srv := newWSTestServer(t, reg)
 
@@ -548,6 +551,7 @@ func TestWSHandshakeStreamingApprovalsAndCancel(t *testing.T) {
 }
 
 func TestPermAgentDenial(t *testing.T) {
+	t.Parallel()
 	reg := NewRegistry(nil)
 	srv := newWSTestServer(t, reg)
 
@@ -575,6 +579,7 @@ func TestPermAgentDenial(t *testing.T) {
 }
 
 func TestWSDisconnectGracePeriodReconnectAndExpiry(t *testing.T) {
+	t.Parallel()
 	reg := NewRegistry(nil)
 	reg.SetDisconnectGracePeriod(300 * time.Millisecond)
 

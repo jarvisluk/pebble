@@ -63,6 +63,7 @@ func newTaskTestHub(t *testing.T, th harness.Harness, mutCfg func(*config.HubCon
 }
 
 func TestBotTaskParallelFanOutAndMainLaneResponsiveness(t *testing.T) {
+	t.Parallel()
 	mainStarted := make(chan struct{})
 	mainRelease := make(chan struct{})
 	var workerActive atomic.Int32
@@ -179,6 +180,7 @@ func TestBotTaskParallelFanOutAndMainLaneResponsiveness(t *testing.T) {
 }
 
 func TestBotTaskDependsOnDAGOrderingAndFailurePropagation(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var order []string
 	th := &taskTestHarness{
@@ -245,6 +247,7 @@ func TestBotTaskDependsOnDAGOrderingAndFailurePropagation(t *testing.T) {
 }
 
 func TestBotTaskDeliveriesWakeReceiptSilentAndHopGuard(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var mainPrompts []string
 	th := &taskTestHarness{
@@ -348,6 +351,7 @@ func TestBotTaskDeliveriesWakeReceiptSilentAndHopGuard(t *testing.T) {
 }
 
 func TestBotTaskSendFollowUpCancelAndStartupSettlement(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var seenSessions []string
 	var blockCancel chan struct{}
@@ -502,6 +506,7 @@ func TestBotTaskSendFollowUpCancelAndStartupSettlement(t *testing.T) {
 }
 
 func TestBotTaskApprovalsQuestionsAndCoordinatorRace(t *testing.T) {
+	t.Parallel()
 	th := &taskTestHarness{
 		kind: "aprfake",
 		caps: harness.PermissionCapabilities{
@@ -559,7 +564,9 @@ func TestBotTaskApprovalsQuestionsAndCoordinatorRace(t *testing.T) {
 	var q PendingQuestion
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if qs := h.ListQuestions("ops"); len(qs) == 1 {
+		qs := h.ListQuestions("ops")
+		cur, _ := h.GetTask(tk.ID)
+		if len(qs) == 1 && cur != nil && cur.Status == state.TaskStatusWaitingQuestion {
 			q = qs[0]
 			break
 		}
@@ -579,7 +586,9 @@ func TestBotTaskApprovalsQuestionsAndCoordinatorRace(t *testing.T) {
 	var apr PendingApproval
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if aprs := h.ListApprovals("ops"); len(aprs) == 1 {
+		aprs := h.ListApprovals("ops")
+		cur, _ := h.GetTask(tk.ID)
+		if len(aprs) == 1 && cur != nil && cur.Status == state.TaskStatusWaitingApproval {
 			apr = aprs[0]
 			break
 		}
@@ -607,6 +616,7 @@ func TestBotTaskApprovalsQuestionsAndCoordinatorRace(t *testing.T) {
 }
 
 func TestBotTaskDesktopUnificationAndTakeover(t *testing.T) {
+	t.Parallel()
 	var seenTaskID, seenDeviceID string
 	var hRef *Hub
 	th := &taskTestHarness{

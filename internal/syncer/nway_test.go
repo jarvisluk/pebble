@@ -109,6 +109,7 @@ func (n *testSyncNode) hasConflictFiles(relDir string) []string {
 }
 
 func TestFourNodeChainFastForwardZeroConflicts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a := newTestSyncNode(t, "node-a")
 	b := newTestSyncNode(t, "node-b")
@@ -147,6 +148,7 @@ func TestFourNodeChainFastForwardZeroConflicts(t *testing.T) {
 }
 
 func TestThreeNodeDeleteTombstoneNoResurrection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a := newTestSyncNode(t, "node-a")
 	b := newTestSyncNode(t, "node-b")
@@ -183,6 +185,7 @@ func TestThreeNodeDeleteTombstoneNoResurrection(t *testing.T) {
 }
 
 func TestFourNodeConcurrentConflictConvergesWithoutSecondaryConflicts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a := newTestSyncNode(t, "node-a")
 	b := newTestSyncNode(t, "node-b")
@@ -225,6 +228,7 @@ func TestFourNodeConcurrentConflictConvergesWithoutSecondaryConflicts(t *testing
 }
 
 func TestDeleteVsEditConflictPreservesEdit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	a := newTestSyncNode(t, "node-a")
 	b := newTestSyncNode(t, "node-b")
@@ -249,6 +253,7 @@ func TestDeleteVsEditConflictPreservesEdit(t *testing.T) {
 }
 
 func TestPortableSchedulesMergeByID(t *testing.T) {
+	t.Parallel()
 	localCfg := &config.HubConfig{
 		Bots: []config.BotConfig{
 			{
@@ -284,6 +289,7 @@ func TestPortableSchedulesMergeByID(t *testing.T) {
 }
 
 func TestGitCheckpointPullAutoResolvesRebaseConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bareDir := t.TempDir()
 	if _, err := runGit(ctx, bareDir, "init", "--bare", "-b", "main"); err != nil {

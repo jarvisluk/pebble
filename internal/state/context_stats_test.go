@@ -7,6 +7,7 @@ import (
 )
 
 func TestContextRotationsStatsAndMessageFields(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(filepath.Join(t.TempDir(), "pebble.db"))
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -239,6 +240,7 @@ func TestContextRotationsStatsAndMessageFields(t *testing.T) {
 }
 
 func TestRecentContextMessagesBeforeAndDividerOrdering(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(filepath.Join(t.TempDir(), "pebble.db"))
 	if err != nil {
 		t.Fatal(err)

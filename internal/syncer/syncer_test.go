@@ -17,6 +17,7 @@ import (
 )
 
 func TestShouldSyncPathFilters(t *testing.T) {
+	t.Parallel()
 	allowed := []string{
 		"workspaces/_shared/USER.md",
 		"workspaces/assistant/AGENTS.md",
@@ -62,6 +63,7 @@ func TestShouldSyncPathFilters(t *testing.T) {
 }
 
 func TestWriteSyncedFileConflictPreservation(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	rel := "workspaces/assistant/memory/todo.md"
 	abs := filepath.Join(tmp, filepath.FromSlash(rel))
@@ -93,6 +95,7 @@ func TestWriteSyncedFileConflictPreservation(t *testing.T) {
 }
 
 func TestPeerPullAndPushSync(t *testing.T) {
+	t.Parallel()
 	primaryDir := t.TempDir()
 	standbyDir := t.TempDir()
 
@@ -178,6 +181,7 @@ func TestPeerPullAndPushSync(t *testing.T) {
 }
 
 func TestGitCheckpointPushAndPull(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bareDir := t.TempDir()
 	if _, err := runGit(ctx, bareDir, "init", "--bare", "-b", "main"); err != nil {
@@ -246,6 +250,7 @@ func TestGitCheckpointPushAndPull(t *testing.T) {
 }
 
 func TestWebDAVReadOnlyAndPropfind(t *testing.T) {
+	t.Parallel()
 	wsRoot := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(wsRoot, "assistant"), 0o755)
 	_ = os.WriteFile(filepath.Join(wsRoot, "assistant", "AGENTS.md"), []byte("hello dav"), 0o644)
@@ -293,6 +298,7 @@ func TestWebDAVReadOnlyAndPropfind(t *testing.T) {
 }
 
 func TestBidirectionalDeltaSyncWithStores(t *testing.T) {
+	t.Parallel()
 	primaryDir := t.TempDir()
 	standbyDir := t.TempDir()
 
@@ -420,6 +426,7 @@ func TestBidirectionalDeltaSyncWithStores(t *testing.T) {
 }
 
 func TestRebuildWorkspaceGlueProvisionsPebbleSetupSkill(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	cfg := &config.HubConfig{
 		ProjectRoot: root,
@@ -443,6 +450,7 @@ func TestRebuildWorkspaceGlueProvisionsPebbleSetupSkill(t *testing.T) {
 }
 
 func TestEnsureGitIgnoreMigratesLegacyBlock(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	giPath := filepath.Join(root, ".gitignore")
 	initial := "# user notes\ncustom-ignore/\n\n# bot-hub-sync:begin\n.env\n**/BOT_HUB.md\n# bot-hub-sync:end\n\n# tail\nlocal.tmp\n"

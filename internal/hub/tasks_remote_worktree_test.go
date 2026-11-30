@@ -55,6 +55,7 @@ func waitForHubCondition(t *testing.T, timeout time.Duration, fn func() bool, de
 }
 
 func TestRemoteBotTaskLifecycleApprovalsFollowUpAndCancel(t *testing.T) {
+	t.Parallel()
 	mainWakeCh := make(chan string, 4)
 	localHarness := &taskTestHarness{
 		kind: "remotefake",
@@ -224,7 +225,8 @@ func TestRemoteBotTaskLifecycleApprovalsFollowUpAndCancel(t *testing.T) {
 	var pq PendingQuestion
 	waitForHubCondition(t, 5*time.Second, func() bool {
 		qs := h.ListQuestions("ops")
-		if len(qs) == 1 {
+		cur, _ := h.GetTask(tk.ID)
+		if len(qs) == 1 && cur != nil && cur.Status == state.TaskStatusWaitingQuestion {
 			pq = qs[0]
 			return true
 		}
@@ -244,7 +246,8 @@ func TestRemoteBotTaskLifecycleApprovalsFollowUpAndCancel(t *testing.T) {
 	var pa PendingApproval
 	waitForHubCondition(t, 5*time.Second, func() bool {
 		aprs := h.ListApprovals("ops")
-		if len(aprs) == 1 {
+		cur, _ := h.GetTask(tk.ID)
+		if len(aprs) == 1 && cur != nil && cur.Status == state.TaskStatusWaitingApproval {
 			pa = aprs[0]
 			return true
 		}
@@ -361,6 +364,7 @@ drainSSE:
 }
 
 func TestRemoteBotTaskOfflineSettlementAndReconnect(t *testing.T) {
+	t.Parallel()
 	wakeCh := make(chan string, 4)
 	localHarness := &taskTestHarness{
 		kind: "offlinefake",
@@ -490,6 +494,7 @@ func initTestGitRepo(t *testing.T) string {
 }
 
 func TestBotTaskWorktreeIsolationCheckpointDiffAndRollback(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepo(t)
 	origHead, err := runGit(context.Background(), repo, nil, "rev-parse", "HEAD")
 	if err != nil {

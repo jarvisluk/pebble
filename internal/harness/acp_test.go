@@ -89,6 +89,8 @@ func TestACPHarnessRunTurn(t *testing.T) {
 }
 
 func TestACPHarnessPassesMCPAndIsolatesEphemeral(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "acp.log")
 	script := filepath.Join(dir, "mock-acp")
@@ -206,6 +208,8 @@ func TestACPHarnessListCommandsAndAgents(t *testing.T) {
 
 
 func TestACPPermissionModesAndCancellation(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "acp-perm.log")
 	script := filepath.Join(dir, "mock-acp")
@@ -326,6 +330,8 @@ done
 }
 
 func TestACPUsageUpdateParsing(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	script := filepath.Join(dir, "mock-acp-usage")
 	body := `#!/bin/sh

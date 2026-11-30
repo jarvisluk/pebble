@@ -10,6 +10,7 @@ import (
 )
 
 func TestSchedulerDreamTimerSyncAndFailover(t *testing.T) {
+	t.Parallel()
 	h := newTestFailoverHub(t, "standby", 60)
 	s := New(h)
 

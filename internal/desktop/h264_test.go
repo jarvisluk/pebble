@@ -6,6 +6,7 @@ import (
 )
 
 func TestAnnexBSplitter(t *testing.T) {
+	t.Parallel()
 	sps := []byte{0x67, 0x64, 0x00, 0x33, 0xAA}
 	pps := []byte{0x68, 0xCE, 0x38, 0x80}
 	// first_mb_in_slice == 0 (MSB 1 => 0x88)
@@ -75,6 +76,7 @@ func TestAnnexBSplitter(t *testing.T) {
 }
 
 func TestPresetStepping(t *testing.T) {
+	t.Parallel()
 	if next, ok := StepDownPreset("ultra"); !ok || next != "high" {
 		t.Fatalf("StepDownPreset(ultra) = (%q, %v)", next, ok)
 	}
@@ -108,6 +110,7 @@ func TestPresetStepping(t *testing.T) {
 }
 
 func TestHighBitratePresetsAndCodec(t *testing.T) {
+	t.Parallel()
 	name, cfg := ResolveVideoPreset("ultra")
 	if name != "ultra" || cfg.FPS != 60 || cfg.MaxDim != 3840 || cfg.BitrateKbps < 30000 {
 		t.Fatalf("unexpected ultra preset: %s %+v", name, cfg)

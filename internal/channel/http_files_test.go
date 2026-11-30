@@ -15,6 +15,7 @@ import (
 )
 
 func TestWorkspaceFilesAndStageRoutes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	wsDir := filepath.Join(tmp, "workspaces", "assistant")
 	sharedDir := filepath.Join(tmp, "workspaces", "_shared")

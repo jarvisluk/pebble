@@ -58,6 +58,7 @@ func newTestFailoverHub(t *testing.T, role string, timeoutSec int) *hub.Hub {
 }
 
 func TestStandbyFailoverPolicyAndSlotDedupe(t *testing.T) {
+	t.Parallel()
 	h := newTestFailoverHub(t, "standby", 60)
 	s := New(h)
 
@@ -116,6 +117,7 @@ func TestStandbyFailoverPolicyAndSlotDedupe(t *testing.T) {
 }
 
 func TestThreeNodePriorityLadderFailover(t *testing.T) {
+	t.Parallel()
 	h := newTestFailoverHub(t, "standby", 60)
 	h.Config().Sync.Priority = 30
 	h.Config().Sync.Peers = []config.SyncPeerConfig{

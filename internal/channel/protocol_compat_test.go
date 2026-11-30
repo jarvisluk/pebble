@@ -15,6 +15,7 @@ import (
 )
 
 func TestHealthzRemainsMinimalAndAuthEndpointsExposeProtocol(t *testing.T) {
+	t.Parallel()
 	s, _ := newTestServer(t, `{
 		"http": {"host": "127.0.0.1", "port": 0, "apiToken": "secret-tok"},
 		"bots": [{"id": "a", "name": "A", "harness": "opencode"}]
@@ -88,6 +89,7 @@ func TestHealthzRemainsMinimalAndAuthEndpointsExposeProtocol(t *testing.T) {
 }
 
 func TestLegacyRemoteNodeFallbacksAndUpgradeProtection(t *testing.T) {
+	t.Parallel()
 	s, h := newTestServer(t, `{
 		"http": {"host": "127.0.0.1", "port": 0},
 		"bots": [{"id": "a", "name": "A", "harness": "opencode", "browserMode": "isolated"}]

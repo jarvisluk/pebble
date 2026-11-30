@@ -30,6 +30,7 @@ func (routineEchoHarness) RunTurn(_ context.Context, opts harness.RunOptions) (*
 }
 
 func TestRoutineHTTPRoutes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {
@@ -118,6 +119,7 @@ func TestRoutineHTTPRoutes(t *testing.T) {
 }
 
 func TestRoutineWebhookEndpointAndSecretRedaction(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {

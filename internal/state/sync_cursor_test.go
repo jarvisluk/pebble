@@ -6,6 +6,7 @@ import (
 )
 
 func TestSyncCursorMessagesAndRoutineRuns(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s1, err := NewStore(filepath.Join(dir, "d1", "sessions.json"))
 	if err != nil {

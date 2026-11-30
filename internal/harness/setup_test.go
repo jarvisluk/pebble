@@ -4,11 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
 
 func TestInstallWhitelistValidation(t *testing.T) {
+	t.Parallel()
 	if _, err := StartInstall("unknown-agent"); err == nil {
 		t.Fatal("expected error for unsupported install target")
 	}
@@ -22,12 +24,30 @@ func TestStartLoginExtractsURLAndVerifiesAuth(t *testing.T) {
 	origOpen := openBrowserFunc
 	origAuthCheck := runAuthCheckFunc
 	t.Cleanup(func() {
-		lookPathFunc = origLookPath
-		openBrowserFunc = origOpen
-		runAuthCheckFunc = origAuthCheck
+		setupMu.Lock()
+		if ent, ok := setupTasks[taskKey("codex", "login")]; ok && ent.cmd != nil && ent.cmd.Process != nil {
+			_ = syscall.Kill(-ent.cmd.Process.Pid, syscall.SIGKILL)
+		}
+		setupMu.Unlock()
+
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitDeadline) {
+			setupMu.Lock()
+			ent, ok := setupTasks[taskKey("codex", "login")]
+			done := !ok || ent.cmd == nil
+			setupMu.Unlock()
+			if done {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
 		setupMu.Lock()
 		delete(setupTasks, taskKey("codex", "login"))
 		setupMu.Unlock()
+		lookPathFunc = origLookPath
+		openBrowserFunc = origOpen
+		runAuthCheckFunc = origAuthCheck
 	})
 
 	fakeHome := t.TempDir()
@@ -57,9 +77,12 @@ sleep 5
 		return 1, "not logged in", os.ErrNotExist
 	}
 
-	var openedURL string
+	openedURLCh := make(chan string, 1)
 	openBrowserFunc = func(u string) error {
-		openedURL = u
+		select {
+		case openedURLCh <- u:
+		default:
+		}
 		return nil
 	}
 
@@ -78,11 +101,17 @@ sleep 5
 		if st.LoginURL != "" {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	st := GetLoginStatus(context.Background(), "codex")
 	if st.LoginURL != "https://auth.openai.com/device?code=XYZ" {
 		t.Fatalf("LoginURL = %q", st.LoginURL)
+	}
+	var openedURL string
+	select {
+	case openedURL = <-openedURLCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for openBrowserFunc")
 	}
 	if openedURL != st.LoginURL {
 		t.Fatalf("openedURL = %q, want %q", openedURL, st.LoginURL)

@@ -237,6 +237,7 @@ func itoa(n int) string {
 }
 
 func TestNoBackendCJKLeaks(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	violations := scanTreeForCJK(
 		t,
@@ -255,6 +256,7 @@ func TestNoBackendCJKLeaks(t *testing.T) {
 }
 
 func TestNoClientCodeCJKLeaks(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	violations := scanTreeForCJK(
 		t,
@@ -277,6 +279,7 @@ func TestNoClientCodeCJKLeaks(t *testing.T) {
 }
 
 func TestEnglishResourcesNoCJK(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	candidates := []string{
 		"apps/apple/Pebble/strings-en.json",
@@ -347,6 +350,7 @@ func TestEnglishResourcesNoCJK(t *testing.T) {
 }
 
 func TestI18nKeyParity(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 
 	// 1. Apple JSON dictionaries.

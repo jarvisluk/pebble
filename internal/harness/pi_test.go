@@ -14,6 +14,7 @@ import (
 )
 
 func TestWritePiMCPConfigPreservesExistingServers(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	piDir := filepath.Join(ws, ".pi")
 	if err := os.MkdirAll(piDir, 0o755); err != nil {
@@ -116,6 +117,8 @@ done
 }
 
 func TestPiGetCommandsAndCompact(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	outLog := filepath.Join(dir, "stdin.log")
 	script := filepath.Join(dir, "fake-pi.sh")
@@ -172,6 +175,8 @@ done
 }
 
 func TestPiModelsReadsStderrAndFallback(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	t.Run("stderr table with leading warning (pi 0.7x takeOverStdout)", func(t *testing.T) {
 		dir := t.TempDir()
 		script := filepath.Join(dir, "fake-pi.sh")

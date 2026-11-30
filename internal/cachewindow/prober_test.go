@@ -269,6 +269,7 @@ func (r *simulatedProviderRunner) RunProbeTurn(ctx context.Context, in ProbeTurn
 }
 
 func TestBuildProbePromptProperties(t *testing.T) {
+	t.Parallel()
 	p1 := BuildProbePrompt("nonce-alpha")
 	p1Again := BuildProbePrompt("nonce-alpha")
 	p2 := BuildProbePrompt("nonce-beta")
@@ -293,6 +294,7 @@ func TestBuildProbePromptProperties(t *testing.T) {
 }
 
 func TestProberConverges5MinuteTTLAndCancelsLongerAnchors(t *testing.T) {
+	t.Parallel()
 	clock := newVirtualClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
 	defer clock.Close()
 
@@ -356,6 +358,7 @@ func TestProberConverges5MinuteTTLAndCancelsLongerAnchors(t *testing.T) {
 }
 
 func TestProberConverges1HourTTL(t *testing.T) {
+	t.Parallel()
 	clock := newVirtualClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
 	defer clock.Close()
 
@@ -385,6 +388,7 @@ func TestProberConverges1HourTTL(t *testing.T) {
 }
 
 func TestProberFlakeGuardPreventsFalseCollapse(t *testing.T) {
+	t.Parallel()
 	clock := newVirtualClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
 	defer clock.Close()
 
@@ -416,6 +420,7 @@ func TestProberFlakeGuardPreventsFalseCollapse(t *testing.T) {
 }
 
 func TestProberUnsupportedStopsAfterSmokeTest(t *testing.T) {
+	t.Parallel()
 	clock := newVirtualClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
 	defer clock.Close()
 
@@ -445,6 +450,7 @@ func TestProberUnsupportedStopsAfterSmokeTest(t *testing.T) {
 }
 
 func TestProberContextCancellationAndDeduplication(t *testing.T) {
+	t.Parallel()
 	started := make(chan struct{})
 	release := make(chan struct{})
 
@@ -522,6 +528,7 @@ func (f probeRunnerFunc) RunProbeTurn(ctx context.Context, in ProbeTurnInput) (P
 }
 
 func TestProberShortTTLBelowFirstAnchor(t *testing.T) {
+	t.Parallel()
 	clock := newVirtualClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
 	defer clock.Close()
 
@@ -554,6 +561,7 @@ func TestProberShortTTLBelowFirstAnchor(t *testing.T) {
 }
 
 func TestProberAllAnchorsHitExceedsMaxWindow(t *testing.T) {
+	t.Parallel()
 	clock := newVirtualClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
 	defer clock.Close()
 
@@ -576,6 +584,7 @@ func TestProberAllAnchorsHitExceedsMaxWindow(t *testing.T) {
 }
 
 func TestProberRejectsSessionResetAndAggregatedTelemetry(t *testing.T) {
+	t.Parallel()
 	clock := newVirtualClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
 	defer clock.Close()
 	target := NormalizeTarget("codex", "openai", "gpt-5", "")

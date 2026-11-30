@@ -31,6 +31,7 @@ func (q *questionTestHarness) RunTurn(ctx context.Context, opts harness.RunOptio
 }
 
 func TestHubQuestionLifecycleAndUnattendedBypass(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, _ := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	msgStore, _ := state.NewMessageStore(filepath.Join(tmp, "messages"))
@@ -118,6 +119,7 @@ drain:
 		case ev := <-evCh:
 			if ev.Type == "questions" {
 				sawQuestionsEvent = true
+				break drain
 			}
 		case <-drainDeadline:
 			break drain
@@ -160,6 +162,7 @@ func (e *envCaptureHarness) RunTurn(_ context.Context, opts harness.RunOptions) 
 }
 
 func TestPermissionModeApprovalLifecycleAndSessionAllow(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {

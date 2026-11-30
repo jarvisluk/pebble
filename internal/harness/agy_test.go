@@ -63,6 +63,7 @@ done
 	t.Setenv("AGY_BIN", fakeAgy)
 
 	h := NewAgyHarness()
+	h.acpSupported = map[string]bool{fakeAgy: false}
 	t.Cleanup(h.Close)
 
 	models, err := h.Models(context.Background())
@@ -140,6 +141,8 @@ done
 }
 
 func TestAgyModelsStripsSpinner(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	fakeAgy := filepath.Join(tmp, "agy")
 	script := "#!/bin/sh\n" +
@@ -159,6 +162,8 @@ func TestAgyModelsStripsSpinner(t *testing.T) {
 }
 
 func TestAgyEphemeralDoesNotReuseOrPollutePool(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -179,7 +184,7 @@ done
 		t.Fatal(err)
 	}
 
-	h := &AgyHarness{binary: fakeAgy}
+	h := &AgyHarness{binary: fakeAgy, acpSupported: map[string]bool{fakeAgy: false}}
 	defer h.Close()
 
 	if _, err := h.RunTurn(context.Background(), RunOptions{
@@ -223,6 +228,8 @@ done
 
 
 func TestAgyACPPermissionModesAndApproval(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -294,6 +301,7 @@ done
 
 	h := NewAgyHarness()
 	h.binary = fakeAgy
+	h.acpSupported = map[string]bool{fakeAgy: true}
 	defer h.Close()
 
 	caps := h.PermissionCapabilities()
@@ -425,6 +433,8 @@ done
 }
 
 func TestAgyACPSetsModelAndIsolatesEphemeral(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -470,6 +480,7 @@ done
 
 	h := NewAgyHarness()
 	h.binary = fakeAgy
+	h.acpSupported = map[string]bool{fakeAgy: true}
 	defer h.Close()
 
 	res, err := h.RunTurn(context.Background(), RunOptions{
@@ -517,6 +528,8 @@ done
 }
 
 func TestAgyStreamJSONFallback(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
