@@ -641,6 +641,8 @@ class PebbleStore(context: Context) {
     fun consumePendingStageOpen() = consumePendingStageOpenImpl()
     suspend fun refreshUpdateStatus() = refreshUpdateStatusImpl()
     suspend fun checkForUpdates() = checkForUpdatesImpl()
+    suspend fun applyUpdate() = applyUpdateImpl()
+    suspend fun cancelUpdate() = cancelUpdateImpl()
     suspend fun saveUpdateConfig(
         autoCheck: Boolean? = null,
         interval: String? = null,

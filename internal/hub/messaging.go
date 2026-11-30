@@ -469,6 +469,9 @@ func (h *Hub) MessageBotAsync(ctx context.Context, fromBotID, toBotID, message s
 // Send enqueues a turn on the bot's single-lane serialized goroutine.
 // Different bots execute concurrently without blocking each other.
 func (h *Hub) Send(ctx context.Context, botID, prompt string, opts SendOptions) (*harness.TurnResult, error) {
+	if h.IsDraining() && opts.Hop == 0 && (opts.FromBotID == "" || !h.isBotActiveForDrain(opts.FromBotID)) {
+		return nil, ErrHubDraining
+	}
 	h.lanesMu.RLock()
 	lane, ok := h.lanes[botID]
 	laneBot := config.BotConfig{}
@@ -536,14 +539,17 @@ func (h *Hub) Send(ctx context.Context, botID, prompt string, opts SendOptions) 
 
 	lane.queued.Add(1)
 	h.emitStatus(lane)
+	h.notifyDrainState()
 	select {
 	case lane.ch <- job:
 	case <-ctx.Done():
 		lane.queued.Add(-1)
 		h.emitStatus(lane)
+		h.notifyDrainState()
 		return nil, ctx.Err()
 	case <-lane.stopCh:
 		lane.queued.Add(-1)
+		h.notifyDrainState()
 		return nil, fmt.Errorf("hub is shutting down")
 	}
 

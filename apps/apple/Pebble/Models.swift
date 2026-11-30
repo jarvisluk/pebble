@@ -1371,6 +1371,17 @@ struct UpdateReleaseInfo: Codable, Equatable {
     var prerelease: Bool?
 }
 
+struct UpdateDrainStatus: Codable, Equatable {
+    var activeTurns: Int
+    var queuedTurns: Int
+    var activeTasks: Int
+    var pendingInputs: Int
+    var startedAt: String?
+    var idleSeconds: Int?
+
+    var total: Int { activeTurns + queuedTurns + activeTasks }
+}
+
 struct UpdateStatus: Codable, Equatable {
     var currentVersion: String
     var state: String
@@ -1380,6 +1391,17 @@ struct UpdateStatus: Codable, Equatable {
     var error: String?
     var errorCode: String?
     var config: UpdateConfig
+    var selfUpdateSupported: Bool?
+    var selfUpdateReason: String?
+    var installKind: String?
+    var targetVersion: String?
+    var localSource: Bool?
+    var progress: Int?
+    var drain: UpdateDrainStatus?
+
+    var isApplying: Bool {
+        state == "downloading" || state == "verifying" || state == "waiting_idle" || state == "draining" || state == "restarting"
+    }
 }
 
 struct CacheWindowProfile: Codable, Identifiable, Hashable {

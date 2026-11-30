@@ -77,8 +77,10 @@ struct SettingsGeneralTab: View {
 
     private var updateSection: some View {
         let st = hub.updateStatus
+        let isApplying = st?.isApplying ?? false
         let checking = hub.updateChecking || st?.state == "checking"
         let hasUpdate = hub.effectiveHasUpdate
+        let canSelfUpdate = hub.supports("update.apply") && (st?.selfUpdateSupported ?? false)
         let latest = st?.latest
         let checkedStr = formattedCheckedAt(st?.checkedAt)
         let autoCheck = st?.config.autoCheck ?? true
@@ -87,7 +89,18 @@ struct SettingsGeneralTab: View {
 
         return Section(hub.t("updateSection")) {
             HStack(spacing: 8) {
-                if hasUpdate, let latest {
+                if isApplying, let st {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(updateApplyingText(st))
+                            .font(.system(size: AppFont.secondary))
+                            .foregroundStyle(p.text)
+                        if (st.state == "draining" || st.state == "waiting_idle"), let drain = st.drain, drain.pendingInputs > 0 {
+                            Text(hub.t("updateDrainingPendingInputs", ["count": drain.pendingInputs]))
+                                .font(.system(size: AppFont.caption))
+                                .foregroundStyle(p.text2)
+                        }
+                    }
+                } else if hasUpdate, let latest {
                     let verLabel = latest.tag.isEmpty ? "v\(latest.version)" : latest.tag
                     Tag(text: hub.t("updateAvailableTag", ["version": verLabel]), bg: p.sage, fg: p.sageInk)
                 } else if st?.state == "error" {
@@ -100,18 +113,43 @@ struct SettingsGeneralTab: View {
                         .foregroundStyle(p.text2)
                 }
                 Spacer()
-                if checking {
+                if isApplying {
+                    if st?.state == "restarting" {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Button(hub.t("updateCancelBtn")) {
+                                Task { await hub.cancelUpdate() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                } else if checking {
                     ProgressView().controlSize(.small)
                 } else {
                     Button(hub.t("updateCheckBtn")) {
                         Task { await hub.checkForUpdates() }
                     }
+                    .buttonStyle(.borderless)
                     .font(.system(size: AppFont.secondary, weight: .semibold))
                 }
             }
 
             if !checkedStr.isEmpty {
                 LabeledContent(hub.t("updateLastChecked", ["time": ""]).trimmingCharacters(in: .whitespaces), value: checkedStr)
+            }
+
+            if !isApplying && hasUpdate && canSelfUpdate {
+                Button {
+                    Task { await hub.applyUpdate() }
+                } label: {
+                    Label(hub.t("updateApplyBtn"), systemImage: "arrow.down.circle")
+                        .foregroundStyle(p.card)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(p.accent)
             }
 
             if hasUpdate, let latest, let url = URL(string: latest.url) {
@@ -183,10 +221,49 @@ struct SettingsGeneralTab: View {
         }
     }
 
+    private func updateApplyingText(_ st: UpdateStatus) -> String {
+        let ver: String
+        if let tv = st.targetVersion, !tv.isEmpty {
+            ver = "v\(tv)"
+        } else if let latest = st.latest {
+            ver = latest.tag.isEmpty ? "v\(latest.version)" : latest.tag
+        } else {
+            ver = ""
+        }
+        switch st.state {
+        case "downloading":
+            return hub.t("updateDownloading", ["version": ver, "progress": st.progress ?? 0])
+        case "verifying":
+            return hub.t("updateVerifying", ["version": ver])
+        case "waiting_idle":
+            let sec = max(st.drain?.idleSeconds ?? 0, 1)
+            let active = max(st.drain?.total ?? 0, 0)
+            if active > 0 {
+                return hub.t("updateWaitingIdleBusy", ["count": active, "seconds": sec])
+            }
+            return hub.t("updateWaitingIdle", ["seconds": sec])
+        case "draining":
+            return hub.t("updateDraining", ["count": max(st.drain?.total ?? 0, 0)])
+        case "restarting":
+            return hub.t("updateRestarting")
+        default:
+            return ""
+        }
+    }
+
     private func updateErrorText(_ st: UpdateStatus?) -> String {
         switch st?.errorCode {
         case "rate_limited": return hub.t("updateErrRateLimited")
         case "network_error": return hub.t("updateErrNetwork")
+        case "self_update_unsupported": return hub.t("updateErrUnsupported")
+        case "not_writable": return hub.t("updateErrNotWritable")
+        case "asset_not_found": return hub.t("updateErrAssetNotFound")
+        case "checksum_mismatch": return hub.t("updateErrChecksum")
+        case "verify_failed": return hub.t("updateErrVerify")
+        case "drain_timeout": return hub.t("updateErrDrainTimeout")
+        case "apply_failed": return hub.t("updateErrApply")
+        case "local_update_forbidden": return hub.t("updateErrLocalForbidden")
+        case "invalid_local_artifact": return hub.t("updateErrInvalidLocal")
         default:
             let msg = st?.error ?? ""
             return msg.isEmpty ? hub.t("updateErrGeneric") : msg

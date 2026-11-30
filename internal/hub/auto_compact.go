@@ -183,7 +183,7 @@ func (h *Hub) maybeEnqueueAutoCompact(
 	doRotate bool,
 	isSlashCmd bool,
 ) bool {
-	if lane == nil || doRotate || isSlashCmd || sessionID == "" || runtimeSessionID == "" {
+	if lane == nil || doRotate || isSlashCmd || sessionID == "" || runtimeSessionID == "" || h.IsDraining() {
 		return false
 	}
 	if !sc.ShouldAutoCompactHarness(bot.Harness) {

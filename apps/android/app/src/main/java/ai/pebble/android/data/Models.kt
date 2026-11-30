@@ -1245,6 +1245,18 @@ data class UpdateReleaseInfo(
 )
 
 @Serializable
+data class UpdateDrainStatus(
+    val activeTurns: Int = 0,
+    val queuedTurns: Int = 0,
+    val activeTasks: Int = 0,
+    val pendingInputs: Int = 0,
+    val startedAt: String? = null,
+    val idleSeconds: Int = 0,
+) {
+    val total: Int get() = activeTurns + queuedTurns + activeTasks
+}
+
+@Serializable
 data class UpdateStatus(
     val currentVersion: String = "",
     val state: String = "idle",
@@ -1254,7 +1266,17 @@ data class UpdateStatus(
     val error: String? = null,
     val errorCode: String? = null,
     val config: UpdateConfig = UpdateConfig(),
-)
+    val selfUpdateSupported: Boolean = false,
+    val selfUpdateReason: String? = null,
+    val installKind: String? = null,
+    val targetVersion: String? = null,
+    val localSource: Boolean = false,
+    val progress: Int = 0,
+    val drain: UpdateDrainStatus? = null,
+) {
+    val isApplying: Boolean
+        get() = state == "downloading" || state == "verifying" || state == "waiting_idle" || state == "draining" || state == "restarting"
+}
 
 fun JsonElement?.asDisplayString(): String? {
     val p = this as? JsonPrimitive ?: return null

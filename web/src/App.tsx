@@ -24,6 +24,9 @@ import type {
   UpdateStatus,
 } from './types';
 import {
+  APIError,
+  applyUpdate,
+  cancelUpdate,
   checkForUpdates,
   CLIENT_PROTOCOL,
   fetchUpdateStatus,
@@ -215,6 +218,7 @@ export default function App() {
 
   const canUseFiles = hasServerCap('stage.files');
   const canCheckUpdate = hasServerCap('update.check');
+  const canApplyUpdate = hasServerCap('update.apply');
 
   const refreshUpdateStatus = useCallback(async () => {
     try {
@@ -259,6 +263,32 @@ export default function App() {
     },
     [markCapUnsupported, showToast, t]
   );
+
+  const handleApplyUpdate = useCallback(async () => {
+    try {
+      const st = await applyUpdate({});
+      setUpdateStatus(st);
+    } catch (e) {
+      if (e instanceof APIError && e.code === 'self_update_unsupported') {
+        showToast(t('updateErrUnsupported'));
+      } else if (isUnsupportedCapabilityError(e)) {
+        markCapUnsupported('update.apply');
+      } else if (e instanceof Error && e.message !== 'unauthorized') {
+        showToast(e.message);
+      }
+    }
+  }, [markCapUnsupported, showToast, t]);
+
+  const handleCancelUpdate = useCallback(async () => {
+    try {
+      const st = await cancelUpdate();
+      setUpdateStatus(st);
+    } catch (e) {
+      if (e instanceof Error && e.message !== 'unauthorized') {
+        showToast(e.message);
+      }
+    }
+  }, [showToast]);
 
   useEffect(() => {
     if (!canUseFiles) {
@@ -884,6 +914,7 @@ export default function App() {
             updateStatus={updateStatus}
             updateChecking={updateChecking}
             canCheckUpdate={canCheckUpdate}
+            canApplyUpdate={canApplyUpdate}
             models={modelsMap}
             nodesFromEvents={nodesFromEvents}
             cacheProbeEvent={cacheProbeEvent}
@@ -896,6 +927,8 @@ export default function App() {
               setLang(setLangPref(pref));
             }}
             onCheckUpdates={handleCheckUpdates}
+            onApplyUpdate={handleApplyUpdate}
+            onCancelUpdate={handleCancelUpdate}
             onSaveUpdateConfig={handleSaveUpdateConfig}
             onToast={showToast}
             onConfirm={setConfirmOpts}

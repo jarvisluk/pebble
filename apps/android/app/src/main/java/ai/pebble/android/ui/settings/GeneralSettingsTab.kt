@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -166,8 +168,10 @@ fun GeneralSettingsTab(store: PebbleStore) {
             }
         }
         val st = store.updateStatus
+        val isApplying = st?.isApplying == true
         val checking = store.updateChecking || st?.state == "checking"
         val hasUpdate = store.effectiveHasUpdate
+        val canSelfUpdate = store.supports("update.apply") && (st?.selfUpdateSupported == true)
         val latest = st?.latest
         val checkedText = formatCheckedAt(st?.checkedAt)
         val autoCheck = st?.config?.autoCheck ?: true
@@ -189,6 +193,23 @@ fun GeneralSettingsTab(store: PebbleStore) {
                 ) {
                     Box(modifier = Modifier.weight(1f)) {
                         when {
+                            isApplying -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = updateApplyingText(store, st),
+                                        color = p.text,
+                                        fontSize = PebbleFont.secondary,
+                                    )
+                                    val pending = st.drain?.pendingInputs ?: 0
+                                    if ((st.state == "draining" || st.state == "waiting_idle") && pending > 0) {
+                                        Text(
+                                            text = store.t("updateDrainingPendingInputs", mapOf("count" to pending)),
+                                            color = p.text2,
+                                            fontSize = PebbleFont.caption,
+                                        )
+                                    }
+                                }
+                            }
                             hasUpdate && latest != null -> {
                                 val verLabel = latest.tag.ifBlank { "v${latest.version}" }
                                 TagPill(
@@ -213,19 +234,43 @@ fun GeneralSettingsTab(store: PebbleStore) {
                             }
                         }
                     }
-                    if (checking) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = p.accent)
-                    } else {
-                        TextButton(
-                            onClick = { scope.launch { store.checkForUpdates() } },
-                            contentPadding = PaddingValues(horizontal = 8.dp),
-                        ) {
-                            Text(
-                                text = store.t("updateCheckBtn"),
-                                color = p.accent,
-                                fontSize = PebbleFont.secondary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                    when {
+                        isApplying -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = p.accent)
+                                if (st.state != "restarting") {
+                                    TextButton(
+                                        onClick = { scope.launch { store.cancelUpdate() } },
+                                        contentPadding = PaddingValues(horizontal = 8.dp),
+                                    ) {
+                                        Text(
+                                            text = store.t("updateCancelBtn"),
+                                            color = p.text2,
+                                            fontSize = PebbleFont.secondary,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        checking -> {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = p.accent)
+                        }
+                        else -> {
+                            TextButton(
+                                onClick = { scope.launch { store.checkForUpdates() } },
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                            ) {
+                                Text(
+                                    text = store.t("updateCheckBtn"),
+                                    color = p.accent,
+                                    fontSize = PebbleFont.secondary,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
                 }
@@ -236,6 +281,21 @@ fun GeneralSettingsTab(store: PebbleStore) {
                         color = p.mute,
                         fontSize = PebbleFont.caption,
                     )
+                }
+
+                if (!isApplying && hasUpdate && canSelfUpdate) {
+                    Button(
+                        onClick = { scope.launch { store.applyUpdate() } },
+                        colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
+                        shape = PebbleDimens.rowShape,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = store.t("updateApplyBtn"),
+                            fontSize = PebbleFont.secondary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
 
                 if (hasUpdate && latest != null && latest.url.isNotBlank()) {
@@ -398,9 +458,42 @@ fun GeneralSettingsTab(store: PebbleStore) {
     }
 }
 
+private fun updateApplyingText(store: PebbleStore, st: UpdateStatus): String {
+    val ver = when {
+        !st.targetVersion.isNullOrBlank() -> "v${st.targetVersion}"
+        st.latest != null -> st.latest.tag.ifBlank { "v${st.latest.version}" }
+        else -> ""
+    }
+    return when (st.state) {
+        "downloading" -> store.t("updateDownloading", mapOf("version" to ver, "progress" to st.progress))
+        "verifying" -> store.t("updateVerifying", mapOf("version" to ver))
+        "waiting_idle" -> {
+            val sec = maxOf(st.drain?.idleSeconds ?: 0, 1)
+            val active = maxOf(st.drain?.total ?: 0, 0)
+            if (active > 0) {
+                store.t("updateWaitingIdleBusy", mapOf("count" to active, "seconds" to sec))
+            } else {
+                store.t("updateWaitingIdle", mapOf("seconds" to sec))
+            }
+        }
+        "draining" -> store.t("updateDraining", mapOf("count" to maxOf(st.drain?.total ?: 0, 0)))
+        "restarting" -> store.t("updateRestarting")
+        else -> ""
+    }
+}
+
 private fun updateErrorText(store: PebbleStore, st: UpdateStatus?): String = when (st?.errorCode) {
     "rate_limited" -> store.t("updateErrRateLimited")
     "network_error" -> store.t("updateErrNetwork")
+    "self_update_unsupported" -> store.t("updateErrUnsupported")
+    "not_writable" -> store.t("updateErrNotWritable")
+    "asset_not_found" -> store.t("updateErrAssetNotFound")
+    "checksum_mismatch" -> store.t("updateErrChecksum")
+    "verify_failed" -> store.t("updateErrVerify")
+    "drain_timeout" -> store.t("updateErrDrainTimeout")
+    "apply_failed" -> store.t("updateErrApply")
+    "local_update_forbidden" -> store.t("updateErrLocalForbidden")
+    "invalid_local_artifact" -> store.t("updateErrInvalidLocal")
     else -> st?.error?.takeIf { it.isNotBlank() } ?: store.t("updateErrGeneric")
 }
 

@@ -18,16 +18,18 @@ CODESIGN_RUNTIME ?= 0
 web:
 	cd web && npm run build
 
+BIN ?= bin/pebble
+
 build:
-	mkdir -p bin
-	go build -trimpath $(GO_TAG_FLAGS) -ldflags="$(GO_LDFLAGS)" -o bin/pebble ./cmd/pebble
-	ln -sf pebble bin/bot-hub
+	mkdir -p "$(dir $(BIN))"
+	go build -trimpath $(GO_TAG_FLAGS) -ldflags="$(GO_LDFLAGS)" -o "$(BIN)" ./cmd/pebble
+	@if [ "$(BIN)" = "bin/pebble" ]; then ln -sf pebble bin/bot-hub; fi
 
 # Desktop app (Wails, cgo): used for Windows/Linux or legacy macOS packaging.
 desktop:
 	go build -trimpath $(GO_TAG_FLAGS) -ldflags="$(GO_LDFLAGS)" -o bin/bot-hub-desktop ./cmd/bot-hub-desktop
 
-APP = bin/Pebble.app
+APP ?= bin/Pebble.app
 RES_BIN = $(APP)/Contents/Resources/bin
 CODESIGN_IDENTITY ?=
 
@@ -53,8 +55,14 @@ app:
 			*) cas_path="$$HOME/Library/Caches/Pebble/CompilationCache.noindex" ;; \
 		esac; \
 	fi; \
-	mkdir -p bin; \
-	(go build -trimpath $(GO_TAG_FLAGS) -ldflags="$(GO_LDFLAGS)" -o bin/pebble ./cmd/pebble && ln -sf pebble bin/bot-hub) & \
+	sidecar_out="bin/pebble"; \
+	if [ "$(APP)" != "bin/Pebble.app" ]; then \
+		sidecar_out="build/apple-mac/pebble"; \
+		mkdir -p build/apple-mac; \
+	else \
+		mkdir -p bin; \
+	fi; \
+	(go build -trimpath $(GO_TAG_FLAGS) -ldflags="$(GO_LDFLAGS)" -o "$$sidecar_out" ./cmd/pebble && if [ "$$sidecar_out" = "bin/pebble" ]; then ln -sf pebble bin/bot-hub; fi) & \
 	go_pid=$$!; \
 	xcodebuild -project apps/apple/Pebble.xcodeproj -scheme PebbleMac -configuration "$(APP_CONFIG)" -derivedDataPath build/apple-mac \
 		$$dest_args $$arch_args $$dsym_args $$swift_args \
@@ -65,13 +73,18 @@ app:
 	xcode_pid=$$!; \
 	wait "$$go_pid"; \
 	wait "$$xcode_pid"
-	rm -rf "$(APP)" && mkdir -p bin
+	rm -rf "$(APP)" && mkdir -p "$(dir $(APP))"
 	cp -R "build/apple-mac/Build/Products/$(APP_CONFIG)/Pebble.app" "$(APP)"
 	mkdir -p "$(RES_BIN)"
 	@if [ ! -f "$(APP)/Contents/Resources/AppIcon.icns" ] && [ -f build/darwin/AppIcon.icns ]; then \
 		cp build/darwin/AppIcon.icns "$(APP)/Contents/Resources/AppIcon.icns"; \
 	fi
-	cp bin/pebble "$(RES_BIN)/pebble" && chmod +x "$(RES_BIN)/pebble"
+	@if [ "$(APP)" != "bin/Pebble.app" ]; then \
+		cp build/apple-mac/pebble "$(RES_BIN)/pebble"; \
+	else \
+		cp bin/pebble "$(RES_BIN)/pebble"; \
+	fi
+	chmod +x "$(RES_BIN)/pebble"
 	ln -sf pebble "$(RES_BIN)/bot-hub"
 	@set -e; \
 	for tool in agent-desktop agent-browser; do \

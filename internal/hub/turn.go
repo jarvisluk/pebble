@@ -118,6 +118,7 @@ func (h *Hub) runLane(lane *botLane) {
 			}
 			lane.busy.Store(true)
 			h.emitStatus(lane)
+			h.notifyDrainState()
 			ctx, cancel := context.WithCancel(job.ctx)
 			lane.cancelMu.Lock()
 			lane.cancel = cancel
@@ -136,6 +137,7 @@ func (h *Hub) runLane(lane *botLane) {
 			}
 			h.flushPendingReload(bot.Harness)
 			h.emitStatus(lane)
+			h.notifyDrainState()
 			job.respCh <- turnResponse{res: res, err: err}
 		}
 	}

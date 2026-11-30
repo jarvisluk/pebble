@@ -115,6 +115,7 @@ func (h *Hub) broadcastQuestions(items []PendingQuestion) {
 		Type:    "questions",
 		Payload: map[string]any{"items": items},
 	})
+	h.notifyDrainState()
 }
 
 // AskQuestion publishes a pending question card to connected clients and blocks until answered or cancelled.
@@ -265,6 +266,7 @@ func (h *Hub) broadcastApprovals(items []PendingApproval) {
 		Type:    "approvals",
 		Payload: map[string]any{"items": items},
 	})
+	h.notifyDrainState()
 }
 
 func approvalAllowKey(req harness.PermissionRequest) string {

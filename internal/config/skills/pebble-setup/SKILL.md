@@ -200,6 +200,12 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
   - `pebble desktop takeover --reason <reason> [--node <target>] [--app <app>] [--timeout N]` (auto-propagates `PEBBLE_TASK_ID` and `PEBBLE_DEVICE_ID`)
   - `pebble desktop setup [--node local|<id>]`
   - `pebble desktop power [--node <target>] --action wake|freeze|stop|keep_awake|allow_sleep`
+- **Updates & Self-Replacement**:
+  - `pebble update status [--json]`
+  - `pebble update check [--channel stable|prerelease] [--proxy <url>] [--json]`
+  - `pebble update apply [--version <v>] [--from <path>] [--when-idle <duration>] [--timeout N] [--no-wait] [--force] [--json]`
+  - `pebble update cancel [--json]`
+  - **Developing Pebble on Pebble (safe bot self-replacement)**: Never overwrite the running `bin/Pebble.app` or `bin/pebble` in place. Build to a separate staging path (`make app APP=build/stage/Pebble.app` or `make build BIN=build/stage/pebble`), then run `pebble update apply --from build/stage/Pebble.app --when-idle 30s` (or `--when-idle 0` to drain and restart as soon as the current turn ends). When `PEBBLE_BOT_ID` is set, `pebble update apply` verifies the staged artifact synchronously and returns immediately (`--no-wait`) so the current bot turn finishes without deadlocking or being interrupted; `--from` is restricted to local loopback requests.
 
 ### 3. Workspace, Memory & Automation Conventions
 

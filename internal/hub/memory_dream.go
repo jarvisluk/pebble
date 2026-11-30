@@ -30,6 +30,9 @@ type DreamRunResult struct {
 
 // RunMemoryDream runs Dream consolidation for one bot (if botID != "") or all configured bots.
 func (h *Hub) RunMemoryDream(ctx context.Context, botID string, force bool) ([]DreamRunResult, error) {
+	if h.IsDraining() {
+		return nil, ErrHubDraining
+	}
 	if h.memory == nil {
 		return nil, errors.New("memory store unavailable")
 	}
@@ -72,10 +75,12 @@ func (h *Hub) runDreamForBot(ctx context.Context, bot config.BotConfig, dreamMod
 	}
 	h.dreamActive[bot.ID] = true
 	h.dreamMu.Unlock()
+	h.notifyDrainState()
 	defer func() {
 		h.dreamMu.Lock()
 		delete(h.dreamActive, bot.ID)
 		h.dreamMu.Unlock()
+		h.notifyDrainState()
 	}()
 
 	cur := h.memory.GetDreamCursor(memory.ScopeBot, bot.ID)

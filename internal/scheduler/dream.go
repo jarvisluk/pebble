@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"bot-hub/internal/config"
+	"bot-hub/internal/hub"
 	"bot-hub/internal/state"
 )
 
@@ -107,7 +108,7 @@ func (s *Scheduler) runDreamJob(ctx context.Context, dj *dreamScheduledJob, next
 			s.wg.Add(1)
 			go func(schedAt time.Time) {
 				defer s.wg.Done()
-				if _, err := s.executeMemoryDream(ctx, schedAt); err != nil && !errors.Is(err, ErrRoutineAlreadyRunning) && ctx.Err() == nil {
+				if _, err := s.executeMemoryDream(ctx, schedAt); err != nil && !errors.Is(err, ErrRoutineAlreadyRunning) && !errors.Is(err, hub.ErrHubDraining) && ctx.Err() == nil {
 					log.Printf("[scheduler] memory dream failed: %v", err)
 				}
 			}(scheduledAt)
@@ -124,6 +125,9 @@ func (s *Scheduler) runDreamJob(ctx context.Context, dj *dreamScheduledJob, next
 }
 
 func (s *Scheduler) executeMemoryDream(ctx context.Context, scheduledAt time.Time) (bool, error) {
+	if s.hub.IsDraining() {
+		return false, hub.ErrHubDraining
+	}
 	if !s.tryStartRun(memoryDreamJobKey) {
 		return false, ErrRoutineAlreadyRunning
 	}

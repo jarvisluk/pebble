@@ -211,6 +211,19 @@ export async function saveUpdateConfig(patch: {
   return api<UpdateStatus>('/api/update/config', { method: 'PATCH', body: patch });
 }
 
+export async function applyUpdate(opts: {
+  version?: string;
+  channel?: string;
+  proxy?: string;
+  drainTimeoutSec?: number;
+} = {}): Promise<UpdateStatus> {
+  return api<UpdateStatus>('/api/update/apply', { method: 'POST', body: opts });
+}
+
+export async function cancelUpdate(): Promise<UpdateStatus> {
+  return api<UpdateStatus>('/api/update/cancel', { method: 'POST', body: {} });
+}
+
 export async function fetchNodes(): Promise<NodeInfo[]> {
   const data = await api<{ nodes?: NodeInfo[] }>('/api/nodes');
   return data.nodes || [];

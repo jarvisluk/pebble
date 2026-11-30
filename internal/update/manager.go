@@ -39,28 +39,40 @@ type ConfigPatch struct {
 	Proxy     *string `json:"proxy,omitempty"`
 }
 
-// Status describes the current update check state returned by HTTP API and SSE events.
+// Status describes the current update check & self-update state returned by HTTP API and SSE events.
 type Status struct {
-	CurrentVersion string       `json:"currentVersion"`
-	State          string       `json:"state"`
-	HasUpdate      bool         `json:"hasUpdate"`
-	Latest         *ReleaseInfo `json:"latest,omitempty"`
-	CheckedAt      string       `json:"checkedAt,omitempty"`
-	Error          string       `json:"error,omitempty"`
-	ErrorCode      string       `json:"errorCode,omitempty"`
-	Config         Config       `json:"config"`
+	CurrentVersion      string       `json:"currentVersion"`
+	State               string       `json:"state"`
+	HasUpdate           bool         `json:"hasUpdate"`
+	Latest              *ReleaseInfo `json:"latest,omitempty"`
+	CheckedAt           string       `json:"checkedAt,omitempty"`
+	Error               string       `json:"error,omitempty"`
+	ErrorCode           string       `json:"errorCode,omitempty"`
+	Config              Config       `json:"config"`
+	SelfUpdateSupported bool         `json:"selfUpdateSupported"`
+	SelfUpdateReason    string       `json:"selfUpdateReason,omitempty"`
+	InstallKind         string       `json:"installKind,omitempty"`
+	TargetVersion       string       `json:"targetVersion,omitempty"`
+	LocalSource         bool         `json:"localSource,omitempty"`
+	Progress            int          `json:"progress,omitempty"`
+	Drain               *DrainStatus `json:"drain,omitempty"`
 }
 
 // Options configures a Manager instance.
 type Options struct {
-	StateDir       string
-	CurrentVersion string
-	Repo           string
-	ManifestURL    string
-	WebBase        string
-	APIBase        string
-	InitialDelay   time.Duration
-	OnChange       func(Status)
+	StateDir           string
+	CurrentVersion     string
+	Repo               string
+	ManifestURL        string
+	WebBase            string
+	APIBase            string
+	InitialDelay       time.Duration
+	OnChange           func(Status)
+	InstallTargetPath  string
+	Drain              *DrainHooks
+	OnRestart          func(RestartRequest)
+	SkipCodesignVerify bool
+	RestartGrace       time.Duration
 }
 
 type persistedState struct {
@@ -131,24 +143,38 @@ type inflightCheck struct {
 	err    error
 }
 
-// Manager coordinates manual & periodic GitHub Releases update checks and persists state.
+// Manager coordinates manual & periodic GitHub Releases update checks,
+// L1 graceful-drain self-updates, and persisted update state.
 type Manager struct {
-	statePath      string
-	currentVersion string
-	checker        *Checker
-	initialDelay   time.Duration
-	onChange       func(Status)
+	statePath          string
+	currentVersion     string
+	checker            *Checker
+	initialDelay       time.Duration
+	onChange           func(Status)
+	installTargetPath  string
+	drainHooks         *DrainHooks
+	onRestart          func(RestartRequest)
+	skipCodesignVerify bool
+	restartGrace       time.Duration
 
-	mu       sync.Mutex
-	inFlight *inflightCheck
-	cfg      Config
-	etag     string
-	etagCh   string
-	latest   *ReleaseInfo
-	checked  string
-	state    string
-	errMsg   string
-	errCode  string
+	mu            sync.Mutex
+	inFlight      *inflightCheck
+	cfg           Config
+	etag          string
+	etagCh        string
+	latest        *ReleaseInfo
+	checked       string
+	state         string
+	errMsg        string
+	errCode       string
+	installTarget InstallTarget
+	targetVer     string
+	localSource   bool
+	progress      int
+	drain         *DrainStatus
+	applyCancel   context.CancelFunc
+	applyDone     chan struct{}
+	applyErr      error
 
 	wakeCh chan struct{}
 	wg     sync.WaitGroup
@@ -160,6 +186,10 @@ func NewManager(opts Options) *Manager {
 	if initDelay <= 0 {
 		initDelay = defaultInitWait
 	}
+	restartGrace := opts.RestartGrace
+	if restartGrace <= 0 {
+		restartGrace = restartNotifyGrace
+	}
 	statePath := ""
 	if strings.TrimSpace(opts.StateDir) != "" {
 		statePath = filepath.Join(opts.StateDir, "update.json")
@@ -168,21 +198,25 @@ func NewManager(opts Options) *Manager {
 	if ver == "" {
 		ver = "0.1.0"
 	}
+	target := DetectInstallTarget(opts.InstallTargetPath)
+	if target.Supported && target.Kind == InstallKindBinary {
+		CleanupStaleBackup(target.Path)
+	}
 	m := &Manager{
-		statePath:      statePath,
-		currentVersion: ver,
-		checker: &Checker{
-			Repo:           opts.Repo,
-			ManifestURL:    opts.ManifestURL,
-			WebBase:        opts.WebBase,
-			APIBase:        opts.APIBase,
-			CurrentVersion: ver,
-		},
-		initialDelay: initDelay,
-		onChange:     opts.OnChange,
-		cfg:          DefaultConfig(),
-		state:        StateIdle,
-		wakeCh:       make(chan struct{}, 1),
+		statePath:          statePath,
+		currentVersion:     ver,
+		checker:            &Checker{Repo: opts.Repo, ManifestURL: opts.ManifestURL, WebBase: opts.WebBase, APIBase: opts.APIBase, CurrentVersion: ver},
+		initialDelay:       initDelay,
+		onChange:           opts.OnChange,
+		installTargetPath:  opts.InstallTargetPath,
+		drainHooks:         opts.Drain,
+		onRestart:          opts.OnRestart,
+		skipCodesignVerify: opts.SkipCodesignVerify,
+		restartGrace:       restartGrace,
+		cfg:                DefaultConfig(),
+		state:              StateIdle,
+		installTarget:      target,
+		wakeCh:             make(chan struct{}, 1),
 	}
 	m.load()
 	return m
@@ -270,15 +304,27 @@ func (m *Manager) snapshotLocked() Status {
 	} else if st == StateAvailable && !hasUpdate {
 		st = StateUpToDate
 	}
+	var drainCopy *DrainStatus
+	if m.drain != nil {
+		d := *m.drain
+		drainCopy = &d
+	}
 	return Status{
-		CurrentVersion: m.currentVersion,
-		State:          st,
-		HasUpdate:      hasUpdate,
-		Latest:         latestCopy,
-		CheckedAt:      m.checked,
-		Error:          m.errMsg,
-		ErrorCode:      m.errCode,
-		Config:         m.cfg,
+		CurrentVersion:      m.currentVersion,
+		State:               st,
+		HasUpdate:           hasUpdate,
+		Latest:              latestCopy,
+		CheckedAt:           m.checked,
+		Error:               m.errMsg,
+		ErrorCode:           m.errCode,
+		Config:              m.cfg,
+		SelfUpdateSupported: m.installTarget.Supported,
+		SelfUpdateReason:    m.installTarget.Reason,
+		InstallKind:         m.installTarget.Kind,
+		TargetVersion:       m.targetVer,
+		LocalSource:         m.localSource,
+		Progress:            m.progress,
+		Drain:               drainCopy,
 	}
 }
 
@@ -360,6 +406,11 @@ func (m *Manager) CheckNow(ctx context.Context, overrideChannel, overrideProxy s
 
 	for {
 		m.mu.Lock()
+		if IsApplyingState(m.state) {
+			snap := m.snapshotLocked()
+			m.mu.Unlock()
+			return snap
+		}
 		ch = m.cfg.Channel
 		if s := strings.ToLower(strings.TrimSpace(overrideChannel)); s != "" {
 			ch = s
@@ -418,17 +469,18 @@ func (m *Manager) CheckNow(ctx context.Context, overrideChannel, overrideProxy s
 
 	m.mu.Lock()
 	now := time.Now().UTC().Format(time.RFC3339)
+	applying := IsApplyingState(m.state)
 	if err != nil {
-		m.state = StateError
-		m.errMsg = err.Error()
-		m.errCode = ErrorCodeOf(err)
-		if m.errCode == "" {
-			m.errCode = ErrCodeNetwork
+		if !applying {
+			m.state = StateError
+			m.errMsg = err.Error()
+			m.errCode = ErrorCodeOf(err)
+			if m.errCode == "" {
+				m.errCode = ErrCodeNetwork
+			}
 		}
 		m.checked = now
 	} else {
-		m.errMsg = ""
-		m.errCode = ""
 		m.checked = now
 		m.latest = info
 		// Persist ETag only for the configured channel so manual channel overrides don't poison cache.
@@ -436,10 +488,14 @@ func (m *Manager) CheckNow(ctx context.Context, overrideChannel, overrideProxy s
 			m.etag = etag
 			m.etagCh = ch
 		}
-		if info != nil && IsNewer(info.Version, m.currentVersion) {
-			m.state = StateAvailable
-		} else {
-			m.state = StateUpToDate
+		if !applying {
+			m.errMsg = ""
+			m.errCode = ""
+			if info != nil && IsNewer(info.Version, m.currentVersion) {
+				m.state = StateAvailable
+			} else {
+				m.state = StateUpToDate
+			}
 		}
 		_ = m.saveLocked()
 	}

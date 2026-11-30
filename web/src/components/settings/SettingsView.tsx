@@ -33,6 +33,7 @@ interface SettingsViewProps {
   updateStatus: UpdateStatus | null;
   updateChecking: boolean;
   canCheckUpdate: boolean;
+  canApplyUpdate: boolean;
   models: Record<string, string[]>;
   nodesFromEvents: NodeInfo[] | null;
   cacheProbeEvent: CacheProbeEvent | null;
@@ -42,6 +43,8 @@ interface SettingsViewProps {
   onOpenMenu: () => void;
   onLangChange: (pref: LangPref) => void;
   onCheckUpdates: () => Promise<void>;
+  onApplyUpdate: () => Promise<void>;
+  onCancelUpdate: () => Promise<void>;
   onSaveUpdateConfig: (patch: { autoCheck?: boolean; interval?: string; channel?: string }) => Promise<void>;
   onToast: (msg: string) => void;
   onConfirm: (opts: ConfirmOptions) => void;
@@ -69,6 +72,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   updateStatus,
   updateChecking,
   canCheckUpdate,
+  canApplyUpdate,
   models,
   nodesFromEvents,
   cacheProbeEvent,
@@ -78,6 +82,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenMenu,
   onLangChange,
   onCheckUpdates,
+  onApplyUpdate,
+  onCancelUpdate,
   onSaveUpdateConfig,
   onToast,
   onConfirm,
@@ -266,8 +272,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               updateStatus={updateStatus}
               updateChecking={updateChecking}
               canCheckUpdate={canCheckUpdate}
+              canApplyUpdate={canApplyUpdate}
               onLangChange={onLangChange}
               onCheckUpdates={onCheckUpdates}
+              onApplyUpdate={onApplyUpdate}
+              onCancelUpdate={onCancelUpdate}
               onSaveUpdateConfig={onSaveUpdateConfig}
               onReopenUnbox={onReopenUnbox}
             />

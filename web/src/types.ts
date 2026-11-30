@@ -267,15 +267,42 @@ export interface UpdateReleaseInfo {
   prerelease?: boolean;
 }
 
+export interface UpdateDrainStatus {
+  activeTurns: number;
+  queuedTurns: number;
+  activeTasks: number;
+  pendingInputs: number;
+  startedAt?: string;
+  idleSeconds?: number;
+}
+
 export interface UpdateStatus {
   currentVersion: string;
-  state: 'idle' | 'checking' | 'up_to_date' | 'available' | 'error' | string;
+  state:
+    | 'idle'
+    | 'checking'
+    | 'up_to_date'
+    | 'available'
+    | 'downloading'
+    | 'verifying'
+    | 'waiting_idle'
+    | 'draining'
+    | 'restarting'
+    | 'error'
+    | string;
   hasUpdate: boolean;
   latest?: UpdateReleaseInfo;
   checkedAt?: string;
   error?: string;
   errorCode?: string;
   config: UpdateConfig;
+  selfUpdateSupported?: boolean;
+  selfUpdateReason?: string;
+  installKind?: string;
+  targetVersion?: string;
+  localSource?: boolean;
+  progress?: number;
+  drain?: UpdateDrainStatus;
 }
 
 export interface NodeHarnessInfo {

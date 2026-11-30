@@ -330,7 +330,7 @@ func (s *Scheduler) runJob(ctx context.Context, job *scheduledJob, intervalNext,
 			s.wg.Add(1)
 			go func(spec config.ScheduleConfig, schedAt time.Time) {
 				defer s.wg.Done()
-				if _, err := s.executeWithSlot(ctx, job.botID, spec, "schedule", "", schedAt); err != nil && !errors.Is(err, ErrRoutineAlreadyRunning) && ctx.Err() == nil {
+				if _, err := s.executeWithSlot(ctx, job.botID, spec, "schedule", "", schedAt); err != nil && !errors.Is(err, ErrRoutineAlreadyRunning) && !errors.Is(err, hub.ErrHubDraining) && ctx.Err() == nil {
 					log.Printf("[scheduler] failed %s/%s: %v", job.botID, spec.EffectiveID(), err)
 				}
 			}(job.spec, scheduledAt)
@@ -371,6 +371,9 @@ func (s *Scheduler) execute(ctx context.Context, botID string, sched config.Sche
 }
 
 func (s *Scheduler) executeWithSlot(ctx context.Context, botID string, sched config.ScheduleConfig, trigger, webhookPayload string, scheduledAt time.Time) (*state.RoutineRun, error) {
+	if s.hub.IsDraining() {
+		return nil, hub.ErrHubDraining
+	}
 	rid := sched.EffectiveID()
 	key := jobKey(botID, rid)
 	if !s.tryStartRun(key) {

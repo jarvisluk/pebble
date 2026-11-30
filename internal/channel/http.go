@@ -212,6 +212,8 @@ func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
 	mux.HandleFunc("PATCH /api/settings", s.handlePutSettings)
 	mux.HandleFunc("GET /api/update", s.handleUpdateStatus)
 	mux.HandleFunc("POST /api/update/check", s.handleUpdateCheck)
+	mux.HandleFunc("POST /api/update/apply", s.handleUpdateApply)
+	mux.HandleFunc("POST /api/update/cancel", s.handleUpdateCancel)
 	mux.HandleFunc("PUT /api/update/config", s.handleUpdateConfig)
 	mux.HandleFunc("PATCH /api/update/config", s.handleUpdateConfig)
 	mux.HandleFunc("POST /api/desktop/reset", s.handleDesktopReset)
@@ -334,7 +336,17 @@ func (s *HTTPServer) Start() error {
 	return err
 }
 
+func (s *HTTPServer) closeAllSSE() {
+	s.sseResetMu.Lock()
+	if s.sseReset != nil {
+		close(s.sseReset)
+		s.sseReset = make(chan struct{})
+	}
+	s.sseResetMu.Unlock()
+}
+
 func (s *HTTPServer) Shutdown(ctx context.Context) error {
+	s.closeAllSSE()
 	s.tailcat.shutdown(ctx)
 	s.tailscale.shutdown(ctx)
 	if s.fallbackEngine != nil {
@@ -648,6 +660,13 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeHubErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, hub.ErrHubDraining) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": err.Error(),
+			"code":  "hub_draining",
+		})
+		return
+	}
 	status := http.StatusBadRequest
 	switch {
 	case errors.Is(err, hub.ErrBotNotFound), errors.Is(err, hub.ErrRoutineNotFound), errors.Is(err, state.ErrTaskNotFound):

@@ -369,3 +369,24 @@ func (c *Client) PatchUpdateConfig(ctx context.Context, patch any) ([]byte, erro
 	}
 	return c.DoJSON(ctx, http.MethodPatch, "/api/update/config", patch)
 }
+
+func (c *Client) GetUpdateStatus(ctx context.Context) ([]byte, error) {
+	if err := c.Check(CapUpdate, "update"); err != nil {
+		return nil, err
+	}
+	return c.DoJSON(ctx, http.MethodGet, "/api/update", nil)
+}
+
+func (c *Client) ApplyUpdate(ctx context.Context, body any) ([]byte, error) {
+	if err := c.Check(CapUpdate, "update"); err != nil {
+		return nil, err
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/update/apply", body)
+}
+
+func (c *Client) CancelUpdate(ctx context.Context) ([]byte, error) {
+	if err := c.Check(CapUpdate, "update"); err != nil {
+		return nil, err
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/update/cancel", map[string]any{})
+}

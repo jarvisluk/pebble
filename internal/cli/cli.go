@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -81,7 +82,6 @@ func Main(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer h.Close()
 
 	switch sub {
 	case "serve":
@@ -90,18 +90,29 @@ func Main(args []string) {
 		if (autoDesktop != nil && *autoDesktop) || h.Config().Desktop.AutoInstall {
 			go maybeAutoSetupDesktop(ctx, h.LocalDesktop())
 		}
-		if err := runServe(ctx, h, cfgPath); err != nil {
+		restartReq, err := runServe(ctx, h, cfgPath)
+		h.Close()
+		if err != nil {
 			log.Fatal(err)
 		}
+		if restartReq != nil && restartReq.Exec != nil {
+			log.Printf("[update] restarting pebble into v%s", restartReq.NewVersion)
+			if execErr := restartReq.Exec(); execErr != nil {
+				log.Fatalf("[update] restart failed: %v", execErr)
+			}
+		}
 	case "chat":
+		defer h.Close()
 		botID := h.Config().Bots[0].ID
 		if len(rest) > 0 {
 			botID = rest[0]
 		}
 		runChat(h, botID)
 	case "status":
+		defer h.Close()
 		runStatus(h, cfgPath)
 	default:
+		h.Close()
 		printUsage()
 		os.Exit(1)
 	}
@@ -124,7 +135,7 @@ func usageText() string {
   pebble memory   <search|list|get|save|forget|status|dream|reindex|import-magpie|embed> [flags] Manage native Pebble memories
   pebble node     <list|exec|file> [flags]                       List or invoke remote computer nodes
   pebble desktop  <task|takeover|setup|power|targets|focus> [flags] Delegate desktop GUI tasks, inspect viewer focus/targets, setup, or power
-  pebble update   [check|auto|channel|proxy] [flags]             Check GitHub Releases for newer versions and configure update checks
+  pebble update   [check|apply|cancel|status|auto|channel|proxy] [flags] Check, apply (graceful drain + restart), and configure updates
   pebble version  [--json]                                       Print Pebble version and build metadata`
 }
 
@@ -192,8 +203,9 @@ func runHostDaemon(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := desktophost.RunDaemon(ctx, desktophost.DaemonOptions{
-		Dir:        dir,
-		ServeLocal: Serve,
+		Dir:                   dir,
+		ServeLocal:            Serve,
+		ServeLocalWithRestart: ServeWithRestart,
 	}); err != nil {
 		log.Fatal(err)
 	}
@@ -333,12 +345,30 @@ func load(root, cfgFlag string) (*hub.Hub, string, error) {
 
 // Serve runs the hub rooted at root (config/, state/, workspaces/) until ctx is done.
 func Serve(ctx context.Context, root string) error {
+	return ServeWithRestart(ctx, root, nil)
+}
+
+// ServeWithRestart runs the hub rooted at root and invokes onRestart (after cleanly
+// shutting down HTTP, scheduler, and Hub) if a drained self-update requests a restart.
+func ServeWithRestart(ctx context.Context, root string, onRestart func(update.RestartRequest)) error {
 	h, cfgPath, err := load(root, "")
 	if err != nil {
 		return err
 	}
-	defer h.Close()
-	return runServe(ctx, h, cfgPath)
+	restartReq, serveErr := runServe(ctx, h, cfgPath)
+	h.Close()
+	if serveErr != nil {
+		return serveErr
+	}
+	if restartReq != nil {
+		if onRestart != nil {
+			onRestart(*restartReq)
+		} else if restartReq.Exec != nil {
+			log.Printf("[update] restarting pebble into v%s", restartReq.NewVersion)
+			return restartReq.Exec()
+		}
+	}
+	return nil
 }
 
 func maybeAutoSetupDesktop(ctx context.Context, eng *desktop.Engine) {
@@ -364,7 +394,7 @@ func maybeAutoSetupDesktop(ctx context.Context, eng *desktop.Engine) {
 	log.Printf("[desktop] virtual desktop dependencies ready")
 }
 
-func runServe(parent context.Context, h *hub.Hub, cfgPath string) error {
+func runServe(parent context.Context, h *hub.Hub, cfgPath string) (*update.RestartRequest, error) {
 	ensurePebbleInPath(h.Config().ProjectRoot)
 
 	ctx, stop := context.WithCancel(parent)
@@ -379,9 +409,56 @@ func runServe(parent context.Context, h *hub.Hub, cfgPath string) error {
 	h.SetOnSchedulesChanged(sched.Sync)
 	sched.Start(ctx)
 
+	var (
+		restartMu  sync.Mutex
+		restartReq *update.RestartRequest
+	)
 	upd := update.NewManager(update.Options{
 		StateDir:       filepath.Dir(h.Config().StateFile),
 		CurrentVersion: protocol.AppVersion,
+		Drain: &update.DrainHooks{
+			BeginDrain: func(reason string) update.DrainStatus {
+				a := h.BeginDrain(reason)
+				return update.DrainStatus{
+					ActiveTurns:   a.ActiveTurns,
+					QueuedTurns:   a.QueuedTurns,
+					ActiveTasks:   a.ActiveTasks,
+					PendingInputs: a.PendingInputs,
+				}
+			},
+			EndDrain: h.EndDrain,
+			WaitDrained: func(wctx context.Context, onChange func(update.DrainStatus)) error {
+				return h.WaitDrained(wctx, func(a hub.DrainActivity) {
+					if onChange != nil {
+						onChange(update.DrainStatus{
+							ActiveTurns:   a.ActiveTurns,
+							QueuedTurns:   a.QueuedTurns,
+							ActiveTasks:   a.ActiveTasks,
+							PendingInputs: a.PendingInputs,
+						})
+					}
+				})
+			},
+			WaitIdle: func(wctx context.Context, quiet time.Duration, onChange func(update.DrainStatus)) error {
+				return h.WaitIdle(wctx, quiet, func(a hub.DrainActivity) {
+					if onChange != nil {
+						onChange(update.DrainStatus{
+							ActiveTurns:   a.ActiveTurns,
+							QueuedTurns:   a.QueuedTurns,
+							ActiveTasks:   a.ActiveTasks,
+							PendingInputs: a.PendingInputs,
+						})
+					}
+				})
+			},
+		},
+		OnRestart: func(req update.RestartRequest) {
+			restartMu.Lock()
+			cp := req
+			restartReq = &cp
+			restartMu.Unlock()
+			stop()
+		},
 		OnChange: func(st update.Status) {
 			h.BroadcastUpdateStatus(st)
 		},
@@ -406,6 +483,13 @@ func runServe(parent context.Context, h *hub.Hub, cfgPath string) error {
 	<-ctx.Done()
 	log.Printf("[hub] shutting down...")
 
+	restartMu.Lock()
+	pendingRestart := restartReq
+	restartMu.Unlock()
+	if pendingRestart == nil {
+		_, _ = upd.CancelApply()
+	}
+
 	if httpSrv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = httpSrv.Shutdown(shutCtx)
@@ -416,9 +500,9 @@ func runServe(parent context.Context, h *hub.Hub, cfgPath string) error {
 	log.Printf("[hub] stopped")
 	select {
 	case err := <-httpErr:
-		return err
+		return nil, err
 	default:
-		return nil
+		return pendingRestart, nil
 	}
 }
 

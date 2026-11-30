@@ -318,3 +318,30 @@ internal suspend fun PebbleStore.saveUpdateConfigImpl(
         if (err.isUnsupportedCapability) markUnsupported("update.check")
     } catch (_: Throwable) {}
 }
+
+internal suspend fun PebbleStore.applyUpdateImpl() {
+    if (baseURL.isEmpty()) return
+    try {
+        updateStatus = api.call<UpdateStatus>("/api/update/apply", method = "POST", body = emptyMap<String, Any?>())
+    } catch (err: HubException) {
+        if (err.code != "self_update_unsupported" && err.isUnsupportedCapability) {
+            markUnsupported("update.apply")
+            return
+        }
+        val cur = updateStatus
+        if (cur != null) {
+            updateStatus = cur.copy(
+                state = "error",
+                error = err.message,
+                errorCode = err.code.ifBlank { "apply_failed" },
+            )
+        }
+    } catch (_: Throwable) {}
+}
+
+internal suspend fun PebbleStore.cancelUpdateImpl() {
+    if (baseURL.isEmpty()) return
+    try {
+        updateStatus = api.call<UpdateStatus>("/api/update/cancel", method = "POST", body = emptyMap<String, Any?>())
+    } catch (_: Throwable) {}
+}

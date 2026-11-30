@@ -58,6 +58,7 @@ final class DesktopHostManager {
     @ObservationIgnored private var controlToken = ""
     @ObservationIgnored private var sseTask: Task<Void, Never>?
     @ObservationIgnored private var starting = false
+    @ObservationIgnored private var terminatingForUpdate = false
 
     private init() {}
 
@@ -95,7 +96,7 @@ final class DesktopHostManager {
                     self.ready = false
                     self.starting = false
                     self.daemonProtocol = 0
-                    if p.terminationStatus != 0 {
+                    if p.terminationStatus != 0 && !self.terminatingForUpdate {
                         self.daemonError = L.t("macDaemonExited", ["code": p.terminationStatus])
                     }
                 }
@@ -359,6 +360,11 @@ final class DesktopHostManager {
                                       let raw = obj["url"], let u = URL(string: raw) {
                                 _ = await MainActor.run {
                                     NSWorkspace.shared.open(u)
+                                }
+                            } else if event == "update_restart" {
+                                await MainActor.run { [weak self] in
+                                    self?.terminatingForUpdate = true
+                                    NSApp.terminate(nil)
                                 }
                             }
                             event = "message"

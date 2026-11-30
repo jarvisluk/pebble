@@ -66,6 +66,7 @@ const (
 	CapQuestions            = "questions"
 	CapRoutines             = "routines"
 	CapUpdateCheck          = "update.check"
+	CapUpdateApply          = "update.apply"
 )
 
 // Remote node capabilities advertised in POST /api/nodes/poll and WS hello.
@@ -184,6 +185,7 @@ func ServerCapabilities(virtualSupported bool) []string {
 		CapStageFiles,
 		CapStageTabs,
 		CapSyncV2,
+		CapUpdateApply,
 		CapUpdateCheck,
 	}
 	if virtualSupported {

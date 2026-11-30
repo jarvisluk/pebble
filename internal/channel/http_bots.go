@@ -141,6 +141,10 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 		if req.Async {
 			task, err := s.hub.MessageBotAsync(r.Context(), req.FromBotID, botID, req.Message, req.Hop)
 			if err != nil {
+				if errors.Is(err, hub.ErrHubDraining) {
+					writeHubErr(w, err)
+					return
+				}
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
 			}
@@ -149,6 +153,10 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		res, err := s.hub.MessageBot(r.Context(), req.FromBotID, botID, req.Message, req.Hop)
 		if err != nil {
+			if errors.Is(err, hub.ErrHubDraining) {
+				writeHubErr(w, err)
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
@@ -165,6 +173,10 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 		MediaIDs: req.MediaIDs,
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubDraining) {
+			writeHubErr(w, err)
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}
@@ -294,6 +306,10 @@ func (s *HTTPServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.hub.Send(r.Context(), botID, prompt, hub.SendOptions{Source: "webhook"})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubDraining) {
+			writeHubErr(w, err)
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
 	}

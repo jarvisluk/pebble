@@ -231,4 +231,31 @@ extension HubStore {
             markUnsupported("update.check")
         } catch {}
     }
+
+    func applyUpdate() async {
+        guard !baseURL.isEmpty else { return }
+        do {
+            let st: UpdateStatus = try await callAPI("/api/update/apply", method: "POST", body: [:])
+            updateStatus = st
+        } catch let e as HubError {
+            if e.code != "self_update_unsupported" && e.isUnsupportedCapability {
+                markUnsupported("update.apply")
+                return
+            }
+            if var cur = updateStatus {
+                cur.state = "error"
+                cur.error = e.message
+                cur.errorCode = e.code.isEmpty ? "apply_failed" : e.code
+                updateStatus = cur
+            }
+        } catch {}
+    }
+
+    func cancelUpdate() async {
+        guard !baseURL.isEmpty else { return }
+        do {
+            let st: UpdateStatus = try await callAPI("/api/update/cancel", method: "POST", body: [:])
+            updateStatus = st
+        } catch {}
+    }
 }

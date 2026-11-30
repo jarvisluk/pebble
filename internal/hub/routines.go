@@ -41,6 +41,9 @@ type RoutinePatch struct {
 // RunIsolated runs a single ephemeral turn for botID without touching or blocking
 // the bot's active main session.
 func (h *Hub) RunIsolated(ctx context.Context, botID, prompt string, opts IsolatedOptions) (*harness.TurnResult, error) {
+	if h.IsDraining() && !h.isBotActiveForDrain(botID) {
+		return nil, ErrHubDraining
+	}
 	h.lanesMu.RLock()
 	lane, ok := h.lanes[botID]
 	var bot config.BotConfig
@@ -602,6 +605,7 @@ func (h *Hub) unregisterIsolatedCancel(botID string, id uint64) {
 		}
 	}
 	h.isolatedCancelsMu.Unlock()
+	h.notifyDrainState()
 }
 
 func (h *Hub) cancelIsolatedByBot(botID string) int {

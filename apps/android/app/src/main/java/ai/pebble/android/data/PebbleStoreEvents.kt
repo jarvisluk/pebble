@@ -213,5 +213,9 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
             val st = runCatching { HubJson.decodeFromJsonElement<LocalEmbedStatus>(p) }.getOrNull() ?: return
             localEmbedStatus = st
         }
+        "update_status" -> {
+            val st = runCatching { HubJson.decodeFromJsonElement<UpdateStatus>(p) }.getOrNull() ?: return
+            updateStatus = st
+        }
     }
 }

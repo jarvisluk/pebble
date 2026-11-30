@@ -116,6 +116,12 @@ type Hub struct {
 	closeMu sync.Mutex
 	closed  bool
 
+	drainMu        sync.Mutex
+	draining       bool
+	drainReason    string
+	drainStartedAt time.Time
+	drainNotify    chan struct{}
+
 	// hops records the bot-to-bot hop depth of each bot's in-flight turn. MCP
 	// servers run inside opencode's shared service and can't see per-turn env,
 	// so the hub derives the hop of outgoing bot messages from here.
@@ -216,6 +222,7 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		probeJobs:          make(map[string]CacheProbeJob),
 		probeRuns:          make(map[string]*activeHubProbe),
 		push:               push.NewManager(cfg, store),
+		drainNotify:        make(chan struct{}, 1),
 	}
 	h.probeRunner = newHubProbeRunner(h)
 	h.cacheProber = cachewindow.NewProber(h.probeRunner)
@@ -247,6 +254,7 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		},
 		func(items []desktop.TakeoverRequest) {
 			h.broadcast(Event{Type: "takeover", Payload: map[string]any{"items": items}})
+			h.notifyDrainState()
 		},
 	)
 	h.localDeskPool.SetHasTakeover(func(target string) bool {

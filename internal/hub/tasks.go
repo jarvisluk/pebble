@@ -83,6 +83,9 @@ func (h *Hub) SpawnTask(ctx context.Context, req TaskSpawnRequest) (*state.BotTa
 		return nil, errors.New("state store unavailable")
 	}
 	botID := strings.TrimSpace(req.BotID)
+	if h.IsDraining() && strings.TrimSpace(req.ParentTaskID) == "" && req.Hop == 0 && !h.isBotLaneBusy(botID) {
+		return nil, ErrHubDraining
+	}
 	if botID == "" {
 		return nil, fmt.Errorf("botId is required: %w", ErrBotNotFound)
 	}
@@ -283,6 +286,7 @@ func (h *Hub) registerTaskRun(task state.BotTask, hop int, req TaskSpawnRequest)
 	}
 	h.taskRuns[task.ID] = run
 	h.tasksMu.Unlock()
+	h.notifyDrainState()
 	return run
 }
 
@@ -664,6 +668,7 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		h.tasksMu.Unlock()
 		close(run.done)
 		h.notifyTaskWaiters(task.ID)
+		h.notifyDrainState()
 		h.taskWg.Done()
 	}()
 
@@ -1165,6 +1170,16 @@ func (h *Hub) deliverTaskResult(task state.BotTask, hop int) {
 				From:      "system",
 				Text:      summary,
 			})
+			return
+		}
+
+		if h.IsDraining() {
+			// Preserve completed task output as a pending receipt so the next
+			// turn after restart receives it without starting a new turn mid-drain.
+			task.Delivery = state.TaskDeliveryReceipt
+			if h.store != nil {
+				_ = h.store.UpdateBotTask(task)
+			}
 			return
 		}
 

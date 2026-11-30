@@ -11,8 +11,11 @@ interface GeneralTabProps {
   updateStatus: UpdateStatus | null;
   updateChecking: boolean;
   canCheckUpdate: boolean;
+  canApplyUpdate: boolean;
   onLangChange: (pref: LangPref) => void;
   onCheckUpdates: () => Promise<void>;
+  onApplyUpdate: () => Promise<void>;
+  onCancelUpdate: () => Promise<void>;
   onSaveUpdateConfig: (patch: { autoCheck?: boolean; interval?: string; channel?: string }) => Promise<void>;
   onReopenUnbox: () => void;
 }
@@ -40,24 +43,85 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
   updateStatus,
   updateChecking,
   canCheckUpdate,
+  canApplyUpdate,
   onLangChange,
   onCheckUpdates,
+  onApplyUpdate,
+  onCancelUpdate,
   onSaveUpdateConfig,
   onReopenUnbox,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
   const [themePref, setThemePref] = useState<ThemePref>(() => getThemePref());
 
-  const isChecking = updateChecking || updateStatus?.state === 'checking';
+  const state = updateStatus?.state || 'idle';
+  const isChecking = updateChecking || state === 'checking';
+  const isApplying =
+    state === 'downloading' ||
+    state === 'verifying' ||
+    state === 'waiting_idle' ||
+    state === 'draining' ||
+    state === 'restarting';
   const latest = updateStatus?.latest;
   const hasUpdate = Boolean(updateStatus?.hasUpdate && latest?.version);
+  const canSelfUpdate = Boolean(canApplyUpdate && updateStatus?.selfUpdateSupported);
   const checkedText = updateStatus?.checkedAt ? formatCheckedAt(updateStatus.checkedAt, lang) : '';
+  const targetVerLabel = updateStatus?.targetVersion
+    ? `v${updateStatus.targetVersion}`
+    : latest?.tag || (latest?.version ? `v${latest.version}` : '');
+  const drain = updateStatus?.drain;
+  const drainActiveCount = drain ? drain.activeTurns + drain.queuedTurns + drain.activeTasks : 0;
+
+  const applyingText = (() => {
+    switch (state) {
+      case 'downloading':
+        return t('updateDownloading', { version: targetVerLabel, progress: updateStatus?.progress ?? 0 });
+      case 'verifying':
+        return t('updateVerifying', { version: targetVerLabel });
+      case 'waiting_idle': {
+        const sec = Math.max(drain?.idleSeconds ?? 0, 1);
+        if (drainActiveCount > 0) {
+          return t('updateWaitingIdleBusy', { count: drainActiveCount, seconds: sec });
+        }
+        return t('updateWaitingIdle', { seconds: sec });
+      }
+      case 'draining':
+        return t('updateDraining', { count: Math.max(drainActiveCount, 0) });
+      case 'restarting':
+        return t('updateRestarting');
+      default:
+        return '';
+    }
+  })();
 
   const errorText = (() => {
-    if (updateStatus?.state !== 'error') return '';
-    if (updateStatus.errorCode === 'rate_limited') return t('updateErrRateLimited');
-    if (updateStatus.errorCode === 'network_error') return t('updateErrNetwork');
-    return updateStatus.error || t('updateErrGeneric');
+    if (state !== 'error') return '';
+    switch (updateStatus?.errorCode) {
+      case 'rate_limited':
+        return t('updateErrRateLimited');
+      case 'network_error':
+        return t('updateErrNetwork');
+      case 'self_update_unsupported':
+        return t('updateErrUnsupported');
+      case 'not_writable':
+        return t('updateErrNotWritable');
+      case 'asset_not_found':
+        return t('updateErrAssetNotFound');
+      case 'checksum_mismatch':
+        return t('updateErrChecksum');
+      case 'verify_failed':
+        return t('updateErrVerify');
+      case 'drain_timeout':
+        return t('updateErrDrainTimeout');
+      case 'apply_failed':
+        return t('updateErrApply');
+      case 'local_update_forbidden':
+        return t('updateErrLocalForbidden');
+      case 'invalid_local_artifact':
+        return t('updateErrInvalidLocal');
+      default:
+        return updateStatus?.error || t('updateErrGeneric');
+    }
   })();
 
   const autoCheck = updateStatus?.config?.autoCheck ?? true;
@@ -124,7 +188,7 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
               type="button"
               id="sCheckUpdate"
               className="mp"
-              disabled={isChecking}
+              disabled={isChecking || isApplying}
               onClick={() => void onCheckUpdates()}
             >
               {isChecking ? t('updateChecking') : t('updateCheckBtn')}
@@ -133,12 +197,39 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
 
           <div className="update-status-row">
             <div className="update-status-main">
-              {hasUpdate && latest ? (
+              {isApplying ? (
+                <>
+                  <span className="update-meta">{applyingText}</span>
+                  {(state === 'draining' || state === 'waiting_idle') && drain && drain.pendingInputs > 0 && (
+                    <span className="mp">{t('updateDrainingPendingInputs', { count: drain.pendingInputs })}</span>
+                  )}
+                  {state !== 'restarting' && (
+                    <button
+                      type="button"
+                      id="sCancelUpdate"
+                      className="mp"
+                      onClick={() => void onCancelUpdate()}
+                    >
+                      {t('updateCancelBtn')}
+                    </button>
+                  )}
+                </>
+              ) : hasUpdate && latest ? (
                 <>
                   <span className="mp ok">{t('updateAvailableTag', { version: latest.tag || `v${latest.version}` })}</span>
+                  {canSelfUpdate && (
+                    <button
+                      type="button"
+                      id="sApplyUpdate"
+                      className="mp go"
+                      onClick={() => void onApplyUpdate()}
+                    >
+                      {t('updateApplyBtn')}
+                    </button>
+                  )}
                   <a
                     id="sViewRelease"
-                    className="mp go"
+                    className={canSelfUpdate ? 'mp' : 'mp go'}
                     href={latest.url}
                     target="_blank"
                     rel="noopener noreferrer"
