@@ -75,11 +75,11 @@ internal suspend fun PebbleStore.fetchMemoryStatusImpl(botId: String? = null): M
 
 internal suspend fun PebbleStore.runMemoryDreamImpl(botId: String? = null): MemoryDreamRunResp {
     val body = if (!botId.isNullOrBlank()) mapOf<String, Any?>("botId" to botId) else emptyMap()
-    return api.call("/api/memory/dream", method = "POST", body = body)
+    return api.call("/api/memory/dream", method = "POST", body = body, longTimeout = true)
 }
 
 internal suspend fun PebbleStore.reindexMemoryImpl(): MemoryReindexResp =
-    api.call("/api/memory/reindex", method = "POST", body = emptyMap())
+    api.call("/api/memory/reindex", method = "POST", body = emptyMap(), longTimeout = true)
 
 internal suspend fun PebbleStore.importMagpieMemoryImpl(
     mode: String,
@@ -87,7 +87,7 @@ internal suspend fun PebbleStore.importMagpieMemoryImpl(
 ): MemoryImportResp {
     val body = mutableMapOf<String, Any?>("mode" to mode)
     if (!botId.isNullOrBlank()) body["botId"] = botId
-    return api.call("/api/memory/import/magpie", method = "POST", body = body)
+    return api.call("/api/memory/import/magpie", method = "POST", body = body, longTimeout = true)
 }
 
 internal suspend fun PebbleStore.saveMemoryConfigImpl(memory: Map<String, Any?>): SettingsData {

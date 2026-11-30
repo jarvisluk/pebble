@@ -40,6 +40,16 @@ func (e ClassifiedError) Unwrap() error {
 	return e.Err
 }
 
+// InterruptedAfterError carries an upstream runtime error observed before the
+// turn was cancelled (for example while waiting in an auto-retry backoff).
+type InterruptedAfterError struct {
+	Cause string
+}
+
+func (e *InterruptedAfterError) Error() string {
+	return e.Cause
+}
+
 // ClassifyError inspects err and stderr output to categorize rate-limit/usage-limit,
 // authentication, timeout, cancellation, or general runtime failures.
 func ClassifyError(err error, stderr string) ClassifiedError {

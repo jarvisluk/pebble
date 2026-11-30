@@ -310,10 +310,12 @@ func (s *HTTPServer) handleMemoryDream(w http.ResponseWriter, r *http.Request) {
 	if body.Force != nil {
 		force = *body.Force
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
-	defer cancel()
-
-	results, err := s.hub.RunMemoryDream(ctx, body.BotID, force)
+	results, err, disconnected := runDetachedWithTimeout(r.Context(), s.hub.TurnContext(), 5*time.Minute, func(ctx context.Context) ([]hub.DreamRunResult, error) {
+		return s.hub.RunMemoryDream(ctx, body.BotID, force)
+	})
+	if disconnected {
+		return
+	}
 	if err != nil {
 		writeMemoryErr(w, err)
 		return
@@ -334,9 +336,12 @@ func (s *HTTPServer) handleMemoryDream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) handleMemoryReindex(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-	defer cancel()
-	stats, err := s.hub.MemoryReindex(ctx)
+	stats, err, disconnected := runDetachedWithTimeout(r.Context(), s.hub.TurnContext(), 2*time.Minute, func(ctx context.Context) (memory.SyncStats, error) {
+		return s.hub.MemoryReindex(ctx)
+	})
+	if disconnected {
+		return
+	}
 	if err != nil {
 		writeMemoryErr(w, err)
 		return
@@ -357,14 +362,16 @@ func (s *HTTPServer) handleMemoryImportMagpie(w http.ResponseWriter, r *http.Req
 		DryRun bool   `json:"dryRun,omitempty"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
-	ctx, cancel := context.WithTimeout(r.Context(), 1*time.Minute)
-	defer cancel()
-
-	res, err := s.hub.MemoryImportMagpie(ctx, memory.ImportOpts{
-		Mode:   body.Mode,
-		BotID:  body.BotID,
-		DryRun: body.DryRun,
+	res, err, disconnected := runDetachedWithTimeout(r.Context(), s.hub.TurnContext(), 1*time.Minute, func(ctx context.Context) (*memory.ImportResult, error) {
+		return s.hub.MemoryImportMagpie(ctx, memory.ImportOpts{
+			Mode:   body.Mode,
+			BotID:  body.BotID,
+			DryRun: body.DryRun,
+		})
 	})
+	if disconnected {
+		return
+	}
 	if err != nil {
 		writeMemoryErr(w, err)
 		return

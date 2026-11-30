@@ -130,8 +130,12 @@ fun buildPairingLink(baseLink: String, token: String): String? {
 object SharedHttp {
     val apiClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    val longApiClient: OkHttpClient = apiClient.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
     val sseClient: OkHttpClient = OkHttpClient.Builder()
@@ -159,7 +163,12 @@ class ApiClient(
                 .header("X-Pebble-Version", BuildConfig.VERSION_NAME)
     }
 
-    suspend fun rawBytes(path: String, method: String = "GET", body: Map<String, Any?>? = null): ByteArray =
+    suspend fun rawBytes(
+        path: String,
+        method: String = "GET",
+        body: Map<String, Any?>? = null,
+        longTimeout: Boolean = false,
+    ): ByteArray =
         withContext(Dispatchers.IO) {
             val url = resolveUrl(path)
             val builder = attachClientHeaders(Request.Builder().url(url))
@@ -179,7 +188,8 @@ class ApiClient(
                 "DELETE" -> builder.delete(reqBody)
                 else -> builder.method(method, reqBody)
             }
-            SharedHttp.apiClient.newCall(builder.build()).execute().use { resp ->
+            val httpClient = if (longTimeout) SharedHttp.longApiClient else SharedHttp.apiClient
+            httpClient.newCall(builder.build()).execute().use { resp ->
                 val code = resp.code
                 val bytes = resp.body?.bytes() ?: ByteArray(0)
                 if (code == 401) {
@@ -193,15 +203,21 @@ class ApiClient(
             }
         }
 
-    suspend fun rawText(path: String, method: String = "GET", body: Map<String, Any?>? = null): String =
-        String(rawBytes(path, method, body), Charsets.UTF_8)
+    suspend fun rawText(
+        path: String,
+        method: String = "GET",
+        body: Map<String, Any?>? = null,
+        longTimeout: Boolean = false,
+    ): String =
+        String(rawBytes(path, method, body, longTimeout = longTimeout), Charsets.UTF_8)
 
     suspend inline fun <reified T> call(
         path: String,
         method: String = "GET",
         body: Map<String, Any?>? = null,
+        longTimeout: Boolean = false,
     ): T {
-        val text = rawText(path, method, body).ifBlank { "{}" }
+        val text = rawText(path, method, body, longTimeout = longTimeout).ifBlank { "{}" }
         return HubJson.decodeFromString(text)
     }
 

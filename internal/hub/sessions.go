@@ -29,7 +29,7 @@ func (h *Hub) ResetSession(botID string) (state.SessionRecord, bool, error) {
 	cancel := lane.cancel
 	lane.cancelMu.Unlock()
 	if cancel != nil {
-		cancel()
+		cancel(errTurnUserStopped)
 		h.desktop.CancelTakeoversByBot(botID)
 	}
 	if h.cancelIsolatedByBot(botID) > 0 {

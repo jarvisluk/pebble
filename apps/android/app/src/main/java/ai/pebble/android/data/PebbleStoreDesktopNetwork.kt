@@ -227,7 +227,7 @@ internal suspend fun PebbleStore.removeClusterHostImpl(hostId: String, confirmLo
 }
 
 internal suspend fun PebbleStore.syncClusterNowImpl() {
-    api.rawText("/api/sync/now", method = "POST")
+    api.rawText("/api/sync/now", method = "POST", longTimeout = true)
 }
 
 internal suspend fun PebbleStore.fetchSyncConflictsImpl(diff: Boolean = true): List<SyncConflictDetail> {

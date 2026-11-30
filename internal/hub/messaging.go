@@ -5,6 +5,7 @@ import (
 	"bot-hub/internal/harness"
 	"bot-hub/internal/state"
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -190,18 +191,17 @@ func (h *Hub) Messages(botID string, limit int) ([]state.ChatMessage, error) {
 	return h.messages.List(botID, limit)
 }
 
-func (h *Hub) HandleInput(ctx context.Context, botID, rawInput string, opts SendOptions) (*harness.TurnResult, error) {
-	input := strings.TrimSpace(rawInput)
+func (h *Hub) handleInstantInput(botID, input string, opts SendOptions) (*harness.TurnResult, bool, error) {
 	if input == "" && len(opts.MediaIDs) == 0 {
 		rec, _ := h.store.Get(botID)
-		return &harness.TurnResult{BotID: botID, SessionID: rec.SessionID}, nil
+		return &harness.TurnResult{BotID: botID, SessionID: rec.SessionID}, true, nil
 	}
 
 	switch input {
 	case "/status":
 		sts, err := h.Status(botID)
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		st := sts[0]
 		sessID := "(not started yet)"
@@ -224,18 +224,18 @@ func (h *Hub) HandleInput(ctx context.Context, botID, rawInput string, opts Send
 			"Bot: %s (%s)\nWorkspace: %s\nModel: %s\nSession: %s\nTurns: %d | Cost: $%.4f\nQueue: %s (pending: %d)",
 			st.Name, st.ID, st.Workspace, modelStr, sessID, turns, cost, stateStr, st.Queued,
 		)
-		return &harness.TurnResult{BotID: botID, SessionID: sessID, Text: text}, nil
+		return &harness.TurnResult{BotID: botID, SessionID: sessID, Text: text}, true, nil
 
 	case "/reset":
 		prev, existed, err := h.ResetSession(botID)
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		text := "No active session to reset."
 		if existed {
 			text = fmt.Sprintf("Session reset (previous: %s). Workspace & memory/ are preserved.", prev.SessionID)
 		}
-		return &harness.TurnResult{BotID: botID, Text: text}, nil
+		return &harness.TurnResult{BotID: botID, Text: text}, true, nil
 
 	case "/bots":
 		sts, _ := h.Status("")
@@ -256,38 +256,65 @@ func (h *Hub) HandleInput(ctx context.Context, botID, rawInput string, opts Send
 			BotID:     botID,
 			SessionID: rec.SessionID,
 			Text:      strings.Join(lines, "\n"),
-		}, nil
+		}, true, nil
 	}
 
 	if input == "/mode" || strings.HasPrefix(input, "/mode ") || strings.HasPrefix(input, "/mode\t") {
 		arg := strings.TrimSpace(strings.TrimPrefix(input, "/mode"))
 		bot, ok := h.GetBot(botID)
 		if !ok {
-			return nil, fmt.Errorf("bot %q not found", botID)
+			return nil, true, fmt.Errorf("bot %q not found: %w", botID, ErrBotNotFound)
 		}
 		runner, err := h.registry.Get(bot.Harness)
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		caps := harness.CapabilitiesOf(runner)
 		rec, _ := h.store.Get(botID)
 		if arg == "" {
 			text := fmt.Sprintf("Current permission mode: %s\nAvailable modes: %s", bot.EffectivePermissionMode(), strings.Join(caps.Modes, ", "))
-			return &harness.TurnResult{BotID: botID, SessionID: rec.SessionID, Text: text}, nil
+			return &harness.TurnResult{BotID: botID, SessionID: rec.SessionID, Text: text}, true, nil
 		}
 		norm, err := config.NormalizePermissionMode(arg)
 		if err != nil || norm == "" {
-			return nil, fmt.Errorf("invalid permission mode %q (available: %s)", arg, strings.Join(caps.Modes, ", "))
+			return nil, true, fmt.Errorf("invalid permission mode %q (available: %s)", arg, strings.Join(caps.Modes, ", "))
 		}
 		st, err := h.UpdateBot(botID, BotUpdate{PermissionMode: &norm})
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		return &harness.TurnResult{
 			BotID:     botID,
 			SessionID: rec.SessionID,
 			Text:      fmt.Sprintf("Switched %s permission mode to %s.", st.Name, st.PermissionMode),
-		}, nil
+		}, true, nil
+	}
+
+	return nil, false, nil
+}
+
+func (h *Hub) validateMessageBotTarget(fromBotID, toBotID string, hop int) error {
+	if fromBotID == toBotID {
+		return fmt.Errorf("bot %q cannot message itself", fromBotID)
+	}
+	h.hopsMu.Lock()
+	if active, ok := h.hops[fromBotID]; ok && active > hop {
+		hop = active
+	}
+	h.hopsMu.Unlock()
+	if hop >= MaxBotHopDepth {
+		return fmt.Errorf("bot-to-bot hop limit reached (%d); refusing to avoid runaway loop", MaxBotHopDepth)
+	}
+	if _, ok := h.GetBot(toBotID); !ok {
+		return fmt.Errorf("target bot %q not found: %w", toBotID, ErrBotNotFound)
+	}
+	return nil
+}
+
+func (h *Hub) HandleInput(ctx context.Context, botID, rawInput string, opts SendOptions) (*harness.TurnResult, error) {
+	input := strings.TrimSpace(rawInput)
+	if res, handled, err := h.handleInstantInput(botID, input, opts); handled {
+		return res, err
 	}
 
 	if m := askCmdRe.FindStringSubmatch(input); len(m) == 3 {
@@ -317,6 +344,73 @@ func (h *Hub) HandleInput(ctx context.Context, botID, rawInput string, opts Send
 	}
 
 	return h.Send(ctx, botID, input, opts)
+}
+
+// HandleInputAsync runs instant built-in commands synchronously (returning
+// accepted=false with TurnResult) and enqueues normal turns or cross-bot asks
+// asynchronously on hub-scoped contexts (returning accepted=true immediately).
+func (h *Hub) HandleInputAsync(botID, rawInput string, opts SendOptions) (*harness.TurnResult, string, bool, error) {
+	input := strings.TrimSpace(rawInput)
+	if res, handled, err := h.handleInstantInput(botID, input, opts); handled {
+		return res, "", false, err
+	}
+
+	dispatchAsk := func(targetID, forwarded string) error {
+		if err := h.validateMessageBotTarget(botID, targetID, opts.Hop); err != nil {
+			return err
+		}
+		h.bgWG.Add(1)
+		go func() {
+			defer h.bgWG.Done()
+			if _, err := h.MessageBot(h.TurnContext(), botID, targetID, forwarded, opts.Hop); err != nil && !errors.Is(err, context.Canceled) {
+				if _, ok := h.GetBot(botID); ok {
+					var sessID string
+					var turnNum int
+					if h.store != nil {
+						if rec, ok := h.store.Get(botID); ok {
+							sessID = rec.ID
+							turnNum = rec.TurnCount + 1
+						}
+					}
+					h.appendMessage(state.ChatMessage{
+						BotID:     botID,
+						SessionID: sessID,
+						Turn:      turnNum,
+						Role:      "system",
+						From:      "error",
+						Text:      fmt.Sprintf("Execution failed: %v", err),
+					})
+				}
+			}
+		}()
+		return nil
+	}
+
+	if m := askCmdRe.FindStringSubmatch(input); len(m) == 3 {
+		if err := dispatchAsk(m[1], m[2]); err != nil {
+			return nil, "", false, err
+		}
+		return nil, "", true, nil
+	}
+
+	if m := mentionBotRe.FindStringSubmatch(input); len(m) == 3 {
+		targetID := m[1]
+		forwarded := m[2]
+		if targetID != botID {
+			if _, exists := h.GetBot(targetID); exists {
+				if err := dispatchAsk(targetID, forwarded); err != nil {
+					return nil, "", false, err
+				}
+				return nil, "", true, nil
+			}
+		}
+	}
+
+	msgID, err := h.SendAsync(botID, input, opts)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return nil, msgID, true, nil
 }
 
 // MessageBot sends a message from one bot to another with loop-protection hop limits
@@ -466,11 +560,9 @@ func (h *Hub) MessageBotAsync(ctx context.Context, fromBotID, toBotID, message s
 	})
 }
 
-// Send enqueues a turn on the bot's single-lane serialized goroutine.
-// Different bots execute concurrently without blocking each other.
-func (h *Hub) Send(ctx context.Context, botID, prompt string, opts SendOptions) (*harness.TurnResult, error) {
+func (h *Hub) prepareTurnJob(ctx context.Context, botID, prompt string, opts SendOptions, withResp bool) (*botLane, turnJob, string, error) {
 	if h.IsDraining() && opts.Hop == 0 && (opts.FromBotID == "" || !h.isBotActiveForDrain(opts.FromBotID)) {
-		return nil, ErrHubDraining
+		return nil, turnJob{}, "", ErrHubDraining
 	}
 	h.lanesMu.RLock()
 	lane, ok := h.lanes[botID]
@@ -480,7 +572,7 @@ func (h *Hub) Send(ctx context.Context, botID, prompt string, opts SendOptions) 
 	}
 	h.lanesMu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("bot %q not found", botID)
+		return nil, turnJob{}, "", fmt.Errorf("bot %q not found: %w", botID, ErrBotNotFound)
 	}
 
 	role := "user"
@@ -534,7 +626,19 @@ func (h *Hub) Send(ctx context.Context, botID, prompt string, opts SendOptions) 
 		opts:            opts,
 		userMsgID:       userMsg.ID,
 		queuedSessionID: queuedSessID,
-		respCh:          make(chan turnResponse, 1),
+	}
+	if withResp {
+		job.respCh = make(chan turnResponse, 1)
+	}
+	return lane, job, userMsg.ID, nil
+}
+
+// Send enqueues a turn on the bot's single-lane serialized goroutine.
+// Different bots execute concurrently without blocking each other.
+func (h *Hub) Send(ctx context.Context, botID, prompt string, opts SendOptions) (*harness.TurnResult, error) {
+	lane, job, _, err := h.prepareTurnJob(ctx, botID, prompt, opts, true)
+	if err != nil {
+		return nil, err
 	}
 
 	lane.queued.Add(1)
@@ -561,6 +665,54 @@ func (h *Hub) Send(ctx context.Context, botID, prompt string, opts SendOptions) 
 	}
 }
 
+// ErrBotQueueFull indicates the bot's single-lane turn queue is saturated.
+var ErrBotQueueFull = errors.New("bot message queue is full")
+
+// SendAsync persists the user message and enqueues the turn on the bot's lane
+// using a hub-scoped context, returning immediately without waiting for the turn.
+func (h *Hub) SendAsync(botID, prompt string, opts SendOptions) (string, error) {
+	if h.IsDraining() && opts.Hop == 0 && (opts.FromBotID == "" || !h.isBotActiveForDrain(opts.FromBotID)) {
+		return "", ErrHubDraining
+	}
+	h.lanesMu.RLock()
+	lane, ok := h.lanes[botID]
+	h.lanesMu.RUnlock()
+	if !ok {
+		return "", fmt.Errorf("bot %q not found: %w", botID, ErrBotNotFound)
+	}
+	select {
+	case <-lane.stopCh:
+		return "", fmt.Errorf("hub is shutting down")
+	default:
+	}
+	if lane.queued.Load() >= int64(cap(lane.ch)) {
+		return "", fmt.Errorf("bot %q: %w", botID, ErrBotQueueFull)
+	}
+
+	lane, job, msgID, err := h.prepareTurnJob(h.TurnContext(), botID, prompt, opts, false)
+	if err != nil {
+		return "", err
+	}
+
+	lane.queued.Add(1)
+	h.emitStatus(lane)
+	h.notifyDrainState()
+	select {
+	case lane.ch <- job:
+		return msgID, nil
+	case <-lane.stopCh:
+		lane.queued.Add(-1)
+		h.emitStatus(lane)
+		h.notifyDrainState()
+		return "", fmt.Errorf("hub is shutting down")
+	default:
+		lane.queued.Add(-1)
+		h.emitStatus(lane)
+		h.notifyDrainState()
+		return "", fmt.Errorf("bot %q: %w", botID, ErrBotQueueFull)
+	}
+}
+
 // Interrupt cancels the bot's running turn and any active isolated tasks, if any.
 func (h *Hub) Interrupt(botID string) (bool, error) {
 	h.lanesMu.RLock()
@@ -574,7 +726,7 @@ func (h *Hub) Interrupt(botID string) (bool, error) {
 	lane.cancelMu.Unlock()
 	interrupted := false
 	if cancel != nil {
-		cancel()
+		cancel(errTurnUserStopped)
 		interrupted = true
 	}
 	if h.cancelIsolatedByBot(botID) > 0 {
