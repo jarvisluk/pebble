@@ -1030,10 +1030,21 @@ func ApplyAppSwapHelper(opts AppSwapHelperOptions) error {
 	}
 
 	if opts.Relaunch && runtime.GOOS == "darwin" {
-		cmd := exec.Command("/usr/bin/open", "-g", targetApp)
-		if err := cmd.Start(); err != nil {
-			return fmt.Errorf("relaunch app failed: %w", err)
+		// Brief settle after old PIDs exit so macOS LaunchServices clears the exiting app instance.
+		if len(opts.WaitPIDs) > 0 {
+			time.Sleep(350 * time.Millisecond)
 		}
+		var lastOut []byte
+		var lastErr error
+		for attempt := 0; attempt < 3; attempt++ {
+			cmd := exec.Command("/usr/bin/open", "-g", targetApp)
+			lastOut, lastErr = cmd.CombinedOutput()
+			if lastErr == nil {
+				return nil
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		return fmt.Errorf("relaunch app failed: %w (%s)", lastErr, strings.TrimSpace(string(lastOut)))
 	}
 	return nil
 }
