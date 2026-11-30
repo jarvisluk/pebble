@@ -12,16 +12,19 @@ import type {
   PendingQuestion,
   PermissionMode,
   ResolvedLang,
+  SettingsData,
   StageRef,
   TakeoverRequest,
 } from '../types';
 import { uploadBotAttachment } from '../lib/api';
+import { clampPermissionMode, resolveHarnessPermissionModes } from '../lib/composerModel';
 import { DEFAULT_CONTEXT_WINDOW_TOKENS } from '../lib/contextStats';
 import { translate } from '../lib/i18n';
 import { botColor, contrastText } from '../lib/theme';
 import type { ViewDir, ViewState } from '../lib/useViewTransition';
 
 import { ChatComposer } from './chat/ChatComposer';
+import type { BotRuntimePatch } from './chat/ChatSettingsPopover';
 import { ChatHeader } from './chat/ChatHeader';
 import { ChatMessageList, type TimelineEntry } from './chat/ChatMessageList';
 import { TaskStrip } from './chat/TaskStrip';
@@ -47,7 +50,9 @@ interface ChatViewProps {
   activeDeskTarget?: ActiveDesktopTarget;
   approvals: PendingApproval[];
   questions: PendingQuestion[];
+  settings?: SettingsData | null;
   harnesses?: HarnessInfo[];
+  models?: Record<string, string[]>;
   showContextStats?: boolean;
   fallbackCacheTtlSec?: number;
   contextWindowTokens?: number;
@@ -73,6 +78,8 @@ interface ChatViewProps {
   ) => Promise<void>;
   onReplyQuestion: (id: string, answers: Record<string, unknown>, cancelled: boolean) => Promise<void>;
   onChangePermissionMode?: (botId: string, mode: PermissionMode) => Promise<void>;
+  onLoadModels?: (harness: string, force?: boolean) => Promise<string[]>;
+  onUpdateBotRuntime?: (botId: string, patch: BotRuntimePatch) => Promise<boolean>;
   onOpenDetail: () => void;
   onInspectTask?: (taskId: string) => void;
   onOpenCollab?: (peerId: string) => void;
@@ -100,7 +107,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   activeDeskTarget,
   approvals,
   questions,
+  settings,
   harnesses,
+  models,
   showContextStats = false,
   fallbackCacheTtlSec = 300,
   contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
@@ -121,6 +130,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onReplyApproval,
   onReplyQuestion,
   onChangePermissionMode,
+  onLoadModels,
+  onUpdateBotRuntime,
   onOpenDetail,
   onInspectTask,
   onOpenCollab,
@@ -246,7 +257,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (!ta) return;
     ta.style.height = 'auto';
     if (draft) {
-      ta.style.height = `${Math.min(ta.scrollHeight, 220)}px`;
+      ta.style.height = `${Math.min(ta.scrollHeight, 200)}px`;
     }
   }, [draft, inputRef]);
 
@@ -290,17 +301,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
     seenIds,
   ]);
 
-  const availableModes = useMemo<PermissionMode[]>(() => {
-    const hInfo = harnesses?.find((h) => h.id === activeBot?.harness);
-    const modes = hInfo?.permissions?.modes;
-    if (modes && modes.length > 0) return modes;
-    return ['auto', 'edit', 'ask', 'plan'];
-  }, [harnesses, activeBot?.harness]);
+  const effectiveHarnesses = harnesses ?? settings?.harnesses;
 
-  const currentMode: PermissionMode =
-    activeBot?.permissionMode && availableModes.includes(activeBot.permissionMode)
-      ? activeBot.permissionMode
-      : availableModes[0] || 'auto';
+  const availableModes = useMemo<PermissionMode[]>(
+    () => resolveHarnessPermissionModes(activeBot?.harness, effectiveHarnesses),
+    [effectiveHarnesses, activeBot?.harness]
+  );
+
+  const currentMode: PermissionMode = clampPermissionMode(
+    activeBot?.permissionMode,
+    availableModes
+  );
 
   const [modeBusy, setModeBusy] = useState(false);
 
@@ -497,6 +508,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
             acRef={acRef}
             inDesktopSidebar={inDesktopSidebar}
             activeBot={activeBot}
+            settings={settings}
+            harnesses={effectiveHarnesses}
+            models={models}
             lang={lang}
             draft={draft}
             dragging={dragging}
@@ -522,6 +536,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
             onRemoveAttachment={removeAttachment}
             onSend={handleSend}
             onSwitchMode={switchMode}
+            onLoadModels={onLoadModels}
+            onUpdateBotRuntime={onUpdateBotRuntime}
             onApplySlashCommand={applySlashCommand}
             onApplyMention={applyMention}
           />

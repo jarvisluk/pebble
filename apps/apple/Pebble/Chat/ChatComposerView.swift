@@ -30,7 +30,19 @@ struct ChatComposerView: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     #endif
     @State private var showFileImporter = false
+    @State private var showChatSettings = false
     @FocusState private var focused: Bool
+
+    private var currentBot: BotStatus? {
+        hub.bots.first(where: { $0.id == botId })
+    }
+
+    private var compactModelLabel: String {
+        let fallback = hub.t("defaultModelLabel")
+        guard let bot = currentBot else { return fallback }
+        let raw = resolveEffectiveBotModel(bot, settings: hub.settings)
+        return formatCompactModelName(raw, fallback: fallback)
+    }
 
     private var showStop: Bool {
         isBusy && input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -201,6 +213,7 @@ struct ChatComposerView: View {
             pendingAttachments = []
             mentions = []
             acDismissed = false
+            showChatSettings = false
         }
         .onChange(of: hub.pendingChatInsert?.seq, initial: true) { _, seq in
             guard seq != nil, let insert = hub.pendingChatInsert, !insert.text.isEmpty else { return }
@@ -238,39 +251,20 @@ struct ChatComposerView: View {
 
     @ViewBuilder
     private func composerInputBar(hasContent: Bool, hasUploading: Bool) -> some View {
-        let row = HStack(alignment: .bottom, spacing: 10) {
-            #if os(iOS)
-            Menu {
-                Button { showPhotoPicker = true } label: { Label(hub.t("photoLibrary"), systemImage: "photo") }
-                Button { showFileImporter = true } label: { Label(hub.t("chooseFile"), systemImage: "doc") }
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: AppFont.cardTitle, weight: .semibold))
-                    .frame(width: composerControlHeight, height: composerControlHeight)
-                    .contentShape(Circle())
-            }
-            .composerGlassButton(onCard: inDesktopSidebar)
-            .accessibilityLabel(hub.t("attachments"))
-            #else
-            Button { showFileImporter = true } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: AppFont.cardTitle, weight: .semibold))
-                    .frame(width: composerControlHeight, height: composerControlHeight)
-                    .contentShape(Circle())
-            }
-            .composerGlassButton(onCard: inDesktopSidebar)
-            .help(hub.t("macChooseFileOrImage"))
-            .accessibilityLabel(hub.t("attachments"))
-            #endif
+        let bot = currentBot
+        let botPerm = hub.clampPermissionMode(bot?.permissionMode, harnessId: bot?.harness)
 
+        VStack(spacing: 6) {
             TextField(hub.t("msgBotPh", ["name": name]), text: $input, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: AppFont.body))
+                .foregroundStyle(p.text)
                 .lineLimit(1...6)
                 .focused($focused)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .composerGlassField(onCard: inDesktopSidebar)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 2)
                 .hubSubmitOnReturn {
                     if showStop {
                         interrupt()
@@ -296,58 +290,84 @@ struct ChatComposerView: View {
                     }
                 }
 
-            let permModes = hub.supportedPermissionModes(for: hub.bots.first(where: { $0.id == botId })?.harness)
-            if permModes.count > 1 {
-                let botPerm = hub.clampPermissionMode(hub.bots.first(where: { $0.id == botId })?.permissionMode,
-                                                      harnessId: hub.bots.first(where: { $0.id == botId })?.harness)
-                let isPlan = botPerm == "plan"
+            HStack(alignment: .center, spacing: 6) {
+                #if os(iOS)
                 Menu {
-                    ForEach(permModes, id: \.self) { m in
-                        Button {
-                            guard m != botPerm else { return }
-                            Task {
-                                do {
-                                    try await hub.updateBot(botId, ["permissionMode": m])
-                                } catch {
-                                    sendErr = errText(error, hub.t("updateFailed"))
-                                }
-                            }
-                        } label: {
-                            if botPerm == m {
-                                Label(hub.t("permMode_\(m)"), systemImage: "checkmark")
-                            } else {
-                                Text(hub.t("permMode_\(m)"))
-                            }
-                        }
-                    }
+                    Button { showPhotoPicker = true } label: { Label(hub.t("photoLibrary"), systemImage: "photo") }
+                    Button { showFileImporter = true } label: { Label(hub.t("chooseFile"), systemImage: "doc") }
                 } label: {
-                    HStack(spacing: 4) {
-                        Text(hub.t("permMode_\(botPerm)"))
-                            .font(.system(size: AppFont.caption, weight: .medium))
+                    Image(systemName: "plus")
+                        .font(.system(size: AppFont.cardTitle, weight: .semibold))
+                        .frame(width: composerInlineActionSize, height: composerInlineActionSize)
+                        .contentShape(Circle())
+                }
+                .composerInlineIconButton(onCard: inDesktopSidebar)
+                .accessibilityLabel(hub.t("attachFile"))
+                #else
+                Button { showFileImporter = true } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: AppFont.cardTitle, weight: .semibold))
+                        .frame(width: composerInlineActionSize, height: composerInlineActionSize)
+                        .contentShape(Circle())
+                }
+                .composerInlineIconButton(onCard: inDesktopSidebar)
+                .help(hub.t("macChooseFileOrImage"))
+                .accessibilityLabel(hub.t("attachFile"))
+                #endif
+
+                Spacer(minLength: 6)
+
+                Button {
+                    showChatSettings = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(compactModelLabel)
+                            .font(.system(size: AppFont.secondary, weight: .medium))
+                            .foregroundStyle(p.text)
                             .lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: AppFont.caption, weight: .regular))
+                            .truncationMode(.tail)
+                        if botPerm == "plan" {
+                            Text(hub.t("permMode_plan"))
+                                .font(.system(size: AppFont.caption, weight: .medium))
+                                .foregroundStyle(p.lilacInk)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(p.lilac, in: Capsule())
+                                .fixedSize()
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: AppFont.caption, weight: .medium))
+                            .foregroundStyle(p.mute)
                     }
                 }
-                .composerPermissionMenu(isPlan: isPlan, onCard: inDesktopSidebar)
-                .accessibilityLabel(hub.t("permMode"))
-            }
+                .composerModelTriggerButton(onCard: inDesktopSidebar)
+                .help(hub.t("chatSettings"))
+                .accessibilityLabel(hub.t("chatSettings"))
+                .accessibilityValue(compactModelLabel)
+                .popover(isPresented: $showChatSettings, arrowEdge: .bottom) {
+                    ChatSettingsSheet(botId: botId, sendErr: $sendErr)
+                        .environment(\.palette, p)
+                        .environment(\.colorScheme, p.dark ? .dark : .light)
+                        .environment(\.hubCompact, compact)
+                }
 
-            Button {
-                showStop ? interrupt() : submit()
-            } label: {
-                Image(systemName: showStop ? "stop.fill" : "arrow.up")
-                    .font(.system(size: showStop ? AppFont.secondary : AppFont.cardTitle, weight: .bold))
-                    .frame(width: composerControlHeight, height: composerControlHeight)
-                    .contentShape(Circle())
+                Button {
+                    showStop ? interrupt() : submit()
+                } label: {
+                    Image(systemName: showStop ? "stop.fill" : "arrow.up")
+                        .font(.system(size: showStop ? AppFont.secondary : AppFont.cardTitle, weight: .bold))
+                        .frame(width: composerInlineActionSize, height: composerInlineActionSize)
+                        .contentShape(Circle())
+                }
+                .composerInlineSendButton(accent: showStop ? p.danger : pal.accent)
+                .disabled(!showStop && (!hasContent || hasUploading || sending))
+                .keyboardShortcut(.return, modifiers: .command)
+                .accessibilityLabel(showStop ? hub.t("stopOutput") : hub.t("sendMsg"))
             }
-            .composerSendButton(accent: showStop ? p.danger : pal.accent)
-            .disabled(!showStop && (!hasContent || hasUploading || sending))
-            .keyboardShortcut(.return, modifiers: .command)
-            .accessibilityLabel(showStop ? hub.t("stopOutput") : hub.t("sendMsg"))
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
         }
-
-        row.glassRowContainer(spacing: 10)
+        .composerCardSurface(onCard: inDesktopSidebar)
     }
 
     private func sourceLabel(_ source: String?) -> String {

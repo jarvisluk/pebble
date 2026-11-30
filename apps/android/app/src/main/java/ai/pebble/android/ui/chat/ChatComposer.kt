@@ -4,9 +4,6 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,54 +11,37 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,48 +51,33 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import ai.pebble.android.data.ChatMessage
+import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.MentionCandidate
-import ai.pebble.android.data.MessageMedia
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.PendingAttachment
 import ai.pebble.android.data.SlashCommandItem
-import ai.pebble.android.data.errText
-import ai.pebble.android.data.formatStamp
-import ai.pebble.android.data.parseIsoInstant
+import ai.pebble.android.data.formatCompactModelName
+import ai.pebble.android.data.resolveEffectiveBotModel
 import ai.pebble.android.ui.theme.BotAccent
-import ai.pebble.android.ui.theme.BotAvatar
-import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
 import ai.pebble.android.ui.theme.PebbleDimens
-import ai.pebble.android.ui.theme.StatusTextBanner
-import ai.pebble.android.ui.theme.TagPill
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.time.Duration
-import java.util.UUID
-import androidx.compose.ui.res.painterResource
+import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.PebbleIcons
-
+import ai.pebble.android.ui.theme.TagPill
 
 @Composable
-internal fun androidx.compose.foundation.layout.BoxScope.ChatComposer(
+internal fun BoxScope.ChatComposer(
     store: PebbleStore,
     botId: String,
-    bot: ai.pebble.android.data.BotStatus?,
+    bot: BotStatus?,
     botName: String,
-    pal: ai.pebble.android.ui.theme.BotAccent,
+    pal: BotAccent,
     compact: Boolean,
     inDesktopSidebar: Boolean,
     input: String,
@@ -131,17 +96,34 @@ internal fun androidx.compose.foundation.layout.BoxScope.ChatComposer(
     onPickFiles: () -> Unit,
     onInterrupt: () -> Unit,
     onSubmit: () -> Unit,
-    onError: (String) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onError: (String) -> Unit,
     topDock: (@Composable () -> Unit)? = null,
 ) {
     val p = LocalPalette.current
-    val scope = rememberCoroutineScope()
-    var attachMenuOpen by remember { mutableStateOf(false) }
+    var attachMenuOpen by remember(botId) { mutableStateOf(false) }
+    var chatSettingsOpen by remember(botId) { mutableStateOf(false) }
 
     val showSlashAC = slashQuery != null && filteredCommands.isNotEmpty()
     val showMentionAC = activeMentionRange != null && mentions.isNotEmpty()
     val hasContent = input.trim().isNotEmpty() || pendingAttachments.isNotEmpty()
     val hasUploading = pendingAttachments.any { it.uploading }
+
+    val activePermMode = store.clampPermissionMode(bot?.permissionMode, bot?.harness)
+    val rawEffectiveModel = resolveEffectiveBotModel(bot, store.settings)
+    val fallbackModelLabel = store.harnessInfo(bot?.harness)?.title?.takeIf { it.isNotBlank() }
+        ?: bot?.harness?.trim()?.takeIf { it.isNotEmpty() }
+        ?: store.t("defaultModelLabel")
+    val compactModelLabel = formatCompactModelName(rawEffectiveModel, fallbackModelLabel)
+
+    if (chatSettingsOpen) {
+        ChatSettingsSheet(
+            store = store,
+            botId = botId,
+            bot = bot,
+            pal = pal,
+            onDismiss = { chatSettingsOpen = false },
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -162,345 +144,336 @@ internal fun androidx.compose.foundation.layout.BoxScope.ChatComposer(
                 ),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-        topDock?.invoke()
-        if (showSlashAC || showMentionAC) {
-            Surface(
-                color = p.card,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 220.dp)
-                    .shadow(10.dp, RoundedCornerShape(16.dp)),
-            ) {
-                LazyColumn(contentPadding = PaddingValues(6.dp)) {
-                    if (showSlashAC) {
-                        itemsIndexed(filteredCommands.take(12), key = { _, c -> c.id }) { _, cmd ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        val immediate = setOf("status", "bots", "reset", "compact", "clear", "cost", "context")
-                                        onDismissAutocomplete()
-                                        onUpdateInput(
-                                            if (cmd.name in immediate && cmd.argumentHint.isNullOrEmpty()) {
-                                                "/${cmd.name}"
-                                            } else {
-                                                "/${cmd.name} "
-                                            },
-                                        )
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    val hint = cmd.argumentHint?.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
-                                    Text(
-                                        text = "/${cmd.name}$hint",
-                                        fontFamily = MonoFont,
-                                        fontSize = PebbleFont.body,
-                                        fontWeight = FontWeight.Medium,
-                                        color = p.text,
-                                    )
-                                    if (!cmd.description.isNullOrEmpty()) {
-                                        Text(cmd.description, color = p.mute, fontSize = PebbleFont.caption, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                                TagPill(
-                                    text = when (cmd.source) {
-                                        "hub" -> store.t("cmdSourceHub")
-                                        "skill" -> store.t("cmdSourceSkill")
-                                        "workflow" -> store.t("cmdSourceWorkflow")
-                                        else -> store.t("cmdSourceHarness")
-                                    },
-                                    bg = p.s1,
-                                    fg = p.text2,
-                                )
-                            }
-                        }
-                    } else if (activeMentionRange != null) {
-                        val range = activeMentionRange.first
-                        itemsIndexed(mentions.take(12), key = { _, m -> m.id }) { _, item ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        onDismissAutocomplete()
-                                        val before = input.substring(0, range.first)
-                                        onUpdateInput("$before@${item.value} ")
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = if (item.kind == "file") item.value else "@${item.value}",
-                                        fontFamily = MonoFont,
-                                        fontSize = PebbleFont.body,
-                                        fontWeight = FontWeight.Medium,
-                                        color = p.text,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (!item.description.isNullOrEmpty() && item.description != item.value) {
-                                        Text(item.description, color = p.mute, fontSize = PebbleFont.caption, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                                TagPill(
-                                    text = when (item.kind) {
-                                        "bot" -> store.t("mentionBot")
-                                        "agent" -> store.t("mentionAgent")
-                                        else -> store.t("mentionFile")
-                                    },
-                                    bg = p.s1,
-                                    fg = p.text2,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+            topDock?.invoke()
 
-        if (pendingAttachments.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                pendingAttachments.forEach { att ->
-                    Box(modifier = Modifier.padding(top = 6.dp, end = 6.dp)) {
-                        val borderColor = if (att.error != null) p.danger else p.s2
-                        if (att.isImage && att.previewBytes != null) {
-                            val bmp = remember(att.id) {
-                                BitmapFactory.decodeByteArray(att.previewBytes, 0, att.previewBytes.size)
-                            }
-                            if (bmp != null) {
-                                Image(
-                                    bitmap = bmp.asImageBitmap(),
-                                    contentDescription = att.name,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(54.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .border(1.dp, borderColor, RoundedCornerShape(10.dp)),
-                                )
-                            }
-                        } else {
-                            Row(
-                                modifier = Modifier
-                                    .widthIn(max = 180.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(p.card)
-                                    .border(1.dp, borderColor, RoundedCornerShape(12.dp))
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(painterResource(PebbleIcons.Description), contentDescription = null, tint = p.text2, modifier = Modifier.size(15.dp))
-                                Text(att.name, color = p.text, fontSize = PebbleFont.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                                if (att.uploading) {
-                                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp, color = p.accent)
-                                }
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .size(18.dp)
-                                .clip(CircleShape)
-                                .background(p.text)
-                                .clickable { onRemoveAttachment(att.id) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(painterResource(PebbleIcons.Close), contentDescription = null, tint = p.card, modifier = Modifier.size(12.dp))
-                        }
-                    }
-                }
-            }
-        }
-
-        // Floating Input Row
-        val floatBg = if (inDesktopSidebar) p.s1 else if (p.dark) p.card else Color.White
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box {
+            if (showSlashAC || showMentionAC) {
                 Surface(
-                    color = floatBg,
-                    shape = CircleShape,
-                    shadowElevation = if (inDesktopSidebar) 0.dp else 3.dp,
+                    color = p.card,
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .border(0.5.dp, p.s2, CircleShape)
-                        .clickable { attachMenuOpen = true },
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .shadow(10.dp, RoundedCornerShape(16.dp)),
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(painterResource(PebbleIcons.Add), contentDescription = store.t("attachFile"), tint = p.text, modifier = Modifier.size(22.dp))
+                    LazyColumn(contentPadding = PaddingValues(6.dp)) {
+                        if (showSlashAC) {
+                            itemsIndexed(filteredCommands.take(12), key = { _, c -> c.id }) { _, cmd ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            val immediate = setOf("status", "bots", "reset", "compact", "clear", "cost", "context")
+                                            onDismissAutocomplete()
+                                            onUpdateInput(
+                                                if (cmd.name in immediate && cmd.argumentHint.isNullOrEmpty()) {
+                                                    "/${cmd.name}"
+                                                } else {
+                                                    "/${cmd.name} "
+                                                },
+                                            )
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        val hint = cmd.argumentHint?.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
+                                        Text(
+                                            text = "/${cmd.name}$hint",
+                                            fontFamily = MonoFont,
+                                            fontSize = PebbleFont.body,
+                                            fontWeight = FontWeight.Medium,
+                                            color = p.text,
+                                        )
+                                        if (!cmd.description.isNullOrEmpty()) {
+                                            Text(cmd.description, color = p.mute, fontSize = PebbleFont.caption, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    TagPill(
+                                        text = when (cmd.source) {
+                                            "hub" -> store.t("cmdSourceHub")
+                                            "skill" -> store.t("cmdSourceSkill")
+                                            "workflow" -> store.t("cmdSourceWorkflow")
+                                            else -> store.t("cmdSourceHarness")
+                                        },
+                                        bg = p.s1,
+                                        fg = p.text2,
+                                    )
+                                }
+                            }
+                        } else if (activeMentionRange != null) {
+                            val range = activeMentionRange.first
+                            itemsIndexed(mentions.take(12), key = { _, m -> m.id }) { _, item ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            onDismissAutocomplete()
+                                            val before = input.substring(0, range.first)
+                                            onUpdateInput("$before@${item.value} ")
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = if (item.kind == "file") item.value else "@${item.value}",
+                                            fontFamily = MonoFont,
+                                            fontSize = PebbleFont.body,
+                                            fontWeight = FontWeight.Medium,
+                                            color = p.text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (!item.description.isNullOrEmpty() && item.description != item.value) {
+                                            Text(item.description, color = p.mute, fontSize = PebbleFont.caption, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    TagPill(
+                                        text = when (item.kind) {
+                                            "bot" -> store.t("mentionBot")
+                                            "agent" -> store.t("mentionAgent")
+                                            else -> store.t("mentionFile")
+                                        },
+                                        bg = p.s1,
+                                        fg = p.text2,
+                                    )
+                                }
+                            }
+                        }
                     }
-                }
-                DropdownMenu(
-                    expanded = attachMenuOpen,
-                    onDismissRequest = { attachMenuOpen = false },
-                    containerColor = p.card,
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(store.t("photoLibrary"), color = p.text) },
-                        leadingIcon = { Icon(painterResource(PebbleIcons.PhotoLibrary), contentDescription = null, tint = p.text2) },
-                        onClick = {
-                            attachMenuOpen = false
-                            onPickPhotos()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(store.t("chooseFile"), color = p.text) },
-                        leadingIcon = { Icon(painterResource(PebbleIcons.Description), contentDescription = null, tint = p.text2) },
-                        onClick = {
-                            attachMenuOpen = false
-                            onPickFiles()
-                        },
-                    )
                 }
             }
 
+            if (pendingAttachments.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    pendingAttachments.forEach { att ->
+                        Box(modifier = Modifier.padding(top = 6.dp, end = 6.dp)) {
+                            val borderColor = if (att.error != null) p.danger else p.s2
+                            if (att.isImage && att.previewBytes != null) {
+                                val bmp = remember(att.id) {
+                                    BitmapFactory.decodeByteArray(att.previewBytes, 0, att.previewBytes.size)
+                                }
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = att.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(54.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(1.dp, borderColor, RoundedCornerShape(10.dp)),
+                                    )
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier
+                                        .widthIn(max = 180.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(p.card)
+                                        .border(1.dp, borderColor, RoundedCornerShape(12.dp))
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(painterResource(PebbleIcons.Description), contentDescription = null, tint = p.text2, modifier = Modifier.size(15.dp))
+                                    Text(att.name, color = p.text, fontSize = PebbleFont.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                    if (att.uploading) {
+                                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp, color = p.accent)
+                                    }
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(p.text)
+                                    .clickable { onRemoveAttachment(att.id) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(painterResource(PebbleIcons.Close), contentDescription = null, tint = p.card, modifier = Modifier.size(12.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Unified 2-Row Floating Composer Card
+            val floatBg = if (inDesktopSidebar) p.s1 else if (p.dark) p.card else Color.White
             Surface(
                 color = floatBg,
                 shape = PebbleDimens.composerShape,
                 shadowElevation = if (inDesktopSidebar) 0.dp else 3.dp,
                 modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 44.dp)
+                    .fillMaxWidth()
                     .border(0.5.dp, p.s2, PebbleDimens.composerShape),
             ) {
-                Box(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    contentAlignment = Alignment.CenterStart,
+                        .padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (input.isEmpty()) {
-                        Text(
-                            text = store.t("msgBotPh", mapOf("name" to botName)),
-                            color = p.mute,
-                            fontSize = PebbleFont.body,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                    // Row 1: Full-width multi-line input
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(end = 6.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (input.isEmpty()) {
+                            Text(
+                                text = store.t("msgBotPh", mapOf("name" to botName)),
+                                color = p.mute,
+                                fontSize = PebbleFont.body,
+                                lineHeight = PebbleFont.body * 1.45f,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = input,
+                            onValueChange = { onInputChange(it) },
+                            textStyle = TextStyle(
+                                color = p.text,
+                                fontSize = PebbleFont.body,
+                                lineHeight = PebbleFont.body * 1.45f,
+                            ),
+                            cursorBrush = SolidColor(pal.accent),
+                            maxLines = 6,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    BasicTextField(
-                        value = input,
-                        onValueChange = { onInputChange(it) },
-                        textStyle = TextStyle(color = p.text, fontSize = PebbleFont.body, lineHeight = 22.sp),
-                        cursorBrush = SolidColor(pal.accent),
-                        maxLines = 6,
+
+                    // Row 2: Bottom toolbar (+ attach | compact model trigger | send/stop)
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-
-            val permModes = store.supportedPermissionModes(bot?.harness)
-            if (permModes.size > 1) {
-                val activePermMode = store.clampPermissionMode(bot?.permissionMode, bot?.harness)
-                var permMenuOpen by remember { mutableStateOf(false) }
-                Box {
-                    Surface(
-                        color = if (activePermMode == "plan") p.lilac else floatBg,
-                        shape = CircleShape,
-                        shadowElevation = if (inDesktopSidebar) 0.dp else 3.dp,
-                        modifier = Modifier
-                            .height(44.dp)
-                            .clip(CircleShape)
-                            .border(0.5.dp, if (activePermMode == "plan") p.lilacInk.copy(alpha = 0.4f) else p.s2, CircleShape)
-                            .clickable { permMenuOpen = true },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        Box {
+                            IconButton(
+                                onClick = { attachMenuOpen = true },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(PebbleIcons.Add),
+                                    contentDescription = store.t("attachFile"),
+                                    tint = p.text2,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = attachMenuOpen,
+                                onDismissRequest = { attachMenuOpen = false },
+                                containerColor = p.card,
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(store.t("photoLibrary"), color = p.text, fontSize = PebbleFont.body) },
+                                    leadingIcon = { Icon(painterResource(PebbleIcons.PhotoLibrary), contentDescription = null, tint = p.text2) },
+                                    onClick = {
+                                        attachMenuOpen = false
+                                        onPickPhotos()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(store.t("chooseFile"), color = p.text, fontSize = PebbleFont.body) },
+                                    leadingIcon = { Icon(painterResource(PebbleIcons.Description), contentDescription = null, tint = p.text2) },
+                                    onClick = {
+                                        attachMenuOpen = false
+                                        onPickFiles()
+                                    },
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterEnd,
                         ) {
-                            Text(
-                                text = store.t("permMode_$activePermMode"),
-                                color = if (activePermMode == "plan") p.lilacInk else p.text2,
-                                fontSize = PebbleFont.caption,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                            Icon(
-                                painter = painterResource(PebbleIcons.ExpandMore),
-                                contentDescription = store.t("permMode"),
-                                tint = if (activePermMode == "plan") p.lilacInk else p.mute,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                    }
-                    DropdownMenu(
-                        expanded = permMenuOpen,
-                        onDismissRequest = { permMenuOpen = false },
-                        containerColor = p.card,
-                    ) {
-                        permModes.forEach { m ->
-                            DropdownMenuItem(
-                                text = { Text(store.t("permMode_$m"), color = p.text, fontSize = PebbleFont.body) },
-                                trailingIcon = {
-                                    if (activePermMode == m) {
-                                        Icon(painterResource(PebbleIcons.Check), contentDescription = null, tint = pal.accent, modifier = Modifier.size(16.dp))
+                            TextButton(
+                                onClick = { chatSettingsOpen = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                colors = ButtonDefaults.textButtonColors(contentColor = p.text),
+                                modifier = Modifier.heightIn(min = 34.dp),
+                            ) {
+                                Text(
+                                    text = compactModelLabel,
+                                    color = p.text,
+                                    fontSize = PebbleFont.secondary,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (activePermMode == "plan") {
+                                    Surface(
+                                        color = p.lilac,
+                                        shape = CircleShape,
+                                        modifier = Modifier.padding(start = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = store.t("permMode_plan"),
+                                            color = p.lilacInk,
+                                            fontSize = PebbleFont.caption,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                        )
                                     }
-                                },
-                                onClick = {
-                                    permMenuOpen = false
-                                    if (m != activePermMode) {
-                                        scope.launch {
-                                            runCatching { store.updateBot(botId, mapOf("permissionMode" to m)) }
-                                                .onFailure { onError(errText(it, store.t("updateFailed"))) }
-                                        }
-                                    }
-                                },
-                            )
+                                }
+                                Icon(
+                                    painter = painterResource(PebbleIcons.ExpandMore),
+                                    contentDescription = store.t("chatSettings"),
+                                    tint = p.mute,
+                                    modifier = Modifier
+                                        .padding(start = 2.dp)
+                                        .size(16.dp),
+                                )
+                            }
                         }
-                    }
-                }
-            }
 
-            val sendEnabled = showStop || (hasContent && !hasUploading && !sending)
-            val btnBg = when {
-                showStop -> p.danger
-                sendEnabled -> pal.accent
-                else -> p.s2
-            }
-            val btnFg = when {
-                showStop -> Color.White
-                sendEnabled -> pal.onAccent
-                else -> p.mute
-            }
-            Surface(
-                color = btnBg,
-                shape = CircleShape,
-                shadowElevation = if (sendEnabled) 3.dp else 0.dp,
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .clickable(enabled = sendEnabled) {
-                        if (showStop) onInterrupt() else onSubmit()
-                    },
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        painter = painterResource(if (showStop) PebbleIcons.Stop else PebbleIcons.ArrowUpward),
-                        contentDescription = store.t(if (showStop) "stopOutput" else "sendMsg"),
-                        tint = btnFg,
-                        modifier = Modifier.size(if (showStop) 18.dp else 22.dp),
-                    )
+                        val sendEnabled = showStop || (hasContent && !hasUploading && !sending)
+                        val btnBg = when {
+                            showStop -> p.danger
+                            sendEnabled -> pal.accent
+                            else -> p.s2
+                        }
+                        val btnFg = when {
+                            showStop -> Color.White
+                            sendEnabled -> pal.onAccent
+                            else -> p.mute
+                        }
+                        FilledIconButton(
+                            onClick = { if (showStop) onInterrupt() else onSubmit() },
+                            enabled = sendEnabled,
+                            shape = CircleShape,
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = btnBg,
+                                contentColor = btnFg,
+                                disabledContainerColor = btnBg,
+                                disabledContentColor = btnFg,
+                            ),
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(if (showStop) PebbleIcons.Stop else PebbleIcons.ArrowUpward),
+                                contentDescription = store.t(if (showStop) "stopOutput" else "sendMsg"),
+                                modifier = Modifier.size(if (showStop) 16.dp else 20.dp),
+                            )
+                        }
+                    }
                 }
             }
-        }
         }
     }
 }

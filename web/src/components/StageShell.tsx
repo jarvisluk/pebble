@@ -12,6 +12,7 @@ import type {
   PermissionMode,
   ResolvedLang,
   ScreenState,
+  SettingsData,
   StageRef,
   StageTab,
   TakeoverRequest,
@@ -31,6 +32,7 @@ import {
 import { botColor, contrastText } from '../lib/theme';
 import { api } from '../lib/api';
 import { ChatView } from './ChatView';
+import type { BotRuntimePatch } from './chat/ChatSettingsPopover';
 import { DesktopStage } from './DesktopStage';
 import { DesktopGridPane, type GridLayoutMode } from './desktop/DesktopGridPane';
 import { WorkspaceFilesPane } from './WorkspaceFilesPane';
@@ -59,7 +61,9 @@ interface StageShellProps {
   takeovers: TakeoverRequest[];
   approvals: PendingApproval[];
   questions: PendingQuestion[];
+  settings?: SettingsData | null;
   harnesses?: HarnessInfo[];
+  models?: Record<string, string[]>;
   showContextStats?: boolean;
   fallbackCacheTtlSec?: number;
   contextWindowTokens?: number;
@@ -98,6 +102,8 @@ interface StageShellProps {
   ) => Promise<void>;
   handleReplyQuestion: (id: string, answers: Record<string, unknown>, cancelled: boolean) => Promise<void>;
   handleChangePermissionMode: (botId: string, mode: PermissionMode) => Promise<void>;
+  onLoadModels?: (harness: string, force?: boolean) => Promise<string[]>;
+  handleUpdateBotRuntime?: (botId: string, patch: BotRuntimePatch) => Promise<boolean>;
   handleResolveTakeover: (to: TakeoverRequest) => Promise<void>;
   handleSendMessage: (text: string, mediaIds?: string[]) => Promise<void>;
   handleInterrupt: () => Promise<void>;
@@ -125,7 +131,9 @@ export const StageShell: React.FC<StageShellProps> = ({
   takeovers,
   approvals,
   questions,
+  settings,
   harnesses,
+  models,
   showContextStats = false,
   fallbackCacheTtlSec = 300,
   contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
@@ -159,6 +167,8 @@ export const StageShell: React.FC<StageShellProps> = ({
   handleReplyApproval,
   handleReplyQuestion,
   handleChangePermissionMode,
+  onLoadModels,
+  handleUpdateBotRuntime,
   handleResolveTakeover,
   handleSendMessage,
   handleInterrupt,
@@ -274,7 +284,9 @@ export const StageShell: React.FC<StageShellProps> = ({
             takeovers={takeovers}
             approvals={activeBotId ? approvals.filter((a) => a.botId === activeBotId) : []}
             questions={activeBotId ? questions.filter((q) => q.botId === activeBotId) : []}
+            settings={settings}
             harnesses={harnesses}
+            models={models}
             showContextStats={showContextStats}
             fallbackCacheTtlSec={fallbackCacheTtlSec}
             contextWindowTokens={contextWindowTokens}
@@ -289,6 +301,8 @@ export const StageShell: React.FC<StageShellProps> = ({
             onReplyApproval={handleReplyApproval}
             onReplyQuestion={handleReplyQuestion}
             onChangePermissionMode={handleChangePermissionMode}
+            onLoadModels={onLoadModels}
+            onUpdateBotRuntime={handleUpdateBotRuntime}
             onOpenMenu={() => {}}
             onToggleDesktop={() => {}}
             onOpenDesktopTarget={(target) => {

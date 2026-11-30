@@ -1148,4 +1148,10 @@ export const zhCN: Record<string, string> = {
   chatErrorShowDetails: '查看详情',
   agentReplyLabel: 'Agent 回复',
   agentReplyPreview: 'Agent 回复：{text}',
+  chatSettings: '对话设置',
+  chatSettingsOptions: '选项',
+  findModelPh: '搜索模型',
+  defaultModelLabel: '默认',
+  useCustomModel: '使用「{model}」',
+  noMatchingModels: '没有匹配的模型',
 };

@@ -167,7 +167,7 @@
     filter: brightness(1.06);
   }
 
-  /* approval cards & composer permission mode pill */
+  /* approval cards */
   .apr-hd-left {
     display: flex;
     align-items: center;
@@ -241,45 +241,6 @@
   }
   .apr-acts {
     flex-wrap: wrap;
-  }
-  .composer-mode-sel {
-    -webkit-appearance: none;
-    appearance: none;
-    cursor: pointer;
-    height: 40px;
-    margin-bottom: 0;
-    padding: 0 24px 0 12px;
-    border-radius: 999px;
-    background-color: var(--s1);
-    background-image: linear-gradient(45deg, transparent 50%, var(--mute) 50%), linear-gradient(135deg, var(--mute) 50%, transparent 50%);
-    background-position: calc(100% - 14px) 50%, calc(100% - 10px) 50%;
-    background-size: 4px 4px;
-    background-repeat: no-repeat;
-    border: 1px solid transparent;
-    color: var(--text-2);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    flex: none;
-    max-width: 118px;
-    outline: none;
-    transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
-  }
-  .composer-mode-sel:hover:not(:disabled) {
-    background-color: var(--s2);
-    color: var(--text);
-  }
-  .composer-mode-sel[data-mode="ask"],
-  .composer-mode-sel[data-mode="plan"] {
-    color: var(--busy);
-  }
-  .composer-mode-sel[data-mode="edit"] {
-    color: var(--bot-accent, var(--text));
-  }
-  @media (max-width: 520px) {
-    .composer-mode-sel {
-      padding: 0 20px 0 10px;
-      max-width: 96px;
-    }
   }
 
 /* Desktop setup mode selector */

@@ -18,6 +18,40 @@ fun resolveDefaultModel(g: String, h: String): String {
     return if (h.isEmpty() || h == "opencode" || h == "pi") g else ""
 }
 
+private val modelDateSuffixRegex = Regex("-\\d{8}$")
+
+fun resolveHarnessDefaultModel(harness: String, settings: SettingsData?): String {
+    val h = harness.trim()
+    val perHarness = if (h.isNotEmpty()) settings?.defaultModels?.get(h).orEmpty().trim() else ""
+    if (perHarness.isNotEmpty()) return perHarness
+    val global = resolveDefaultModel(settings?.defaultModel.orEmpty().trim(), h)
+    if (global.isNotEmpty()) return global
+    val harnessInfo = if (h.isNotEmpty()) settings?.harnesses?.firstOrNull { it.id == h } else null
+    return harnessInfo?.defaultModel.orEmpty().trim()
+}
+
+fun resolveEffectiveBotModel(bot: BotStatus?, settings: SettingsData?): String {
+    val explicit = if (bot?.modelInherited == true) "" else bot?.model.orEmpty().trim()
+    if (explicit.isNotEmpty()) return explicit
+    val inherited = bot?.model.orEmpty().trim()
+    if (inherited.isNotEmpty()) return inherited
+    val harness = bot?.harness.orEmpty().trim().ifEmpty { settings?.defaultHarness.orEmpty().trim() }
+    return resolveHarnessDefaultModel(harness, settings)
+}
+
+fun formatCompactModelName(rawModel: String, fallback: String): String {
+    val trimmed = rawModel.trim()
+    if (trimmed.isEmpty()) return fallback
+    val slashIdx = trimmed.lastIndexOf('/')
+    val withoutProvider = if (slashIdx >= 0) {
+        trimmed.substring(slashIdx + 1).trim().ifEmpty { trimmed }
+    } else {
+        trimmed
+    }
+    val stripped = withoutProvider.replace(modelDateSuffixRegex, "").trim()
+    return stripped.ifEmpty { fallback }
+}
+
 fun parseIsoInstant(s: String?): Instant? {
     if (s.isNullOrBlank()) return null
     return runCatching { Instant.parse(s) }.getOrNull()

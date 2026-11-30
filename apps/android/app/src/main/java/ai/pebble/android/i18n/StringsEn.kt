@@ -1034,4 +1034,10 @@ internal val enStrings: Map<String, String> = mapOf(
     "agentReplyLabel" to "Agent reply",
     "agentReplyExpand" to "Expand agent reply",
     "agentReplyCollapse" to "Collapse agent reply",
+    "chatSettings" to "Chat settings",
+    "chatSettingsOptions" to "Options",
+    "findModelPh" to "Find a model",
+    "defaultModelLabel" to "Default",
+    "useCustomModel" to "Use \"{model}\"",
+    "noMatchingModels" to "No matching models",
 )

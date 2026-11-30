@@ -387,6 +387,7 @@ export default function App() {
     openPanel,
     handleResolveTakeover,
     handleReplyApproval,
+    handleUpdateBotRuntime,
     handleChangePermissionMode,
     handleReplyQuestion,
     handleSendMessage,
@@ -801,7 +802,9 @@ export default function App() {
             activeDeskTarget={activeDeskTarget}
             approvals={activeBotId ? approvals.filter((a) => a.botId === activeBotId) : []}
             questions={activeBotId ? questions.filter((q) => q.botId === activeBotId) : []}
+            settings={settings}
             harnesses={settings?.harnesses}
+            models={modelsMap}
             showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
             fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
             contextWindowTokens={
@@ -814,6 +817,8 @@ export default function App() {
             onReplyApproval={handleReplyApproval}
             onReplyQuestion={handleReplyQuestion}
             onChangePermissionMode={handleChangePermissionMode}
+            onLoadModels={loadModels}
+            onUpdateBotRuntime={handleUpdateBotRuntime}
             onOpenMenu={() => {
               if (matchMedia('(min-width: 821px)').matches) {
                 toggleDesktopSidebar(false);
@@ -945,7 +950,9 @@ export default function App() {
         takeovers={takeovers}
         approvals={approvals}
         questions={questions}
+        settings={settings}
         harnesses={settings?.harnesses}
+        models={modelsMap}
         showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
         fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
         contextWindowTokens={
@@ -1007,6 +1014,8 @@ export default function App() {
         handleReplyApproval={handleReplyApproval}
         handleReplyQuestion={handleReplyQuestion}
         handleChangePermissionMode={handleChangePermissionMode}
+        onLoadModels={loadModels}
+        handleUpdateBotRuntime={handleUpdateBotRuntime}
         handleResolveTakeover={handleResolveTakeover}
         handleSendMessage={handleSendMessage}
         handleInterrupt={handleInterrupt}

@@ -1056,5 +1056,12 @@
   "chatErrorShowDetails": "Show details",
   "agentReplyLabel": "Agent reply",
   "agentReplyExpandHint": "Show agent reply",
-  "agentReplyCollapseHint": "Hide agent reply"
+  "agentReplyCollapseHint": "Hide agent reply",
+  "chatSettings": "Chat settings",
+  "chatSettingsOptions": "Options",
+  "findModelPh": "Find a model",
+  "defaultModelLabel": "Default",
+  "useCustomModel": "Use \"{model}\"",
+  "noMatchingModels": "No matching models",
+  "done": "Done"
 }

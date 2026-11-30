@@ -42,6 +42,7 @@ import ai.pebble.android.data.formatCacheBounds
 import ai.pebble.android.data.formatCacheDurationSec
 import ai.pebble.android.data.formatCacheTargetLabel
 import ai.pebble.android.data.formatCacheWindowTtl
+import ai.pebble.android.data.formatCompactModelName
 import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatDurationMs
 import ai.pebble.android.data.formatLastMessagePreview
@@ -52,8 +53,10 @@ import ai.pebble.android.data.maskedPairingLink
 import ai.pebble.android.data.normalizeAddress
 import ai.pebble.android.data.pickLastPreviewMessage
 import ai.pebble.android.data.resolveDefaultModel
+import ai.pebble.android.data.resolveEffectiveBotModel
 import ai.pebble.android.data.shouldSuppressAgentReplyPreview
 import ai.pebble.android.data.stripLinkFragment
+import ai.pebble.android.ui.chat.buildChatSettingsPatch
 import ai.pebble.android.ui.chat.formatAgentReplyPillMeta
 import ai.pebble.android.ui.chat.formatContextFillText
 import ai.pebble.android.ui.chat.formatReplyContextMeta
@@ -1004,5 +1007,101 @@ class PebbleCoreTest {
         assertEquals("3 calls", formatAgentReplyPillMeta(fakeTVars, decoded.copy(durationMs = 850.0)))
         assertEquals("4.2s", formatAgentReplyPillMeta(fakeTVars, decoded.copy(tools = emptyList())))
         assertEquals("", formatAgentReplyPillMeta(fakeTVars, decoded.copy(tools = null, durationMs = 500.0)))
+    }
+
+    @Test
+    fun effectiveBotModelFormattingAndChatSettingsPatchWork() {
+        val settings = SettingsData(
+            defaultHarness = "claude",
+            defaultModel = "openai/gpt-5-20250801",
+            defaultModels = mapOf("codex" to "gpt-5-codex"),
+            harnesses = listOf(
+                HarnessInfo(id = "claude", label = "Claude Code", defaultModel = "claude-sonnet-4-5-20250929"),
+                HarnessInfo(id = "codex", label = "Codex", defaultModel = "o3"),
+                HarnessInfo(id = "opencode", label = "OpenCode", defaultModel = "anthropic/claude-opus-4"),
+            ),
+        )
+
+        // Explicit bot model wins over settings defaults.
+        val explicitBot = BotStatus(
+            id = "b1",
+            harness = "claude",
+            model = "  claude-opus-4-20250514  ",
+            modelInherited = false,
+        )
+        assertEquals("claude-opus-4-20250514", resolveEffectiveBotModel(explicitBot, settings))
+        assertEquals("claude-opus-4", formatCompactModelName(resolveEffectiveBotModel(explicitBot, settings), "Default"))
+
+        // Inherited model already resolved on bot.model is used directly.
+        val inheritedPopulated = BotStatus(
+            id = "b2",
+            harness = "opencode",
+            model = "anthropic/claude-sonnet-4-5-20250929",
+            modelInherited = true,
+        )
+        assertEquals("anthropic/claude-sonnet-4-5-20250929", resolveEffectiveBotModel(inheritedPopulated, settings))
+        assertEquals("claude-sonnet-4-5", formatCompactModelName(resolveEffectiveBotModel(inheritedPopulated, settings), "Default"))
+
+        // Inherited bot with empty model falls back to per-harness defaultModels.
+        val inheritedPerHarness = BotStatus(id = "b3", harness = "codex", model = "", modelInherited = true)
+        assertEquals("gpt-5-codex", resolveEffectiveBotModel(inheritedPerHarness, settings))
+
+        // Provider-prefixed global default applies to opencode, but not claude.
+        val inheritedOpencode = BotStatus(id = "b4", harness = "opencode", model = "", modelInherited = true)
+        assertEquals("openai/gpt-5-20250801", resolveEffectiveBotModel(inheritedOpencode, settings))
+        assertEquals("gpt-5", formatCompactModelName(resolveEffectiveBotModel(inheritedOpencode, settings), "Default"))
+
+        // Claude skips provider-prefixed global default and falls back to harness defaultModel.
+        val inheritedClaude = BotStatus(id = "b5", harness = "claude", model = null, modelInherited = true)
+        assertEquals("claude-sonnet-4-5-20250929", resolveEffectiveBotModel(inheritedClaude, settings))
+        assertEquals("claude-sonnet-4-5", formatCompactModelName(resolveEffectiveBotModel(inheritedClaude, settings), "Default"))
+
+        // Blank harness falls back to settings.defaultHarness.
+        val blankHarnessBot = BotStatus(id = "b6", harness = "", model = "", modelInherited = true)
+        assertEquals("claude-sonnet-4-5-20250929", resolveEffectiveBotModel(blankHarnessBot, settings))
+
+        // Unconfigured settings returns empty and formats to fallback.
+        assertEquals("", resolveEffectiveBotModel(BotStatus(id = "b7", harness = "unknown"), null))
+        assertEquals("Default", formatCompactModelName("", "Default"))
+        assertEquals("Default", formatCompactModelName("   ", "Default"))
+        assertEquals("claude-sonnet-4-5", formatCompactModelName("anthropic/claude-sonnet-4-5-20250929", "Default"))
+        assertEquals("claude-opus-4", formatCompactModelName("openrouter/anthropic/claude-opus-4-20250514", "Default"))
+        assertEquals("gpt-4-0125", formatCompactModelName("gpt-4-0125", "Default"))
+        assertEquals("provider/", formatCompactModelName("provider/", "Default"))
+        assertEquals("Default", formatCompactModelName("-20250929", "Default"))
+
+        // ChatSettingsSheet minimal PATCH builder.
+        assertTrue(
+            buildChatSettingsPatch(
+                currentHarness = "claude",
+                currentExplicitModel = "claude-sonnet-4-5",
+                currentPermMode = "auto",
+                nextHarness = "claude",
+                nextModel = "claude-sonnet-4-5",
+                nextPermMode = "auto",
+            ).isEmpty(),
+        )
+        assertEquals(
+            mapOf("model" to ""),
+            buildChatSettingsPatch(
+                currentHarness = "claude",
+                currentExplicitModel = "claude-opus-4",
+                currentPermMode = "auto",
+                nextHarness = "claude",
+                nextModel = "",
+                nextPermMode = "auto",
+            ),
+        )
+        assertEquals(
+            mapOf("harness" to "codex", "model" to "gpt-5-codex", "permissionMode" to "plan"),
+            buildChatSettingsPatch(
+                currentHarness = "claude",
+                currentExplicitModel = "",
+                currentPermMode = "auto",
+                nextHarness = "codex",
+                nextModel = "gpt-5-codex",
+                nextPermMode = "plan",
+            ),
+        )
     }
 }

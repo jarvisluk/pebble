@@ -1150,4 +1150,10 @@ export const en: Record<string, string> = {
   chatErrorShowDetails: 'Show details',
   agentReplyLabel: 'Agent reply',
   agentReplyPreview: 'Agent reply: {text}',
+  chatSettings: 'Chat settings',
+  chatSettingsOptions: 'Options',
+  findModelPh: 'Find a model',
+  defaultModelLabel: 'Default',
+  useCustomModel: 'Use "{model}"',
+  noMatchingModels: 'No matching models',
 };

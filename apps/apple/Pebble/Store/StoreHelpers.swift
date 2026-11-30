@@ -23,6 +23,60 @@ func resolveDefaultModel(_ g: String, _ h: String) -> String {
     return h.isEmpty || h == "opencode" || h == "pi" ? g : ""
 }
 
+private let compactModelDateRegex = try? NSRegularExpression(pattern: "-\\d{8}$")
+
+func resolveHarnessDefaultModel(_ harnessId: String, settings: SettingsData?) -> String {
+    let harness = harnessId.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !harness.isEmpty {
+        let perHarness = (settings?.defaultModels?[harness] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !perHarness.isEmpty { return perHarness }
+    }
+    let globalResolved = resolveDefaultModel(
+        (settings?.defaultModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+        harness
+    )
+    if !globalResolved.isEmpty { return globalResolved }
+    if !harness.isEmpty,
+       let harnessDefault = settings?.harnesses?.first(where: { $0.id == harness })?.defaultModel?
+           .trimmingCharacters(in: .whitespacesAndNewlines),
+       !harnessDefault.isEmpty {
+        return harnessDefault
+    }
+    return ""
+}
+
+func resolveEffectiveBotModel(_ bot: BotStatus, settings: SettingsData?) -> String {
+    let explicit = bot.modelInherited == true
+        ? ""
+        : (bot.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !explicit.isEmpty { return explicit }
+    let inherited = (bot.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !inherited.isEmpty { return inherited }
+    return resolveHarnessDefaultModel(bot.harness ?? "", settings: settings)
+}
+
+func formatCompactModelName(_ rawModel: String, fallback: String) -> String {
+    var s = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.isEmpty { return fallback }
+    if let slashIdx = s.lastIndex(of: "/") {
+        let tail = String(s[s.index(after: slashIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            s = tail
+        }
+    }
+    if let re = compactModelDateRegex {
+        let stripped = re.stringByReplacingMatches(
+            in: s,
+            range: NSRange(s.startIndex..., in: s),
+            withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stripped.isEmpty {
+            s = stripped
+        }
+    }
+    return s.isEmpty ? fallback : s
+}
+
 private let isoLock = NSLock()
 private let isoFracFormatter: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()

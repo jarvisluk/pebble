@@ -1034,4 +1034,10 @@ internal val zhStrings: Map<String, String> = mapOf(
     "agentReplyLabel" to "Agent 回复",
     "agentReplyExpand" to "展开 Agent 回复",
     "agentReplyCollapse" to "收起 Agent 回复",
+    "chatSettings" to "对话设置",
+    "chatSettingsOptions" to "选项",
+    "findModelPh" to "搜索模型",
+    "defaultModelLabel" to "默认",
+    "useCustomModel" to "使用「{model}」",
+    "noMatchingModels" to "没有匹配的模型",
 )

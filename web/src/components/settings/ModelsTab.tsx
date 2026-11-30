@@ -8,6 +8,7 @@ import type {
   SetupTaskStatus,
 } from '../../types';
 import { api } from '../../lib/api';
+import { resolveDefaultModel } from '../../lib/composerModel';
 import { harnessSelectionLabel, installedHarnesses as getInstalledHarnesses } from '../../lib/harnesses';
 import { translate } from '../../lib/i18n';
 import { BotAvatar } from '../BotAvatar';
@@ -30,12 +31,6 @@ interface ModelsTabProps {
   saveRef: React.MutableRefObject<(() => Promise<boolean>) | null>;
   resetRef: React.MutableRefObject<(() => void) | null>;
 }
-
-const resolveDefaultModel = (g: string, h: string) => {
-  if (!g) return '';
-  if (!g.includes('/')) return g;
-  return h === '' || h === 'opencode' || h === 'pi' ? g : '';
-};
 
 export const ModelsTab: React.FC<ModelsTabProps> = ({
   active,

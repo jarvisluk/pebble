@@ -137,19 +137,28 @@ export function useHubActions(opts: UseHubActionsOpts) {
     }
   };
 
-  const handleChangePermissionMode = async (botId: string, mode: PermissionMode) => {
+  const handleUpdateBotRuntime = async (
+    botId: string,
+    patch: { harness?: string; model?: string; permissionMode?: PermissionMode }
+  ): Promise<boolean> => {
     try {
       const st = await api<BotStatus>(`/api/bots/${encodeURIComponent(botId)}`, {
         method: 'PATCH',
-        body: { permissionMode: mode },
+        body: patch,
       });
       setBots((prev) => prev.map((b) => (b.id === st.id ? { ...b, ...st } : b)));
       if (panelDetailRef.current?.id === st.id) {
-        setPanelDetail((prev) => (prev ? { ...prev, permissionMode: st.permissionMode } : prev));
+        setPanelDetail((prev) => (prev ? { ...prev, ...st } : prev));
       }
+      return true;
     } catch (e) {
       if (e instanceof Error && e.message !== 'unauthorized') showToast(e.message);
+      return false;
     }
+  };
+
+  const handleChangePermissionMode = async (botId: string, mode: PermissionMode) => {
+    await handleUpdateBotRuntime(botId, { permissionMode: mode });
   };
 
   const handleReplyQuestion = async (id: string, answers: Record<string, unknown>, cancelled: boolean) => {
@@ -223,6 +232,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
     openPanel,
     handleResolveTakeover,
     handleReplyApproval,
+    handleUpdateBotRuntime,
     handleChangePermissionMode,
     handleReplyQuestion,
     handleSendMessage,
