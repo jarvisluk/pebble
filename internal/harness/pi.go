@@ -161,26 +161,92 @@ func (h *PiHarness) Models(ctx context.Context) ([]string, error) {
 	if !ok {
 		return nil, nil
 	}
-	fctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(fctx, bin, "--list-models", "--offline")
-	cmd.Env = augmentedEnv(nil)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, nil
-	}
-	var list []string
-	for i, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if i == 0 || len(f) < 2 {
-			continue
-		}
-		list = append(list, f[0]+"/"+f[1])
+	list := h.runListModels(ctx, bin, "--list-models", "--offline")
+	if len(list) == 0 {
+		list = h.runListModels(ctx, bin, "--list-models")
 	}
 	if len(list) > 0 {
 		h.models = list
 	}
 	return append([]string(nil), h.models...), nil
+}
+
+func (h *PiHarness) runListModels(ctx context.Context, bin string, args ...string) []string {
+	fctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(fctx, bin, args...)
+	cmd.Env = augmentedEnv(nil)
+	// pi 0.7x redirects stdout to stderr via takeOverStdout() when stdin is not a TTY,
+	// whereas pi 1.x prints `--list-models` to stdout. Capture both streams.
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil
+	}
+	return parsePiModelList(string(out))
+}
+
+func parsePiModelList(raw string) []string {
+	cleaned := stripANSISequences(raw)
+	lines := strings.Split(cleaned, "\n")
+
+	headerIdx := -1
+	for i, line := range lines {
+		f := strings.Fields(strings.TrimSpace(line))
+		if len(f) >= 2 && strings.EqualFold(f[0], "provider") && strings.EqualFold(f[1], "model") {
+			headerIdx = i
+			break
+		}
+	}
+
+	start := 0
+	if headerIdx >= 0 {
+		start = headerIdx + 1
+	} else {
+		start = 1
+	}
+
+	seen := make(map[string]struct{})
+	var list []string
+	for i := start; i < len(lines); i++ {
+		f := strings.Fields(strings.TrimSpace(lines[i]))
+		if len(f) < 2 {
+			continue
+		}
+		prov, model := f[0], f[1]
+		if strings.HasSuffix(prov, ":") || strings.Trim(prov, "-─═") == "" {
+			continue
+		}
+		if strings.EqualFold(prov, "provider") && strings.EqualFold(model, "model") {
+			continue
+		}
+		id := prov + "/" + model
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		list = append(list, id)
+	}
+	return list
+}
+
+func stripANSISequences(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && (s[j] < '@' || s[j] > '~') {
+				j++
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func (h *PiHarness) Close() {

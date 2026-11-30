@@ -52,6 +52,173 @@ fun formatCompactModelName(rawModel: String, fallback: String): String {
     return stripped.ifEmpty { fallback }
 }
 
+val THINKING_LEVEL_ORDER = listOf("off", "minimal", "low", "medium", "high", "xhigh", "max")
+private val THINKING_LEVEL_SET = THINKING_LEVEL_ORDER.toSet()
+private val THINKING_LEVEL_DEFAULT_PREFERENCE = listOf("high", "medium", "low", "xhigh", "max", "minimal", "off")
+
+data class ModelVariant(
+    val level: String,
+    val modelId: String,
+)
+
+data class GroupedModel(
+    val id: String,
+    val hasVariants: Boolean,
+    val variants: List<ModelVariant>,
+    val defaultModelId: String,
+)
+
+data class MatchedModelVariant(
+    val group: GroupedModel,
+    val variant: ModelVariant,
+)
+
+data class CompactModelDisplay(
+    val label: String,
+    val thinkingLevel: String?,
+)
+
+fun splitThinkingLevelSuffix(rawModel: String?): Pair<String, String>? {
+    val s = rawModel.orEmpty().trim()
+    if (s.isEmpty()) return null
+    val sepIdx = maxOf(s.lastIndexOf('-'), s.lastIndexOf(':'))
+    if (sepIdx <= 0 || sepIdx >= s.length - 1) return null
+    val base = s.substring(0, sepIdx)
+    if (base.isEmpty() || base.endsWith('/')) return null
+    val suffix = s.substring(sepIdx + 1).lowercase(Locale.ROOT)
+    if (suffix !in THINKING_LEVEL_SET) return null
+    return base to suffix
+}
+
+fun groupModelVariants(rawModels: List<String>?): List<GroupedModel> {
+    if (rawModels.isNullOrEmpty()) return emptyList()
+    val unique = ArrayList<String>(rawModels.size)
+    val seen = HashSet<String>(rawModels.size)
+    for (raw in rawModels) {
+        val id = raw.trim()
+        if (id.isNotEmpty() && seen.add(id)) {
+            unique.add(id)
+        }
+    }
+    if (unique.isEmpty()) return emptyList()
+
+    val suffixedByBase = HashMap<String, MutableMap<String, String>>()
+    val firstRawByBase = HashMap<String, String>()
+    for (id in unique) {
+        val split = splitThinkingLevelSuffix(id) ?: continue
+        val levelMap = suffixedByBase.getOrPut(split.first) {
+            firstRawByBase[split.first] = id
+            LinkedHashMap()
+        }
+        levelMap.putIfAbsent(split.second, id)
+    }
+
+    val mergedBases = suffixedByBase.filterValues { it.size >= 2 }.keys
+
+    val out = ArrayList<GroupedModel>(unique.size)
+    val emittedBases = HashSet<String>()
+    for (id in unique) {
+        val split = splitThinkingLevelSuffix(id)
+        val mergedBase = when {
+            id in mergedBases -> id
+            split != null && split.first in mergedBases -> split.first
+            else -> null
+        }
+        if (mergedBase != null) {
+            if (!emittedBases.add(mergedBase)) continue
+            val levelMap = suffixedByBase[mergedBase].orEmpty()
+            val variants = ArrayList<ModelVariant>(levelMap.size + 1)
+            if (mergedBase in seen) {
+                variants.add(ModelVariant(level = "", modelId = mergedBase))
+            }
+            for (lvl in THINKING_LEVEL_ORDER) {
+                val modelId = levelMap[lvl]
+                if (modelId != null) {
+                    variants.add(ModelVariant(level = lvl, modelId = modelId))
+                }
+            }
+            var defaultId = firstRawByBase[mergedBase] ?: variants.firstOrNull()?.modelId ?: mergedBase
+            for (pref in THINKING_LEVEL_DEFAULT_PREFERENCE) {
+                val hit = levelMap[pref]
+                if (hit != null) {
+                    defaultId = hit
+                    break
+                }
+            }
+            out.add(
+                GroupedModel(
+                    id = mergedBase,
+                    hasVariants = true,
+                    variants = variants,
+                    defaultModelId = defaultId,
+                ),
+            )
+            continue
+        }
+        out.add(
+            GroupedModel(
+                id = id,
+                hasVariants = false,
+                variants = listOf(ModelVariant(level = "", modelId = id)),
+                defaultModelId = id,
+            ),
+        )
+    }
+    return out
+}
+
+fun findGroupedModel(groups: List<GroupedModel>, rawModel: String?): MatchedModelVariant? {
+    val target = rawModel.orEmpty().trim()
+    if (target.isEmpty()) return null
+    for (group in groups) {
+        val variant = group.variants.firstOrNull { it.modelId == target }
+        if (variant != null) return MatchedModelVariant(group, variant)
+    }
+    for (group in groups) {
+        if (group.id == target) {
+            val def = group.variants.firstOrNull { it.modelId == group.defaultModelId } ?: group.variants.first()
+            return MatchedModelVariant(group, def)
+        }
+    }
+    return null
+}
+
+fun pickModelVariant(group: GroupedModel, preferredLevel: String?, query: String = ""): String {
+    if (!group.hasVariants) return group.defaultModelId
+    val q = query.trim().lowercase(Locale.ROOT)
+    if (q.isNotEmpty()) {
+        val exactMatches = group.variants.filter {
+            it.modelId.lowercase(Locale.ROOT).contains(q) && !group.id.lowercase(Locale.ROOT).contains(q)
+        }
+        if (exactMatches.size == 1) return exactMatches[0].modelId
+    }
+    if (!preferredLevel.isNullOrEmpty()) {
+        val matched = group.variants.firstOrNull { it.level == preferredLevel }
+        if (matched != null) return matched.modelId
+    }
+    return group.defaultModelId
+}
+
+fun splitCompactModelDisplay(
+    rawModel: String?,
+    catalogModels: List<String>?,
+    fallback: String,
+): CompactModelDisplay {
+    val trimmed = rawModel.orEmpty().trim()
+    if (trimmed.isEmpty()) return CompactModelDisplay(fallback, null)
+    if (!catalogModels.isNullOrEmpty()) {
+        val groups = groupModelVariants(catalogModels)
+        val matched = findGroupedModel(groups, trimmed)
+        if (matched != null && matched.group.hasVariants && matched.variant.level.isNotEmpty()) {
+            return CompactModelDisplay(
+                label = formatCompactModelName(matched.group.id, fallback),
+                thinkingLevel = matched.variant.level,
+            )
+        }
+    }
+    return CompactModelDisplay(formatCompactModelName(trimmed, fallback), null)
+}
+
 fun parseIsoInstant(s: String?): Instant? {
     if (s.isNullOrBlank()) return null
     return runCatching { Instant.parse(s) }.getOrNull()

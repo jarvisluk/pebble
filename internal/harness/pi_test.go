@@ -170,3 +170,55 @@ done
 		t.Fatalf("expected cached get_commands result, got %+v", cmds)
 	}
 }
+
+func TestPiModelsReadsStderrAndFallback(t *testing.T) {
+	t.Run("stderr table with leading warning (pi 0.7x takeOverStdout)", func(t *testing.T) {
+		dir := t.TempDir()
+		script := filepath.Join(dir, "fake-pi.sh")
+		sh := `#!/bin/sh
+if [ "$1" = "--list-models" ]; then
+  printf '\033[33mWarning: minor config notice\033[0m\n' >&2
+  printf 'provider  model                         context  max-out  thinking  images\n' >&2
+  printf 'magpie    acer/auto/gemini-4-neon       300K     65.5K    yes       yes\n' >&2
+  printf 'magpie    acer/auto/claude-opus-5-5     300K     64K      yes       yes\n' >&2
+  printf 'magpie    acer/auto/gemini-4-neon       300K     65.5K    yes       yes\n' >&2
+  exit 0
+fi
+`
+		if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h := &PiHarness{binary: script}
+		models, err := h.Models(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(models) != 2 || models[0] != "magpie/acer/auto/gemini-4-neon" || models[1] != "magpie/acer/auto/claude-opus-5-5" {
+			t.Fatalf("unexpected models from stderr: %#v", models)
+		}
+	})
+
+	t.Run("falls back without --offline", func(t *testing.T) {
+		dir := t.TempDir()
+		script := filepath.Join(dir, "fake-pi-old.sh")
+		sh := `#!/bin/sh
+if [ "$2" = "--offline" ]; then
+  echo "Error: unknown option --offline" >&2
+  exit 1
+fi
+printf 'provider  model\n'
+printf 'openai    gpt-5.4\n'
+`
+		if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h := &PiHarness{binary: script}
+		models, err := h.Models(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(models) != 1 || models[0] != "openai/gpt-5.4" {
+			t.Fatalf("unexpected fallback models: %#v", models)
+		}
+	})
+}

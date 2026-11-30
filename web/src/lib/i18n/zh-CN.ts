@@ -1152,4 +1152,12 @@ export const zhCN: Record<string, string> = {
   defaultModelLabel: '默认',
   useCustomModel: '使用「{model}」',
   noMatchingModels: '没有匹配的模型',
+  thinkingLevel: '思考程度',
+  thinkingLevel_off: '关闭',
+  thinkingLevel_minimal: '极低',
+  thinkingLevel_low: '低',
+  thinkingLevel_medium: '中',
+  thinkingLevel_high: '高',
+  thinkingLevel_xhigh: '极高',
+  thinkingLevel_max: '最高',
 };

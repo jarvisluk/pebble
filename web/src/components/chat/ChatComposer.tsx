@@ -9,7 +9,11 @@ import type {
   SettingsData,
   SlashCommandItem,
 } from '../../types';
-import { formatCompactModelName, resolveEffectiveBotModel } from '../../lib/composerModel';
+import {
+  resolveEffectiveBotModel,
+  splitCompactModelDisplay,
+  splitThinkingLevelSuffix,
+} from '../../lib/composerModel';
 import { translate } from '../../lib/i18n';
 import { HarnessIcon } from '../HarnessIcon';
 import { ChatSettingsPopover, type BotRuntimePatch } from './ChatSettingsPopover';
@@ -116,12 +120,32 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const activeHarnessLabel =
     activeHarnessInfo?.label || activeHarnessId || t('defaultModelLabel');
   const effectiveRawModel = resolveEffectiveBotModel(activeBot, settings);
-  const compactModelLabel = formatCompactModelName(effectiveRawModel, activeHarnessLabel);
+  const activeCatalog = models[activeHarnessId];
+  const compactDisplay = splitCompactModelDisplay(
+    effectiveRawModel,
+    activeCatalog,
+    activeHarnessLabel
+  );
+
+  useEffect(() => {
+    if (
+      activeHarnessId &&
+      effectiveRawModel &&
+      splitThinkingLevelSuffix(effectiveRawModel) &&
+      (!activeCatalog || activeCatalog.length === 0) &&
+      onLoadModels
+    ) {
+      void onLoadModels(activeHarnessId, false);
+    }
+  }, [activeHarnessId, effectiveRawModel, activeCatalog, onLoadModels]);
 
   const modelTriggerTitle = activeBot
     ? [
         activeHarnessLabel,
         effectiveRawModel && effectiveRawModel !== activeHarnessLabel ? effectiveRawModel : '',
+        compactDisplay.thinkingLevel
+          ? `${t('thinkingLevel')}: ${t(`thinkingLevel_${compactDisplay.thinkingLevel}`)}`
+          : '',
         `${t('permMode')}: ${t(`permMode_${currentMode}`)}`,
       ]
         .filter(Boolean)
@@ -305,7 +329,12 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 }}
               >
                 <HarnessIcon id={activeBot.harness || ''} />
-                <span className="composer-model-label">{compactModelLabel}</span>
+                <span className="composer-model-label">{compactDisplay.label}</span>
+                {compactDisplay.thinkingLevel && (
+                  <span className="composer-model-level">
+                    {t(`thinkingLevel_${compactDisplay.thinkingLevel}`)}
+                  </span>
+                )}
                 {currentMode === 'plan' && (
                   <span className="composer-plan-tag">{t('permMode_plan')}</span>
                 )}

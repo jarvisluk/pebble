@@ -8,10 +8,14 @@ import type {
 } from '../../types';
 import {
   clampPermissionMode,
+  findGroupedModel,
   formatCompactModelName,
+  groupModelVariants,
+  pickModelVariant,
   resolveExplicitBotModel,
   resolveHarnessDefaultModel,
   resolveHarnessPermissionModes,
+  type GroupedModel,
 } from '../../lib/composerModel';
 import { installedHarnesses as getInstalledHarnesses } from '../../lib/harnesses';
 import { translate } from '../../lib/i18n';
@@ -54,6 +58,7 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
   );
 
   const permSelectId = useId();
+  const thinkingSelectId = useId();
   const popRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
@@ -232,10 +237,21 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
   const trimmedQuery = query.trim();
   const lowerQuery = trimmedQuery.toLowerCase();
 
-  const draftRawModels = models[draftHarness] || [];
+  const draftGroups = groupModelVariants(models[draftHarness] || []);
+  const effectiveDraftModel = draftModel || resolveHarnessDefaultModel(draftHarness, settings);
+  const activeThinkingMatch = findGroupedModel(draftGroups, effectiveDraftModel);
+  const thinkingGroup = activeThinkingMatch?.group.hasVariants ? activeThinkingMatch.group : null;
+  const activeThinkingVariant = activeThinkingMatch?.group.hasVariants
+    ? activeThinkingMatch.variant
+    : null;
+
   const exactMatchInDraft =
     !trimmedQuery ||
-    draftRawModels.some((m) => m.toLowerCase() === lowerQuery) ||
+    draftGroups.some(
+      (g) =>
+        g.id.toLowerCase() === lowerQuery ||
+        g.variants.some((v) => v.modelId.toLowerCase() === lowerQuery)
+    ) ||
     draftModel.toLowerCase() === lowerQuery;
   const showCustomModelOption = Boolean(trimmedQuery && !exactMatchInDraft && draftHarness);
   const customOptionRenderedInPrimary =
@@ -255,17 +271,29 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
   );
 
   const renderModelList = (h: HarnessInfo, includeCustomRow: boolean) => {
-    const rawList = models[h.id] || [];
-    const listWithSelected =
-      draftHarness === h.id && draftModel && !rawList.includes(draftModel)
-        ? [draftModel, ...rawList]
-        : rawList;
+    const groupedBase = groupModelVariants(models[h.id] || []);
+    const groupedWithSelected: GroupedModel[] =
+      draftHarness === h.id && draftModel && !findGroupedModel(groupedBase, draftModel)
+        ? [
+            {
+              id: draftModel,
+              hasVariants: false,
+              variants: [{ level: '', modelId: draftModel }],
+              defaultModelId: draftModel,
+            },
+            ...groupedBase,
+          ]
+        : groupedBase;
 
-    const filteredModels = !lowerQuery
-      ? listWithSelected
-      : listWithSelected.filter((m) => {
-          const compact = formatCompactModelName(m, m).toLowerCase();
-          return m.toLowerCase().includes(lowerQuery) || compact.includes(lowerQuery);
+    const filteredGroups = !lowerQuery
+      ? groupedWithSelected
+      : groupedWithSelected.filter((g) => {
+          const compact = formatCompactModelName(g.id, g.id).toLowerCase();
+          return (
+            g.id.toLowerCase().includes(lowerQuery) ||
+            compact.includes(lowerQuery) ||
+            g.variants.some((v) => v.modelId.toLowerCase().includes(lowerQuery))
+          );
         });
 
     const resolvedDefRaw = resolveHarnessDefaultModel(h.id, settings);
@@ -301,29 +329,37 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
           </button>
         )}
 
-        {filteredModels.map((modelId) => {
-          const selected = draftHarness === h.id && draftModel === modelId;
+        {filteredGroups.map((group) => {
+          const selected =
+            draftHarness === h.id &&
+            Boolean(draftModel) &&
+            (draftModel === group.id || group.variants.some((v) => v.modelId === draftModel));
           return (
             <button
-              key={modelId}
+              key={group.id}
               type="button"
               role="option"
               aria-selected={selected}
               className={`cset-row${selected ? ' sel' : ''}`}
-              title={modelId}
-              onClick={() => selectHarnessModel(h.id, modelId)}
+              title={group.id}
+              onClick={() =>
+                selectHarnessModel(
+                  h.id,
+                  pickModelVariant(group, activeThinkingVariant?.level, trimmedQuery)
+                )
+              }
             >
-              <span className="cset-row-name cset-mono">{modelId}</span>
+              <span className="cset-row-name cset-mono">{group.id}</span>
               {renderCheckmark(selected)}
             </button>
           );
         })}
 
-        {isLoading && filteredModels.length === 0 && (
+        {isLoading && filteredGroups.length === 0 && (
           <div className="cset-hint">{t('ubLoadingModels')}</div>
         )}
 
-        {!isLoading && !showDefaultRow && filteredModels.length === 0 && (
+        {!isLoading && !showDefaultRow && filteredGroups.length === 0 && (
           <div className="cset-hint">{t('noMatchingModels')}</div>
         )}
 
@@ -394,26 +430,48 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
         </div>
 
         <div className="cset-body">
-          {draftAvailableModes.length > 1 && (
+          {(Boolean(thinkingGroup) || draftAvailableModes.length > 1) && (
             <div className="cset-opt-sec">
-              <div className="cset-opt-row">
-                <label htmlFor={permSelectId} className="cset-opt-lbl">
-                  {t('permMode')}
-                </label>
-                <select
-                  id={permSelectId}
-                  className="cset-opt-sel"
-                  value={draftPermMode}
-                  disabled={saving}
-                  onChange={(e) => setDraftPermMode(e.target.value as PermissionMode)}
-                >
-                  {draftAvailableModes.map((m) => (
-                    <option key={m} value={m}>
-                      {t(`permMode_${m}`)}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {thinkingGroup && activeThinkingVariant && (
+                <div className="cset-opt-row">
+                  <label htmlFor={thinkingSelectId} className="cset-opt-lbl">
+                    {t('thinkingLevel')}
+                  </label>
+                  <select
+                    id={thinkingSelectId}
+                    className="cset-opt-sel"
+                    value={activeThinkingVariant.modelId}
+                    disabled={saving}
+                    onChange={(e) => setDraftModel(e.target.value)}
+                  >
+                    {thinkingGroup.variants.map((v) => (
+                      <option key={v.modelId} value={v.modelId}>
+                        {v.level ? t(`thinkingLevel_${v.level}`) : t('defaultModelLabel')}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {draftAvailableModes.length > 1 && (
+                <div className="cset-opt-row">
+                  <label htmlFor={permSelectId} className="cset-opt-lbl">
+                    {t('permMode')}
+                  </label>
+                  <select
+                    id={permSelectId}
+                    className="cset-opt-sel"
+                    value={draftPermMode}
+                    disabled={saving}
+                    onChange={(e) => setDraftPermMode(e.target.value as PermissionMode)}
+                  >
+                    {draftAvailableModes.map((m) => (
+                      <option key={m} value={m}>
+                        {t(`permMode_${m}`)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
           )}
 
@@ -424,7 +482,9 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
                   <HarnessIcon id={primaryEntry.id} />
                   <span className="cset-group-name">{primaryEntry.label || primaryEntry.id}</span>
                   {models[primaryEntry.id] !== undefined && (
-                    <span className="cset-group-count">{models[primaryEntry.id].length}</span>
+                    <span className="cset-group-count">
+                      {groupModelVariants(models[primaryEntry.id]).length}
+                    </span>
                   )}
                 </div>
                 {onLoadModels && (
@@ -451,7 +511,8 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
             <div className="cset-others">
               {otherEntries.map((h) => {
                 const isExpanded = expandedHarnesses.has(h.id);
-                const knownCount = models[h.id]?.length;
+                const knownCount =
+                  models[h.id] !== undefined ? groupModelVariants(models[h.id]).length : undefined;
                 const isSelectedHarness = draftHarness === h.id;
                 return (
                   <div key={h.id} className="cset-group cset-group-other">

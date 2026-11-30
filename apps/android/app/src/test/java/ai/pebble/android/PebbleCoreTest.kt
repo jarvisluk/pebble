@@ -12,6 +12,7 @@ import ai.pebble.android.data.CacheProfileDeleteResp
 import ai.pebble.android.data.CacheWindowProfile
 import ai.pebble.android.data.CacheWindowsResponse
 import ai.pebble.android.data.ChatMessage
+import ai.pebble.android.data.CompactModelDisplay
 import ai.pebble.android.data.ContextFillLevel
 import ai.pebble.android.data.ContextRotationRecord
 import ai.pebble.android.data.ContextStatsSummary
@@ -41,6 +42,7 @@ import ai.pebble.android.data.computeContextThermal
 import ai.pebble.android.data.countToolCalls
 import ai.pebble.android.data.effectiveNewContextTokens
 import ai.pebble.android.data.effectiveSavedTokens
+import ai.pebble.android.data.findGroupedModel
 import ai.pebble.android.data.formatCacheBounds
 import ai.pebble.android.data.formatCacheDurationSec
 import ai.pebble.android.data.formatCacheTargetLabel
@@ -50,6 +52,7 @@ import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatDurationMs
 import ai.pebble.android.data.formatLastMessagePreview
 import ai.pebble.android.data.formatPercent
+import ai.pebble.android.data.groupModelVariants
 import ai.pebble.android.data.localizedRotationReason
 import ai.pebble.android.data.mapToJsonObject
 import ai.pebble.android.data.maskedPairingLink
@@ -57,7 +60,10 @@ import ai.pebble.android.data.normalizeAddress
 import ai.pebble.android.data.normalizePermissionMode
 import ai.pebble.android.data.normalizeSupportedPermissionModes
 import ai.pebble.android.data.pickLastPreviewMessage
+import ai.pebble.android.data.pickModelVariant
 import ai.pebble.android.data.resolveDefaultModel
+import ai.pebble.android.data.splitCompactModelDisplay
+import ai.pebble.android.data.splitThinkingLevelSuffix
 import ai.pebble.android.data.resolveEffectiveBotModel
 import ai.pebble.android.data.shouldSuppressAgentReplyPreview
 import ai.pebble.android.data.stripLinkFragment
@@ -1186,5 +1192,68 @@ class PebbleCoreTest {
         assertEquals("auto", clampPermissionModeFor(null, settings, "claude"))
         assertEquals("auto", clampPermissionModeFor("unknown", settings, "claude"))
         assertEquals("plan", clampPermissionModeFor(null, settings, "plan-only"))
+    }
+
+    @Test
+    fun groupModelVariantsMergesThinkingLevelsAndPreservesSingletons() {
+        assertEquals("gemini-4-neon" to "xhigh", splitThinkingLevelSuffix("gemini-4-neon-xhigh"))
+        assertEquals("sonnet" to "high", splitThinkingLevelSuffix("sonnet:high"))
+        assertEquals(null, splitThinkingLevelSuffix("provider/high"))
+        assertEquals(null, splitThinkingLevelSuffix("gemini-pro-orchestrator-neon"))
+
+        val rawAgy = listOf(
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-pro-orchestrator-neon",
+            "claude-opus-5-5-low",
+            "claude-opus-5-5-medium",
+            "claude-opus-5-5-high",
+            "gpt-oss-120b-medium",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-max",
+        )
+
+        val grouped = groupModelVariants(rawAgy)
+        assertEquals(
+            listOf(
+                "gemini-4-neon",
+                "gemini-pro-orchestrator-neon",
+                "claude-opus-5-5",
+                "gpt-oss-120b-medium",
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-max",
+            ),
+            grouped.map { it.id },
+        )
+
+        val neon = grouped[0]
+        assertTrue(neon.hasVariants)
+        assertEquals(listOf("low", "medium", "high", "xhigh"), neon.variants.map { it.level })
+        assertEquals("gemini-4-neon-high", neon.defaultModelId)
+
+        val opus = grouped[2]
+        assertTrue(opus.hasVariants)
+        assertEquals(listOf("low", "medium", "high"), opus.variants.map { it.level })
+        assertEquals("claude-opus-5-5-high", opus.defaultModelId)
+        assertFalse(grouped[3].hasVariants)
+        assertFalse(grouped[5].hasVariants)
+
+        val hit = findGroupedModel(grouped, "gemini-4-neon-xhigh")
+        assertEquals("gemini-4-neon", hit?.group?.id)
+        assertEquals("xhigh", hit?.variant?.level)
+        assertEquals("claude-opus-5-5-medium", pickModelVariant(opus, "medium"))
+        assertEquals("claude-opus-5-5-high", pickModelVariant(opus, "xhigh"))
+        assertEquals("gemini-4-neon-xhigh", pickModelVariant(neon, "low", "xhigh"))
+
+        assertEquals(
+            CompactModelDisplay("gemini-4-neon", "xhigh"),
+            splitCompactModelDisplay("gemini-4-neon-xhigh", rawAgy, "Default"),
+        )
+        assertEquals(
+            CompactModelDisplay("gpt-oss-120b-medium", null),
+            splitCompactModelDisplay("gpt-oss-120b-medium", rawAgy, "Default"),
+        )
     }
 }

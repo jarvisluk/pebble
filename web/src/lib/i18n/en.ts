@@ -1154,4 +1154,12 @@ export const en: Record<string, string> = {
   defaultModelLabel: 'Default',
   useCustomModel: 'Use "{model}"',
   noMatchingModels: 'No matching models',
+  thinkingLevel: 'Thinking level',
+  thinkingLevel_off: 'Off',
+  thinkingLevel_minimal: 'Minimal',
+  thinkingLevel_low: 'Low',
+  thinkingLevel_medium: 'Medium',
+  thinkingLevel_high: 'High',
+  thinkingLevel_xhigh: 'Extra',
+  thinkingLevel_max: 'Max',
 };

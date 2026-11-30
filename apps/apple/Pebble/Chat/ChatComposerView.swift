@@ -37,11 +37,26 @@ struct ChatComposerView: View {
         hub.bots.first(where: { $0.id == botId })
     }
 
-    private var compactModelLabel: String {
+    private var effectiveHarnessId: String {
+        let botHarness = (currentBot?.harness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return botHarness.isEmpty
+            ? (hub.settings?.defaultHarness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            : botHarness
+    }
+
+    private var effectiveRawModel: String {
+        guard let bot = currentBot else { return "" }
+        return resolveEffectiveBotModel(bot, settings: hub.settings)
+    }
+
+    private var compactModelDisplay: (label: String, thinkingLevel: String?) {
         let fallback = hub.t("defaultModelLabel")
-        guard let bot = currentBot else { return fallback }
-        let raw = resolveEffectiveBotModel(bot, settings: hub.settings)
-        return formatCompactModelName(raw, fallback: fallback)
+        guard currentBot != nil else { return (fallback, nil) }
+        return splitCompactModelDisplay(
+            effectiveRawModel,
+            catalogModels: hub.models[effectiveHarnessId],
+            fallback: fallback
+        )
     }
 
     private var showStop: Bool {
@@ -324,15 +339,22 @@ struct ChatComposerView: View {
                 Button {
                     showChatSettings = true
                 } label: {
+                    let display = compactModelDisplay
                     HStack(spacing: 6) {
                         if !effectiveHarness.isEmpty {
                             HarnessIconView(id: effectiveHarness, size: 16)
                         }
-                        Text(compactModelLabel)
+                        Text(display.label)
                             .font(.system(size: AppFont.secondary, weight: .medium))
                             .foregroundStyle(p.text)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        if let lvl = display.thinkingLevel {
+                            Text(hub.t("thinkingLevel_\(lvl)"))
+                                .font(.system(size: AppFont.caption, weight: .medium))
+                                .foregroundStyle(p.mute)
+                                .fixedSize()
+                        }
                         if botPerm == "plan" {
                             Text(hub.t("permMode_plan"))
                                 .font(.system(size: AppFont.caption, weight: .medium))
@@ -350,7 +372,14 @@ struct ChatComposerView: View {
                 .composerModelTriggerButton(onCard: inDesktopSidebar)
                 .help(hub.t("chatSettings"))
                 .accessibilityLabel(hub.t("chatSettings"))
-                .accessibilityValue(compactModelLabel)
+                .accessibilityValue(compactModelDisplay.label)
+                .task(id: "\(effectiveHarness)|\(effectiveRawModel)") {
+                    guard hub.isConnected,
+                          !effectiveHarness.isEmpty,
+                          splitThinkingLevelSuffix(effectiveRawModel) != nil,
+                          (hub.models[effectiveHarness] ?? []).isEmpty else { return }
+                    _ = try? await hub.loadModels(effectiveHarness)
+                }
                 .popover(isPresented: $showChatSettings, arrowEdge: .bottom) {
                     ChatSettingsSheet(botId: botId, sendErr: $sendErr)
                         .environment(\.palette, p)

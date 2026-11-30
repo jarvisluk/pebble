@@ -1038,4 +1038,12 @@ internal val enStrings: Map<String, String> = mapOf(
     "defaultModelLabel" to "Default",
     "useCustomModel" to "Use \"{model}\"",
     "noMatchingModels" to "No matching models",
+    "thinkingLevel" to "Thinking level",
+    "thinkingLevel_off" to "Off",
+    "thinkingLevel_minimal" to "Minimal",
+    "thinkingLevel_low" to "Low",
+    "thinkingLevel_medium" to "Medium",
+    "thinkingLevel_high" to "High",
+    "thinkingLevel_xhigh" to "Extra",
+    "thinkingLevel_max" to "Max",
 )

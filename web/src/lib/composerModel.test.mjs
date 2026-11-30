@@ -3,13 +3,18 @@ import test from 'node:test';
 import {
   ALL_PERMISSION_MODES,
   clampPermissionMode,
+  findGroupedModel,
   formatCompactModelName,
+  groupModelVariants,
   normalizePermissionMode,
+  pickModelVariant,
   resolveDefaultModel,
   resolveEffectiveBotModel,
   resolveExplicitBotModel,
   resolveHarnessDefaultModel,
   resolveHarnessPermissionModes,
+  splitCompactModelDisplay,
+  splitThinkingLevelSuffix,
 } from './composerModel.ts';
 
 test('resolveDefaultModel handles plain and provider-prefixed global models', () => {
@@ -193,4 +198,82 @@ test('resolveHarnessPermissionModes and clampPermissionMode respect canonical ti
   assert.equal(clampPermissionMode(null, ['auto', 'ask', 'plan']), 'auto');
   assert.equal(clampPermissionMode('edit', ['auto', 'edit']), 'ask');
   assert.equal(clampPermissionMode('edit', []), 'ask');
+});
+
+test('groupModelVariants merges multi-level thinking suffixes and preserves singletons', () => {
+  assert.deepEqual(splitThinkingLevelSuffix('gemini-4-neon-xhigh'), {
+    base: 'gemini-4-neon',
+    level: 'xhigh',
+  });
+  assert.deepEqual(splitThinkingLevelSuffix('sonnet:high'), {
+    base: 'sonnet',
+    level: 'high',
+  });
+  assert.equal(splitThinkingLevelSuffix('provider/high'), null);
+  assert.equal(splitThinkingLevelSuffix('gemini-pro-orchestrator-neon'), null);
+
+  const rawAgy = [
+    'gemini-4-neon-high',
+    'gemini-4-neon-xhigh',
+    'gemini-4-neon-medium',
+    'gemini-4-neon-low',
+    'gemini-pro-orchestrator-neon',
+    'claude-opus-5-5-low',
+    'claude-opus-5-5-medium',
+    'claude-opus-5-5-high',
+    'gpt-oss-120b-medium',
+    'deepseek-v4.1-flash',
+    'deepseek-v4.1-flash-max',
+  ];
+
+  const grouped = groupModelVariants(rawAgy);
+  assert.deepEqual(
+    grouped.map((g) => g.id),
+    [
+      'gemini-4-neon',
+      'gemini-pro-orchestrator-neon',
+      'claude-opus-5-5',
+      'gpt-oss-120b-medium',
+      'deepseek-v4.1-flash',
+      'deepseek-v4.1-flash-max',
+    ]
+  );
+
+  const neon = grouped[0];
+  assert.equal(neon.hasVariants, true);
+  assert.deepEqual(
+    neon.variants.map((v) => v.level),
+    ['low', 'medium', 'high', 'xhigh']
+  );
+  assert.equal(neon.defaultModelId, 'gemini-4-neon-high');
+
+  const opus = grouped[2];
+  assert.equal(opus.hasVariants, true);
+  assert.deepEqual(
+    opus.variants.map((v) => v.level),
+    ['low', 'medium', 'high']
+  );
+  assert.equal(opus.defaultModelId, 'claude-opus-5-5-high');
+
+  // Singleton -medium / -max are NOT merged
+  assert.equal(grouped[3].hasVariants, false);
+  assert.equal(grouped[5].hasVariants, false);
+
+  // Matching & variant picking preserve preferred level when supported, else fall back to default
+  const hit = findGroupedModel(grouped, 'gemini-4-neon-xhigh');
+  assert.equal(hit?.group.id, 'gemini-4-neon');
+  assert.equal(hit?.variant.level, 'xhigh');
+  assert.equal(pickModelVariant(opus, 'medium'), 'claude-opus-5-5-medium');
+  assert.equal(pickModelVariant(opus, 'xhigh'), 'claude-opus-5-5-high');
+  assert.equal(pickModelVariant(neon, 'low', 'xhigh'), 'gemini-4-neon-xhigh');
+
+  // Compact composer display splits merged models cleanly
+  assert.deepEqual(splitCompactModelDisplay('gemini-4-neon-xhigh', rawAgy, 'Default'), {
+    label: 'gemini-4-neon',
+    thinkingLevel: 'xhigh',
+  });
+  assert.deepEqual(splitCompactModelDisplay('gpt-oss-120b-medium', rawAgy, 'Default'), {
+    label: 'gpt-oss-120b-medium',
+    thinkingLevel: null,
+  });
 });

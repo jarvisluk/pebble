@@ -77,6 +77,173 @@ func formatCompactModelName(_ rawModel: String, fallback: String) -> String {
     return s.isEmpty ? fallback : s
 }
 
+let thinkingLevelOrder = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+private let thinkingLevelSet = Set(thinkingLevelOrder)
+private let thinkingLevelDefaultPreference = ["high", "medium", "low", "xhigh", "max", "minimal", "off"]
+
+struct ModelVariant: Equatable, Hashable {
+    let level: String
+    let modelId: String
+}
+
+struct GroupedModel: Identifiable, Equatable {
+    let id: String
+    let hasVariants: Bool
+    let variants: [ModelVariant]
+    let defaultModelId: String
+}
+
+func splitThinkingLevelSuffix(_ rawModel: String) -> (base: String, level: String)? {
+    let s = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return nil }
+    let dashIdx = s.lastIndex(of: "-")
+    let colonIdx = s.lastIndex(of: ":")
+    let sepIdx: String.Index
+    switch (dashIdx, colonIdx) {
+    case let (d?, c?): sepIdx = d > c ? d : c
+    case let (d?, nil): sepIdx = d
+    case let (nil, c?): sepIdx = c
+    case (nil, nil): return nil
+    }
+    let nextIdx = s.index(after: sepIdx)
+    guard sepIdx > s.startIndex, nextIdx < s.endIndex else { return nil }
+    let base = String(s[..<sepIdx])
+    guard !base.isEmpty, !base.hasSuffix("/") else { return nil }
+    let suffix = String(s[nextIdx...]).lowercased()
+    guard thinkingLevelSet.contains(suffix) else { return nil }
+    return (base: base, level: suffix)
+}
+
+func groupModelVariants(_ rawModels: [String]) -> [GroupedModel] {
+    var unique: [String] = []
+    var seen: Set<String> = []
+    for raw in rawModels {
+        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !id.isEmpty, seen.insert(id).inserted {
+            unique.append(id)
+        }
+    }
+    if unique.isEmpty { return [] }
+
+    var suffixedByBase: [String: [String: String]] = [:]
+    var firstRawByBase: [String: String] = [:]
+    for id in unique {
+        guard let split = splitThinkingLevelSuffix(id) else { continue }
+        if suffixedByBase[split.base] == nil {
+            suffixedByBase[split.base] = [:]
+            firstRawByBase[split.base] = id
+        }
+        if suffixedByBase[split.base]?[split.level] == nil {
+            suffixedByBase[split.base]?[split.level] = id
+        }
+    }
+
+    var mergedBases: Set<String> = []
+    for (base, levelMap) in suffixedByBase where levelMap.count >= 2 {
+        mergedBases.insert(base)
+    }
+
+    var out: [GroupedModel] = []
+    var emittedBases: Set<String> = []
+
+    for id in unique {
+        let split = splitThinkingLevelSuffix(id)
+        let mergedBase: String?
+        if mergedBases.contains(id) {
+            mergedBase = id
+        } else if let split, mergedBases.contains(split.base) {
+            mergedBase = split.base
+        } else {
+            mergedBase = nil
+        }
+
+        if let mergedBase {
+            if !emittedBases.insert(mergedBase).inserted { continue }
+            let levelMap = suffixedByBase[mergedBase] ?? [:]
+            var variants: [ModelVariant] = []
+            if seen.contains(mergedBase) {
+                variants.append(ModelVariant(level: "", modelId: mergedBase))
+            }
+            for lvl in thinkingLevelOrder {
+                if let modelId = levelMap[lvl] {
+                    variants.append(ModelVariant(level: lvl, modelId: modelId))
+                }
+            }
+            var defaultId = firstRawByBase[mergedBase] ?? variants.first?.modelId ?? mergedBase
+            for pref in thinkingLevelDefaultPreference {
+                if let hit = levelMap[pref] {
+                    defaultId = hit
+                    break
+                }
+            }
+            out.append(GroupedModel(
+                id: mergedBase,
+                hasVariants: true,
+                variants: variants,
+                defaultModelId: defaultId
+            ))
+            continue
+        }
+
+        out.append(GroupedModel(
+            id: id,
+            hasVariants: false,
+            variants: [ModelVariant(level: "", modelId: id)],
+            defaultModelId: id
+        ))
+    }
+
+    return out
+}
+
+func findGroupedModel(_ groups: [GroupedModel], rawModel: String) -> (group: GroupedModel, variant: ModelVariant)? {
+    let target = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !target.isEmpty else { return nil }
+    for group in groups {
+        if let variant = group.variants.first(where: { $0.modelId == target }) {
+            return (group, variant)
+        }
+    }
+    for group in groups where group.id == target {
+        if let def = group.variants.first(where: { $0.modelId == group.defaultModelId }) ?? group.variants.first {
+            return (group, def)
+        }
+    }
+    return nil
+}
+
+func pickModelVariant(_ group: GroupedModel, preferredLevel: String?, query: String = "") -> String {
+    guard group.hasVariants else { return group.defaultModelId }
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !q.isEmpty {
+        let exactMatches = group.variants.filter {
+            $0.modelId.lowercased().contains(q) && !group.id.lowercased().contains(q)
+        }
+        if exactMatches.count == 1 {
+            return exactMatches[0].modelId
+        }
+    }
+    if let preferredLevel, !preferredLevel.isEmpty,
+       let matched = group.variants.first(where: { $0.level == preferredLevel }) {
+        return matched.modelId
+    }
+    return group.defaultModelId
+}
+
+func splitCompactModelDisplay(_ rawModel: String, catalogModels: [String]?, fallback: String) -> (label: String, thinkingLevel: String?) {
+    let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return (fallback, nil) }
+    if let catalogModels, !catalogModels.isEmpty {
+        let groups = groupModelVariants(catalogModels)
+        if let match = findGroupedModel(groups, rawModel: trimmed),
+           match.group.hasVariants,
+           !match.variant.level.isEmpty {
+            return (formatCompactModelName(match.group.id, fallback: fallback), match.variant.level)
+        }
+    }
+    return (formatCompactModelName(trimmed, fallback: fallback), nil)
+}
+
 private let isoLock = NSLock()
 private let isoFracFormatter: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()

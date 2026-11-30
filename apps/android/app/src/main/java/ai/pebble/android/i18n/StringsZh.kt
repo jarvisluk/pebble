@@ -1038,4 +1038,12 @@ internal val zhStrings: Map<String, String> = mapOf(
     "defaultModelLabel" to "默认",
     "useCustomModel" to "使用「{model}」",
     "noMatchingModels" to "没有匹配的模型",
+    "thinkingLevel" to "思考程度",
+    "thinkingLevel_off" to "关闭",
+    "thinkingLevel_minimal" to "极低",
+    "thinkingLevel_low" to "低",
+    "thinkingLevel_medium" to "中",
+    "thinkingLevel_high" to "高",
+    "thinkingLevel_xhigh" to "极高",
+    "thinkingLevel_max" to "最高",
 )

@@ -39,6 +39,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,8 +62,9 @@ import ai.pebble.android.data.MentionCandidate
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.PendingAttachment
 import ai.pebble.android.data.SlashCommandItem
-import ai.pebble.android.data.formatCompactModelName
 import ai.pebble.android.data.resolveEffectiveBotModel
+import ai.pebble.android.data.splitCompactModelDisplay
+import ai.pebble.android.data.splitThinkingLevelSuffix
 import ai.pebble.android.ui.theme.BotAccent
 import ai.pebble.android.ui.theme.HarnessIcon
 import ai.pebble.android.ui.theme.LocalPalette
@@ -116,7 +118,18 @@ internal fun BoxScope.ChatComposer(
     val fallbackModelLabel = store.harnessInfo(bot?.harness)?.title?.takeIf { it.isNotBlank() }
         ?: bot?.harness?.trim()?.takeIf { it.isNotEmpty() }
         ?: store.t("defaultModelLabel")
-    val compactModelLabel = formatCompactModelName(rawEffectiveModel, fallbackModelLabel)
+    val activeCatalog = store.models[effectiveHarness]
+    val compactDisplay = splitCompactModelDisplay(rawEffectiveModel, activeCatalog, fallbackModelLabel)
+
+    LaunchedEffect(effectiveHarness, rawEffectiveModel, store.isConnected, store.modelsGeneration) {
+        if (effectiveHarness.isNotEmpty() &&
+            store.isConnected &&
+            splitThinkingLevelSuffix(rawEffectiveModel) != null &&
+            store.models[effectiveHarness].isNullOrEmpty()
+        ) {
+            runCatching { store.loadModels(effectiveHarness) }
+        }
+    }
 
     if (chatSettingsOpen) {
         ChatSettingsSheet(
@@ -417,7 +430,7 @@ internal fun BoxScope.ChatComposer(
                                     )
                                 }
                                 Text(
-                                    text = compactModelLabel,
+                                    text = compactDisplay.label,
                                     color = p.text,
                                     fontSize = PebbleFont.secondary,
                                     fontWeight = FontWeight.Medium,
@@ -425,6 +438,16 @@ internal fun BoxScope.ChatComposer(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
+                                if (compactDisplay.thinkingLevel != null) {
+                                    Text(
+                                        text = store.t("thinkingLevel_${compactDisplay.thinkingLevel}"),
+                                        color = p.mute,
+                                        fontSize = PebbleFont.caption,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(start = 6.dp),
+                                    )
+                                }
                                 if (activePermMode == "plan") {
                                     Surface(
                                         color = p.lilac,

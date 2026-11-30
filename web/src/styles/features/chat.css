@@ -599,6 +599,7 @@
 .composer-model-btn .harness-icon-svg svg { width: 16px; height: 16px; }
 .composer-model-btn .harness-icon-fallback { font-size: var(--fs-xs); line-height: 1; }
 .composer-model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-model-level { flex: none; font-size: var(--fs-xs); font-weight: 500; color: var(--mute); white-space: nowrap; }
 .composer-plan-tag { flex: none; display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px; background: var(--lilac); color: var(--lilac-ink); font-size: var(--fs-xs); font-weight: 600; line-height: 1; white-space: nowrap; }
 .composer-model-chev { width: 12px; height: 12px; flex: none; color: var(--mute); transition: transform var(--dur-fast); }
 .composer-model-btn.open .composer-model-chev { transform: rotate(180deg); }

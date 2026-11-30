@@ -48,9 +48,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.pebble.android.data.BotStatus
+import ai.pebble.android.data.GroupedModel
 import ai.pebble.android.data.HarnessInfo
+import ai.pebble.android.data.ModelVariant
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.errText
+import ai.pebble.android.data.findGroupedModel
+import ai.pebble.android.data.formatCompactModelName
+import ai.pebble.android.data.groupModelVariants
+import ai.pebble.android.data.pickModelVariant
 import ai.pebble.android.data.resolveHarnessDefaultModel
 import ai.pebble.android.ui.settings.installedHarnessList
 import ai.pebble.android.ui.theme.BotAccent
@@ -129,6 +135,7 @@ internal fun ChatSettingsSheet(
     var saving by remember(botId) { mutableStateOf(false) }
     var err by remember(botId) { mutableStateOf("") }
     var permMenuOpen by remember(botId) { mutableStateOf(false) }
+    var thinkingMenuOpen by remember(botId) { mutableStateOf(false) }
 
     fun loadHarnessModels(harnessId: String, force: Boolean = false) {
         if (harnessId.isEmpty()) return
@@ -194,6 +201,17 @@ internal fun ChatSettingsSheet(
 
     val supportedModes = store.supportedPermissionModes(draftHarness)
     val effectiveDraftPerm = store.clampPermissionMode(draftPermMode, draftHarness)
+    val draftGroupedModels = remember(store.models[draftHarness], store.modelsGeneration, draftHarness) {
+        groupModelVariants(store.models[draftHarness])
+    }
+    val effectiveDraftModel = draftModel.ifEmpty {
+        resolveHarnessDefaultModel(draftHarness, store.settings)
+    }
+    val activeThinkingMatch = remember(draftGroupedModels, effectiveDraftModel) {
+        findGroupedModel(draftGroupedModels, effectiveDraftModel)?.takeIf { it.group.hasVariants }
+    }
+    fun thinkingLabel(level: String): String =
+        if (level.isEmpty()) store.t("defaultModelLabel") else store.t("thinkingLevel_$level")
 
     val currentBotHarness = bot?.harness.orEmpty().trim()
     val currentBotExplicitModel = if (bot?.modelInherited == true) "" else bot?.model.orEmpty().trim()
@@ -308,7 +326,7 @@ internal fun ChatSettingsSheet(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (supportedModes.size > 1) {
+                if (activeThinkingMatch != null || supportedModes.size > 1) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -325,79 +343,160 @@ internal fun ChatSettingsSheet(
                             shape = PebbleDimens.cardShape,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = store.t("permMode"),
-                                    color = p.text,
-                                    fontSize = PebbleFont.body,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Box {
-                                    TextButton(
-                                        onClick = { permMenuOpen = true },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (activeThinkingMatch != null) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
-                                            text = store.t("permMode_$effectiveDraftPerm"),
-                                            color = if (effectiveDraftPerm == "plan") p.lilacInk else p.text2,
-                                            fontSize = PebbleFont.secondary,
-                                            fontWeight = FontWeight.Medium,
+                                            text = store.t("thinkingLevel"),
+                                            color = p.text,
+                                            fontSize = PebbleFont.body,
+                                            modifier = Modifier.weight(1f),
                                         )
-                                        Spacer(Modifier.width(2.dp))
-                                        Icon(
-                                            painter = painterResource(PebbleIcons.ExpandMore),
-                                            contentDescription = store.t("permMode"),
-                                            tint = p.mute,
-                                            modifier = Modifier.size(16.dp),
-                                        )
+                                        Box {
+                                            TextButton(
+                                                onClick = { thinkingMenuOpen = true },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            ) {
+                                                Text(
+                                                    text = thinkingLabel(activeThinkingMatch.variant.level),
+                                                    color = p.text2,
+                                                    fontSize = PebbleFont.secondary,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                                Spacer(Modifier.width(2.dp))
+                                                Icon(
+                                                    painter = painterResource(PebbleIcons.ExpandMore),
+                                                    contentDescription = store.t("thinkingLevel"),
+                                                    tint = p.mute,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                            DropdownMenu(
+                                                expanded = thinkingMenuOpen,
+                                                onDismissRequest = { thinkingMenuOpen = false },
+                                                containerColor = p.card,
+                                            ) {
+                                                activeThinkingMatch.group.variants.forEach { variant ->
+                                                    val active = activeThinkingMatch.variant.modelId == variant.modelId
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                text = thinkingLabel(variant.level),
+                                                                color = p.text,
+                                                                fontSize = PebbleFont.body,
+                                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                                            )
+                                                        },
+                                                        trailingIcon = if (active) {
+                                                            {
+                                                                Icon(
+                                                                    painter = painterResource(PebbleIcons.Check),
+                                                                    contentDescription = null,
+                                                                    tint = pal.accent,
+                                                                    modifier = Modifier.size(16.dp),
+                                                                )
+                                                            }
+                                                        } else {
+                                                            null
+                                                        },
+                                                        onClick = {
+                                                            draftModel = variant.modelId
+                                                            thinkingMenuOpen = false
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
-                                    DropdownMenu(
-                                        expanded = permMenuOpen,
-                                        onDismissRequest = { permMenuOpen = false },
-                                        containerColor = p.card,
+                                }
+                                if (activeThinkingMatch != null && supportedModes.size > 1) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        thickness = 0.5.dp,
+                                        color = p.s2,
+                                    )
+                                }
+                                if (supportedModes.size > 1) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        supportedModes.forEach { mode ->
-                                            val active = effectiveDraftPerm == mode
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                        Text(
-                                                            text = store.t("permMode_$mode"),
-                                                            color = p.text,
-                                                            fontSize = PebbleFont.body,
-                                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                                        )
-                                                        Text(
-                                                            text = store.t("permDesc_$mode"),
-                                                            color = p.mute,
-                                                            fontSize = PebbleFont.caption,
-                                                            maxLines = 2,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                    }
-                                                },
-                                                trailingIcon = if (active) {
-                                                    {
-                                                        Icon(
-                                                            painter = painterResource(PebbleIcons.Check),
-                                                            contentDescription = null,
-                                                            tint = pal.accent,
-                                                            modifier = Modifier.size(16.dp),
-                                                        )
-                                                    }
-                                                } else {
-                                                    null
-                                                },
-                                                onClick = {
-                                                    draftPermMode = mode
-                                                    permMenuOpen = false
-                                                },
-                                            )
+                                        Text(
+                                            text = store.t("permMode"),
+                                            color = p.text,
+                                            fontSize = PebbleFont.body,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Box {
+                                            TextButton(
+                                                onClick = { permMenuOpen = true },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            ) {
+                                                Text(
+                                                    text = store.t("permMode_$effectiveDraftPerm"),
+                                                    color = if (effectiveDraftPerm == "plan") p.lilacInk else p.text2,
+                                                    fontSize = PebbleFont.secondary,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                                Spacer(Modifier.width(2.dp))
+                                                Icon(
+                                                    painter = painterResource(PebbleIcons.ExpandMore),
+                                                    contentDescription = store.t("permMode"),
+                                                    tint = p.mute,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                            DropdownMenu(
+                                                expanded = permMenuOpen,
+                                                onDismissRequest = { permMenuOpen = false },
+                                                containerColor = p.card,
+                                            ) {
+                                                supportedModes.forEach { mode ->
+                                                    val active = effectiveDraftPerm == mode
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                                Text(
+                                                                    text = store.t("permMode_$mode"),
+                                                                    color = p.text,
+                                                                    fontSize = PebbleFont.body,
+                                                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                                                )
+                                                                Text(
+                                                                    text = store.t("permDesc_$mode"),
+                                                                    color = p.mute,
+                                                                    fontSize = PebbleFont.caption,
+                                                                    maxLines = 2,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                            }
+                                                        },
+                                                        trailingIcon = if (active) {
+                                                            {
+                                                                Icon(
+                                                                    painter = painterResource(PebbleIcons.Check),
+                                                                    contentDescription = null,
+                                                                    tint = pal.accent,
+                                                                    modifier = Modifier.size(16.dp),
+                                                                )
+                                                            }
+                                                        } else {
+                                                            null
+                                                        },
+                                                        onClick = {
+                                                            draftPermMode = mode
+                                                            permMenuOpen = false
+                                                        },
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -415,28 +514,43 @@ internal fun ChatSettingsSheet(
                     val harnessDefault = resolveHarnessDefaultModel(harnessInfo.id, store.settings)
                     val defaultLabel = store.t("defaultModelLabel")
 
-                    val baseModels = remember(allModels, isActiveHarness, draftModel) {
-                        if (isActiveHarness && draftModel.isNotEmpty() && allModels.none { it == draftModel }) {
-                            listOf(draftModel) + allModels
+                    val groupedCatalog = remember(allModels) { groupModelVariants(allModels) }
+                    val baseGroups = remember(groupedCatalog, isActiveHarness, draftModel) {
+                        if (isActiveHarness && draftModel.isNotEmpty() && findGroupedModel(groupedCatalog, draftModel) == null) {
+                            listOf(
+                                GroupedModel(
+                                    id = draftModel,
+                                    hasVariants = false,
+                                    variants = listOf(ModelVariant(level = "", modelId = draftModel)),
+                                    defaultModelId = draftModel,
+                                ),
+                            ) + groupedCatalog
                         } else {
-                            allModels
+                            groupedCatalog
                         }
                     }
-                    val filteredModels = remember(baseModels, trimmedQuery) {
-                        if (trimmedQuery.isEmpty()) baseModels
-                        else baseModels.filter { it.contains(trimmedQuery, ignoreCase = true) }
+                    val filteredGroups = remember(baseGroups, trimmedQuery) {
+                        if (trimmedQuery.isEmpty()) baseGroups
+                        else baseGroups.filter { g ->
+                            g.id.contains(trimmedQuery, ignoreCase = true) ||
+                                formatCompactModelName(g.id, g.id).contains(trimmedQuery, ignoreCase = true) ||
+                                g.variants.any { it.modelId.contains(trimmedQuery, ignoreCase = true) }
+                        }
                     }
                     val showDefaultRow = trimmedQuery.isEmpty() ||
                         defaultLabel.contains(trimmedQuery, ignoreCase = true) ||
                         harnessDefault.contains(trimmedQuery, ignoreCase = true)
                     val showCustomRow = isActiveHarness &&
                         trimmedQuery.isNotEmpty() &&
-                        baseModels.none { it == trimmedQuery }
+                        baseGroups.none { g ->
+                            g.id.equals(trimmedQuery, ignoreCase = true) ||
+                                g.variants.any { it.modelId.equals(trimmedQuery, ignoreCase = true) }
+                        }
 
                     val countText = when {
                         isLoading && cachedModels == null -> store.t("loading")
-                        cachedModels != null && trimmedQuery.isNotEmpty() -> "${filteredModels.size}"
-                        cachedModels != null -> "${allModels.size}"
+                        cachedModels != null && trimmedQuery.isNotEmpty() -> "${filteredGroups.size}"
+                        cachedModels != null -> "${groupedCatalog.size}"
                         else -> ""
                     }
 
@@ -574,7 +688,7 @@ internal fun ChatSettingsSheet(
                                     hasPrevRow = true
                                 }
 
-                                if (isLoading && filteredModels.isEmpty()) {
+                                if (isLoading && filteredGroups.isEmpty()) {
                                     if (hasPrevRow) {
                                         HorizontalDivider(
                                             modifier = Modifier.padding(horizontal = 16.dp),
@@ -602,7 +716,8 @@ internal fun ChatSettingsSheet(
                                     }
                                     hasPrevRow = true
                                 } else {
-                                    filteredModels.forEach { modelId ->
+                                    val preferredLevel = activeThinkingMatch?.variant?.level
+                                    filteredGroups.forEach { group ->
                                         if (hasPrevRow) {
                                             HorizontalDivider(
                                                 modifier = Modifier.padding(horizontal = 16.dp),
@@ -610,13 +725,15 @@ internal fun ChatSettingsSheet(
                                                 color = p.s2,
                                             )
                                         }
-                                        val selected = isActiveHarness && draftModel == modelId
+                                        val selected = isActiveHarness &&
+                                            draftModel.isNotEmpty() &&
+                                            (draftModel == group.id || group.variants.any { it.modelId == draftModel })
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clickable {
                                                     draftHarness = harnessInfo.id
-                                                    draftModel = modelId
+                                                    draftModel = pickModelVariant(group, preferredLevel, trimmedQuery)
                                                     draftPermMode = store.clampPermissionMode(draftPermMode, harnessInfo.id)
                                                 }
                                                 .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -624,7 +741,7 @@ internal fun ChatSettingsSheet(
                                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
                                             Text(
-                                                text = modelId,
+                                                text = group.id,
                                                 color = p.text,
                                                 fontSize = PebbleFont.body,
                                                 fontFamily = MonoFont,
@@ -645,7 +762,7 @@ internal fun ChatSettingsSheet(
                                         hasPrevRow = true
                                     }
 
-                                    if (filteredModels.isEmpty() && (!showDefaultRow || allModels.isEmpty())) {
+                                    if (filteredGroups.isEmpty() && (!showDefaultRow || allModels.isEmpty())) {
                                         if (hasPrevRow) {
                                             HorizontalDivider(
                                                 modifier = Modifier.padding(horizontal = 16.dp),

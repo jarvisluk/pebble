@@ -67,6 +67,22 @@ struct ChatSettingsSheet: View {
         hub.supportedPermissionModes(for: draftHarness)
     }
 
+    private var activeThinkingMatch: (group: GroupedModel, variant: ModelVariant)? {
+        guard !draftHarness.isEmpty else { return nil }
+        let groups = groupedCatalogModels(for: draftHarness)
+        let target = draftModel.isEmpty
+            ? resolveHarnessDefaultModel(draftHarness, settings: hub.settings)
+            : draftModel
+        guard let match = findGroupedModel(groups, rawModel: target), match.group.hasVariants else {
+            return nil
+        }
+        return match
+    }
+
+    private func thinkingLevelLabel(_ level: String) -> String {
+        level.isEmpty ? hub.t("defaultModelLabel") : hub.t("thinkingLevel_\(level)")
+    }
+
     var body: some View {
         HubSheetScaffold(
             title: hub.t("chatSettings"),
@@ -97,6 +113,8 @@ struct ChatSettingsSheet: View {
 
     private var formBody: some View {
         let harnesses = orderedHarnesses
+        let thinkingMatch = activeThinkingMatch
+        let showPermPicker = supportedPermModes.count > 1
         return Form {
             if !err.isEmpty {
                 Section {
@@ -104,17 +122,29 @@ struct ChatSettingsSheet: View {
                 }
             }
 
-            if supportedPermModes.count > 1 {
-                let activePerm = hub.clampPermissionMode(draftPermMode, harnessId: draftHarness)
+            if thinkingMatch != nil || showPermPicker {
                 Section(hub.t("chatSettingsOptions")) {
-                    HubMenuPicker(
-                        title: hub.t("permMode"),
-                        selection: Binding(
-                            get: { activePerm },
-                            set: { draftPermMode = $0 }
-                        ),
-                        options: supportedPermModes.map { ($0, hub.t("permMode_\($0)")) }
-                    )
+                    if let match = thinkingMatch {
+                        HubMenuPicker(
+                            title: hub.t("thinkingLevel"),
+                            selection: Binding(
+                                get: { match.variant.modelId },
+                                set: { draftModel = $0 }
+                            ),
+                            options: match.group.variants.map { ($0.modelId, thinkingLevelLabel($0.level)) }
+                        )
+                    }
+                    if showPermPicker {
+                        let activePerm = hub.clampPermissionMode(draftPermMode, harnessId: draftHarness)
+                        HubMenuPicker(
+                            title: hub.t("permMode"),
+                            selection: Binding(
+                                get: { activePerm },
+                                set: { draftPermMode = $0 }
+                            ),
+                            options: supportedPermModes.map { ($0, hub.t("permMode_\($0)")) }
+                        )
+                    }
                 }
             }
 
@@ -135,7 +165,7 @@ struct ChatSettingsSheet: View {
 
     @ViewBuilder
     private func primaryHarnessSection(_ harness: HarnessInfo) -> some View {
-        let catalog = catalogModels(for: harness.id)
+        let catalog = groupedCatalogModels(for: harness.id)
         let isLoading = loadingHarnesses.contains(harness.id)
 
         Section {
@@ -169,8 +199,8 @@ struct ChatSettingsSheet: View {
 
     @ViewBuilder
     private func secondaryHarnessDisclosure(_ harness: HarnessInfo) -> some View {
-        let catalog = catalogModels(for: harness.id)
-        let filtered = filteredModels(from: catalog)
+        let catalog = groupedCatalogModels(for: harness.id)
+        let filtered = filteredGroupedModels(from: catalog)
         let isLoading = loadingHarnesses.contains(harness.id)
         let autoExpandForSearch = !trimmedQuery.isEmpty && !filtered.isEmpty
         let isSelectedHarness = draftHarness == harness.id
@@ -226,13 +256,13 @@ struct ChatSettingsSheet: View {
         isPrimary: Bool,
         insideDisclosure: Bool = false
     ) -> some View {
-        let catalog = catalogModels(for: harness.id)
-        let filtered = filteredModels(from: catalog)
+        let catalog = groupedCatalogModels(for: harness.id)
+        let filtered = filteredGroupedModels(from: catalog)
         let isLoading = loadingHarnesses.contains(harness.id)
         let resolvedDefault = resolveHarnessDefaultModel(harness.id, settings: hub.settings)
         let showDefaultRow = matchesDefaultRow(resolvedDefault: resolvedDefault)
         let savedCustomModel: String? = {
-            guard draftHarness == harness.id, !draftModel.isEmpty, !catalog.contains(draftModel) else {
+            guard draftHarness == harness.id, !draftModel.isEmpty, findGroupedModel(catalog, rawModel: draftModel) == nil else {
                 return nil
             }
             if trimmedQuery.isEmpty || draftModel.localizedCaseInsensitiveContains(trimmedQuery) {
@@ -241,9 +271,13 @@ struct ChatSettingsSheet: View {
             return nil
         }()
         let isTargetForCustom = (draftHarness == harness.id) || (draftHarness.isEmpty && isPrimary)
+        let matchesExactCatalog = catalog.contains { g in
+            g.id.caseInsensitiveCompare(trimmedQuery) == .orderedSame ||
+            g.variants.contains { $0.modelId.caseInsensitiveCompare(trimmedQuery) == .orderedSame }
+        }
         let showCustomQueryRow = isTargetForCustom
             && !trimmedQuery.isEmpty
-            && !catalog.contains(trimmedQuery)
+            && !matchesExactCatalog
             && savedCustomModel != trimmedQuery
 
         let hasLoadingRow = isLoading && catalog.isEmpty
@@ -319,13 +353,18 @@ struct ChatSettingsSheet: View {
             }
             .padding(.vertical, insideDisclosure ? 6 : 0)
         } else {
-            ForEach(filtered, id: \.self) { model in
+            let preferredLevel = activeThinkingMatch?.variant.level
+            ForEach(filtered) { group in
+                let isSelected = draftHarness == harness.id
+                    && !draftModel.isEmpty
+                    && (draftModel == group.id || group.variants.contains { $0.modelId == draftModel })
                 modelOptionRow(
-                    model: model,
-                    isSelected: draftHarness == harness.id && draftModel == model,
+                    model: group.id,
+                    isSelected: isSelected,
                     insideDisclosure: insideDisclosure
                 ) {
-                    selectModel(harnessId: harness.id, model: model)
+                    let chosen = pickModelVariant(group, preferredLevel: preferredLevel, query: trimmedQuery)
+                    selectModel(harnessId: harness.id, model: chosen)
                 }
             }
         }
@@ -382,22 +421,18 @@ struct ChatSettingsSheet: View {
         }
     }
 
-    private func catalogModels(for harnessId: String) -> [String] {
-        var seen: Set<String> = []
-        var out: [String] = []
-        for raw in (hub.models[harnessId] ?? []) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
-                out.append(trimmed)
-            }
-        }
-        return out
+    private func groupedCatalogModels(for harnessId: String) -> [GroupedModel] {
+        groupModelVariants(hub.models[harnessId] ?? [])
     }
 
-    private func filteredModels(from catalog: [String]) -> [String] {
+    private func filteredGroupedModels(from catalog: [GroupedModel]) -> [GroupedModel] {
         let q = trimmedQuery
         guard !q.isEmpty else { return catalog }
-        return catalog.filter { $0.localizedCaseInsensitiveContains(q) }
+        return catalog.filter { g in
+            g.id.localizedCaseInsensitiveContains(q) ||
+            formatCompactModelName(g.id, fallback: g.id).localizedCaseInsensitiveContains(q) ||
+            g.variants.contains { $0.modelId.localizedCaseInsensitiveContains(q) }
+        }
     }
 
     private func matchesDefaultRow(resolvedDefault: String) -> Bool {
