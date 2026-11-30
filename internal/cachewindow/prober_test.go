@@ -322,6 +322,14 @@ func TestProberConverges5MinuteTTLAndCancelsLongerAnchors(t *testing.T) {
 	if res.Profile.Key != "pi::openrouter::anthropic/claude-sonnet-4-5" {
 		t.Fatalf("key = %q, unexpected", res.Profile.Key)
 	}
+	// Staged Wave-1 bracketing must stop after 360s MISS and NEVER warm 960s/2160s/3960s anchors.
+	// 1 smoke + 2 wave-1 anchors + <= 4 binary steps = at most 7 warm sessions.
+	runner.mu.Lock()
+	warmCount := runner.nextSession
+	runner.mu.Unlock()
+	if warmCount > 7 {
+		t.Fatalf("expected staged bracketing to avoid warming Wave-2 anchors (warmCalls=%d, want <=7)", warmCount)
+	}
 	diff := math.Abs(float64(res.Profile.EstimatedTTLSec - 300))
 	if diff > 30 {
 		t.Fatalf("EstimatedTTLSec = %d, want within ±30s of 300s (bounds=[%d, %d])",
@@ -565,4 +573,46 @@ func TestProberAllAnchorsHitExceedsMaxWindow(t *testing.T) {
 	if res.Profile.LowerBoundSec != 3960 || res.Profile.UpperBoundSec != 0 || res.Profile.EstimatedTTLSec != 3960 {
 		t.Fatalf("profile = %+v, want lower=3960 upper=0 est=3960", res.Profile)
 	}
+}
+
+func TestProberRejectsSessionResetAndAggregatedTelemetry(t *testing.T) {
+	clock := newVirtualClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
+	defer clock.Close()
+	target := NormalizeTarget("codex", "openai", "gpt-5", "")
+
+	t.Run("silent new session on follow-up fails instead of poisoning MISS", func(t *testing.T) {
+		p := NewProber(probeRunnerFunc(func(_ context.Context, in ProbeTurnInput) (ProbeTurnOutput, error) {
+			if in.SessionID == "" {
+				return ProbeTurnOutput{SessionID: "sess-warm", TotalInputTokens: 4500, TelemetryPresent: true}, nil
+			}
+			return ProbeTurnOutput{SessionID: "sess-new-reset", TotalInputTokens: 4500, TelemetryPresent: true}, nil
+		}))
+		p.NowFunc = clock.Now
+		p.SleepFunc = clock.Sleep
+		res, err := p.StartProbe(context.Background(), target, ProbeOptions{})
+		if !errors.Is(err, ErrProbeSessionReset) {
+			t.Fatalf("err = %v, want ErrProbeSessionReset (res=%+v)", err, res)
+		}
+		if res != nil && len(res.Observations) != 0 {
+			t.Fatalf("must not record observation on session reset, got %+v", res.Observations)
+		}
+	})
+
+	t.Run("aggregated multi-step follow-up fails instead of fake HIT", func(t *testing.T) {
+		p := NewProber(probeRunnerFunc(func(_ context.Context, in ProbeTurnInput) (ProbeTurnOutput, error) {
+			if in.SessionID == "" {
+				return ProbeTurnOutput{SessionID: "sess-1", TotalInputTokens: 4500, TelemetryPresent: true}, nil
+			}
+			return ProbeTurnOutput{SessionID: "sess-1", TotalInputTokens: 9000, CacheReadTokens: 4500, TelemetryPresent: true, AggregatedOnly: true}, nil
+		}))
+		p.NowFunc = clock.Now
+		p.SleepFunc = clock.Sleep
+		res, err := p.StartProbe(context.Background(), target, ProbeOptions{})
+		if !errors.Is(err, ErrProbeAggregatedTelemetry) {
+			t.Fatalf("err = %v, want ErrProbeAggregatedTelemetry (res=%+v)", err, res)
+		}
+		if res != nil && len(res.Observations) != 0 {
+			t.Fatalf("must not record observation on aggregated telemetry, got %+v", res.Observations)
+		}
+	})
 }

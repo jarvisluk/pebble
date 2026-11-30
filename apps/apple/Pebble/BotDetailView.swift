@@ -63,17 +63,17 @@ struct BotDetailView: View {
 
     @ViewBuilder
     private var botContextSummaryCard: some View {
-        if hub.showContextStatsInChat,
+        if hub.showContextStatsInChat(for: botId),
            let session = currentBot?.session,
            (session.lastContextTokens ?? 0) > 0 {
-            let ttl = session.effectiveTtlSec ?? hub.settings?.sessionContext?.fallbackTtlSec ?? 300
+            let ttl = session.effectiveTtlSec ?? hub.effectiveFallbackTtlSec(for: botId)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 8) {
                     Text(hub.t("ctxCurrentContext"))
                         .font(.system(size: AppFont.secondary, weight: .semibold))
                         .foregroundStyle(p.text)
                     Spacer(minLength: 8)
-                    ContextWaterlineBadge(session: session)
+                    ContextWaterlineBadge(session: session, botId: botId)
                 }
                 Text(hub.t("ctxEffectiveTtl", ["ttl": formatContextDurationSec(ttl)]))
                     .font(.system(size: AppFont.caption))

@@ -42,7 +42,7 @@ struct ChatView: View {
         var entries: [TimelineEntry] = []
         for m in list {
             if m.role == "context_rotation" {
-                if hub.showContextStatsInChat {
+                if hub.showContextStatsInChat(for: botId) {
                     entries.append(.message(m))
                 }
                 continue
@@ -293,7 +293,7 @@ struct ChatView: View {
         HStack(spacing: 8) {
             BotAvatar(id: botId, size: 28, index: index, avatar: bot?.avatar, color: bot?.color, busy: bot?.isBusy ?? false)
             Text(name).font(.system(size: AppFont.cardTitle, weight: .bold)).lineLimit(1)
-            ContextWaterlineBadge(session: bot?.session)
+            ContextWaterlineBadge(session: bot?.session, botId: botId)
         }
         .padding(.horizontal, 6)
         .fixedSize(horizontal: true, vertical: false)
@@ -306,7 +306,7 @@ struct ChatView: View {
                 .font(.system(size: AppFont.cardTitle, weight: .semibold))
                 .foregroundStyle(p.text)
                 .lineLimit(1)
-            ContextWaterlineBadge(session: bot?.session)
+            ContextWaterlineBadge(session: bot?.session, botId: botId)
         }
         .fixedSize(horizontal: true, vertical: false)
     }

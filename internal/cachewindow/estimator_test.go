@@ -378,4 +378,71 @@ func TestDecideRotationRules(t *testing.T) {
 			t.Fatalf("unknown rotate: got %+v, want rotate with effectiveTTL=300", dRot)
 		}
 	})
+
+	t.Run("unlearned profile skips rotation on moderate context to break 1h-TTL deadlock", func(t *testing.T) {
+		unknown := Profile{Status: StatusUnknown}
+		// 30k context vs 18k seed = 1.67x (< 2.5x unlearned guard): keep once to observe real HIT/MISS!
+		d := DecideRotation(RotationInput{
+			Profile:              unknown,
+			IdleSec:              360,
+			CurrentContextTokens: 30000,
+			EstSeedTokens:        18000,
+			MinRotateTokens:      24000,
+			FallbackTTLSec:       300,
+			AutoRotateEnabled:    true,
+		})
+		if d.ShouldRotate || d.Reason != "insufficient_token_savings" {
+			t.Fatalf("expected keep to observe real TTL, got %+v", d)
+		}
+	})
+}
+
+func TestZeroHitMissesNeverCollapseTTLOrOverwriteUnsupported(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	// 1. Short-idle passive MISSes with zero HITs must classify as unsupported, NEVER 5s TTL.
+	passiveMisses := []Observation{
+		{Source: SourcePassive, IdleSec: 10, Hit: false, ObservedAt: now.Add(-3 * time.Minute)},
+		{Source: SourcePassive, IdleSec: 12, Hit: false, ObservedAt: now.Add(-2 * time.Minute)},
+		{Source: SourcePassive, IdleSec: 15, Hit: false, ObservedAt: now.Add(-1 * time.Minute)},
+	}
+	p := RecomputeProfile(passiveMisses, now)
+	if p.Status != StatusUnsupported || p.EstimatedTTLSec != 0 {
+		t.Fatalf("expected unsupported/0 on repeated short passive misses, got %+v", p)
+	}
+	if eff := EffectiveTTL(p, 300); eff != 300 {
+		t.Fatalf("EffectiveTTL(unsupported) = %d, want 300", eff)
+	}
+
+	// 2. Manual probe smoke miss followed by passive miss must STAY StatusUnsupported (never StatusProbed 7s).
+	probeThenPassive := []Observation{
+		{Source: SourceProbe, IdleSec: 15, Hit: false, ObservedAt: now.Add(-10 * time.Minute)},
+		{Source: SourcePassive, IdleSec: 120, Hit: false, ObservedAt: now.Add(-1 * time.Minute)},
+	}
+	p2 := RecomputeProfile(probeThenPassive, now)
+	if p2.Status != StatusUnsupported || p2.EstimatedTTLSec != 0 {
+		t.Fatalf("probe smoke miss + passive miss overwrote unsupported: %+v", p2)
+	}
+
+	// 3. Single passive miss at 10s with 0 HITs must not collapse EffectiveTTL below fallback.
+	singleMiss := RecomputeProfile([]Observation{
+		{Source: SourcePassive, IdleSec: 10, Hit: false, ObservedAt: now},
+	}, now)
+	if singleMiss.EstimatedTTLSec != 0 {
+		t.Fatalf("single 0-hit miss EstimatedTTLSec = %d, want 0", singleMiss.EstimatedTTLSec)
+	}
+	if eff := EffectiveTTL(singleMiss, 300); eff != 300 {
+		t.Fatalf("single 0-hit miss EffectiveTTL = %d, want 300", eff)
+	}
+
+	// 4. ClassifyHit rejects zero-cacheRead below 4096 when cacheWrite == 0 (protects 4096-min models).
+	usable, _, _ := ClassifyHit(3000, 3200, 0, 0, true)
+	if usable {
+		t.Fatalf("expected zero cacheRead/cacheWrite below 4096 to be unusable")
+	}
+	// Explicit cacheWrite > 0 below 4096 proves caching is active and missed.
+	usableWithWrite, hitWithWrite, _ := ClassifyHit(3000, 3200, 0, 3200, true)
+	if !usableWithWrite || hitWithWrite {
+		t.Fatalf("expected cacheWrite>0 with cacheRead=0 to be usable MISS, got usable=%v hit=%v", usableWithWrite, hitWithWrite)
+	}
 }

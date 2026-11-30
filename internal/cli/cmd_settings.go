@@ -66,6 +66,7 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		autoRotate := fs.Bool("auto-rotate", true, "enable cache-aware automatic session rotation")
 		recentMessages := fs.Int("recent-messages", 16, "number of recent messages seeded into new sessions (0-100)")
 		minRotateTokens := fs.Int("min-rotate-tokens", 24000, "minimum context tokens before auto-rotation triggers")
+		seedMaxChars := fs.Int("seed-max-chars", 28000, "maximum seed characters carried into rotated sessions")
 		fallbackTTLSec := fs.Int("fallback-ttl-sec", 300, "fallback cache TTL in seconds before a profile is learned")
 		showContextStats := fs.Bool("show-context-stats", false, "show context cache hit rate and rotation stats in chat")
 		dryRun := fs.Bool("dry-run", false, "validate and preview impact without applying changes")
@@ -170,6 +171,9 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		}
 		if visited["min-rotate-tokens"] {
 			scPayload["minRotateTokens"] = *minRotateTokens
+		}
+		if visited["seed-max-chars"] {
+			scPayload["seedMaxChars"] = *seedMaxChars
 		}
 		if visited["fallback-ttl-sec"] {
 			scPayload["fallbackTtlSec"] = *fallbackTTLSec

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,16 +23,18 @@ const (
 	ProbePhaseFailed       = "failed"
 
 	DefaultSmokeDelaySec  = 15
-	DefaultMaxBinarySteps = 6
+	DefaultMaxBinarySteps = 4
 	DefaultStepAlignSec   = 15
 	DefaultMinBracketSec  = 30
 
 	smokeMinCacheReadTokens = 500
 	smokeMinHitRatio        = 0.35
+	firstWaveAnchorCount    = 2
 )
 
-// DefaultAnchorDelaysSec defines the default staggered parallel bracketing anchors:
-// 2m, 6m, 16m, 36m, 66m.
+// DefaultAnchorDelaysSec defines the default staged bracketing anchors:
+// Wave 1 (2m, 6m) runs first; Wave 2 (16m, 36m, 66m) only launches if Wave 1 hits,
+// avoiding wasted warmups on standard 5-minute TTL providers.
 var DefaultAnchorDelaysSec = []int{120, 360, 960, 2160, 3960}
 
 // ErrProbeAlreadyRunning is returned when a probe is already in flight for the same ProfileKey.
@@ -39,6 +42,15 @@ var ErrProbeAlreadyRunning = errors.New("probe already running for profile")
 
 // ErrNilProbeRunner is returned when Prober is invoked without a ProbeRunner.
 var ErrNilProbeRunner = errors.New("probe runner is nil")
+
+// ErrProbeMissingSessionID is returned when the warm probe turn does not return a session ID.
+var ErrProbeMissingSessionID = errors.New("probe warm turn did not return a session ID")
+
+// ErrProbeSessionReset is returned when the follow-up turn silently started a new session.
+var ErrProbeSessionReset = errors.New("probe follow-up started a new session instead of resuming")
+
+// ErrProbeAggregatedTelemetry is returned when a probe turn triggered tools and returned aggregated multi-step usage.
+var ErrProbeAggregatedTelemetry = errors.New("probe turn returned multi-step aggregated telemetry")
 
 // ProbeTurnInput is passed to ProbeRunner.RunProbeTurn for both warm and follow-up turns.
 type ProbeTurnInput struct {
@@ -54,6 +66,7 @@ type ProbeTurnOutput struct {
 	CacheReadTokens  int
 	CacheWriteTokens int
 	TelemetryPresent bool
+	AggregatedOnly   bool
 }
 
 // ProbeRunner executes probe turns against an underlying harness runtime.
@@ -298,7 +311,10 @@ func (p *Prober) StartProbe(ctx context.Context, target Target, opts ProbeOption
 	hi := 0
 	emit(ProbePhaseSmoke, 0, lo, hi, &smokeObs, StatusLearning, fmt.Sprintf("smoke test hit at %ds", cfg.smokeDelaySec))
 
-	// Step 1: Staggered parallel bracketing.
+	// Step 1: Staged parallel bracketing.
+	// Run short anchors first (Wave 1, up to 2 anchors) before launching longer
+	// anchors (Wave 2). Standard 5-minute TTL providers miss at 360s and never
+	// pay cold-start warmup tokens for 16m/36m/66m anchors.
 	anchors := filterAnchors(cfg.anchorsSec, cfg.smokeDelaySec)
 	if len(anchors) > 0 {
 		emit(ProbePhaseBracketing, stepCounter, lo, hi, nil, StatusLearning, fmt.Sprintf("probing %d bracket anchors", len(anchors)))
@@ -308,68 +324,86 @@ func (p *Prober) StartProbe(ctx context.Context, target Target, opts ProbeOption
 			err error
 		}
 
-		anchorCancels := make([]context.CancelFunc, len(anchors))
-		anchorChs := make([]chan anchorOutcome, len(anchors))
-		var wg sync.WaitGroup
-
-		for i, delaySec := range anchors {
-			aCtx, aCancel := context.WithCancel(probeCtx)
-			anchorCancels[i] = aCancel
-			ch := make(chan anchorOutcome, 1)
-			anchorChs[i] = ch
-			nonce := makeNonce(runID, "anchor", i)
-			wg.Add(1)
-			go func(ctx context.Context, n string, d int, out chan<- anchorOutcome) {
-				defer wg.Done()
-				obs, _, _, runErr := p.runSingleProbe(ctx, target, n, d)
-				out <- anchorOutcome{obs: obs, err: runErr}
-			}(aCtx, nonce, delaySec, ch)
+		var waves [][]int
+		if len(anchors) > firstWaveAnchorCount {
+			waves = [][]int{anchors[:firstWaveAnchorCount], anchors[firstWaveAnchorCount:]}
+		} else {
+			waves = [][]int{anchors}
 		}
 
-		cancelRemaining := func(fromIdx int) {
-			for j := fromIdx; j < len(anchorCancels); j++ {
-				anchorCancels[j]()
-			}
-		}
-
+		anchorIdx := 0
 		var step1Err error
-		for i, delaySec := range anchors {
-			var res anchorOutcome
-			select {
-			case res = <-anchorChs[i]:
-			case <-probeCtx.Done():
-				cancelRemaining(0)
-				wg.Wait()
-				return cancelledResult(lo, hi, probeCtx.Err())
+	waveLoop:
+		for _, wave := range waves {
+			anchorCancels := make([]context.CancelFunc, len(wave))
+			anchorChs := make([]chan anchorOutcome, len(wave))
+			var wg sync.WaitGroup
+
+			for i, delaySec := range wave {
+				aCtx, aCancel := context.WithCancel(probeCtx)
+				anchorCancels[i] = aCancel
+				ch := make(chan anchorOutcome, 1)
+				anchorChs[i] = ch
+				nonce := makeNonce(runID, "anchor", anchorIdx)
+				anchorIdx++
+				wg.Add(1)
+				go func(ctx context.Context, n string, d int, out chan<- anchorOutcome) {
+					defer wg.Done()
+					obs, _, _, runErr := p.runSingleProbe(ctx, target, n, d)
+					out <- anchorOutcome{obs: obs, err: runErr}
+				}(aCtx, nonce, delaySec, ch)
 			}
 
-			if res.err != nil {
-				cancelRemaining(0)
-				wg.Wait()
-				if probeCtx.Err() != nil {
+			cancelRemaining := func(fromIdx int) {
+				for j := fromIdx; j < len(anchorCancels); j++ {
+					anchorCancels[j]()
+				}
+			}
+
+			bracketFound := false
+			for i, delaySec := range wave {
+				var res anchorOutcome
+				select {
+				case res = <-anchorChs[i]:
+				case <-probeCtx.Done():
+					cancelRemaining(0)
+					wg.Wait()
 					return cancelledResult(lo, hi, probeCtx.Err())
 				}
-				step1Err = res.err
+
+				if res.err != nil {
+					cancelRemaining(0)
+					wg.Wait()
+					if probeCtx.Err() != nil {
+						return cancelledResult(lo, hi, probeCtx.Err())
+					}
+					step1Err = res.err
+					break
+				}
+
+				stepCounter++
+				observations = append(observations, res.obs)
+				if res.obs.Hit {
+					lo = delaySec
+					emit(ProbePhaseBracketing, stepCounter, lo, hi, &res.obs, StatusLearning, fmt.Sprintf("anchor %ds hit", delaySec))
+					continue
+				}
+
+				// First MISS establishes upper bound; immediately cancel longer anchors in this wave and skip later waves.
+				hi = delaySec
+				bracketFound = true
+				cancelRemaining(i + 1)
+				emit(ProbePhaseBracketing, stepCounter, lo, hi, &res.obs, StatusLearning, fmt.Sprintf("anchor %ds missed, cancelling longer anchors", delaySec))
 				break
 			}
 
-			stepCounter++
-			observations = append(observations, res.obs)
-			if res.obs.Hit {
-				lo = delaySec
-				emit(ProbePhaseBracketing, stepCounter, lo, hi, &res.obs, StatusLearning, fmt.Sprintf("anchor %ds hit", delaySec))
-				continue
+			cancelRemaining(0)
+			wg.Wait()
+
+			if step1Err != nil || bracketFound {
+				break waveLoop
 			}
-
-			// First MISS establishes upper bound; immediately cancel all longer anchors.
-			hi = delaySec
-			cancelRemaining(i + 1)
-			emit(ProbePhaseBracketing, stepCounter, lo, hi, &res.obs, StatusLearning, fmt.Sprintf("anchor %ds missed, cancelling longer anchors", delaySec))
-			break
 		}
-
-		cancelRemaining(0)
-		wg.Wait()
 
 		if step1Err != nil {
 			return failedResult(lo, hi, step1Err)
@@ -462,6 +496,10 @@ func (p *Prober) runSingleProbe(ctx context.Context, target Target, nonce string
 	if err != nil {
 		return Observation{}, ProbeTurnOutput{}, 0, err
 	}
+	warmSID := strings.TrimSpace(warmOut.SessionID)
+	if warmSID == "" {
+		return Observation{}, ProbeTurnOutput{}, 0, ErrProbeMissingSessionID
+	}
 
 	if delaySec > 0 {
 		if err := p.sleep(ctx, time.Duration(delaySec)*time.Second); err != nil {
@@ -471,11 +509,17 @@ func (p *Prober) runSingleProbe(ctx context.Context, target Target, nonce string
 
 	probeOut, err := p.runner.RunProbeTurn(ctx, ProbeTurnInput{
 		Target:    target,
-		SessionID: warmOut.SessionID,
+		SessionID: warmSID,
 		Prompt:    ProbeFollowUpPrompt,
 	})
 	if err != nil {
 		return Observation{}, ProbeTurnOutput{}, 0, err
+	}
+	if followSID := strings.TrimSpace(probeOut.SessionID); followSID != "" && followSID != warmSID {
+		return Observation{}, ProbeTurnOutput{}, 0, fmt.Errorf("%w (warm=%s, followUp=%s)", ErrProbeSessionReset, warmSID, followSID)
+	}
+	if probeOut.AggregatedOnly {
+		return Observation{}, ProbeTurnOutput{}, 0, ErrProbeAggregatedTelemetry
 	}
 
 	prevTokens := warmOut.TotalInputTokens

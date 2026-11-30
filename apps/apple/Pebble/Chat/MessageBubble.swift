@@ -33,7 +33,7 @@ struct MessageBubble: View {
             let clock = formatClockTime(msg.createdAt)
             let toolCalls = countToolCalls(msg.tools)
             let dur = formatDurationMs(msg.durationMs)
-            let contextMeta = hub.showContextStatsInChat
+            let contextMeta = hub.showContextStatsInChat(for: botId)
                 ? formatAssistantContextFooter(msg: msg, hub: hub)
                 : nil
             let meta = [
@@ -93,7 +93,7 @@ struct MessageBubble: View {
                 }
             }
         case "context_rotation":
-            if hub.showContextStatsInChat {
+            if hub.showContextStatsInChat(for: botId) {
                 ContextRotationDivider(msg: msg, inSidebar: inSidebar)
             } else {
                 EmptyView()

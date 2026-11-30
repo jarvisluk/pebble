@@ -160,13 +160,11 @@ fun formatPercent(rate: Double): String {
 fun ContextRotationRecord.effectiveNewContextTokens(): Int =
     if (actualFirstTurnContextTokens > 0) actualFirstTurnContextTokens else estSeedTokens
 
-fun ContextRotationRecord.effectiveSavedTokens(): Int =
-    if (savedTokens > 0) {
-        savedTokens
-    } else {
-        val nextTok = effectiveNewContextTokens()
-        if (prevContextTokens > 0 && nextTok > 0) (prevContextTokens - nextTok).coerceAtLeast(0) else 0
-    }
+fun ContextRotationRecord.effectiveSavedTokens(): Int {
+    if (actualFirstTurnContextTokens <= 0) return 0
+    if (savedTokens != 0) return savedTokens
+    return if (prevContextTokens > 0) prevContextTokens - actualFirstTurnContextTokens else 0
+}
 
 data class ContextThermalInfo(
     val contextTokens: Int,

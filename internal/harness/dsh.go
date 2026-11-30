@@ -520,6 +520,7 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 
 	var texts strings.Builder
 	cancelled := false
+	sawToolCall := false
 	var cancelDeadline <-chan time.Time
 	for {
 		select {
@@ -542,6 +543,7 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 					}
 				}
 			case "tool_call":
+				sawToolCall = true
 				if opts.OnToolUse != nil {
 					opts.OnToolUse(u.Title)
 				}
@@ -551,6 +553,9 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 			for drained := false; !drained; {
 				select {
 				case u := <-updates:
+					if u.SessionUpdate == "tool_call" {
+						sawToolCall = true
+					}
 					if u.SessionUpdate == "agent_message_chunk" && u.Content.Type == "text" {
 						texts.WriteString(u.Content.Text)
 						if opts.OnText != nil && u.Content.Text != "" {
@@ -568,6 +573,7 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 			var res struct {
 				StopReason string `json:"stopReason"`
 				Usage      *struct {
+					TotalTokens         int `json:"totalTokens"`
 					InputTokens         int `json:"inputTokens"`
 					OutputTokens        int `json:"outputTokens"`
 					CachedReadTokens    int `json:"cachedReadTokens"`
@@ -593,6 +599,16 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 				if usage.CacheWriteTokens == 0 && res.Usage.CacheCreationTokens > 0 {
 					usage.CacheWriteTokens = res.Usage.CacheCreationTokens
 				}
+				usage.InputIncludesCache = acpInputIncludesCache(
+					res.Usage.TotalTokens,
+					usage.InputTokens,
+					usage.OutputTokens,
+					usage.CacheReadTokens,
+					usage.CacheWriteTokens,
+				)
+			}
+			if sawToolCall && usage.FirstStep == nil {
+				usage.AggregatedOnly = true
 			}
 			return finish(partial, text, usage, started), nil
 		}

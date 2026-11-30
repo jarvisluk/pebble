@@ -121,11 +121,11 @@ struct BotInfoSheet: View {
                     }
                     LabeledContent(hub.t("statTurns"), value: "\(active?.session?.turnCount ?? 0)")
                     LabeledContent(hub.t("statCost"), value: String(format: "$%.4f", active?.session?.totalCostUsd ?? 0))
-                    if hub.showContextStatsInChat,
+                    if hub.showContextStatsInChat(for: botId, override: active?.sessionContext),
                        let session = active?.session,
                        (session.lastContextTokens ?? 0) > 0 {
                         LabeledContent(hub.t("ctxCurrentContext")) {
-                            ContextWaterlineBadge(session: session)
+                            ContextWaterlineBadge(session: session, botId: botId, sessionContextOverride: active?.sessionContext)
                         }
                     }
                 }
@@ -327,25 +327,29 @@ struct BotInfoSheet: View {
         let n = editName.trimmingCharacters(in: .whitespaces)
         guard !n.isEmpty else { err = hub.t("nameRequired"); return }
         let trimmedRM = editRecentMessages.trimmingCharacters(in: .whitespacesAndNewlines)
+        let origRM = active?.sessionContext?.recentMessages.map(String.init) ?? ""
+        let rmChanged = trimmedRM != origRM
         var scOverride: SessionContextConfig? = nil
         var clearSC = false
-        if trimmedRM.isEmpty {
-            if var existing = active?.sessionContext {
-                if existing.autoRotate != nil || existing.minRotateTokens != nil || existing.seedMaxChars != nil || existing.fallbackTtlSec != nil || existing.showContextStats != nil {
-                    existing.recentMessages = nil
-                    scOverride = existing
-                } else {
-                    clearSC = true
+        if rmChanged {
+            if trimmedRM.isEmpty {
+                if var existing = active?.sessionContext {
+                    if existing.autoRotate != nil || existing.minRotateTokens != nil || existing.seedMaxChars != nil || existing.fallbackTtlSec != nil || existing.showContextStats != nil {
+                        existing.recentMessages = nil
+                        scOverride = existing
+                    } else {
+                        clearSC = true
+                    }
                 }
+            } else {
+                guard let rmVal = Int(trimmedRM), rmVal >= 0, rmVal <= 100 else {
+                    err = hub.t("sessionContextInvalidNumber")
+                    return
+                }
+                var cfg = active?.sessionContext ?? SessionContextConfig()
+                cfg.recentMessages = rmVal
+                scOverride = cfg
             }
-        } else {
-            guard let rmVal = Int(trimmedRM), rmVal >= 0 else {
-                err = hub.t("sessionContextInvalidNumber")
-                return
-            }
-            var cfg = active?.sessionContext ?? SessionContextConfig()
-            cfg.recentMessages = min(100, rmVal)
-            scOverride = cfg
         }
         err = ""
         saving = true

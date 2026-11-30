@@ -14,7 +14,7 @@ const ProbeFollowUpPrompt = "Confirm with exactly: OK. Do not call any tools."
 
 const (
 	probeInstruction = "Do not call any tools. Reply with exactly: OK"
-	probeRecordCount = 73
+	probeRecordCount = 78
 )
 
 var (
@@ -49,7 +49,7 @@ func BuildProbePrompt(nonce string) string {
 	}
 
 	var b strings.Builder
-	b.Grow(19500)
+	b.Grow(15000)
 
 	fmt.Fprintf(&b, "Prompt Cache Calibration Reference\n")
 	fmt.Fprintf(&b, "Nonce: %s\n", nonce)
@@ -58,7 +58,6 @@ func BuildProbePrompt(nonce string) string {
 
 	for i := 0; i < probeRecordCount; i++ {
 		h1 := deriveBlock(nonce, i, 0)
-		h2 := deriveBlock(nonce, i, 1)
 
 		svc := probeServices[int(h1[0])%len(probeServices)]
 		region := probeRegions[int(h1[1])%len(probeRegions)]
@@ -72,13 +71,11 @@ func BuildProbePrompt(nonce string) string {
 		shardID := binary.BigEndian.Uint16(h1[12:14]) % 4096
 		bytesCount := 4096 + (binary.BigEndian.Uint32(h1[14:18]) % 9500000)
 
-		sigA := hex.EncodeToString(h1[18:28])
-		sigB := hex.EncodeToString(h2[0:10])
-		sigC := hex.EncodeToString(h2[10:18])
+		sig := hex.EncodeToString(h1[18:26])
 
 		fmt.Fprintf(&b,
-			"[rec-%03d] service=%s.%s peer=%s region=%s state=%s topic=%s/%s shard=%04d epoch=%06d latency_ms=%d bytes=%d digest=%s-%s-%s\n",
-			i, svc, topic, secondary, region, state, topic, altTopic, shardID, epoch, latencyMs, bytesCount, sigA, sigB, sigC,
+			"[rec-%03d] service=%s.%s peer=%s region=%s state=%s topic=%s/%s shard=%04d epoch=%06d latency_ms=%d bytes=%d digest=%s\n",
+			i, svc, topic, secondary, region, state, topic, altTopic, shardID, epoch, latencyMs, bytesCount, sig,
 		)
 	}
 

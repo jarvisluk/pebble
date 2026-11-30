@@ -190,6 +190,23 @@ final class HubStore {
     var isConnected: Bool { connState == .connected }
     var showContextStatsInChat: Bool { settings?.sessionContext?.showContextStats == true }
 
+    func showContextStatsInChat(for botId: String?, override: SessionContextConfig? = nil) -> Bool {
+        if let v = override?.showContextStats { return v }
+        if let botId, let v = bots.first(where: { $0.id == botId })?.sessionContext?.showContextStats {
+            return v
+        }
+        return showContextStatsInChat
+    }
+
+    func effectiveFallbackTtlSec(for botId: String?, override: SessionContextConfig? = nil) -> Int {
+        if let v = override?.fallbackTtlSec, v > 0 { return v }
+        if let botId, let v = bots.first(where: { $0.id == botId })?.sessionContext?.fallbackTtlSec, v > 0 {
+            return v
+        }
+        if let v = settings?.sessionContext?.fallbackTtlSec, v > 0 { return v }
+        return 300
+    }
+
     func normalizeEndpointURL(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)

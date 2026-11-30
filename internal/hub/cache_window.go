@@ -12,8 +12,22 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const maxConcurrentCacheProbes = 2
+
+// ErrTooManyActiveProbes is returned when starting another active probe would
+// exceed maxConcurrentCacheProbes.
+var ErrTooManyActiveProbes = errors.New("too many active cache probes running")
+
+type activeHubProbe struct {
+	cancel  context.CancelFunc
+	done    chan struct{}
+	deleted atomic.Bool
+	harness string
+}
 
 // CacheProbeJob represents the live status of a manually triggered prompt cache window probe.
 type CacheProbeJob struct {
@@ -183,11 +197,14 @@ func (r *hubProbeRunner) RunProbeTurn(ctx context.Context, in cachewindow.ProbeT
 		Prompt:         in.Prompt,
 		SessionID:      in.SessionID,
 		NoPool:         true,
+		ProbeMode:      true,
 		PermissionMode: config.PermissionModePlan,
 	})
 	if err != nil {
 		if isFollowUp {
 			r.releaseSession(runner, meta, in.SessionID)
+		} else if res != nil && strings.TrimSpace(res.SessionID) != "" {
+			r.releaseSession(runner, meta, res.SessionID)
 		}
 		cleanupOnExit()
 		return cachewindow.ProbeTurnOutput{}, err
@@ -221,13 +238,8 @@ func (r *hubProbeRunner) RunProbeTurn(ctx context.Context, in cachewindow.ProbeT
 	}
 
 	totalInput, cacheRead, cacheWrite, exact := res.Usage.FirstStepTelemetry()
-	if !exact {
-		totalInput = res.Usage.TotalInputTokens()
-		cacheRead = res.Usage.CacheReadTokens
-		cacheWrite = res.Usage.CacheWriteTokens
-	}
-	telemetryPresent := cacheRead > 0 || cacheWrite > 0 ||
-		(totalInput > 0 && harnessSupportsCacheTelemetry(in.Target.Harness))
+	telemetryPresent := exact && (cacheRead > 0 || cacheWrite > 0 ||
+		(totalInput > 0 && harnessSupportsCacheTelemetry(in.Target.Harness)))
 
 	return cachewindow.ProbeTurnOutput{
 		SessionID:        sessID,
@@ -235,6 +247,7 @@ func (r *hubProbeRunner) RunProbeTurn(ctx context.Context, in cachewindow.ProbeT
 		CacheReadTokens:  cacheRead,
 		CacheWriteTokens: cacheWrite,
 		TelemetryPresent: telemetryPresent,
+		AggregatedOnly:   !exact,
 	}, nil
 }
 
@@ -359,6 +372,15 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 		h.lanesMu.RUnlock()
 	}
 
+	// When no explicit provider was passed, derive canonical provider from bot/CLI
+	// env (e.g. ANTHROPIC_BASE_URL, OPENAI_BASE_URL, Bedrock, Vertex) so probing a
+	// custom-gateway bot never overwrites the official provider's cache profile.
+	if provider == "" {
+		if derived := harness.ProviderFromEnv(harnessKind, botEnv); derived != "" {
+			provider = derived
+		}
+	}
+
 	target := cachewindow.NormalizeTarget(harnessKind, provider, "", rawModel)
 	profileKey := target.Key()
 	execModel := resolveProbeModelArg(target.Harness, provider, rawModel)
@@ -387,8 +409,26 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 		h.closeMu.Unlock()
 		return CacheProbeJob{}, cachewindow.ErrProbeAlreadyRunning
 	}
+	if len(h.probeJobs) >= maxConcurrentCacheProbes {
+		h.probeJobsMu.Unlock()
+		h.closeMu.Unlock()
+		return CacheProbeJob{}, ErrTooManyActiveProbes
+	}
+	probeCtx, probeCancel := context.WithCancel(bgCtx)
+	runHandle := &activeHubProbe{
+		cancel:  probeCancel,
+		done:    make(chan struct{}),
+		harness: target.Harness,
+	}
 	h.probeJobs[profileKey] = initialJob
+	if h.probeRuns == nil {
+		h.probeRuns = make(map[string]*activeHubProbe)
+	}
+	h.probeRuns[profileKey] = runHandle
 	h.probeJobsMu.Unlock()
+	h.activeEphemeralMu.Lock()
+	h.activeEphemeral[target.Harness]++
+	h.activeEphemeralMu.Unlock()
 	h.bgWG.Add(1)
 	h.closeMu.Unlock()
 
@@ -411,6 +451,9 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 		savedObs   int
 	)
 	opts.OnProgress = func(prog cachewindow.ProbeProgress) {
+		if runHandle.deleted.Load() {
+			return
+		}
 		if prog.LatestObservation != nil && h.store != nil {
 			h.appendProbeObservation(target, *prog.LatestObservation)
 			savedObsMu.Lock()
@@ -452,16 +495,26 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 
 	go func() {
 		defer h.bgWG.Done()
+		defer close(runHandle.done)
+		defer probeCancel()
+		defer func() {
+			h.activeEphemeralMu.Lock()
+			if h.activeEphemeral[target.Harness] > 0 {
+				h.activeEphemeral[target.Harness]--
+			}
+			h.activeEphemeralMu.Unlock()
+			h.flushPendingReload(target.Harness)
+		}()
 		defer func() {
 			if m := h.probeRunner.unregisterRun(profileKey); m != nil {
 				m.cleanup(runner)
 			}
 		}()
 
-		res, runErr := h.cacheProber.StartProbe(bgCtx, target, opts)
+		res, runErr := h.cacheProber.StartProbe(probeCtx, target, opts)
 
-		// Persist any observations not already saved via OnProgress.
-		if h.store != nil && res != nil {
+		// Persist observations and final profile unless the profile was explicitly deleted while probing.
+		if !runHandle.deleted.Load() && h.store != nil && res != nil {
 			savedObsMu.Lock()
 			already := savedObs
 			savedObsMu.Unlock()
@@ -481,6 +534,9 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 		h.probeJobsMu.Lock()
 		lastJob := h.probeJobs[profileKey]
 		delete(h.probeJobs, profileKey)
+		if cur, ok := h.probeRuns[profileKey]; ok && cur == runHandle {
+			delete(h.probeRuns, profileKey)
+		}
 		h.probeJobsMu.Unlock()
 
 		finalJob := CacheProbeJob{
@@ -530,13 +586,28 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 // CancelCacheWindowProbe cancels an in-flight manual probe for profileKey.
 func (h *Hub) CancelCacheWindowProbe(profileKey string) bool {
 	profileKey = strings.TrimSpace(profileKey)
-	if profileKey == "" || h.cacheProber == nil {
+	if profileKey == "" {
 		return false
 	}
-	return h.cacheProber.CancelProbe(profileKey)
+	cancelled := false
+	h.probeJobsMu.Lock()
+	if run, ok := h.probeRuns[profileKey]; ok {
+		run.cancel()
+		cancelled = true
+	}
+	h.probeJobsMu.Unlock()
+	if h.cacheProber != nil && h.cacheProber.CancelProbe(profileKey) {
+		cancelled = true
+	}
+	return cancelled
 }
 
 func (h *Hub) cancelAllCacheProbes() {
+	h.probeJobsMu.Lock()
+	for _, run := range h.probeRuns {
+		run.cancel()
+	}
+	h.probeJobsMu.Unlock()
 	if h.cacheProber == nil {
 		return
 	}
@@ -545,13 +616,30 @@ func (h *Hub) cancelAllCacheProbes() {
 	}
 }
 
-// DeleteCacheWindowProfile cancels any active probe and removes persisted profile + observations.
+// DeleteCacheWindowProfile cancels any active probe, waits for it to wind down
+// (preventing resurrection on goroutine exit), and removes persisted profile + observations.
 func (h *Hub) DeleteCacheWindowProfile(profileKey string) error {
 	profileKey = strings.TrimSpace(profileKey)
 	if profileKey == "" {
 		return errors.New("profileKey is required")
 	}
-	h.CancelCacheWindowProbe(profileKey)
+	var waitDone chan struct{}
+	h.probeJobsMu.Lock()
+	if run, ok := h.probeRuns[profileKey]; ok {
+		run.deleted.Store(true)
+		run.cancel()
+		waitDone = run.done
+	}
+	h.probeJobsMu.Unlock()
+	if h.cacheProber != nil {
+		h.cacheProber.CancelProbe(profileKey)
+	}
+	if waitDone != nil {
+		select {
+		case <-waitDone:
+		case <-time.After(5 * time.Second):
+		}
+	}
 	if h.store == nil {
 		return nil
 	}
@@ -581,13 +669,14 @@ func (h *Hub) appendProbeObservation(target cachewindow.Target, o cachewindow.Ob
 	})
 }
 
-func (h *Hub) recordPassiveCacheObservation(target cachewindow.Target, idleSec int, hit bool, contextTokens, cacheRead, cacheWrite int) {
+func (h *Hub) recordPassiveCacheObservation(botID string, target cachewindow.Target, idleSec int, hit bool, contextTokens, cacheRead, cacheWrite int) {
 	if h.store == nil {
 		return
 	}
 	now := h.now().UTC()
 	_, err := h.store.AppendCacheWindowObservation(state.CacheWindowObservation{
 		ProfileKey:       target.Key(),
+		BotID:            botID,
 		Harness:          target.Harness,
 		Provider:         target.Provider,
 		Model:            target.Model,
@@ -618,7 +707,7 @@ func (h *Hub) recomputeAndUpsertProfile(target cachewindow.Target, markProbed bo
 		obs = append(obs, stateObsToCacheWindow(row))
 	}
 	prof := cachewindow.RecomputeProfileForTarget(target, obs, now)
-	if markProbed && (prof.LowerBoundSec > 0 || prof.UpperBoundSec > 0) {
+	if markProbed && prof.Status != cachewindow.StatusUnsupported && prof.LowerBoundSec > 0 {
 		prof.Status = cachewindow.StatusProbed
 		if prof.LastProbedAt.IsZero() {
 			prof.LastProbedAt = now

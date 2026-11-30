@@ -250,6 +250,22 @@ class PebbleStore(context: Context) {
     val showContextStatsInChat: Boolean
         get() = settings?.sessionContext?.showContextStats == true
 
+    fun showContextStatsInChatFor(botId: String?, override: SessionContextConfig? = null): Boolean {
+        override?.showContextStats?.let { return it }
+        if (botId != null) {
+            bots.firstOrNull { it.id == botId }?.sessionContext?.showContextStats?.let { return it }
+        }
+        return showContextStatsInChat
+    }
+
+    fun effectiveFallbackTtlSecFor(botId: String?, override: SessionContextConfig? = null): Int {
+        override?.fallbackTtlSec?.takeIf { it > 0 }?.let { return it }
+        if (botId != null) {
+            bots.firstOrNull { it.id == botId }?.sessionContext?.fallbackTtlSec?.takeIf { it > 0 }?.let { return it }
+        }
+        return settings?.sessionContext?.fallbackTtlSec?.takeIf { it > 0 } ?: 300
+    }
+
     fun updateThemePref(value: String) {
         themePref = value
         prefs.edit().putString("pebble.theme", value).apply()
@@ -347,7 +363,18 @@ class PebbleStore(context: Context) {
     internal fun pushIncoming(botId: String, msg: ChatMessage) {
         val list = msgs[botId].orEmpty()
         if (list.any { it.id == msg.id }) return
-        msgs[botId] = list + msg
+        val sid = msg.sessionId
+        val next = if (msg.role == "context_rotation" && !sid.isNullOrEmpty() && (msg.turn ?: 0) == 0) {
+            val insertAt = list.indexOfFirst { it.sessionId == sid && it.role != "context_rotation" }
+            if (insertAt >= 0) {
+                list.toMutableList().apply { add(insertAt, msg) }
+            } else {
+                list + msg
+            }
+        } else {
+            list + msg
+        }
+        msgs[botId] = next
         if (msg.role != "system" && msg.role != "context_rotation") {
             last[botId] = msg
             if (activeChat != botId) {

@@ -102,8 +102,6 @@ func computeBotContextThermalState(
 func formatAssistantContextFooter(msg: ChatMessage, hub: HubStore) -> String? {
     let ctx = msg.contextTokens ?? 0
     let hasRate = msg.cacheHitRate != nil
-    let cacheRead = msg.cacheReadTokens ?? 0
-    let cacheWrite = msg.cacheWriteTokens ?? 0
     guard ctx > 0 || hasRate else { return nil }
 
     var parts: [String] = []
@@ -111,6 +109,9 @@ func formatAssistantContextFooter(msg: ChatMessage, hub: HubStore) -> String? {
         parts.append(hub.t("ctxMsgTokens", ["tokens": formatCompactTokens(ctx)]))
     }
 
+    // Strictly rely on server-computed Step-1 cacheHitRate; never fall back to
+    // cacheRead/ctx when nil (backend intentionally clears cacheHitRate on
+    // AggregatedOnly multi-step turns to avoid reporting fake intra-turn hits).
     if let rate = msg.cacheHitRate, rate.isFinite {
         let normalized = rate > 1.0 && rate <= 100.0 ? rate / 100.0 : rate
         if normalized > 0.005 {
@@ -118,11 +119,6 @@ func formatAssistantContextFooter(msg: ChatMessage, hub: HubStore) -> String? {
         } else {
             parts.append(hub.t("ctxMsgCold"))
         }
-    } else if cacheRead > 0, ctx > 0 {
-        let rate = min(1.0, Double(cacheRead) / Double(ctx))
-        parts.append(hub.t("ctxMsgCached", ["pct": formatHitRatePercent(rate)]))
-    } else if cacheWrite > 0 {
-        parts.append(hub.t("ctxMsgCold"))
     }
 
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -133,19 +129,21 @@ struct ContextWaterlineBadge: View {
     @Environment(\.palette) private var p
     @Environment(\.hubWindowVisible) private var windowVisible
     var session: SessionRecord?
+    var botId: String? = nil
+    var sessionContextOverride: SessionContextConfig? = nil
 
     @State private var now = Date()
 
     private var state: BotContextThermalState? {
         computeBotContextThermalState(
             session: session,
-            fallbackTtlSec: hub.settings?.sessionContext?.fallbackTtlSec,
+            fallbackTtlSec: hub.effectiveFallbackTtlSec(for: botId, override: sessionContextOverride),
             now: now
         )
     }
 
     var body: some View {
-        if hub.showContextStatsInChat, let st = state {
+        if hub.showContextStatsInChat(for: botId, override: sessionContextOverride), let st = state {
             let thermal = hub.t(st.isHot ? "ctxThermalHot" : "ctxThermalCold")
             let label = "\(formatCompactTokens(st.tokens)) · \(thermal)"
             Text(label)

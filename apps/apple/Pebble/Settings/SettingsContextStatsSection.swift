@@ -80,8 +80,10 @@ extension SettingsContextTab {
             return formatCompactTokens(stats.avgFirstTurnContextTokens)
         }()
         let savedTokensValue: String = {
-            guard let stats, stats.totalSavedTokens > 0 else { return "—" }
-            return formatCompactTokens(stats.totalSavedTokens)
+            guard let stats else { return "—" }
+            if stats.totalSavedTokens > 0 { return formatCompactTokens(stats.totalSavedTokens) }
+            if stats.totalSavedTokens < 0 { return "-\(formatCompactTokens(abs(stats.totalSavedTokens)))" }
+            return "0"
         }()
         let hasSaved = (stats?.totalSavedTokens ?? 0) > 0
 

@@ -127,7 +127,7 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 
 	resolvedProvider := p.provider
 	if resolvedProvider == "" {
-		resolvedProvider = providerFromBaseURL("OPENAI_BASE_URL", "openai", "openai.com", opts.ExtraEnv, bot.Env)
+		resolvedProvider = codexProviderFromEnv(opts.ExtraEnv, bot.Env)
 	}
 	resolvedModel := p.appliedModel
 	if m := strings.TrimSpace(bot.Model); m != "" && m != "default" {
@@ -139,15 +139,26 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 		Provider:  resolvedProvider,
 		Model:     resolvedModel,
 	}
+	baseTotalIn := p.prevTotalInput
+	baseTotalOut := p.prevTotalOutput
+	baseTotalCached := p.prevTotalCacheRead
+	hasTotalBaseline := p.hasTotalBaseline || opts.SessionID == ""
 	var (
-		textBuf     strings.Builder
-		fallbackMsg string
-		tools       []string
-		usage       = Usage{InputIncludesCache: true}
-		turnID      string
-		turnDone    bool
-		turnFailed  string
-		interrupted bool
+		textBuf           strings.Builder
+		fallbackMsg       string
+		tools             []string
+		usage             = Usage{InputIncludesCache: true}
+		stepSumIn         int
+		stepSumOut        int
+		stepSumCached     int
+		hasLatestTotal    bool
+		latestTotalIn     int
+		latestTotalOut    int
+		latestTotalCached int
+		turnID            string
+		turnDone          bool
+		turnFailed        string
+		interrupted       bool
 	)
 
 	onNotify := func(msg rpcMessage) {
@@ -235,25 +246,36 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 						}
 						lastCopy := step
 						usage.LastStep = &lastCopy
+						stepSumIn += last.InputTokens
+						stepSumOut += last.OutputTokens
+						stepSumCached += last.CachedInputTokens
 					}
 				}
 				if tu.TokenUsage.Total != nil {
-					usage.InputTokens = tu.TokenUsage.Total.InputTokens
-					usage.OutputTokens = tu.TokenUsage.Total.OutputTokens
-					usage.CacheReadTokens = tu.TokenUsage.Total.CachedInputTokens
-				} else if tu.TokenUsage.Last != nil {
-					last := tu.TokenUsage.Last
-					if last.InputTokens > 0 || last.OutputTokens > 0 || last.CachedInputTokens > 0 {
-						if usage.Steps <= 1 {
-							usage.InputTokens = last.InputTokens
-							usage.OutputTokens = last.OutputTokens
-							usage.CacheReadTokens = last.CachedInputTokens
-						} else {
-							usage.InputTokens += last.InputTokens
-							usage.OutputTokens += last.OutputTokens
-							usage.CacheReadTokens += last.CachedInputTokens
-						}
+					hasLatestTotal = true
+					latestTotalIn = tu.TokenUsage.Total.InputTokens
+					latestTotalOut = tu.TokenUsage.Total.OutputTokens
+					latestTotalCached = tu.TokenUsage.Total.CachedInputTokens
+					if hasTotalBaseline {
+						usage.InputTokens = max(0, latestTotalIn-baseTotalIn)
+						usage.OutputTokens = max(0, latestTotalOut-baseTotalOut)
+						usage.CacheReadTokens = max(0, latestTotalCached-baseTotalCached)
+					} else if usage.Steps > 0 {
+						// Resumed thread on a fresh process: Total is thread-lifetime cumulative,
+						// so use per-step Last sums instead of assigning lifetime totals.
+						usage.InputTokens = stepSumIn
+						usage.OutputTokens = stepSumOut
+						usage.CacheReadTokens = stepSumCached
+					} else {
+						usage.InputTokens = latestTotalIn
+						usage.OutputTokens = latestTotalOut
+						usage.CacheReadTokens = latestTotalCached
+						usage.AggregatedOnly = true
 					}
+				} else if usage.Steps > 0 {
+					usage.InputTokens = stepSumIn
+					usage.OutputTokens = stepSumOut
+					usage.CacheReadTokens = stepSumCached
 				}
 			}
 		case "turn/completed":
@@ -364,6 +386,12 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 		partial.Text = finalText
 		return partial, false, fmt.Errorf("codex failed for bot %q: %s", bot.ID, turnFailed)
 	}
+	if hasLatestTotal {
+		p.prevTotalInput = latestTotalIn
+		p.prevTotalOutput = latestTotalOut
+		p.prevTotalCacheRead = latestTotalCached
+		p.hasTotalBaseline = true
+	}
 	res = finish(partial, finalText, usage, started)
 	res.Tools = tools
 	return res, false, nil
@@ -440,7 +468,7 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 	partial := &TurnResult{
 		BotID:     bot.ID,
 		SessionID: opts.SessionID,
-		Provider:  providerFromBaseURL("OPENAI_BASE_URL", "openai", "openai.com", opts.ExtraEnv, bot.Env),
+		Provider:  codexProviderFromEnv(opts.ExtraEnv, bot.Env),
 		Model:     initModel,
 	}
 	var lastText string

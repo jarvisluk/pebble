@@ -145,7 +145,7 @@ fun MessageBubble(
                 if (clock.isNotEmpty()) add(clock)
                 if (toolCalls > 0) add(store.t("msgToolCalls", mapOf("count" to toolCalls)))
                 if (dur.isNotEmpty()) add(store.t("msgDuration", mapOf("dur" to dur)))
-                if (store.showContextStatsInChat) {
+                if (store.showContextStatsInChatFor(botId)) {
                     addAll(formatReplyContextMeta(store, msg))
                 }
                 val cost = msg.costUsd ?: 0.0
@@ -245,7 +245,7 @@ fun MessageBubble(
             }
         }
         "context_rotation" -> {
-            if (!store.showContextStatsInChat) return
+            if (!store.showContextStatsInChatFor(botId)) return
             ContextRotationDivider(
                 store = store,
                 msg = msg,
@@ -306,20 +306,14 @@ internal fun formatReplyContextMeta(
     if (ctxTokens > 0) {
         add(t("msgCtxTokens", mapOf("tokens" to formatCompactTokens(ctxTokens))))
     }
+    // Strictly rely on server-computed Step-1 cacheHitRate; never fall back to
+    // cacheReadTokens/ctxTokens when null (backend clears cacheHitRate on
+    // AggregatedOnly multi-step turns to avoid reporting fake intra-turn hits).
     val hitRate = msg.cacheHitRate
-    when {
-        hitRate != null -> {
-            if (hitRate > 0.0) {
-                add(t("msgCacheHit", mapOf("pct" to formatPercent(hitRate))))
-            } else {
-                add(t("msgCacheCold", emptyMap()))
-            }
-        }
-        (msg.cacheReadTokens ?: 0) > 0 && ctxTokens > 0 -> {
-            val computed = (msg.cacheReadTokens ?: 0).toDouble() / ctxTokens.toDouble()
-            add(t("msgCacheHit", mapOf("pct" to formatPercent(computed))))
-        }
-        (msg.cacheWriteTokens ?: 0) > 0 -> {
+    if (hitRate != null) {
+        if (hitRate > 0.0) {
+            add(t("msgCacheHit", mapOf("pct" to formatPercent(hitRate))))
+        } else {
             add(t("msgCacheCold", emptyMap()))
         }
     }

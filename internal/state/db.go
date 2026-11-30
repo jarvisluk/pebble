@@ -329,6 +329,7 @@ CREATE TABLE IF NOT EXISTS cache_window_profiles (
 CREATE TABLE IF NOT EXISTS cache_window_observations (
   id                 INTEGER PRIMARY KEY AUTOINCREMENT,
   profile_key        TEXT NOT NULL,
+  bot_id             TEXT NOT NULL DEFAULT '',
   harness            TEXT NOT NULL,
   provider           TEXT NOT NULL DEFAULT '',
   model              TEXT NOT NULL DEFAULT '',
@@ -435,6 +436,10 @@ func openSQLite(dbPath string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate messages cache columns: %w", err)
 	}
+	if err := ensureCacheWindowObservationBotIDColumn(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate cache_window_observations.bot_id: %w", err)
+	}
 	return db, nil
 }
 
@@ -524,6 +529,40 @@ func ensureMessagesCacheColumns(db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func ensureCacheWindowObservationBotIDColumn(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(cache_window_observations)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hasBotID := false
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notnull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &ctyp, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == "bot_id" {
+			hasBotID = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasBotID {
+		if _, err := db.Exec(`ALTER TABLE cache_window_observations ADD COLUMN bot_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err = db.Exec(`CREATE INDEX IF NOT EXISTS idx_cache_window_obs_bot_created ON cache_window_observations(bot_id, created_at DESC)`)
+	return err
 }
 
 func ensureBotTasksWorktreeColumns(db *sql.DB) error {

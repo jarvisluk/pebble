@@ -252,15 +252,28 @@ func TestSettingsSessionContextBotPatchHistoryAndCacheWindowsEndpoints(t *testin
 		t.Fatalf("expected 0 profiles after delete, got %+v", cwResp.Profiles)
 	}
 
-	// 6. GET /api/context-stats returns rotation & passive cache hit rate telemetry.
+	// 6. GET /api/context-stats returns rotation & per-bot passive cache hit rate telemetry.
 	if _, err := store.AppendCacheWindowObservation(state.CacheWindowObservation{
 		ProfileKey: "claude::anthropic::claude-sonnet-4-5",
+		BotID:      "pub",
 		Harness:    "claude",
 		Provider:   "anthropic",
 		Model:      "claude-sonnet-4-5",
 		Source:     "passive",
 		IdleSec:    90,
 		Hit:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendCacheWindowObservation(state.CacheWindowObservation{
+		ProfileKey: "claude::anthropic::claude-sonnet-4-5",
+		BotID:      "other",
+		Harness:    "claude",
+		Provider:   "anthropic",
+		Model:      "claude-sonnet-4-5",
+		Source:     "passive",
+		IdleSec:    90,
+		Hit:        false,
 	}); err != nil {
 		t.Fatal(err)
 	}

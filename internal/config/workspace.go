@@ -53,7 +53,7 @@ func PlatformInstructionsText() string {
 		"- **Full `pebble` CLI (auto-reads bot context from flags, `PEBBLE_*` env, `.pebble/context.json`, or workspace MCP config)**:",
 		"  - **Bots & Stage**: `pebble bot list | get | create | update | delete | message [--async] | send` and `pebble stage open --kind <k> [--path <p>] [--task-id <id>] [--auto-open]`.",
 		"  - **Memory**: `pebble memory search | list | get | save | forget | status | dream | reindex | import-magpie`.",
-		"  - **Sessions & Cache**: `pebble session list | recall | rotate | search <query>` and `pebble cache list | probe | cancel | delete`.",
+		"  - **Sessions & Cache**: `pebble session list | recall | rotate | search <query>` and `pebble cache list | stats | probe | cancel | delete` (NEVER run `pebble cache probe` unless the user explicitly asks — it spends real tokens).",
 		"  - **Tasks & Routines**: `pebble task list | get | spawn | read | send | cancel | approve | diff | rollback` and `pebble routine list | upsert | delete | run`.",
 		"  - **Settings & Models**: `pebble settings get [--fresh] | models [--harness <h>] | set [--dry-run] [--force]`.",
 		"  - **Nodes & Desktop**: `pebble node list | exec | file` and `pebble desktop focus | targets | task | takeover | setup | power` (run `pebble desktop focus` when the user refers to \"this screen\" / \"here\" to check which device they are currently viewing).",

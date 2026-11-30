@@ -51,6 +51,7 @@ func TestClassifyToolKindSearchHistory(t *testing.T) {
 }
 
 func TestClaudeTelemetryProviderAndNoPoolTwoTurnProbe(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -468,7 +469,7 @@ func TestUsageMultiStepContextAndFirstStepTelemetry(t *testing.T) {
 		t.Fatalf("FirstStepTelemetry = (%d, %d, %d, %v), want (20500, 0, 20000, true)", firstTotal, firstRead, firstWrite, exact)
 	}
 
-	// AggregatedOnly without FirstStep must return exact=false.
+	// AggregatedOnly without FirstStep/LastStep must return exact=false AND ContextTokens=0.
 	agg := Usage{
 		InputTokens:     50000,
 		CacheReadTokens: 35000,
@@ -476,6 +477,9 @@ func TestUsageMultiStepContextAndFirstStepTelemetry(t *testing.T) {
 	}
 	if _, _, _, ok := agg.FirstStepTelemetry(); ok {
 		t.Fatalf("expected AggregatedOnly Usage to return exact=false")
+	}
+	if got := agg.ContextTokens(); got != 0 {
+		t.Fatalf("AggregatedOnly ContextTokens() = %d, want 0", got)
 	}
 }
 
@@ -804,6 +808,246 @@ done
 		}
 		if _, _, _, ok := ares.Usage.FirstStepTelemetry(); ok {
 			t.Fatalf("expected agy acp AggregatedOnly FirstStepTelemetry exact=false")
+		}
+		if got := ares.Usage.ContextTokens(); got != 0 {
+			t.Fatalf("expected agy acp AggregatedOnly ContextTokens()=0, got %d", got)
+		}
+	})
+}
+
+func TestHarnessAuditFixes(t *testing.T) {
+	t.Run("provider_from_env_bedrock_vertex_settings_codex_toml", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://proxy.local:8443/v1"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CLAUDE_CONFIG_DIR", cfgDir)
+
+		if got := ProviderFromEnv("claude", nil); got != "proxy.local:8443" {
+			t.Fatalf("claude settings.json provider = %q, want proxy.local:8443", got)
+		}
+		if got := ProviderFromEnv("claude", map[string]string{"CLAUDE_CODE_USE_BEDROCK": "1"}); got != "bedrock" {
+			t.Fatalf("bedrock provider = %q, want bedrock", got)
+		}
+		if got := ProviderFromEnv("claude", map[string]string{"CLAUDE_CODE_USE_VERTEX": "true"}); got != "vertex" {
+			t.Fatalf("vertex provider = %q, want vertex", got)
+		}
+
+		codexDir := t.TempDir()
+		tomlBody := "model_provider = \"relay\"\n\n[model_providers.relay]\nbase_url = \"https://codex-relay.example.com/v1\"\n"
+		if err := os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte(tomlBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CODEX_HOME", codexDir)
+		if got := ProviderFromEnv("codex", nil); got != "codex-relay.example.com" {
+			t.Fatalf("codex config.toml provider = %q, want codex-relay.example.com", got)
+		}
+	})
+
+	t.Run("claude_ignores_subagent_events_and_isolates_probe_mode", func(t *testing.T) {
+		t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+		tmp := t.TempDir()
+		ws := filepath.Join(tmp, "pebble-cache-probe-123")
+		_ = os.MkdirAll(ws, 0o755)
+		argsLog := filepath.Join(tmp, "args.log")
+		fakeClaude := filepath.Join(tmp, "claude")
+		script := `#!/bin/sh
+echo "ARGS:$*" >> "` + argsLog + `"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      printf '{"type":"assistant","session_id":"cl-sub-1","message":{"id":"main_1","model":"claude-opus-4-6","content":[{"type":"tool_use","name":"Agent"}],"usage":{"input_tokens":500,"output_tokens":100,"cache_read_input_tokens":80000,"cache_creation_input_tokens":500}}}\n'
+      printf '{"type":"assistant","session_id":"cl-sub-1","parent_tool_use_id":"toolu_123","isSidechain":true,"message":{"id":"sub_1","model":"claude-haiku-4-5","content":[{"type":"text","text":"sub"}],"usage":{"input_tokens":200,"output_tokens":50,"cache_read_input_tokens":7000,"cache_creation_input_tokens":100}}}\n'
+      printf '{"type":"assistant","session_id":"cl-sub-1","message":{"id":"main_2","model":"claude-opus-4-6","content":[{"type":"text","text":"Final"}],"usage":{"input_tokens":300,"output_tokens":120,"cache_read_input_tokens":82000,"cache_creation_input_tokens":700}}}\n'
+      printf '{"type":"result","session_id":"cl-sub-1","is_error":false,"result":"Final","total_cost_usd":0.10,"usage":{"input_tokens":1000,"output_tokens":270,"cache_read_input_tokens":169000,"cache_creation_input_tokens":1300}}\n'
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h := &ClaudeHarness{binary: fakeClaude, cmdCache: make(map[string][]SlashCommand)}
+		defer h.Close()
+
+		res, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:       config.BotConfig{ID: "cl-sub", Workspace: ws, Model: "opus"},
+			Prompt:    "check",
+			NoPool:    true,
+			ProbeMode: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Model != "claude-opus-4-6" {
+			t.Fatalf("subagent overwrote model: got %q, want claude-opus-4-6", res.Model)
+		}
+		if res.Usage.Steps != 2 || res.Usage.ContextTokens() != 83000 {
+			t.Fatalf("subagent polluted steps/context: steps=%d ctx=%d", res.Usage.Steps, res.Usage.ContextTokens())
+		}
+		rawArgs, _ := os.ReadFile(argsLog)
+		if !strings.Contains(string(rawArgs), "--strict-mcp-config") || !strings.Contains(string(rawArgs), "--tools") {
+			t.Fatalf("expected ProbeMode flags in claude args: %s", string(rawArgs))
+		}
+		if _, err := os.Stat(filepath.Join(ws, "CLAUDE.md")); err == nil {
+			t.Fatalf("ProbeMode must not write CLAUDE.md in probe workspace")
+		}
+	})
+
+	t.Run("pi_ignores_error_zero_step_and_isolates_probe_mode", func(t *testing.T) {
+		dir := t.TempDir()
+		argsLog := filepath.Join(dir, "args.log")
+		script := filepath.Join(dir, "fake-pi.sh")
+		sh := `#!/bin/sh
+echo "ARGS:$*" >> "` + argsLog + `"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_commands"'*)
+      printf '{"type":"response","id":"%s","command":"get_commands","success":true,"data":{"commands":[]}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+      printf '{"type":"message_end","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-5","stopReason":"stop","content":[{"type":"text","text":"OK"}],"usage":{"input":300,"output":20,"cacheRead":18000,"cacheWrite":500,"cost":{"total":0.01}}}}\n'
+      printf '{"type":"message_end","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-5","stopReason":"aborted","content":[],"usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}}}\n'
+      printf '{"type":"agent_settled"}\n'
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h := &PiHarness{binary: script, commands: make(map[string][]SlashCommand)}
+		defer h.Close()
+
+		res, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:       config.BotConfig{ID: "pi-probe-mode", Workspace: dir, Model: "anthropic/claude-sonnet-4-5"},
+			Prompt:    "ok",
+			NoPool:    true,
+			ProbeMode: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Usage.Steps != 1 || res.Usage.ContextTokens() != 18800 {
+			t.Fatalf("aborted zero step polluted usage: steps=%d ctx=%d", res.Usage.Steps, res.Usage.ContextTokens())
+		}
+		rawArgs, _ := os.ReadFile(argsLog)
+		if !strings.Contains(string(rawArgs), "--no-tools") || !strings.Contains(string(rawArgs), "--no-mcp") || !strings.Contains(string(rawArgs), "--session-dir") {
+			t.Fatalf("expected Pi ProbeMode isolation flags, got: %s", string(rawArgs))
+		}
+	})
+
+	t.Run("codex_app_server_diffs_lifetime_total_across_turns", func(t *testing.T) {
+		t.Setenv("CODEX_HOME", t.TempDir())
+		dir := t.TempDir()
+		ws := filepath.Join(dir, "ws")
+		_ = os.MkdirAll(ws, 0o755)
+		appScript := filepath.Join(dir, "mock-codex-multi-turn")
+		appBody := `#!/bin/sh
+if [ "$1" = "app-server" ] && [ "$2" = "--help" ]; then
+  echo "Usage: codex app-server --stdio"
+  exit 0
+fi
+turn=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{"userAgent":"codex-test"}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"result":{"thread":{"id":"th-diff-1"}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      turn=$((turn + 1))
+      printf '{"id":%s,"result":{"turn":{"id":"turn-%d","status":"inProgress"}}}\n' "$id" "$turn"
+      if [ "$turn" = "1" ]; then
+        printf '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":20000,"cachedInputTokens":0,"outputTokens":40},"last":{"inputTokens":20000,"cachedInputTokens":0,"outputTokens":40}}}}\n'
+      else
+        printf '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":41000,"cachedInputTokens":19500,"outputTokens":95},"last":{"inputTokens":21000,"cachedInputTokens":19500,"outputTokens":55}}}}\n'
+      fi
+      printf '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"OK"}}}\n'
+      printf '{"method":"turn/completed","params":{"threadId":"th-diff-1","turn":{"id":"turn-%d","status":"completed"}}}\n' "$turn"
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(appScript, []byte(appBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ch := &CodexHarness{binary: appScript}
+		defer ch.Close()
+
+		r1, err := ch.RunTurn(context.Background(), RunOptions{
+			Bot:    config.BotConfig{ID: "cx-diff", Workspace: ws, Model: "gpt-5.4"},
+			Prompt: "turn 1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := ch.RunTurn(context.Background(), RunOptions{
+			Bot:       config.BotConfig{ID: "cx-diff", Workspace: ws, Model: "gpt-5.4"},
+			SessionID: r1.SessionID,
+			Prompt:    "turn 2",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r2.Usage.InputTokens != 21000 || r2.Usage.CacheReadTokens != 19500 || r2.Usage.OutputTokens != 55 {
+			t.Fatalf("expected turn-2 delta usage (21000/19500/55), got %+v", r2.Usage)
+		}
+	})
+
+	t.Run("dsh_tool_call_sets_aggregated_only_and_acp_inclusive_detection", func(t *testing.T) {
+		tmp := t.TempDir()
+		ws := filepath.Join(tmp, "ws")
+		_ = os.MkdirAll(ws, 0o755)
+		fakeDsh := filepath.Join(tmp, "dsh")
+		dshScript := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"dsh-t1"}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-t1","update":{"sessionUpdate":"tool_call","title":"send_message"}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-t1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"totalTokens":21050,"inputTokens":21000,"outputTokens":50,"cachedReadTokens":20000}}}\n' "$id"
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(fakeDsh, []byte(dshScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dh := &DshHarness{binary: fakeDsh}
+		defer dh.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res, err := dh.RunTurn(ctx, RunOptions{
+			Bot:    config.BotConfig{ID: "dsh-tool", Workspace: ws, Model: "deepseek/deepseek-chat"},
+			Prompt: "hi",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.Usage.AggregatedOnly {
+			t.Fatalf("expected dsh tool_call turn to set AggregatedOnly=true")
+		}
+		if !res.Usage.InputIncludesCache || res.Usage.TotalInputTokens() != 21000 {
+			t.Fatalf("expected ACP totalTokens=input+output to infer InputIncludesCache=true, got %+v", res.Usage)
+		}
+		if got := res.Usage.ContextTokens(); got != 0 {
+			t.Fatalf("expected dsh AggregatedOnly ContextTokens=0, got %d", got)
 		}
 	})
 }

@@ -139,9 +139,20 @@ fun rememberContextThermal(
         info?.isHot,
     ) {
         if (info?.isHot != true) return@LaunchedEffect
-        val remainSec = (info.ttlSec.toLong() - info.idleSec).coerceAtLeast(1L)
-        delay(minOf(remainSec, 15L) * 1000L)
-        tick = System.currentTimeMillis()
+        while (true) {
+            val cur = computeContextThermal(
+                session = session,
+                fallbackTtlSec = fallbackTtlSec,
+                now = Instant.now(),
+            )
+            if (cur == null || !cur.isHot) {
+                tick = System.currentTimeMillis()
+                break
+            }
+            val remainSec = (cur.ttlSec.toLong() - cur.idleSec).coerceAtLeast(1L)
+            delay(minOf(remainSec + 1L, 15L) * 1000L)
+            tick = System.currentTimeMillis()
+        }
     }
     return info
 }
@@ -173,8 +184,8 @@ internal fun ChatTopBar(
 ) {
     val p = LocalPalette.current
     var botSwitcherOpen by remember { mutableStateOf(false) }
-    val fallbackTtl = store.settings?.sessionContext?.fallbackTtlSec ?: 300
-    val thermal = if (store.showContextStatsInChat) {
+    val fallbackTtl = store.effectiveFallbackTtlSecFor(botId, bot?.sessionContext)
+    val thermal = if (store.showContextStatsInChatFor(botId, bot?.sessionContext)) {
         rememberContextThermal(session = bot?.session, fallbackTtlSec = fallbackTtl)
     } else {
         null

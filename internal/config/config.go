@@ -33,8 +33,11 @@ const (
 	DefaultSessionRecentMessages  = 16
 	MaxSessionRecentMessages      = 100
 	DefaultSessionMinRotateTokens = 24000
+	MaxSessionMinRotateTokens     = 2000000
 	DefaultSessionSeedMaxChars    = 28000
+	MaxSessionSeedMaxChars        = 200000
 	DefaultSessionFallbackTTLSec  = 300
+	MaxSessionFallbackTTLSec      = 86400
 )
 
 type ScheduleConfig struct {

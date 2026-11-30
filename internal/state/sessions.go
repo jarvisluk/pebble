@@ -225,7 +225,10 @@ func (s *Store) RecordTurn(botID, runtimeSessionID string, costUSD float64) (Ses
 // RecordTurnDetail updates a specific session row by its Hub sessionID without
 // touching any newer active session if the bot was reset mid-flight.
 func (s *Store) RecordTurnDetail(sessionID string, upd TurnRecordUpdate) (SessionRecord, error) {
-	now := time.Now().UTC().Format(time.RFC3339)
+	now := strings.TrimSpace(upd.TouchAt)
+	if now == "" {
+		now = time.Now().UTC().Format(time.RFC3339)
+	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -257,13 +260,14 @@ func (s *Store) RecordTurnDetail(sessionID string, upd TurnRecordUpdate) (Sessio
 	nextCacheTouchAt := existing.LastCacheTouchAt
 	if upd.IncrementTurn {
 		nextTurns++
-		nextCacheTouchAt = now
-		if upd.ContextTokens > 0 || upd.InputTokens > 0 || upd.CacheReadTokens > 0 || upd.CacheWriteTokens > 0 {
+		hasLLMUsage := upd.ContextTokens > 0 || upd.InputTokens > 0 || upd.CacheReadTokens > 0 || upd.CacheWriteTokens > 0
+		if hasLLMUsage {
+			nextCacheTouchAt = now
 			nextCacheRead = upd.CacheReadTokens
 			nextCacheWrite = upd.CacheWriteTokens
 			if upd.ContextTokens > 0 {
 				nextContext = upd.ContextTokens
-			} else {
+			} else if !upd.ContextUnknown {
 				nextContext = upd.InputTokens + upd.CacheReadTokens + upd.CacheWriteTokens
 			}
 		}
