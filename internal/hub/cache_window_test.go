@@ -1148,7 +1148,7 @@ func TestAuditFixesZeroHiddenFlushNoDoubleSeedModelSwitchAndProbeGuards(t *testi
 		}
 	})
 
-	t.Run("default_config_disables_auto_rotation_and_passive_cache_measurement", func(t *testing.T) {
+	t.Run("default_config_disables_auto_rotation_but_keeps_passive_cache_observation", func(t *testing.T) {
 		mock := &cacheTestHarness{
 			kind: "claude",
 			nextSpecs: []cacheTestTurnSpec{
@@ -1178,11 +1178,11 @@ func TestAuditFixesZeroHiddenFlushNoDoubleSeedModelSwitchAndProbeGuards(t *testi
 			t.Fatalf("expected default config not to auto-rotate session, rotated %s -> %s", s1.ID, s2.ID)
 		}
 		target := cachewindow.NormalizeTarget("claude", "anthropic", "claude-sonnet-4-5", "claude-sonnet-4-5")
-		if obs, err := h.store.ListCacheWindowObservations(target.Key(), 10); err != nil || len(obs) != 0 {
-			t.Fatalf("expected zero passive cache observations in default config, got len=%d err=%v", len(obs), err)
+		if obs, err := h.store.ListCacheWindowObservations(target.Key(), 10); err != nil || len(obs) != 1 || obs[0].Hit {
+			t.Fatalf("expected 1 passive MISS observation in default config, got obs=%+v err=%v", obs, err)
 		}
-		if _, found, err := h.store.GetCacheWindowProfile(target.Key()); err != nil || found {
-			t.Fatalf("expected no cache profile created in default config, found=%v err=%v", found, err)
+		if _, found, err := h.store.GetCacheWindowProfile(target.Key()); err != nil || !found {
+			t.Fatalf("expected passive cache profile to be recorded in default config, found=%v err=%v", found, err)
 		}
 	})
 }

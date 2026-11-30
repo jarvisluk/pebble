@@ -938,11 +938,12 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		}
 
 		// Passive online learning: zero extra cost observation from warm multi-turn traffic.
-		// Only active when autoRotate or showContextStats is opted in (both default false).
+		// Runs by default even while autoRotate is disabled so TTL profiles accumulate
+		// passively at zero token cost.
 		// Skip when model/provider switched mid-session so the forced cross-model cache MISS
 		// does not poison the new model's TTL profile.
 		sameTarget := prevTarget.Key() == target.Key()
-		if (sc.IsAutoRotate() || sc.ShouldShowContextStats()) && firstExact && sameTarget && h.store != nil && prevTurnCount >= 1 && prevContextTokens >= cachewindow.MinClassifyContextTokens && prevCacheTouchAt != "" {
+		if firstExact && sameTarget && h.store != nil && prevTurnCount >= 1 && prevContextTokens >= cachewindow.MinClassifyContextTokens && prevCacheTouchAt != "" {
 			if lastTouch, ok := parseTimestamp(prevCacheTouchAt); ok {
 				idleSec := int(turnStart.Sub(lastTouch).Seconds())
 				if idleSec >= 0 {
