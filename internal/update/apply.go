@@ -1,21 +1,11 @@
 package update
 
 import (
-	"archive/tar"
-	"bufio"
-	"compress/gzip"
+	"bot-hub/internal/fetchutil"
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -30,13 +20,6 @@ const (
 	StateDraining    = "draining"
 	StateRestarting  = "restarting"
 
-	InstallKindBinary   = "binary"
-	InstallKindMacOSApp = "macos_app"
-
-	ReasonDevBuild            = "dev_build"
-	ReasonNotWritable         = "not_writable"
-	ReasonUnsupportedPlatform = "unsupported_platform"
-
 	ErrCodeSelfUpdateUnsupported = "self_update_unsupported"
 	ErrCodeNotWritable           = "not_writable"
 	ErrCodeAssetNotFound         = "asset_not_found"
@@ -48,12 +31,7 @@ const (
 	ErrCodeLocalUpdateForbidden  = "local_update_forbidden"
 	ErrCodeInvalidLocalArtifact  = "invalid_local_artifact"
 
-	maxSumsBytes          = 1 << 20   // 1 MiB
-	maxDownloadBytes      = 512 << 20 // 512 MiB
-	maxBinaryExtractBytes = 256 << 20 // 256 MiB
-	binaryVerifyTimeout   = 5 * time.Second
-	codesignVerifyTimeout = 15 * time.Second
-	restartNotifyGrace    = 150 * time.Millisecond
+	restartNotifyGrace = 150 * time.Millisecond
 )
 
 // DrainStatus describes in-flight work the hub is waiting on before restarting.
@@ -77,14 +55,6 @@ type DrainHooks struct {
 	EndDrain    func()
 	WaitDrained func(ctx context.Context, onChange func(DrainStatus)) error
 	WaitIdle    func(ctx context.Context, quiet time.Duration, onChange func(DrainStatus)) error
-}
-
-// InstallTarget describes the detected local Pebble installation that would be replaced.
-type InstallTarget struct {
-	Supported bool
-	Kind      string // "binary" | "macos_app" | ""
-	Path      string // resolved executable path or *.app bundle path
-	Reason    string // ReasonDevBuild | ReasonNotWritable | ReasonUnsupportedPlatform
 }
 
 // ApplyOptions configures Manager.StartApply / Manager.ApplySync.
@@ -117,27 +87,6 @@ func (o ApplyOptions) effectiveIdleWait() (time.Duration, int) {
 	return 0, 0
 }
 
-// RestartRequest carries the post-drain restart handoff invoked after HTTP/Hub shutdown.
-type RestartRequest struct {
-	Kind       string
-	TargetPath string
-	StagedPath string
-	StageDir   string
-	BackupPath string
-	NewVersion string
-	Exec       func() error
-}
-
-// AppSwapHelperOptions configures ApplyAppSwapHelper (used by `pebble update __apply-app`).
-type AppSwapHelperOptions struct {
-	TargetApp   string
-	StagedApp   string
-	StageDir    string
-	WaitPIDs    []int
-	Relaunch    bool
-	WaitTimeout time.Duration
-}
-
 // IsApplyingState reports whether state is an active self-update lifecycle stage.
 func IsApplyingState(state string) bool {
 	switch state {
@@ -148,940 +97,32 @@ func IsApplyingState(state string) bool {
 	}
 }
 
-// DetectInstallTarget inspects the running executable (or overridePath / PEBBLE_SELF_UPDATE_TARGET)
-// to determine whether in-place self-update is supported and whether the target is a standalone
-// CLI binary or a macOS Pebble.app bundle.
-func DetectInstallTarget(overridePath string) InstallTarget {
-	return detectInstallTargetFor(overridePath, runtime.GOOS)
-}
-
-func detectInstallTargetFor(overridePath, goos string) InstallTarget {
-	if goos != "darwin" && goos != "linux" {
-		return InstallTarget{Supported: false, Reason: ReasonUnsupportedPlatform}
-	}
-
-	explicit := strings.TrimSpace(overridePath)
-	if explicit == "" {
-		explicit = strings.TrimSpace(os.Getenv("PEBBLE_SELF_UPDATE_TARGET"))
-	}
-
-	exePath := explicit
-	if exePath == "" {
-		var err error
-		exePath, err = os.Executable()
-		if err != nil || strings.TrimSpace(exePath) == "" {
-			return InstallTarget{Supported: false, Reason: ReasonUnsupportedPlatform}
-		}
-	}
-	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
-		exePath = resolved
-	}
-	if abs, err := filepath.Abs(exePath); err == nil && abs != "" {
-		exePath = abs
-	}
-	exePath = filepath.Clean(exePath)
-
-	// Detect ephemeral `go run` / `go test` binaries unless explicitly overridden.
-	if explicit == "" && isEphemeralGoBuildPath(exePath) {
-		return InstallTarget{Supported: false, Path: exePath, Reason: ReasonDevBuild}
-	}
-
-	// Detect macOS app bundle: <parent>/Pebble.app/Contents/Resources/bin/{pebble,bot-hub}
-	// or explicit <parent>/Pebble.app.
-	if goos == "darwin" {
-		if appPath, ok := extractMacOSAppBundlePath(exePath); ok {
-			parentDir := filepath.Dir(appPath)
-			if !isDirWritable(parentDir) {
-				return InstallTarget{
-					Supported: false,
-					Kind:      InstallKindMacOSApp,
-					Path:      appPath,
-					Reason:    ReasonNotWritable,
-				}
-			}
-			return InstallTarget{
-				Supported: true,
-				Kind:      InstallKindMacOSApp,
-				Path:      appPath,
-			}
-		}
-	}
-
-	parentDir := filepath.Dir(exePath)
-	if !isDirWritable(parentDir) {
-		return InstallTarget{
-			Supported: false,
-			Kind:      InstallKindBinary,
-			Path:      exePath,
-			Reason:    ReasonNotWritable,
-		}
-	}
-	return InstallTarget{
-		Supported: true,
-		Kind:      InstallKindBinary,
-		Path:      exePath,
-	}
-}
-
-func isEphemeralGoBuildPath(p string) bool {
-	slash := filepath.ToSlash(p)
-	if strings.Contains(slash, "/go-build") {
-		return true
-	}
-	if strings.HasSuffix(slash, ".test") {
-		return true
-	}
-	return false
-}
-
-func extractMacOSAppBundlePath(exePath string) (string, bool) {
-	cleaned := filepath.Clean(exePath)
-	if strings.HasSuffix(cleaned, ".app") {
-		if info, err := os.Stat(cleaned); err == nil && info.IsDir() {
-			return cleaned, true
-		}
-		return cleaned, true
-	}
-	slash := filepath.ToSlash(cleaned)
-	for _, suffix := range []string{"/Contents/Resources/bin/pebble", "/Contents/Resources/bin/bot-hub"} {
-		if strings.HasSuffix(slash, suffix) {
-			appSlash := strings.TrimSuffix(slash, suffix)
-			if strings.HasSuffix(appSlash, ".app") {
-				return filepath.FromSlash(appSlash), true
-			}
-		}
-	}
-	return "", false
-}
-
-func isDirWritable(dir string) bool {
-	if strings.TrimSpace(dir) == "" {
-		return false
-	}
-	f, err := os.CreateTemp(dir, ".pebble-write-probe-*")
-	if err != nil {
-		return false
-	}
-	name := f.Name()
-	_ = f.Close()
-	_ = os.Remove(name)
-	return true
-}
-
-// ParseSHA256Sums parses standard sha256sum / shasum -a 256 text into filename -> lowercase hex digest.
-func ParseSHA256Sums(raw string) map[string]string {
-	out := make(map[string]string)
-	sc := bufio.NewScanner(strings.NewReader(raw))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		digest := strings.ToLower(strings.TrimSpace(fields[0]))
-		if len(digest) != 64 || !isHexString(digest) {
-			continue
-		}
-		name := strings.TrimSpace(fields[1])
-		name = strings.TrimPrefix(name, "*")
-		name = strings.TrimPrefix(name, "./")
-		name = filepath.Base(name)
-		if name != "" && name != "." && name != "/" {
-			out[name] = digest
-		}
-	}
-	return out
-}
-
-func isHexString(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return len(s) > 0
-}
-
-// SelectAssetForTarget selects the matching release archive and expected SHA-256 from SHA256SUMS.txt.
-func SelectAssetForTarget(sums map[string]string, version, installKind, goos, goarch string) (string, string, bool) {
-	ver := strings.TrimPrefix(strings.TrimSpace(version), "v")
-	ver = strings.TrimPrefix(ver, "V")
-	if ver == "" {
-		return "", "", false
-	}
-	var candidates []string
-	switch installKind {
-	case InstallKindMacOSApp:
-		archLabel := goarch
-		if goarch == "amd64" {
-			archLabel = "x86_64"
-		}
-		candidates = []string{
-			fmt.Sprintf("Pebble_%s_macos_%s.zip", ver, archLabel),
-			fmt.Sprintf("Pebble_%s_macos_universal.zip", ver),
-		}
-	case InstallKindBinary:
-		candidates = []string{
-			fmt.Sprintf("pebble_%s_%s_%s.tar.gz", ver, goos, goarch),
-		}
-	default:
-		return "", "", false
-	}
-	for _, name := range candidates {
-		if sha, ok := sums[name]; ok && sha != "" {
-			return name, sha, true
-		}
-	}
-	return "", "", false
-}
-
-func (c *Checker) downloadHTTPClient(proxyURL string) (*http.Client, func(), error) {
-	cleanProxy, err := ValidateProxyURL(proxyURL)
-	if err != nil {
-		return nil, nil, err
-	}
-	if cleanProxy == "" {
-		if c.HTTPClient != nil {
-			cp := *c.HTTPClient
-			cp.Timeout = 0
-			return &cp, func() {}, nil
-		}
-		tr := &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			ResponseHeaderTimeout: 30 * time.Second,
-			IdleConnTimeout:       30 * time.Second,
-		}
-		return &http.Client{Transport: tr}, tr.CloseIdleConnections, nil
-	}
-	u, _ := url.Parse(cleanProxy)
-	tr := &http.Transport{
-		Proxy:                 http.ProxyURL(u),
-		ResponseHeaderTimeout: 30 * time.Second,
-		IdleConnTimeout:       15 * time.Second,
-	}
-	return &http.Client{Transport: tr}, tr.CloseIdleConnections, nil
-}
-
-func (c *Checker) effectiveDownloadWebBase() string {
-	if v := strings.TrimSpace(os.Getenv("PEBBLE_UPDATE_DOWNLOAD_BASE")); v != "" {
-		return strings.TrimRight(v, "/")
-	}
-	if v := c.explicitWebBase(); v != "" {
-		return v
-	}
-	return DefaultWebBase
-}
-
-func (c *Checker) releaseDownloadURL(repo, tag, assetName string) string {
-	base := c.effectiveDownloadWebBase()
-	return fmt.Sprintf("%s/%s/releases/download/%s/%s", base, repo, url.PathEscape(tag), url.PathEscape(assetName))
-}
-
-func (c *Checker) fetchReleaseAssetBytes(ctx context.Context, client *http.Client, repo, tag, assetName string, maxBytes int64) ([]byte, error) {
-	tmpFile, err := os.CreateTemp("", "pebble-upd-buf-*")
-	if err != nil {
-		return nil, &CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}
-	}
-	tmpPath := tmpFile.Name()
-	_ = tmpFile.Close()
-	defer os.Remove(tmpPath)
-
-	if _, err := c.downloadReleaseAssetToFile(ctx, client, repo, tag, assetName, tmpPath, maxBytes, nil); err != nil {
-		return nil, err
-	}
-	raw, err := os.ReadFile(tmpPath)
-	if err != nil {
-		return nil, &CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}
-	}
-	return raw, nil
-}
-
-func (c *Checker) downloadReleaseAssetToFile(
-	ctx context.Context,
-	client *http.Client,
-	repo, tag, assetName, destPath string,
-	maxBytes int64,
-	onProgress func(pct int),
-) (string, error) {
-	directURL := c.releaseDownloadURL(repo, tag, assetName)
-	sha, statusCode, err := c.streamURLToFile(ctx, client, directURL, "", "", destPath, maxBytes, onProgress)
-	if err == nil {
-		return sha, nil
-	}
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-
-	// Private repo fallback: look up release asset via GitHub REST API when direct web download returns 401/403/404.
-	apiBase := c.explicitAPIBase()
-	if apiBase == "" {
-		apiBase = DefaultAPIBase
-	}
-	if statusCode == http.StatusNotFound || statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-		if tok := c.effectiveToken(ctx, apiBase); tok != "" {
-			assetAPIURL, aerr := c.lookupGitHubAPIAssetURL(ctx, client, apiBase, repo, tag, assetName, tok)
-			if aerr == nil && assetAPIURL != "" {
-				sha2, _, err2 := c.streamURLToFile(ctx, client, assetAPIURL, "Bearer "+tok, "application/octet-stream", destPath, maxBytes, onProgress)
-				if err2 == nil {
-					return sha2, nil
-				}
-				return "", err2
-			}
-		}
-	}
-	if statusCode == http.StatusNotFound {
-		return "", &CheckError{
-			Code:    ErrCodeAssetNotFound,
-			Message: fmt.Sprintf("release asset %q not found for %s", assetName, tag),
-		}
-	}
-	return "", err
-}
-
-func (c *Checker) lookupGitHubAPIAssetURL(ctx context.Context, client *http.Client, apiBase, repo, tag, assetName, token string) (string, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/releases/tags/%s", strings.TrimRight(apiBase, "/"), repo, url.PathEscape(tag))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", c.userAgent())
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("release lookup returned HTTP %d", resp.StatusCode)
-	}
-	var doc struct {
-		Assets []struct {
-			Name string `json:"name"`
-			URL  string `json:"url"`
-		} `json:"assets"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&doc); err != nil {
-		return "", err
-	}
-	for _, a := range doc.Assets {
-		if a.Name == assetName && strings.TrimSpace(a.URL) != "" {
-			return strings.TrimSpace(a.URL), nil
-		}
-	}
-	return "", os.ErrNotExist
-}
-
-func (c *Checker) streamURLToFile(
-	ctx context.Context,
-	client *http.Client,
-	targetURL, authHeader, acceptHeader, destPath string,
-	maxBytes int64,
-	onProgress func(pct int),
-) (string, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return "", 0, &CheckError{Code: ErrCodeNetwork, Message: err.Error(), Err: err}
-	}
-	req.Header.Set("User-Agent", c.userAgent())
-	if acceptHeader != "" {
-		req.Header.Set("Accept", acceptHeader)
-	}
-	if authHeader != "" {
-		req.Header.Set("Authorization", authHeader)
-	}
-	// Strip Authorization header on cross-host redirects (e.g. GitHub -> S3 presigned URL).
-	dlClient := *client
-	dlClient.CheckRedirect = func(r *http.Request, via []*http.Request) error {
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		if len(via) > 0 && r.URL.Host != via[0].URL.Host {
-			r.Header.Del("Authorization")
-		}
-		return nil
-	}
-
-	resp, err := dlClient.Do(req)
-	if err != nil {
-		return "", 0, &CheckError{Code: ErrCodeNetwork, Message: fmt.Sprintf("download failed: %v", err), Err: err}
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return "", resp.StatusCode, &CheckError{Code: ErrCodeRateLimited, Message: "download rate limit reached; try again later"}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", resp.StatusCode, &CheckError{
-			Code:    ErrCodeNetwork,
-			Message: fmt.Sprintf("download returned HTTP %d", resp.StatusCode),
-		}
-	}
-	if maxBytes > 0 && resp.ContentLength > maxBytes {
-		return "", resp.StatusCode, &CheckError{
-			Code:    ErrCodeVerifyFailed,
-			Message: fmt.Sprintf("release asset exceeds maximum size (%d bytes)", maxBytes),
-		}
-	}
-
-	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return "", resp.StatusCode, &CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}
-	}
-	defer f.Close()
-
-	hasher := sha256.New()
-	total := resp.ContentLength
-	var written int64
-	lastPct := -1
-	buf := make([]byte, 32*1024)
-
+// lockForApply acquires m.mu after superseding any armed waiting_idle update.
+// If another applying stage is active, it unlocks m.mu and returns (snap, true).
+// When busy is false, m.mu remains locked for the caller.
+func (m *Manager) lockForApply() (Status, bool) {
 	for {
-		if err := ctx.Err(); err != nil {
-			return "", resp.StatusCode, err
-		}
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			written += int64(n)
-			if maxBytes > 0 && written > maxBytes {
-				return "", resp.StatusCode, &CheckError{
-					Code:    ErrCodeVerifyFailed,
-					Message: fmt.Sprintf("release asset exceeds maximum size (%d bytes)", maxBytes),
+		m.mu.Lock()
+		if m.state == StateWaitingIdle && m.applyCancel != nil {
+			prevCancel := m.applyCancel
+			prevDone := m.applyDone
+			m.mu.Unlock()
+			prevCancel()
+			if prevDone != nil {
+				select {
+				case <-prevDone:
+				case <-time.After(3 * time.Second):
 				}
 			}
-			if _, werr := f.Write(buf[:n]); werr != nil {
-				return "", resp.StatusCode, &CheckError{Code: ErrCodeApplyFailed, Message: werr.Error(), Err: werr}
-			}
-			_, _ = hasher.Write(buf[:n])
-			if onProgress != nil && total > 0 {
-				pct := int(written * 100 / total)
-				if pct > 100 {
-					pct = 100
-				}
-				if pct != lastPct && (pct == 100 || pct-lastPct >= 5) {
-					lastPct = pct
-					onProgress(pct)
-				}
-			}
-		}
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
-			return "", resp.StatusCode, &CheckError{Code: ErrCodeNetwork, Message: rerr.Error(), Err: rerr}
-		}
-	}
-	if err := f.Sync(); err != nil {
-		return "", resp.StatusCode, &CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}
-	}
-	if onProgress != nil {
-		onProgress(100)
-	}
-	return hex.EncodeToString(hasher.Sum(nil)), resp.StatusCode, nil
-}
-
-func randomHexToken(nBytes int) string {
-	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-func extractBinaryFromTarGz(archivePath, destDir string) (string, error) {
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return "", &CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}
-	}
-	defer f.Close()
-
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return "", &CheckError{Code: ErrCodeVerifyFailed, Message: fmt.Sprintf("invalid gzip archive: %v", err), Err: err}
-	}
-	defer gz.Close()
-
-	tr := tar.NewReader(gz)
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return "", &CheckError{Code: ErrCodeVerifyFailed, Message: fmt.Sprintf("invalid tar archive: %v", err), Err: err}
-		}
-		cleaned := filepath.Clean(hdr.Name)
-		if strings.HasPrefix(cleaned, "..") || filepath.IsAbs(cleaned) {
-			return "", &CheckError{Code: ErrCodeVerifyFailed, Message: fmt.Sprintf("unsafe archive path %q", hdr.Name)}
-		}
-		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		base := filepath.Base(cleaned)
-		if base != "pebble" {
-			continue
+		if IsApplyingState(m.state) {
+			snap := m.snapshotLocked()
+			m.mu.Unlock()
+			return snap, true
 		}
-		if hdr.Size <= 0 || hdr.Size > maxBinaryExtractBytes {
-			return "", &CheckError{Code: ErrCodeVerifyFailed, Message: fmt.Sprintf("invalid pebble binary size %d", hdr.Size)}
-		}
-
-		stagedPath := filepath.Join(destDir, ".pebble-update-"+randomHexToken(6))
-		out, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
-		if err != nil {
-			return "", &CheckError{Code: ErrCodeNotWritable, Message: fmt.Sprintf("cannot stage binary in %s: %v", destDir, err), Err: err}
-		}
-		limited := io.LimitReader(tr, maxBinaryExtractBytes+1)
-		n, copyErr := io.Copy(out, limited)
-		syncErr := out.Sync()
-		closeErr := out.Close()
-		if copyErr != nil || syncErr != nil || closeErr != nil || n > maxBinaryExtractBytes {
-			_ = os.Remove(stagedPath)
-			if copyErr != nil {
-				return "", &CheckError{Code: ErrCodeVerifyFailed, Message: copyErr.Error(), Err: copyErr}
-			}
-			if syncErr != nil {
-				return "", &CheckError{Code: ErrCodeApplyFailed, Message: syncErr.Error(), Err: syncErr}
-			}
-			if closeErr != nil {
-				return "", &CheckError{Code: ErrCodeApplyFailed, Message: closeErr.Error(), Err: closeErr}
-			}
-			return "", &CheckError{Code: ErrCodeVerifyFailed, Message: "extracted binary exceeds maximum size"}
-		}
-		if err := os.Chmod(stagedPath, 0o755); err != nil {
-			_ = os.Remove(stagedPath)
-			return "", &CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}
-		}
-		return stagedPath, nil
+		return Status{}, false
 	}
-	return "", &CheckError{Code: ErrCodeVerifyFailed, Message: "pebble binary not found inside release archive"}
-}
-
-func extractMacOSAppFromZip(ctx context.Context, archivePath, parentDir string) (stageDir, stagedApp string, err error) {
-	stageDir = filepath.Join(parentDir, ".pebble-app-update-"+randomHexToken(6))
-	if err := os.MkdirAll(stageDir, 0o755); err != nil {
-		return "", "", &CheckError{Code: ErrCodeNotWritable, Message: fmt.Sprintf("cannot create staging dir in %s: %v", parentDir, err), Err: err}
-	}
-	cleanup := func() { _ = os.RemoveAll(stageDir) }
-
-	cmd := exec.CommandContext(ctx, "/usr/bin/ditto", "-x", "-k", archivePath, stageDir)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		cleanup()
-		return "", "", &CheckError{Code: ErrCodeVerifyFailed, Message: fmt.Sprintf("ditto extract failed: %s", strings.TrimSpace(string(out))), Err: err}
-	}
-
-	stagedApp = filepath.Join(stageDir, "Pebble.app")
-	if info, statErr := os.Stat(stagedApp); statErr != nil || !info.IsDir() {
-		// Fall back to searching one level deep for a single *.app bundle.
-		entries, _ := os.ReadDir(stageDir)
-		found := ""
-		for _, e := range entries {
-			if e.IsDir() && strings.HasSuffix(e.Name(), ".app") {
-				found = filepath.Join(stageDir, e.Name())
-				break
-			}
-		}
-		if found == "" {
-			cleanup()
-			return "", "", &CheckError{Code: ErrCodeVerifyFailed, Message: "Pebble.app bundle not found inside release zip"}
-		}
-		stagedApp = found
-	}
-	return stageDir, stagedApp, nil
-}
-
-func verifyPebbleBinary(ctx context.Context, binPath, expectedVersion string) (string, error) {
-	vctx, cancel := context.WithTimeout(ctx, binaryVerifyTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(vctx, binPath, "version", "--json")
-	cmd.Stdin = nil
-	out, err := cmd.Output()
-	if err != nil {
-		return "", &CheckError{
-			Code:    ErrCodeVerifyFailed,
-			Message: fmt.Sprintf("staged binary verification failed: %v", err),
-			Err:     err,
-		}
-	}
-	var doc struct {
-		Version string `json:"version"`
-		Commit  string `json:"commit"`
-	}
-	if err := json.Unmarshal(out, &doc); err != nil || strings.TrimSpace(doc.Version) == "" {
-		return "", &CheckError{
-			Code:    ErrCodeVerifyFailed,
-			Message: "staged binary returned invalid version output",
-			Err:     err,
-		}
-	}
-	ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(doc.Version), "v"), "V")
-	if strings.TrimSpace(expectedVersion) != "" {
-		wantV, wantOK := ParseVersion(expectedVersion)
-		gotV, gotOK := ParseVersion(doc.Version)
-		if wantOK && gotOK && Compare(wantV, gotV) != 0 {
-			return "", &CheckError{
-				Code:    ErrCodeVerifyFailed,
-				Message: fmt.Sprintf("staged binary version %q does not match expected %q", doc.Version, expectedVersion),
-			}
-		}
-		return ver, nil
-	}
-	commit := strings.TrimSpace(doc.Commit)
-	if commit != "" && !strings.EqualFold(commit, "unknown") {
-		return ver + "+" + commit, nil
-	}
-	return ver, nil
-}
-
-func samePathOrFile(a, b string) bool {
-	ca := filepath.Clean(a)
-	cb := filepath.Clean(b)
-	if ca == cb {
-		return true
-	}
-	if ra, err := filepath.EvalSymlinks(ca); err == nil {
-		ca = filepath.Clean(ra)
-	}
-	if rb, err := filepath.EvalSymlinks(cb); err == nil {
-		cb = filepath.Clean(rb)
-	}
-	if ca == cb {
-		return true
-	}
-	ia, errA := os.Stat(ca)
-	ib, errB := os.Stat(cb)
-	if errA == nil && errB == nil && os.SameFile(ia, ib) {
-		return true
-	}
-	return false
-}
-
-func stageLocalBinary(srcPath, targetPath string) (string, error) {
-	info, err := os.Stat(srcPath)
-	if err != nil {
-		return "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: fmt.Sprintf("local binary not found: %v", err), Err: err}
-	}
-	if !info.Mode().IsRegular() {
-		return "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: fmt.Sprintf("local artifact %s must be a regular binary file", srcPath)}
-	}
-	if info.Size() <= 0 || info.Size() > maxBinaryExtractBytes {
-		return "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: fmt.Sprintf("invalid local binary size %d", info.Size())}
-	}
-	if samePathOrFile(srcPath, targetPath) {
-		return "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: "local artifact path must differ from the running installation; build to a separate staging path first"}
-	}
-
-	in, err := os.Open(srcPath)
-	if err != nil {
-		return "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: fmt.Sprintf("cannot open local binary: %v", err), Err: err}
-	}
-	defer in.Close()
-
-	destDir := filepath.Dir(targetPath)
-	stagedPath := filepath.Join(destDir, ".pebble-update-"+randomHexToken(6))
-	out, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
-	if err != nil {
-		return "", &CheckError{Code: ErrCodeNotWritable, Message: fmt.Sprintf("cannot stage binary in %s: %v", destDir, err), Err: err}
-	}
-	n, copyErr := io.Copy(out, io.LimitReader(in, maxBinaryExtractBytes+1))
-	syncErr := out.Sync()
-	closeErr := out.Close()
-	if copyErr != nil || syncErr != nil || closeErr != nil || n > maxBinaryExtractBytes {
-		_ = os.Remove(stagedPath)
-		if copyErr != nil {
-			return "", &CheckError{Code: ErrCodeApplyFailed, Message: copyErr.Error(), Err: copyErr}
-		}
-		if syncErr != nil {
-			return "", &CheckError{Code: ErrCodeApplyFailed, Message: syncErr.Error(), Err: syncErr}
-		}
-		if closeErr != nil {
-			return "", &CheckError{Code: ErrCodeApplyFailed, Message: closeErr.Error(), Err: closeErr}
-		}
-		return "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: "local binary exceeds maximum size"}
-	}
-	if err := os.Chmod(stagedPath, 0o755); err != nil {
-		_ = os.Remove(stagedPath)
-		return "", &CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}
-	}
-	return stagedPath, nil
-}
-
-func copyDirRecursive(src, dst string) error {
-	return filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, p)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		linfo, lerr := os.Lstat(p)
-		if lerr != nil {
-			return lerr
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			linkDest, err := os.Readlink(p)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(linkDest, target)
-		}
-		if linfo.IsDir() {
-			return os.MkdirAll(target, linfo.Mode().Perm())
-		}
-		in, err := os.Open(p)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, linfo.Mode().Perm())
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			_ = out.Close()
-			return err
-		}
-		return out.Close()
-	})
-}
-
-func stageLocalMacOSApp(ctx context.Context, srcPath, targetApp string) (stageDir, stagedApp string, err error) {
-	info, err := os.Stat(srcPath)
-	if err != nil {
-		return "", "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: fmt.Sprintf("local app bundle not found: %v", err), Err: err}
-	}
-	if !info.IsDir() || !strings.HasSuffix(filepath.Clean(srcPath), ".app") {
-		return "", "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: fmt.Sprintf("local artifact %s must be a .app bundle directory", srcPath)}
-	}
-	if samePathOrFile(srcPath, targetApp) {
-		return "", "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: "local app bundle path must differ from the running Pebble.app; build to a separate staging path first"}
-	}
-	bundledBin := filepath.Join(srcPath, "Contents", "Resources", "bin", "pebble")
-	if binfo, berr := os.Stat(bundledBin); berr != nil || binfo.IsDir() {
-		return "", "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: "local app bundle is missing Contents/Resources/bin/pebble"}
-	}
-
-	parentDir := filepath.Dir(targetApp)
-	stageDir = filepath.Join(parentDir, ".pebble-app-update-"+randomHexToken(6))
-	if err := os.MkdirAll(stageDir, 0o755); err != nil {
-		return "", "", &CheckError{Code: ErrCodeNotWritable, Message: fmt.Sprintf("cannot create staging dir in %s: %v", parentDir, err), Err: err}
-	}
-	cleanup := func() { _ = os.RemoveAll(stageDir) }
-
-	stagedApp = filepath.Join(stageDir, "Pebble.app")
-	if _, lookErr := os.Stat("/usr/bin/ditto"); lookErr == nil {
-		cmd := exec.CommandContext(ctx, "/usr/bin/ditto", srcPath, stagedApp)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			cleanup()
-			return "", "", &CheckError{Code: ErrCodeApplyFailed, Message: fmt.Sprintf("ditto stage copy failed: %s", strings.TrimSpace(string(out))), Err: err}
-		}
-	} else {
-		if err := copyDirRecursive(srcPath, stagedApp); err != nil {
-			cleanup()
-			return "", "", &CheckError{Code: ErrCodeApplyFailed, Message: fmt.Sprintf("stage copy failed: %v", err), Err: err}
-		}
-	}
-	return stageDir, stagedApp, nil
-}
-
-func stageAndVerifyLocalArtifact(ctx context.Context, localPath string, target InstallTarget, skipCodesign bool) (stageDir, stagedPath, targetVer string, err error) {
-	cleaned := strings.TrimSpace(localPath)
-	if cleaned == "" || !filepath.IsAbs(cleaned) {
-		return "", "", "", &CheckError{Code: ErrCodeInvalidLocalArtifact, Message: "local artifact path must be an absolute path"}
-	}
-	cleaned = filepath.Clean(cleaned)
-
-	switch target.Kind {
-	case InstallKindBinary:
-		stagedPath, err = stageLocalBinary(cleaned, target.Path)
-		if err != nil {
-			return "", "", "", err
-		}
-		targetVer, err = verifyPebbleBinary(ctx, stagedPath, "")
-		if err != nil {
-			_ = os.Remove(stagedPath)
-			return "", "", "", err
-		}
-		return "", stagedPath, targetVer, nil
-	case InstallKindMacOSApp:
-		stageDir, stagedPath, err = stageLocalMacOSApp(ctx, cleaned, target.Path)
-		if err != nil {
-			return "", "", "", err
-		}
-		cleanup := func() { _ = os.RemoveAll(stageDir) }
-		if !skipCodesign {
-			if err := verifyMacOSAppCodesign(ctx, stagedPath); err != nil {
-				cleanup()
-				return "", "", "", err
-			}
-		}
-		bundledBin := filepath.Join(stagedPath, "Contents", "Resources", "bin", "pebble")
-		targetVer, err = verifyPebbleBinary(ctx, bundledBin, "")
-		if err != nil {
-			cleanup()
-			return "", "", "", err
-		}
-		return stageDir, stagedPath, targetVer, nil
-	default:
-		return "", "", "", &CheckError{Code: ErrCodeSelfUpdateUnsupported, Message: "unsupported install target kind"}
-	}
-}
-
-func verifyMacOSAppCodesign(ctx context.Context, appPath string) error {
-	if _, err := exec.LookPath("codesign"); err != nil {
-		return nil
-	}
-	vctx, cancel := context.WithTimeout(ctx, codesignVerifyTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(vctx, "codesign", "--verify", "--deep", "--strict", appPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return &CheckError{
-			Code:    ErrCodeVerifyFailed,
-			Message: fmt.Sprintf("app bundle signature verification failed: %s", strings.TrimSpace(string(out))),
-			Err:     err,
-		}
-	}
-	return nil
-}
-
-func swapBinaryAtomic(stagedPath, targetPath string) (backupPath string, err error) {
-	backupPath = targetPath + ".prev"
-	_ = os.Remove(backupPath)
-	// Preserve a hardlink backup of the current binary on the same filesystem for exec rollback.
-	if linkErr := os.Link(targetPath, backupPath); linkErr != nil {
-		backupPath = ""
-	}
-	if err := os.Rename(stagedPath, targetPath); err != nil {
-		if backupPath != "" {
-			_ = os.Remove(backupPath)
-		}
-		return "", &CheckError{
-			Code:    ErrCodeApplyFailed,
-			Message: fmt.Sprintf("atomic binary swap failed: %v", err),
-			Err:     err,
-		}
-	}
-	return backupPath, nil
-}
-
-// CleanupStaleBackup removes a leftover `<exe>.prev` backup after a successful restart.
-func CleanupStaleBackup(targetPath string) {
-	if strings.TrimSpace(targetPath) == "" {
-		return
-	}
-	_ = os.Remove(targetPath + ".prev")
-}
-
-// ApplyAppSwapHelper waits for waitPIDs to exit, atomically swaps stagedApp into targetApp,
-// cleans up staging directories, and optionally relaunches targetApp via `open -g`.
-func ApplyAppSwapHelper(opts AppSwapHelperOptions) error {
-	targetApp := strings.TrimSpace(opts.TargetApp)
-	stagedApp := strings.TrimSpace(opts.StagedApp)
-	if targetApp == "" || stagedApp == "" {
-		return errors.New("target and staged app paths are required")
-	}
-	waitTimeout := opts.WaitTimeout
-	if waitTimeout <= 0 {
-		waitTimeout = 20 * time.Second
-	}
-
-	deadline := time.Now().Add(waitTimeout)
-	for _, pid := range opts.WaitPIDs {
-		if pid <= 1 || pid == os.Getpid() {
-			continue
-		}
-		for time.Now().Before(deadline) {
-			err := syscall.Kill(pid, 0)
-			if errors.Is(err, syscall.ESRCH) {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
-
-	backupApp := targetApp + ".prev"
-	_ = os.RemoveAll(backupApp)
-
-	hadTarget := false
-	if _, err := os.Stat(targetApp); err == nil {
-		hadTarget = true
-		if err := os.Rename(targetApp, backupApp); err != nil {
-			return fmt.Errorf("backup existing app failed: %w", err)
-		}
-	}
-
-	if err := os.Rename(stagedApp, targetApp); err != nil {
-		if hadTarget {
-			_ = os.Rename(backupApp, targetApp)
-		}
-		return fmt.Errorf("replace app bundle failed: %w", err)
-	}
-
-	if hadTarget {
-		_ = os.RemoveAll(backupApp)
-	}
-	if stageDir := strings.TrimSpace(opts.StageDir); stageDir != "" && stageDir != filepath.Dir(targetApp) {
-		_ = os.RemoveAll(stageDir)
-	}
-
-	if opts.Relaunch && runtime.GOOS == "darwin" {
-		// Brief settle after old PIDs exit so macOS LaunchServices clears the exiting app instance.
-		if len(opts.WaitPIDs) > 0 {
-			time.Sleep(350 * time.Millisecond)
-		}
-		var lastOut []byte
-		var lastErr error
-		for attempt := 0; attempt < 3; attempt++ {
-			cmd := exec.Command("/usr/bin/open", "-g", targetApp)
-			lastOut, lastErr = cmd.CombinedOutput()
-			if lastErr == nil {
-				return nil
-			}
-			time.Sleep(500 * time.Millisecond)
-		}
-		return fmt.Errorf("relaunch app failed: %w (%s)", lastErr, strings.TrimSpace(string(lastOut)))
-	}
-	return nil
-}
-
-func spawnDetachedAppSwapHelper(stagedApp, targetApp, stageDir, logDir string, waitPIDs []int) error {
-	helperBin := filepath.Join(stagedApp, "Contents", "Resources", "bin", "pebble")
-	if _, err := os.Stat(helperBin); err != nil {
-		return &CheckError{Code: ErrCodeApplyFailed, Message: fmt.Sprintf("staged helper binary missing: %v", err), Err: err}
-	}
-	args := []string{
-		"update", "__apply-app",
-		"--target", targetApp,
-		"--staged", stagedApp,
-		"--stage-dir", stageDir,
-		"--relaunch",
-	}
-	for _, pid := range waitPIDs {
-		if pid > 1 {
-			args = append(args, "--wait-pid", fmt.Sprintf("%d", pid))
-		}
-	}
-
-	cmd := exec.Command(helperBin, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Stdin = nil
-	if logDir != "" {
-		_ = os.MkdirAll(logDir, 0o755)
-		if lf, err := os.OpenFile(filepath.Join(logDir, "update-apply.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-			cmd.Stdout = lf
-			cmd.Stderr = lf
-			defer lf.Close()
-		}
-	}
-	if err := cmd.Start(); err != nil {
-		return &CheckError{Code: ErrCodeApplyFailed, Message: fmt.Sprintf("start app swap helper: %v", err), Err: err}
-	}
-	return nil
 }
 
 // StartApply validates the installation target and starts an asynchronous L1
@@ -1133,37 +174,11 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 		if err != nil {
 			return m.Status(), err
 		}
-		cleanupNew := func() {
-			if stageDir != "" {
-				_ = os.RemoveAll(stageDir)
-			} else if stagedPath != "" {
-				_ = os.Remove(stagedPath)
-			}
-		}
 
 		// Supersede any previously armed waiting_idle update cleanly.
-		for {
-			m.mu.Lock()
-			if m.state == StateWaitingIdle && m.applyCancel != nil {
-				prevCancel := m.applyCancel
-				prevDone := m.applyDone
-				m.mu.Unlock()
-				prevCancel()
-				if prevDone != nil {
-					select {
-					case <-prevDone:
-					case <-time.After(3 * time.Second):
-					}
-				}
-				continue
-			}
-			if IsApplyingState(m.state) {
-				snap := m.snapshotLocked()
-				m.mu.Unlock()
-				cleanupNew()
-				return snap, nil
-			}
-			break
+		if busySnap, busy := m.lockForApply(); busy {
+			cleanupStagedArtifact(stageDir, stagedPath)
+			return busySnap, nil
 		}
 
 		idleWait, idleSec := opts.effectiveIdleWait()
@@ -1264,27 +279,8 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 	}
 
 	// Supersede any previously armed waiting_idle update before starting a new download.
-	for {
-		m.mu.Lock()
-		if m.state == StateWaitingIdle && m.applyCancel != nil {
-			prevCancel := m.applyCancel
-			prevDone := m.applyDone
-			m.mu.Unlock()
-			prevCancel()
-			if prevDone != nil {
-				select {
-				case <-prevDone:
-				case <-time.After(3 * time.Second):
-				}
-			}
-			continue
-		}
-		if IsApplyingState(m.state) {
-			snap := m.snapshotLocked()
-			m.mu.Unlock()
-			return snap, nil
-		}
-		break
+	if busySnap, busy := m.lockForApply(); busy {
+		return busySnap, nil
 	}
 	applyCtx, applyCancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -1511,7 +507,7 @@ func (m *Manager) runApply(
 	m.mu.Unlock()
 	m.emit(verifySnap)
 
-	if !strings.EqualFold(actualSHA, expectedSHA) {
+	if err := fetchutil.VerifySHA256(actualSHA, expectedSHA); err != nil {
 		m.failApply(&CheckError{
 			Code:    ErrCodeChecksumMismatch,
 			Message: fmt.Sprintf("SHA-256 mismatch for %s (expected %s, got %s)", assetName, expectedSHA, actualSHA),
@@ -1519,65 +515,13 @@ func (m *Manager) runApply(
 		return
 	}
 
-	var stagedPath, stageDir string
-	cleanupStaged := func() {
-		if stageDir != "" {
-			_ = os.RemoveAll(stageDir)
-		} else if stagedPath != "" {
-			_ = os.Remove(stagedPath)
-		}
-	}
-
-	switch target.Kind {
-	case InstallKindBinary:
-		stagedPath, err = extractBinaryFromTarGz(tmpArchive, filepath.Dir(target.Path))
-		if err != nil {
-			m.failApply(err, false)
+	stageDir, stagedPath, err := stageAndVerifyReleaseArchive(ctx, tmpArchive, target, targetVer, m.skipCodesignVerify)
+	if err != nil {
+		if ctx.Err() != nil {
+			m.cancelApplyCleanup(false)
 			return
 		}
-		if _, err := verifyPebbleBinary(ctx, stagedPath, targetVer); err != nil {
-			cleanupStaged()
-			if ctx.Err() != nil {
-				m.cancelApplyCleanup(false)
-				return
-			}
-			m.failApply(err, false)
-			return
-		}
-	case InstallKindMacOSApp:
-		stageDir, stagedPath, err = extractMacOSAppFromZip(ctx, tmpArchive, filepath.Dir(target.Path))
-		if err != nil {
-			cleanupStaged()
-			if ctx.Err() != nil {
-				m.cancelApplyCleanup(false)
-				return
-			}
-			m.failApply(err, false)
-			return
-		}
-		if !m.skipCodesignVerify {
-			if err := verifyMacOSAppCodesign(ctx, stagedPath); err != nil {
-				cleanupStaged()
-				if ctx.Err() != nil {
-					m.cancelApplyCleanup(false)
-					return
-				}
-				m.failApply(err, false)
-				return
-			}
-		}
-		bundledBin := filepath.Join(stagedPath, "Contents", "Resources", "bin", "pebble")
-		if _, err := verifyPebbleBinary(ctx, bundledBin, targetVer); err != nil {
-			cleanupStaged()
-			if ctx.Err() != nil {
-				m.cancelApplyCleanup(false)
-				return
-			}
-			m.failApply(err, false)
-			return
-		}
-	default:
-		m.failApply(&CheckError{Code: ErrCodeSelfUpdateUnsupported, Message: "unsupported install target kind"}, false)
+		m.failApply(err, false)
 		return
 	}
 
@@ -1594,11 +538,7 @@ func (m *Manager) finishStagedApply(
 	startedAt string,
 ) {
 	cleanupStaged := func() {
-		if stageDir != "" {
-			_ = os.RemoveAll(stageDir)
-		} else if stagedPath != "" {
-			_ = os.Remove(stagedPath)
-		}
+		cleanupStagedArtifact(stageDir, stagedPath)
 	}
 
 	if ctx.Err() != nil {

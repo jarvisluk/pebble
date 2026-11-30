@@ -1,13 +1,9 @@
 package memory
 
 import (
-	"archive/tar"
-	"archive/zip"
+	"bot-hub/internal/fetchutil"
 	"bytes"
-	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -585,65 +581,17 @@ func (m *LocalLlamaManager) downloadWithFallback(ctx context.Context, urls []str
 }
 
 func (m *LocalLlamaManager) downloadFile(ctx context.Context, rawURL, destPath string, expectedSize int64, expectedSHA string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("User-Agent", "Pebble-LocalEmbed/1.0")
-	client := m.httpClient
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
-	}
-
-	total := resp.ContentLength
-	if total <= 0 {
-		total = expectedSize
-	}
-
-	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	hasher := sha256.New()
-	var written int64
-	buf := make([]byte, 128*1024)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, wErr := f.Write(buf[:n]); wErr != nil {
-				_ = f.Close()
-				return wErr
-			}
-			_, _ = hasher.Write(buf[:n])
-			written += int64(n)
-			m.setInstallProgress(written, total)
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			_ = f.Close()
-			return readErr
-		}
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if expectedSHA != "" {
-		got := hex.EncodeToString(hasher.Sum(nil))
-		if !strings.EqualFold(got, expectedSHA) {
-			return fmt.Errorf("sha256 mismatch: got %s want %s", got, expectedSHA)
-		}
-	}
-	return nil
+	_, err := fetchutil.DownloadToFile(ctx, fetchutil.DownloadOptions{
+		Client:         m.httpClient,
+		URL:            rawURL,
+		DestPath:       destPath,
+		UserAgent:      "Pebble-LocalEmbed/1.0",
+		ExpectedSize:   expectedSize,
+		ExpectedSHA256: expectedSHA,
+		FileMode:       0o644,
+		OnProgress:     m.setInstallProgress,
+	})
+	return err
 }
 
 func (m *LocalLlamaManager) extractRuntimeArchive(archivePath, format string) error {
@@ -655,12 +603,26 @@ func (m *LocalLlamaManager) extractRuntimeArchive(archivePath, format string) er
 	}
 	defer os.RemoveAll(stageDir)
 
+	extractOpts := fetchutil.ExtractOptions{
+		MaxFileBytes:  maxLocalEmbedArchiveFileBytes,
+		AllowSymlinks: true,
+		Filter: func(_, base string) bool {
+			return shouldExtractRuntimeFile(base)
+		},
+		FileMode: func(base string, archiveMode os.FileMode) os.FileMode {
+			if strings.EqualFold(base, "llama-server") || strings.EqualFold(base, "llama-server.exe") || (archiveMode&0o111) != 0 {
+				return 0o755
+			}
+			return 0o644
+		},
+	}
+
 	var err error
 	switch format {
 	case "tar.gz":
-		err = extractRuntimeTarGz(archivePath, stageDir)
+		err = fetchutil.ExtractFlatTarGz(archivePath, stageDir, extractOpts)
 	case "zip":
-		err = extractRuntimeZip(archivePath, stageDir)
+		err = fetchutil.ExtractFlatZip(archivePath, stageDir, extractOpts)
 	default:
 		err = fmt.Errorf("unsupported archive format %q", format)
 	}
@@ -695,118 +657,6 @@ func shouldExtractRuntimeFile(base string) bool {
 		return true
 	}
 	return false
-}
-
-func safeFlatDest(stageDir, rawName string) (string, string, bool) {
-	cleaned := filepath.ToSlash(strings.TrimSpace(rawName))
-	if cleaned == "" || strings.HasPrefix(cleaned, "/") || strings.Contains(cleaned, "..") {
-		return "", "", false
-	}
-	base := filepath.Base(cleaned)
-	if base == "." || base == ".." || !shouldExtractRuntimeFile(base) {
-		return "", "", false
-	}
-	target := filepath.Join(stageDir, base)
-	rel, err := filepath.Rel(stageDir, target)
-	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-		return "", "", false
-	}
-	return target, base, true
-}
-
-func extractRuntimeTarGz(archivePath, stageDir string) error {
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return err
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		target, base, ok := safeFlatDest(stageDir, hdr.Name)
-		if !ok {
-			continue
-		}
-		switch hdr.Typeflag {
-		case tar.TypeReg, tar.TypeRegA:
-			mode := os.FileMode(0o644)
-			if strings.EqualFold(base, "llama-server") || (hdr.Mode&0o111) != 0 {
-				mode = 0o755
-			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(out, io.LimitReader(tr, maxLocalEmbedArchiveFileBytes)); err != nil {
-				_ = out.Close()
-				return err
-			}
-			if err := out.Close(); err != nil {
-				return err
-			}
-		case tar.TypeSymlink:
-			linkTarget := filepath.Base(strings.TrimSpace(hdr.Linkname))
-			if linkTarget == "" || linkTarget == "." || linkTarget == ".." || strings.Contains(hdr.Linkname, "..") || filepath.IsAbs(hdr.Linkname) {
-				continue
-			}
-			_ = os.Remove(target)
-			if err := os.Symlink(linkTarget, target); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func extractRuntimeZip(archivePath, stageDir string) error {
-	zr, err := zip.OpenReader(archivePath)
-	if err != nil {
-		return err
-	}
-	defer zr.Close()
-	for _, zf := range zr.File {
-		if zf.FileInfo().IsDir() {
-			continue
-		}
-		target, base, ok := safeFlatDest(stageDir, zf.Name)
-		if !ok {
-			continue
-		}
-		rc, err := zf.Open()
-		if err != nil {
-			return err
-		}
-		mode := os.FileMode(0o644)
-		if strings.EqualFold(base, "llama-server") || strings.EqualFold(base, "llama-server.exe") {
-			mode = 0o755
-		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-		if err != nil {
-			_ = rc.Close()
-			return err
-		}
-		_, copyErr := io.Copy(out, io.LimitReader(rc, maxLocalEmbedArchiveFileBytes))
-		_ = rc.Close()
-		closeErr := out.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-	}
-	return nil
 }
 
 // Uninstall removes an installed model GGUF (and optionally the runtime binary if requested

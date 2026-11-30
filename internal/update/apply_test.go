@@ -606,3 +606,64 @@ func TestApplyWaitingIdleCancelCleansUpStagedFile(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractBinaryFromTarGzRejectsUnsafePathAndMissingBinary(t *testing.T) {
+	tmp := t.TempDir()
+
+	writeTar := func(name string, entryName string, body []byte) string {
+		p := filepath.Join(tmp, name)
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		if err := tw.WriteHeader(&tar.Header{Name: entryName, Mode: 0o755, Size: int64(len(body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	evilArchive := writeTar("evil.tar.gz", "../pebble", []byte("evil"))
+	if _, err := extractBinaryFromTarGz(evilArchive, tmp); err == nil || ErrorCodeOf(err) != ErrCodeVerifyFailed {
+		t.Fatalf("expected verify_failed for unsafe archive path, got %v", err)
+	}
+
+	missingArchive := writeTar("missing.tar.gz", "other-file", []byte("data"))
+	if _, err := extractBinaryFromTarGz(missingArchive, tmp); err == nil || ErrorCodeOf(err) != ErrCodeVerifyFailed {
+		t.Fatalf("expected verify_failed when pebble binary is absent, got %v", err)
+	}
+}
+
+func TestStreamURLToFileMapsRateLimitAndSizeErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/429":
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/big":
+			_, _ = w.Write(bytes.Repeat([]byte("x"), 256))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Checker{CurrentVersion: "0.1.0", HTTPClient: srv.Client()}
+	tmp := t.TempDir()
+
+	if _, status, err := c.streamURLToFile(context.Background(), srv.Client(), srv.URL+"/429", "", "", filepath.Join(tmp, "a"), 1024, nil); status != http.StatusTooManyRequests || ErrorCodeOf(err) != ErrCodeRateLimited {
+		t.Fatalf("expected rate_limited (429), got status=%d err=%v", status, err)
+	}
+	if _, _, err := c.streamURLToFile(context.Background(), srv.Client(), srv.URL+"/big", "", "", filepath.Join(tmp, "b"), 64, nil); ErrorCodeOf(err) != ErrCodeVerifyFailed {
+		t.Fatalf("expected verify_failed on maxBytes exceeded, got err=%v", err)
+	}
+}
