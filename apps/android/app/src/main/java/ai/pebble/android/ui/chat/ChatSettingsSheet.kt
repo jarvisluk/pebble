@@ -298,7 +298,7 @@ internal fun ChatSettingsSheet(
                 )
             }
 
-            // Scrollable Model Groups + Options
+            // Scrollable Options + Model Groups
             val trimmedQuery = searchQuery.trim()
             Column(
                 modifier = Modifier
@@ -308,6 +308,104 @@ internal fun ChatSettingsSheet(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                if (supportedModes.size > 1) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = store.t("chatSettingsOptions"),
+                            color = p.mute,
+                            fontSize = PebbleFont.caption,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        )
+                        Surface(
+                            color = p.card,
+                            shape = PebbleDimens.cardShape,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = store.t("permMode"),
+                                    color = p.text,
+                                    fontSize = PebbleFont.body,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Box {
+                                    TextButton(
+                                        onClick = { permMenuOpen = true },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = store.t("permMode_$effectiveDraftPerm"),
+                                            color = if (effectiveDraftPerm == "plan") p.lilacInk else p.text2,
+                                            fontSize = PebbleFont.secondary,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        Spacer(Modifier.width(2.dp))
+                                        Icon(
+                                            painter = painterResource(PebbleIcons.ExpandMore),
+                                            contentDescription = store.t("permMode"),
+                                            tint = p.mute,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = permMenuOpen,
+                                        onDismissRequest = { permMenuOpen = false },
+                                        containerColor = p.card,
+                                    ) {
+                                        supportedModes.forEach { mode ->
+                                            val active = effectiveDraftPerm == mode
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                        Text(
+                                                            text = store.t("permMode_$mode"),
+                                                            color = p.text,
+                                                            fontSize = PebbleFont.body,
+                                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                                        )
+                                                        Text(
+                                                            text = store.t("permDesc_$mode"),
+                                                            color = p.mute,
+                                                            fontSize = PebbleFont.caption,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                },
+                                                trailingIcon = if (active) {
+                                                    {
+                                                        Icon(
+                                                            painter = painterResource(PebbleIcons.Check),
+                                                            contentDescription = null,
+                                                            tint = pal.accent,
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                    }
+                                                } else {
+                                                    null
+                                                },
+                                                onClick = {
+                                                    draftPermMode = mode
+                                                    permMenuOpen = false
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 orderedHarnesses.forEach { harnessInfo ->
                     val isActiveHarness = harnessInfo.id == draftHarness
                     val isExpanded = harnessInfo.id in expandedHarnesses || orderedHarnesses.size == 1
@@ -606,99 +704,13 @@ internal fun ChatSettingsSheet(
                 }
             }
 
-            // Bottom Pinned Options & Search Bar
+            // Bottom Pinned Search Bar
             HorizontalDivider(thickness = 0.5.dp, color = p.s2)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (supportedModes.size > 1) {
-                    Surface(
-                        color = p.card,
-                        shape = PebbleDimens.rowShape,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = store.t("permMode"),
-                                color = p.text,
-                                fontSize = PebbleFont.body,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Box {
-                                TextButton(
-                                    onClick = { permMenuOpen = true },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                ) {
-                                    Text(
-                                        text = store.t("permMode_$effectiveDraftPerm"),
-                                        color = if (effectiveDraftPerm == "plan") p.lilacInk else p.text2,
-                                        fontSize = PebbleFont.secondary,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    Spacer(Modifier.width(2.dp))
-                                    Icon(
-                                        painter = painterResource(PebbleIcons.ExpandMore),
-                                        contentDescription = store.t("permMode"),
-                                        tint = p.mute,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = permMenuOpen,
-                                    onDismissRequest = { permMenuOpen = false },
-                                    containerColor = p.card,
-                                ) {
-                                    supportedModes.forEach { mode ->
-                                        val active = effectiveDraftPerm == mode
-                                        DropdownMenuItem(
-                                            text = {
-                                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                    Text(
-                                                        text = store.t("permMode_$mode"),
-                                                        color = p.text,
-                                                        fontSize = PebbleFont.body,
-                                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                                    )
-                                                    Text(
-                                                        text = store.t("permDesc_$mode"),
-                                                        color = p.mute,
-                                                        fontSize = PebbleFont.caption,
-                                                        maxLines = 2,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                    )
-                                                }
-                                            },
-                                            trailingIcon = if (active) {
-                                                {
-                                                    Icon(
-                                                        painter = painterResource(PebbleIcons.Check),
-                                                        contentDescription = null,
-                                                        tint = pal.accent,
-                                                        modifier = Modifier.size(16.dp),
-                                                    )
-                                                }
-                                            } else {
-                                                null
-                                            },
-                                            onClick = {
-                                                draftPermMode = mode
-                                                permMenuOpen = false
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },

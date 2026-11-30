@@ -838,12 +838,19 @@
 .cset-check svg { width: 15px; height: 15px; }
 .cset-hint { padding: 8px 12px; font-size: var(--fs-xs); color: var(--mute); }
 
+.cset-opt-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 8px 10px;
+  border-bottom: 1px solid var(--s2);
+}
 .cset-opt-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 2px 2px;
+  padding: 2px 0;
 }
 .cset-opt-lbl {
   font-size: var(--fs-sm);

@@ -394,6 +394,29 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
         </div>
 
         <div className="cset-body">
+          {draftAvailableModes.length > 1 && (
+            <div className="cset-opt-sec">
+              <div className="cset-opt-row">
+                <label htmlFor={permSelectId} className="cset-opt-lbl">
+                  {t('permMode')}
+                </label>
+                <select
+                  id={permSelectId}
+                  className="cset-opt-sel"
+                  value={draftPermMode}
+                  disabled={saving}
+                  onChange={(e) => setDraftPermMode(e.target.value as PermissionMode)}
+                >
+                  {draftAvailableModes.map((m) => (
+                    <option key={m} value={m}>
+                      {t(`permMode_${m}`)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
           {primaryEntry && (
             <div className="cset-group">
               <div className="cset-group-hd is-primary">
@@ -504,26 +527,6 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
         </div>
 
         <div className="cset-foot">
-          {draftAvailableModes.length > 1 && (
-            <div className="cset-opt-row">
-              <label htmlFor={permSelectId} className="cset-opt-lbl">
-                {t('permMode')}
-              </label>
-              <select
-                id={permSelectId}
-                className="cset-opt-sel"
-                value={draftPermMode}
-                disabled={saving}
-                onChange={(e) => setDraftPermMode(e.target.value as PermissionMode)}
-              >
-                {draftAvailableModes.map((m) => (
-                  <option key={m} value={m}>
-                    {t(`permMode_${m}`)}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
           <div className="cset-search">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <circle cx="11" cy="11" r="7" />

@@ -104,10 +104,6 @@ struct ChatSettingsSheet: View {
                 }
             }
 
-            if let primary = harnesses.first {
-                primaryHarnessSection(primary)
-            }
-
             if supportedPermModes.count > 1 {
                 let activePerm = hub.clampPermissionMode(draftPermMode, harnessId: draftHarness)
                 Section(hub.t("chatSettingsOptions")) {
@@ -120,6 +116,10 @@ struct ChatSettingsSheet: View {
                         options: supportedPermModes.map { ($0, hub.t("permMode_\($0)")) }
                     )
                 }
+            }
+
+            if let primary = harnesses.first {
+                primaryHarnessSection(primary)
             }
 
             if harnesses.count > 1 {
