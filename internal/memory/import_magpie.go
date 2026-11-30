@@ -183,6 +183,9 @@ func (s *Store) ImportFromMagpie(ctx context.Context, opts ImportOpts) (*ImportR
 	if len(res.BotCounts) == 0 {
 		res.BotCounts = nil
 	}
+	if !opts.DryRun && res.Imported > 0 && s.magpieCache != nil {
+		s.magpieCache.invalidate()
+	}
 	return res, nil
 }
 

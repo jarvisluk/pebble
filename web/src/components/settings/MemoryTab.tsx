@@ -267,8 +267,8 @@ export const MemoryTab: React.FC<MemoryTabProps> = ({
       <section className="set-card" id="sMemCard">
         <div className="set-card-hd">
           <div>
-            <h2>{t('magpieGlobalMem')}</h2>
-            <span className="set-card-desc">{t('magpieGlobalMemDesc')}</span>
+            <h2>{t('pebbleMemTitle')}</h2>
+            <span className="set-card-desc">{t('pebbleMemDesc')}</span>
           </div>
           <div className="mem-card-hd-acts">
             {semanticInfo?.active && (
@@ -452,7 +452,6 @@ export const MemoryTab: React.FC<MemoryTabProps> = ({
         settings={settings}
         memStatus={memStatusData}
         localEmbedEvent={localEmbedEvent}
-        magpieInfo={memData?.magpie}
         lang={lang}
         onToast={onToast}
         onConfirm={onConfirm}

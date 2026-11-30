@@ -426,7 +426,6 @@ func TestSettingsPatchDryRunValidationAndBotRoutes(t *testing.T) {
 
 func TestSettingsDefaultHarnessFallbackToInstalled(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("MAGPIE_BIN", filepath.Join(tmp, "missing-magpie"))
 	harness.InvalidateAuthCache()
 	t.Cleanup(harness.InvalidateAuthCache)
 	t.Cleanup(hub.SetHarnessDetectorForTest(func(kind string) (bool, string) {

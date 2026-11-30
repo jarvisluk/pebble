@@ -170,6 +170,10 @@ func (s *Store) Status(ctx context.Context) (*StatusSummary, error) {
 		chunkCount = fmtDocCountQuery(s.db, ctx, "memory_chunks")
 	}
 	magpie := s.DetectMagpieMemory(ctx)
+	var magpiePtr *MagpieStatus
+	if magpie.Installed || magpie.HasLegacyItems {
+		magpiePtr = &magpie
+	}
 	semantic := s.semanticStatus(ctx)
 	dreams := s.listRecentDreams(ctx, 10)
 
@@ -181,7 +185,7 @@ func (s *Store) Status(ctx context.Context) (*StatusSummary, error) {
 		ChunkCount:   chunkCount,
 		Counts:       counts,
 		Semantic:     semantic,
-		Magpie:       &magpie,
+		Magpie:       magpiePtr,
 		RecentDreams: dreams,
 	}, nil
 }

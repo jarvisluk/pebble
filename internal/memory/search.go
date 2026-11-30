@@ -50,7 +50,6 @@ func (s *Store) Search(ctx context.Context, opts SearchOpts) (*ListResponse, err
 	if err != nil {
 		return nil, err
 	}
-	magpie := s.DetectMagpieMemory(ctx)
 	semantic := s.semanticStatus(ctx)
 
 	query := strings.TrimSpace(opts.Query)
@@ -63,7 +62,6 @@ func (s *Store) Search(ctx context.Context, opts SearchOpts) (*ListResponse, err
 			Backend:   BackendPebble,
 			Installed: true,
 			Available: true,
-			Magpie:    &magpie,
 			Semantic:  semantic,
 			Counts:    counts,
 			Items:     items,
@@ -114,7 +112,6 @@ func (s *Store) Search(ctx context.Context, opts SearchOpts) (*ListResponse, err
 		Backend:   BackendPebble,
 		Installed: true,
 		Available: true,
-		Magpie:    &magpie,
 		Semantic:  semantic,
 		Counts:    counts,
 		Items:     items,

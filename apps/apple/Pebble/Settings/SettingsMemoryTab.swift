@@ -41,6 +41,7 @@ struct SettingsMemoryTab: View {
     @State var cfgTouched = false
     @State var cfgSaving = false
     @State var embedExpanded = false
+    @State var advExpanded = false
 
     // Memory items browser
     @State var mem: MemoryList?
@@ -87,7 +88,7 @@ struct SettingsMemoryTab: View {
     }
 
     var effectiveMagpie: MemoryMagpieStatus? {
-        memStatus?.magpie ?? mem?.magpie
+        memStatus?.magpie
     }
 
     var effectiveSemantic: MemorySemanticStatus? {
@@ -364,7 +365,7 @@ struct SettingsMemoryTab: View {
                 .padding(.top, 8)
             }
         } header: {
-            Text(hub.t("magpieGlobalMem"))
+            Text(hub.t("memItemsTitle"))
         }
     }
 

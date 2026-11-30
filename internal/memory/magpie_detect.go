@@ -86,6 +86,22 @@ func (s *Store) DetectMagpieMemory(ctx context.Context) MagpieStatus {
 	return detectMagpieMemoryDir(dir, explicitDir)
 }
 
+// externalMemoryPresence describes whether a harness already has an external
+// memory MCP provider injected on the host.
+type externalMemoryPresence struct {
+	Detected bool
+	Provider string
+}
+
+// detectExternalMemoryForHarness checks registered external memory compatibility
+// adapters (currently optional Magpie Memory MCP) for harnessKind.
+func (s *Store) detectExternalMemoryForHarness(ctx context.Context, harnessKind string) externalMemoryPresence {
+	if s.HarnessHasMagpieMemory(ctx, harnessKind) {
+		return externalMemoryPresence{Detected: true, Provider: "magpie"}
+	}
+	return externalMemoryPresence{}
+}
+
 // HarnessHasMagpieMemory reports whether Magpie injects magpie-memory MCP into harnessKind.
 func (s *Store) HarnessHasMagpieMemory(ctx context.Context, harnessKind string) bool {
 	return s.DetectMagpieMemory(ctx).HarnessHasMagpieMemory(harnessKind)

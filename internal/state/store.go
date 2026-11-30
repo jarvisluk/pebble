@@ -36,7 +36,6 @@ type SessionRecord struct {
 	ContextWindowTokens     int     `json:"contextWindowTokens,omitempty"`
 	LastCacheTouchAt        string  `json:"lastCacheTouchAt,omitempty"`
 	EffectiveTTLSec      int     `json:"effectiveTtlSec,omitempty"`
-	MagpieSession        string  `json:"magpieSession,omitempty"`
 }
 
 type SearchSnippet struct {
@@ -69,7 +68,6 @@ type SessionSummary struct {
 	CreatedAt            string          `json:"createdAt"`
 	LastActiveAt         string          `json:"lastActiveAt"`
 	EndedAt              string          `json:"endedAt,omitempty"`
-	MagpieSession        string          `json:"magpieSession,omitempty"`
 	Snippets             []SearchSnippet `json:"snippets,omitempty"`
 }
 

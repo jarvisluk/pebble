@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -18,6 +19,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -124,6 +127,7 @@ internal fun MemoryMaintenanceCard(
     semantic: MemorySemanticStatus?,
     localStatus: LocalEmbedStatus?,
     coexistence: String,
+    disableClaudeAutoMemory: Boolean,
     dreamEnabled: Boolean,
     dreamDailyAt: String,
     dreamModel: String,
@@ -137,6 +141,7 @@ internal fun MemoryMaintenanceCard(
     configDirty: Boolean,
     busy: String,
     onCoexistenceChange: (String) -> Unit,
+    onDisableClaudeAutoChange: (Boolean) -> Unit,
     onDreamEnabledChange: (Boolean) -> Unit,
     onDreamDailyAtChange: (String) -> Unit,
     onDreamModelChange: (String) -> Unit,
@@ -159,6 +164,8 @@ internal fun MemoryMaintenanceCard(
     val p = LocalPalette.current
     val installActive = localStatus?.install?.active == true
     var embeddingOpen by remember { mutableStateOf(embeddingMode != "off" || installActive) }
+    var advOpen by remember { mutableStateOf(false) }
+    var importMenuOpen by remember { mutableStateOf(false) }
     var dreamsOpen by remember { mutableStateOf(false) }
     var showApiKey by remember { mutableStateOf(false) }
     var pendingUninstallModel by remember { mutableStateOf<LocalEmbedModelInfo?>(null) }
@@ -244,45 +251,6 @@ internal fun MemoryMaintenanceCard(
                     ),
                     color = p.mute,
                     fontSize = PebbleFont.caption,
-                )
-            }
-
-            // Coexistence mode
-            Text(
-                text = store.t("memCoexistence"),
-                color = p.text,
-                fontSize = PebbleFont.body,
-                fontWeight = FontWeight.Medium,
-            )
-            val modes = listOf(
-                "auto" to store.t("memCoexistAuto"),
-                "isolated" to store.t("memCoexistIsolated"),
-            )
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                modes.forEachIndexed { idx, (mode, label) ->
-                    SegmentedButton(
-                        selected = coexistence == mode,
-                        onClick = { onCoexistenceChange(mode) },
-                        shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
-                        label = {
-                            Text(
-                                text = label,
-                                fontSize = PebbleFont.secondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                    )
-                }
-            }
-            Text(store.t("memCoexistHint"), color = p.mute, fontSize = PebbleFont.caption)
-            val injected = magpie?.injectedHarnesses.orEmpty()
-            if (injected.isNotEmpty()) {
-                Text(
-                    text = store.t("memMagpieHarnesses", mapOf("list" to injected.joinToString(", "))),
-                    color = p.text2,
-                    fontSize = PebbleFont.caption,
-                    fontFamily = MonoFont,
                 )
             }
 
@@ -550,6 +518,140 @@ internal fun MemoryMaintenanceCard(
                 }
             }
 
+            CardDivider()
+
+            // Collapsed Advanced & Compatibility options
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(PebbleDimens.rowShape)
+                    .clickable { advOpen = !advOpen }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = store.t("memAdvSection"),
+                    color = p.text,
+                    fontSize = PebbleFont.body,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    painter = painterResource(if (advOpen) PebbleIcons.ExpandLess else PebbleIcons.ExpandMore),
+                    contentDescription = null,
+                    tint = p.mute,
+                )
+            }
+            AnimatedVisibility(visible = advOpen) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = store.t("memDisableClaudeAuto"),
+                            color = p.text,
+                            fontSize = PebbleFont.secondary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PebbleSwitch(
+                            checked = disableClaudeAutoMemory,
+                            onCheckedChange = onDisableClaudeAutoChange,
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = store.t("memDedupExternal"),
+                                color = p.text,
+                                fontSize = PebbleFont.secondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            PebbleSwitch(
+                                checked = coexistence == "auto",
+                                onCheckedChange = { onCoexistenceChange(if (it) "auto" else "isolated") },
+                            )
+                        }
+                        Text(
+                            text = store.t("memDedupExternalHint"),
+                            color = p.mute,
+                            fontSize = PebbleFont.caption,
+                        )
+                    }
+
+                    val legacyCount = magpie?.legacyCount ?: 0
+                    if (magpie?.hasLegacyItems == true || legacyCount > 0) {
+                        CardDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = store.t("memLegacyImportLabel"),
+                                    color = p.text2,
+                                    fontSize = PebbleFont.secondary,
+                                )
+                                if (legacyCount > 0) {
+                                    Text(
+                                        text = store.t("memLegacyImportCount", mapOf("n" to legacyCount)),
+                                        color = p.mute,
+                                        fontSize = PebbleFont.caption,
+                                        fontFamily = MonoFont,
+                                    )
+                                }
+                            }
+                            Box {
+                                val importing = busy.startsWith("mem:import:")
+                                OutlinedButton(
+                                    onClick = { importMenuOpen = true },
+                                    enabled = busy.isEmpty(),
+                                ) {
+                                    if (importing) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = p.accent)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(store.t("memImporting"), color = p.text, fontSize = PebbleFont.secondary)
+                                    } else {
+                                        Text(store.t("memImportBtn"), color = p.text, fontSize = PebbleFont.secondary)
+                                    }
+                                }
+                                DropdownMenu(
+                                    expanded = importMenuOpen,
+                                    onDismissRequest = { importMenuOpen = false },
+                                    containerColor = p.card,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text(store.t("memImportBotsOnly"), color = p.text, fontSize = PebbleFont.body) },
+                                        onClick = {
+                                            importMenuOpen = false
+                                            onImportMagpie("bots_only")
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(store.t("memImportAll"), color = p.text, fontSize = PebbleFont.body) },
+                                        onClick = {
+                                            importMenuOpen = false
+                                            onImportMagpie("all")
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
@@ -563,60 +665,6 @@ internal fun MemoryMaintenanceCard(
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = p.onAccent)
                     } else {
                         Text(store.t("save"), fontSize = PebbleFont.secondary)
-                    }
-                }
-            }
-
-            // Non-blocking Magpie import shown ONLY when magpie.installed == true
-            if (magpie?.installed == true) {
-                CardDivider()
-                Text(
-                    text = store.t("memMagpieImportTitle"),
-                    color = p.text,
-                    fontSize = PebbleFont.body,
-                    fontWeight = FontWeight.Medium,
-                )
-                val legacyCount = magpie.legacyCount ?: 0
-                if (legacyCount > 0) {
-                    Text(
-                        text = store.t("memMagpieLegacyHint", mapOf("n" to legacyCount)),
-                        color = p.text2,
-                        fontSize = PebbleFont.secondary,
-                    )
-                }
-                Text(
-                    text = store.t("memMagpieImportHint"),
-                    color = p.mute,
-                    fontSize = PebbleFont.caption,
-                )
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { onImportMagpie("bots_only") },
-                        enabled = busy.isEmpty(),
-                    ) {
-                        if (busy == "mem:import:bots_only") {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = p.accent)
-                            Spacer(Modifier.width(6.dp))
-                            Text(store.t("memImporting"), color = p.text, fontSize = PebbleFont.secondary)
-                        } else {
-                            Text(store.t("memImportBotsOnly"), color = p.text, fontSize = PebbleFont.secondary)
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = { onImportMagpie("all") },
-                        enabled = busy.isEmpty(),
-                    ) {
-                        if (busy == "mem:import:all") {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = p.accent)
-                            Spacer(Modifier.width(6.dp))
-                            Text(store.t("memImporting"), color = p.text, fontSize = PebbleFont.secondary)
-                        } else {
-                            Text(store.t("memImportAll"), color = p.text, fontSize = PebbleFont.secondary)
-                        }
                     }
                 }
             }

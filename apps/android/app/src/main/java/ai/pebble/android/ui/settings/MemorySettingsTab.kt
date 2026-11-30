@@ -65,6 +65,7 @@ fun MemorySettingsTab(
     // Card 3: Settings & Maintenance
     var memStatus by remember { mutableStateOf<MemoryStatusResp?>(null) }
     var cfgCoexistence by remember { mutableStateOf("auto") }
+    var cfgDisableClaudeAuto by remember { mutableStateOf(true) }
     var cfgDreamEnabled by remember { mutableStateOf(false) }
     var cfgDreamDailyAt by remember { mutableStateOf("03:00") }
     var cfgDreamModel by remember { mutableStateOf("") }
@@ -106,6 +107,7 @@ fun MemorySettingsTab(
     fun syncConfig(cfg: MemoryConfig?) {
         if (!cfgTouched && cfg != null) {
             cfgCoexistence = cfg.coexistence?.takeIf { it == "auto" || it == "isolated" } ?: "auto"
+            cfgDisableClaudeAuto = cfg.disableClaudeAutoMemory ?: true
             cfgDreamEnabled = cfg.dream?.enabled ?: false
             cfgDreamDailyAt = cfg.dream?.dailyAt.orEmpty().ifBlank { "03:00" }
             cfgDreamModel = cfg.dream?.model.orEmpty()
@@ -136,6 +138,7 @@ fun MemorySettingsTab(
         val idleDirty = if (idleTrim.isEmpty()) baseIdle != 300 else idleTrim.toIntOrNull() != baseIdle
         return cfgTouched && (
             cfgCoexistence != (cfg?.coexistence?.takeIf { it == "auto" || it == "isolated" } ?: "auto") ||
+                cfgDisableClaudeAuto != (cfg?.disableClaudeAutoMemory ?: true) ||
                 cfgDreamEnabled != (cfg?.dream?.enabled ?: false) ||
                 cfgDreamDailyAt.trim() != (cfg?.dream?.dailyAt.orEmpty().ifBlank { "03:00" }) ||
                 cfgDreamModel.trim() != cfg?.dream?.model.orEmpty().trim() ||
@@ -255,12 +258,12 @@ fun MemorySettingsTab(
             if (cfgEmbApiKey.trim().isNotEmpty()) embMap["apiKey"] = cfgEmbApiKey.trim()
             val payload = mutableMapOf<String, Any?>(
                 "coexistence" to cfgCoexistence,
+                "disableClaudeAutoMemory" to cfgDisableClaudeAuto,
                 "dream" to dreamMap,
                 "embedding" to embMap,
             )
             baseCfg?.enabled?.let { payload["enabled"] = it }
             baseCfg?.snapshotMaxChars?.let { payload["snapshotMaxChars"] = it }
-            baseCfg?.disableClaudeAutoMemory?.let { payload["disableClaudeAutoMemory"] = it }
             store.saveMemoryConfig(payload)
             cfgTouched = false
             cfgEmbApiKey = ""
@@ -429,10 +432,11 @@ fun MemorySettingsTab(
     MemoryMaintenanceCard(
         store = store,
         status = memStatus,
-        magpie = memStatus?.magpie ?: mem?.magpie,
+        magpie = memStatus?.magpie,
         semantic = memStatus?.semantic ?: mem?.semantic,
         localStatus = liveLocalEmbedStatus,
         coexistence = cfgCoexistence,
+        disableClaudeAutoMemory = cfgDisableClaudeAuto,
         dreamEnabled = cfgDreamEnabled,
         dreamDailyAt = cfgDreamDailyAt,
         dreamModel = cfgDreamModel,
@@ -446,6 +450,7 @@ fun MemorySettingsTab(
         configDirty = configDirty,
         busy = busy,
         onCoexistenceChange = { cfgCoexistence = it; cfgTouched = true; onSaved("") },
+        onDisableClaudeAutoChange = { cfgDisableClaudeAuto = it; cfgTouched = true; onSaved("") },
         onDreamEnabledChange = { cfgDreamEnabled = it; cfgTouched = true; onSaved("") },
         onDreamDailyAtChange = { cfgDreamDailyAt = it; cfgTouched = true; onSaved("") },
         onDreamModelChange = { cfgDreamModel = it; cfgTouched = true; onSaved("") },
