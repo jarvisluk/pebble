@@ -47,9 +47,15 @@
 
 ## 4. 提交前静态门禁
 
-涉及原生客户端视图改动时，提交前必须执行静态 grep 核查，确认以下各项全部通过：
+涉及原生客户端视图改动时，提交前直接运行自动化静态门禁（无需手写 grep）：
+
+```bash
+make check-native && make check-i18n
+```
+
+`make check-native`（由 `internal/nativecheck` 驱动）自动强制核查以下 4 项规范：
 
 1. Apple 业务视图（`BotListView.swift`、`BotDetailView.swift`、`CreateBotView.swift`、`DevicesView.swift`、`SettingsView.swift`、`ConnectView.swift` 等）中 UI 级 `#if os(...)` = `0`；
 2. `!compact` 宽屏侧栏无 `.listStyle(.sidebar)`；
-3. 业务视图的 `.sheet` / `.inspector` / `.popover` 外壳无裸写 `NavigationStack` / `SheetToolbar` 残留（统一复用 `HubSheetScaffold`，且不手绘 `.buttonStyle(.plain)` 假胶囊顶栏按钮）；
-4. 业务视图内无散落硬编码字号（Apple 统一走 `AppFont`，Android 统一走 `PebbleFont`）。
+3. 业务视图的 `.sheet` / `.inspector` / `.popover` 外壳无裸写 `SheetToolbar` 或 `.buttonStyle(.plain)` 假胶囊顶栏按钮（统一复用 `HubSheetScaffold`）；
+4. 业务视图内无散落硬编码字号（Apple 统一走 `AppFont`，Android 统一走 `PebbleFont`；确需例外的图标尺寸需标注 `nativecheck:allow`）。

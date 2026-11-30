@@ -8,23 +8,34 @@
 
 | 改动模块 | 构建与单测命令 |
 |---|---|
-| Go 后端 / CLI / 协议（`cmd/`、`internal/`） | `make build && make test` |
-| Web 前端（`web/`） | 先 `make web`（产出 `internal/web/dist`），再按需 `make build`（或仅改 legacy 壳层时 `make app-wails`） |
-| macOS 原生应用（`apps/apple`） | `make app`（本地快速验证可用 `make app-fast`） |
-| iOS / iPadOS 原生应用（`apps/apple`） | 若改动隧道层先执行 `make ios-tunnel`；工程编译 `xcodebuild -project apps/apple/Pebble.xcodeproj -scheme Pebble -destination 'generic/platform=iOS Simulator' build` |
-| Android 原生应用（`apps/android`） | `make android-native`（含 `make android-tunnel` + `:app:assembleRelease`）；单测与 Release 打包：`cd apps/android && ./gradlew :app:testDebugUnitTest :app:assembleRelease` |
+| 新建 Git Worktree 环境初始化 | `make worktree-bootstrap`（通过 APFS clonefile 零拷贝隔离 `web/node_modules`，按需复制 `Signing.local.xcconfig`；可加 `--warm-xcode` 预热 Xcode DerivedData） |
+| Go 后端 / CLI / 协议（`cmd/`、`internal/`） | 日常快速单测 `make test-fast`（跳过 legacy Wails cgo）；完整校验 `make build && make test`；双语门禁 `make check-i18n` |
+| Web 前端（`web/`） | 构建 `make web`（产出 `internal/web/dist`），单测 `make test-web`；本地 UI 迭代可设 `PEBBLE_WEB_DIST_DIR=internal/web/dist` 让 `pebble serve` 直接从磁盘加载前端免重编 Go，交付前再执行 `make build` |
+| macOS 原生应用（`apps/apple`） | 本地 UI 增量快速回归 `make app-ui`（复用已有 sidecar 与工具）；首次/全量 Debug 构建 `make app-fast`；正式完整签名构建 `make app`；提交前静态门禁 `make check-native` |
+| iOS / iPadOS 原生应用（`apps/apple`） | 模拟器快速增量构建 `make ios-sim`（自动复用 `make ios-tunnel` 缓存与当前架构编译缓存）；真机编译仍走 `xcodebuild` + `xcrun devicectl`；提交前静态门禁 `make check-native` |
+| Android 原生应用（`apps/android`） | 本地视觉/功能回归 `make android-fast`（`fastRelease`：保留 `ai.pebble.android` 包名与签名，关闭 R8 并默认单 ABI `arm64-v8a`）；单测 `cd apps/android && ./gradlew :app:testDebugUnitTest`；合入 `main` 与正式发包用全量 `make android-native`（`:app:assembleRelease`）；静态门禁 `make check-native` |
+| Wails 桌面壳（`cmd/bot-hub-desktop/`） | 无头门禁 `make verify-wails`（若仓库含 `scripts/verify-wails.sh` 会自动调用，运行 Wails 单测与临时编译校验）；隔离窗口打包 `make web && make app-wails APP=<tmp>/Pebble-wails.app`（严禁覆盖 `bin/Pebble.app`） |
 
 ## 2. 隔离运行实例（联调 / 性能基准 / 回归）
 
 - 本地拉起 `pebble` 做联调、性能压测或视觉回归时，**必须在临时目录使用独立配置与非默认端口**，严禁占用或污染宿主机默认常驻端口 `3789` 与真实运行数据（`config/`、`state/`、`workspaces/`）。
-- 验证完毕后，主动终止后台测试进程，删除临时目录并确认测试端口已释放。
+- 优先使用一键隔离沙盒脚本 [`scripts/regression-sandbox.sh`](../../scripts/regression-sandbox.sh)（或 `make regress-sandbox`）：
+  ```bash
+  # 启动隔离沙盒（自动分配 127.0.0.1 空闲端口、生成代表性 Bot/会话/消息/任务/记忆数据）
+  eval "$(./scripts/regression-sandbox.sh start --preset=full --web-dir=internal/web/dist)"
+  # ... 联调或运行 ./scripts/ui-regress.sh ...
+  # 停止沙盒、确认端口释放并删除临时目录
+  ./scripts/regression-sandbox.sh stop "$PEBBLE_SANDBOX_DIR"
+  ```
+- 需要并行截取多端 UI 截图与生成画廊报告时，使用 [`scripts/ui-regress.sh`](../../scripts/ui-regress.sh)（或 `make regress-ui`，支持 `--auto-sandbox` 自动启停清理）。
+- 手动启动的隔离进程同样须在验证完毕后主动终止、删除临时目录并确认测试端口已释放。
 
 ## 3. 合并入 `main` 与按需换包重装
 
 - **触发时机**：**仅在将已验证的提交合并入 `main` 分支，或用户明确要求更新本机运行包时执行**；普通 worktree 开发、阶段性提交或纯文档/脚本改动，不操作主仓库，也不重启本机常驻应用。
 - **按受影响端重装**（必须在主仓库 `main` 分支构建，不能只在临时 worktree 内构建或忘记重启主仓库应用，确保实际运行的始终是最新包）：
   - **涉及 Go 后端（`cmd/`、`internal/`）、`web/` 或 macOS 端（`apps/apple`）**：若改了 `web/` 先执行 `make web`，再执行 `make build && make app`，完成本机 `Pebble.app` 的覆盖安装，并使用 `open -g` 平滑重启（不抢焦点）。
-  - **涉及 Android 端（`apps/android`）**：重新构建最新 Release APK（`make android-native`），并通过 `adb install -r` 覆盖安装到已连接的调试真机。
+  - **涉及 Android 端（`apps/android`）**：重新构建最新全量 Release APK（`make android-native`，不使用 `android-fast`），并通过 `adb install -r` 覆盖安装到已连接的调试真机。
   - **涉及 iOS / iPadOS 端（`apps/apple`）**：编译真机包并通过 `xcrun devicectl device install app` 覆盖安装到已配对/连接的 iOS 真机。
 
 ## 4. 版本号与对外发版流程
