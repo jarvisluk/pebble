@@ -1797,7 +1797,7 @@ def parse_agent_desktop_window_ids(raw_json: str) -> list[str]:
         wid = win.get("id") or win.get("window_id") or win.get("windowId")
         if wid is not None and str(wid).strip():
             out.append(str(wid).strip())
-    return out
+    return sorted(set(out))
 
 
 PLATFORM_LABELS = {

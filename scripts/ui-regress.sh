@@ -226,7 +226,18 @@ run_target_web() {
 
 list_app_pids() {
   local exec_prefix="$1"
-  ps -axo pid=,command= 2>/dev/null | awk -v pfx="$exec_prefix" 'index($0, pfx) > 0 {print $1}' | sort -u || true
+  ps -axo pid=,command= 2>/dev/null | awk -v pfx="$exec_prefix" 'index($0, pfx) > 0 {print $1}' | LC_ALL=C sort -u || true
+}
+
+list_sorted_window_ids() {
+  local desktop_bin="$1"
+  "$desktop_bin" list-windows --app Pebble 2>/dev/null | python3 "$SEED_PY" window-ids | LC_ALL=C sort -u || true
+}
+
+diff_new_line() {
+  local before_list="$1"
+  local after_list="$2"
+  LC_ALL=C comm -13 <(printf '%s\n' "$before_list" | sed '/^$/d' | LC_ALL=C sort -u) <(printf '%s\n' "$after_list" | sed '/^$/d' | LC_ALL=C sort -u) | head -n 1 || true
 }
 
 run_target_macos() {
@@ -253,7 +264,7 @@ run_target_macos() {
   # Snapshot pre-existing PIDs and window IDs so we ONLY interact with & terminate our spawned instance.
   local before_pids before_wids
   before_pids="$(list_app_pids "$exec_prefix")"
-  before_wids="$("$desktop_bin" list-windows --app Pebble 2>/dev/null | python3 "$SEED_PY" window-ids || true)"
+  before_wids="$(list_sorted_window_ids "$desktop_bin")"
 
   local first_theme="${THEME_ARR[0]:-dark}"
   local first_route="${ROUTE_ARR[0]:-bot/assistant}"
@@ -299,11 +310,11 @@ run_target_macos() {
     if [ -z "$spawned_pid" ]; then
       local cur_pids
       cur_pids="$(list_app_pids "$exec_prefix")"
-      spawned_pid="$(comm -13 <(printf '%s\n' "$before_pids" | sed '/^$/d') <(printf '%s\n' "$cur_pids" | sed '/^$/d') | head -n 1 || true)"
+      spawned_pid="$(diff_new_line "$before_pids" "$cur_pids")"
     fi
     local cur_wids
-    cur_wids="$("$desktop_bin" list-windows --app Pebble 2>/dev/null | python3 "$SEED_PY" window-ids || true)"
-    win_id="$(comm -13 <(printf '%s\n' "$before_wids" | sed '/^$/d') <(printf '%s\n' "$cur_wids" | sed '/^$/d') | head -n 1 || true)"
+    cur_wids="$(list_sorted_window_ids "$desktop_bin")"
+    win_id="$(diff_new_line "$before_wids" "$cur_wids")"
     if [ -n "$win_id" ]; then
       break
     fi
@@ -380,7 +391,7 @@ run_target_wails() {
 
   local before_pids before_wids
   before_pids="$(list_app_pids "$exec_prefix")"
-  before_wids="$("$desktop_bin" list-windows --app Pebble 2>/dev/null | python3 "$SEED_PY" window-ids || true)"
+  before_wids="$(list_sorted_window_ids "$desktop_bin")"
 
   local spawned_pid=""
   cleanup_wails() {
@@ -414,11 +425,11 @@ run_target_wails() {
     if [ -z "$spawned_pid" ]; then
       local cur_pids
       cur_pids="$(list_app_pids "$exec_prefix")"
-      spawned_pid="$(comm -13 <(printf '%s\n' "$before_pids" | sed '/^$/d') <(printf '%s\n' "$cur_pids" | sed '/^$/d') | head -n 1 || true)"
+      spawned_pid="$(diff_new_line "$before_pids" "$cur_pids")"
     fi
     local cur_wids
-    cur_wids="$("$desktop_bin" list-windows --app Pebble 2>/dev/null | python3 "$SEED_PY" window-ids || true)"
-    win_id="$(comm -13 <(printf '%s\n' "$before_wids" | sed '/^$/d') <(printf '%s\n' "$cur_wids" | sed '/^$/d') | head -n 1 || true)"
+    cur_wids="$(list_sorted_window_ids "$desktop_bin")"
+    win_id="$(diff_new_line "$before_wids" "$cur_wids")"
     if [ -n "$win_id" ]; then
       break
     fi
@@ -525,14 +536,14 @@ run_target_android() {
 
   local serial="$ANDROID_SERIAL"
   if [ -z "$serial" ]; then
-    serial="$("$adb_bin" devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
+    serial="$("$adb_bin" devices 2>/dev/null | tr -d '\r' | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
   fi
   if [ -z "$serial" ]; then
     write_target_result "$result_json" "android" "skipped" "no online Android device/emulator detected via adb devices" "none" "$captures_jsonl"
     return 0
   fi
 
-  if ! "$adb_bin" -s "$serial" shell pm list packages ai.pebble.android 2>/dev/null | grep -q "package:ai.pebble.android$"; then
+  if ! "$adb_bin" -s "$serial" shell pm list packages ai.pebble.android 2>/dev/null | tr -d '\r' | grep -qx "package:ai.pebble.android"; then
     write_target_result "$result_json" "android" "skipped" "package ai.pebble.android not installed on $serial (build with make android-fast)" "none" "$captures_jsonl"
     return 0
   fi
@@ -723,8 +734,20 @@ if [ "$URL_PORT" = "3789" ]; then
 fi
 
 IFS=',' read -r -a TARGET_ARR <<< "$TARGETS_CSV"
-IFS=',' read -r -a ROUTE_ARR <<< "$ROUTES_CSV"
-IFS=',' read -r -a THEME_ARR <<< "$THEMES_CSV"
+IFS=',' read -r -a _RAW_ROUTES <<< "$ROUTES_CSV"
+IFS=',' read -r -a _RAW_THEMES <<< "$THEMES_CSV"
+
+ROUTE_ARR=()
+for _r in ${_RAW_ROUTES[@]+"${_RAW_ROUTES[@]}"}; do
+  _r="$(printf '%s' "$_r" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  [ -n "$_r" ] && ROUTE_ARR+=("$_r")
+done
+
+THEME_ARR=()
+for _t in ${_RAW_THEMES[@]+"${_RAW_THEMES[@]}"}; do
+  _t="$(printf '%s' "$_t" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  [ -n "$_t" ] && THEME_ARR+=("$_t")
+done
 
 PIDS=()
 RESULT_FILES=()

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -291,7 +292,16 @@ class RouteAndUtilityTests(unittest.TestCase):
         self.assertEqual(rs.detect_booted_simulator("ipad", sim_payload), "IPAD-UDID-2")
 
         win_env = json.dumps(
-            {"ok": True, "data": {"windows": [{"id": "w-101", "app": "Pebble"}, {"windowId": "w-202"}]}}
+            {
+                "ok": True,
+                "data": {
+                    "windows": [
+                        {"windowId": "w-202"},
+                        {"id": "w-101", "app": "Pebble"},
+                        {"window_id": "w-202"},
+                    ]
+                },
+            }
         )
         self.assertEqual(rs.parse_agent_desktop_window_ids(win_env), ["w-101", "w-202"])
 
@@ -433,6 +443,40 @@ class GalleryGeneratorTests(unittest.TestCase):
             self.assertIn("iOS", md)
 
 
+def _parse_go_version_tuple(raw: str) -> tuple[int, int, int] | None:
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", raw)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+
+
+def _go_mod_required_version(repo_root: Path) -> tuple[int, int, int] | None:
+    go_mod = repo_root / "go.mod"
+    if not go_mod.is_file():
+        return None
+    for line in go_mod.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^\s*go\s+(\d+\.\d+(?:\.\d+)?)\s*$", line)
+        if m:
+            return _parse_go_version_tuple(m.group(1))
+    return None
+
+
+def _installed_go_version(go_bin: str) -> tuple[int, int, int] | None:
+    env = dict(os.environ)
+    env["GOTOOLCHAIN"] = "local"
+    proc = subprocess.run(
+        [go_bin, "version"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    m = re.search(r"\bgo(\d+\.\d+(?:\.\d+)?)\b", proc.stdout)
+    return _parse_go_version_tuple(m.group(1)) if m else None
+
+
 class SandboxEndToEndTests(unittest.TestCase):
     _temp_bin_dir: tempfile.TemporaryDirectory[str] | None = None
     _pebble_bin: str = ""
@@ -448,6 +492,13 @@ class SandboxEndToEndTests(unittest.TestCase):
         if not go_bin:
             raise unittest.SkipTest("go toolchain and bin/pebble unavailable")
 
+        req_ver = _go_mod_required_version(REPO_ROOT)
+        got_ver = _installed_go_version(go_bin)
+        if req_ver is not None and (got_ver is None or got_ver < req_ver):
+            raise unittest.SkipTest(
+                f"bin/pebble not built and installed Go {got_ver} < go.mod requirement {req_ver}"
+            )
+
         cls._temp_bin_dir = tempfile.TemporaryDirectory(prefix="pebble-test-bin-")
         built = Path(cls._temp_bin_dir.name) / "pebble"
         tags_file = SCRIPTS_DIR / "go-build-tags.txt"
@@ -461,7 +512,9 @@ class SandboxEndToEndTests(unittest.TestCase):
             if tags:
                 cmd.append(f"-tags={','.join(tags)}")
         cmd.extend(["-o", str(built), "./cmd/pebble"])
-        subprocess.run(cmd, cwd=REPO_ROOT, check=True, capture_output=True, text=True)
+        env = dict(os.environ)
+        env["GOTOOLCHAIN"] = "local"
+        subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True, capture_output=True, text=True)
         cls._pebble_bin = str(built)
 
     @classmethod
@@ -639,7 +692,11 @@ class SandboxEndToEndTests(unittest.TestCase):
                     "--out",
                     str(out_dir),
                     "--targets",
-                    "macos,wails",
+                    "macos, wails",
+                    "--routes",
+                    "bot/assistant, settings/general",
+                    "--themes",
+                    "dark, light",
                     "--macos-app",
                     str(Path(td) / "nonexistent.app"),
                     "--wails-app",
