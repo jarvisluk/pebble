@@ -48,21 +48,31 @@ extension HubStore {
         }
         msgs[botId] = list
         if msg.role != "system" && msg.role != "context_rotation" {
-            last[botId] = msg
-            if activeChat != botId { unread[botId, default: 0] += 1 }
-            #if os(macOS)
-            if msg.role != "user" {
-                let botName = bots.first(where: { $0.id == botId })?.displayName ?? botId
-                let preview = plainPreview(msg.body)
-                PushManager.shared.postLocalNotification(
-                    id: "msg-\(msg.id)",
-                    botId: botId,
-                    title: botName,
-                    body: preview.isEmpty ? L.t("newMessage") : preview,
-                    deepLink: "pebble://bot/\(botId)"
-                )
+            let redundantAgentReply = isRedundantAgentReply(msg, in: list, currentLast: last[botId])
+            if !redundantAgentReply {
+                last[botId] = msg
+                if activeChat != botId { unread[botId, default: 0] += 1 }
+                #if os(macOS)
+                if msg.role != "user" {
+                    let botName = bots.first(where: { $0.id == botId })?.displayName ?? botId
+                    let preview = plainPreview(msg.body)
+                    let notifBody: String
+                    if msg.role == "agent_reply" {
+                        let label = L.t("agentReplyLabel")
+                        notifBody = preview.isEmpty ? label : "\(label): \(preview)"
+                    } else {
+                        notifBody = preview.isEmpty ? L.t("newMessage") : preview
+                    }
+                    PushManager.shared.postLocalNotification(
+                        id: "msg-\(msg.id)",
+                        botId: botId,
+                        title: botName,
+                        body: notifBody,
+                        deepLink: "pebble://bot/\(botId)"
+                    )
+                }
+                #endif
             }
-            #endif
         }
     }
 

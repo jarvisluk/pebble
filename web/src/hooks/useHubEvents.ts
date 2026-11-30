@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import type React from 'react';
 import type {
   ActiveDesktopTarget,
@@ -18,12 +18,15 @@ import type {
   TakeoverRequest,
   UpdateStatus,
 } from '../types';
+import { isAgentReplyShadowedByAssistant, messageTurnKey } from '../lib/messagePreview';
 import { isTaskTerminal, upsertTaskList } from '../lib/tasks';
 
 export interface UseHubEventsOpts {
   esRef: React.MutableRefObject<EventSource | null>;
   lastEventIdRef: React.MutableRefObject<number>;
   activeBotIdRef: React.MutableRefObject<string | null>;
+  msgsMapRef?: React.MutableRefObject<Record<string, ChatMessage[]>>;
+  lastMapRef?: React.MutableRefObject<Record<string, ChatMessage>>;
   deskOpenRef: React.MutableRefObject<boolean>;
   deskTargetRef: React.MutableRefObject<string>;
   panelOpenRef: React.MutableRefObject<boolean>;
@@ -70,6 +73,8 @@ export function useHubEvents(opts: UseHubEventsOpts) {
     esRef,
     lastEventIdRef,
     activeBotIdRef,
+    msgsMapRef,
+    lastMapRef,
     deskOpenRef,
     deskTargetRef,
     panelOpenRef,
@@ -111,6 +116,8 @@ export function useHubEvents(opts: UseHubEventsOpts) {
     setBootReady,
   } = opts;
 
+  const seenAssistantTurnsRef = useRef<Set<string>>(new Set());
+
   const connectEvents = useCallback(() => {
     esRef.current?.close();
     const cursor = lastEventIdRef.current;
@@ -148,10 +155,38 @@ export function useHubEvents(opts: UseHubEventsOpts) {
         }
         return { ...prev, [m.botId]: [...list, m] };
       });
+      if (m.role === 'assistant') {
+        const key = messageTurnKey(m);
+        if (key) {
+          const turns = seenAssistantTurnsRef.current;
+          turns.add(key);
+          if (turns.size > 500) {
+            const oldest = turns.values().next().value;
+            if (oldest) turns.delete(oldest);
+          }
+        }
+      }
       if (m.role !== 'system' && m.role !== 'context_rotation') {
-        setLastMap((prev) => ({ ...prev, [m.botId]: m }));
-        if (activeBotIdRef.current !== m.botId) {
-          setUnreadMap((prev) => ({ ...prev, [m.botId]: (prev[m.botId] || 0) + 1 }));
+        const shadowed = isAgentReplyShadowedByAssistant(m, {
+          currentLast: lastMapRef?.current[m.botId],
+          existingMessages: msgsMapRef?.current[m.botId],
+          seenAssistantTurnKeys: seenAssistantTurnsRef.current,
+        });
+        if (!shadowed) {
+          setLastMap((prev) => {
+            if (
+              isAgentReplyShadowedByAssistant(m, {
+                currentLast: prev[m.botId],
+                seenAssistantTurnKeys: seenAssistantTurnsRef.current,
+              })
+            ) {
+              return prev;
+            }
+            return { ...prev, [m.botId]: m };
+          });
+          if (activeBotIdRef.current !== m.botId) {
+            setUnreadMap((prev) => ({ ...prev, [m.botId]: (prev[m.botId] || 0) + 1 }));
+          }
         }
       }
     });

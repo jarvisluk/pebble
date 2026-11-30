@@ -1031,4 +1031,7 @@ internal val zhStrings: Map<String, String> = mapOf(
     "memLocalIdleInvalid" to "空闲自动卸载时间需为 0 至 3600 的整数",
     "memLocalMirrorUrl" to "下载镜像（可选）",
     "memLocalMirrorUrlPh" to "https://hf-mirror.com",
+    "agentReplyLabel" to "Agent 回复",
+    "agentReplyExpand" to "展开 Agent 回复",
+    "agentReplyCollapse" to "收起 Agent 回复",
 )

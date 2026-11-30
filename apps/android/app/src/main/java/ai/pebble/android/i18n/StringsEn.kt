@@ -1031,4 +1031,7 @@ internal val enStrings: Map<String, String> = mapOf(
     "memLocalIdleInvalid" to "Idle auto-unload must be an integer between 0 and 3600",
     "memLocalMirrorUrl" to "Download mirror (optional)",
     "memLocalMirrorUrlPh" to "https://hf-mirror.com",
+    "agentReplyLabel" to "Agent reply",
+    "agentReplyExpand" to "Expand agent reply",
+    "agentReplyCollapse" to "Collapse agent reply",
 )

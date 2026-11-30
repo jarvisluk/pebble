@@ -259,7 +259,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           ? t('stageFilesTab')
                           : m.stage.kind)
                     : '';
-                const previewTxt = stagePreview || plainPreviewText(m.text, lang) || attPreview;
+                const basePreview = stagePreview || plainPreviewText(m.text, lang) || attPreview;
+                const previewTxt =
+                  m.role === 'agent_reply'
+                    ? basePreview
+                      ? t('agentReplyPreview', { text: basePreview })
+                      : t('agentReplyLabel')
+                    : basePreview;
                 previewNode = (
                   <div className="pv">
                     <span>

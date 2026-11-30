@@ -55,8 +55,8 @@ import androidx.compose.ui.unit.sp
 import ai.pebble.android.data.BotSortMode
 import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.PebbleStore
+import ai.pebble.android.data.formatLastMessagePreview
 import ai.pebble.android.data.formatShortTime
-import ai.pebble.android.data.plainPreview
 import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.ConfirmAlertDialog
@@ -611,20 +611,7 @@ private fun BotListRow(
             tool.isNotEmpty() -> store.t("callingTool", mapOf("tool" to tool))
             else -> store.t("thinking")
         }
-        lastMsg != null -> {
-            if (lastMsg.role == "stage") {
-                val st = lastMsg.stage
-                val label = st?.title?.takeIf { it.isNotBlank() }
-                    ?: st?.path?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-                    ?: store.t("stageLatestTab")
-                "${store.t("stageCardSubmitted")}: $label"
-            } else {
-                val prefix = if (lastMsg.role == "user") store.t("youPrefix") else ""
-                val txt = plainPreview(lastMsg.body)
-                val display = if (txt.isEmpty() && !lastMsg.media.isNullOrEmpty()) "[${store.t("attachments")}]" else txt
-                "$prefix$display"
-            }
-        }
+        lastMsg != null -> formatLastMessagePreview(lastMsg) { store.t(it) }
         else -> bot.description.orEmpty()
     }
 

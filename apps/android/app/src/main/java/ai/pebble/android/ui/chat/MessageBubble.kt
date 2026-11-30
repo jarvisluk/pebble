@@ -1,6 +1,7 @@
 package ai.pebble.android.ui.chat
 
 import android.content.Intent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
@@ -175,6 +177,16 @@ fun MessageBubble(
                 }
             }
         }
+        "agent_reply" -> {
+            AgentReplyBubble(
+                store = store,
+                msg = msg,
+                botId = botId,
+                inSidebar = inSidebar,
+                onPreviewMedia = onPreviewMedia,
+                modifier = modifier,
+            )
+        }
         "bot_out", "bot_in" -> {
             val isOut = msg.role == "bot_out"
             val rawPeer = (if (isOut) msg.to else msg.from).orEmpty().removePrefix("bot:")
@@ -276,6 +288,120 @@ fun MessageBubble(
                         textAlign = TextAlign.Center,
                         modifier = modifier.fillMaxWidth(),
                     )
+                }
+            }
+        }
+    }
+}
+
+internal fun formatAgentReplyPillMeta(
+    t: (String, Map<String, Any>) -> String,
+    msg: ChatMessage,
+): String {
+    val parts = buildList {
+        val toolCalls = countToolCalls(msg.tools)
+        if (toolCalls > 0) {
+            add(t("msgToolCalls", mapOf("count" to toolCalls)))
+        }
+        val durMs = msg.durationMs ?: 0.0
+        if (durMs >= 1000.0) {
+            val dur = formatDurationMs(durMs)
+            if (dur.isNotEmpty()) add(dur)
+        }
+    }
+    return parts.joinToString(" \u00b7 ")
+}
+
+@Composable
+private fun AgentReplyBubble(
+    store: PebbleStore,
+    msg: ChatMessage,
+    botId: String,
+    inSidebar: Boolean,
+    onPreviewMedia: (MessageMedia) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalPalette.current
+    var expanded by remember(msg.id) { mutableStateOf(false) }
+    val hPad = if (inSidebar) 12.dp else 16.dp
+    val vPad = if (inSidebar) 9.dp else 10.dp
+    val pillMeta = formatAgentReplyPillMeta(store::t, msg)
+
+    Column(
+        modifier = modifier
+            .padding(end = if (inSidebar) 8.dp else 24.dp)
+            .widthIn(max = 680.dp),
+        horizontalAlignment = Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Surface(
+            color = p.s1,
+            shape = CircleShape,
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable { expanded = !expanded },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    painter = painterResource(if (expanded) PebbleIcons.ExpandMore else PebbleIcons.ChevronRight),
+                    contentDescription = store.t(if (expanded) "agentReplyCollapse" else "agentReplyExpand"),
+                    tint = p.mute,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = store.t("agentReplyLabel"),
+                    color = p.text2,
+                    fontSize = PebbleFont.caption,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                if (pillMeta.isNotEmpty()) {
+                    Text(
+                        text = "\u00b7 $pillMeta",
+                        color = p.mute,
+                        fontSize = PebbleFont.caption,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            val clock = formatClockTime(msg.createdAt)
+            val footerMeta = buildList {
+                if (clock.isNotEmpty()) add(clock)
+                if (store.showContextStatsInChatFor(botId)) {
+                    addAll(formatReplyContextMeta(store, msg))
+                }
+                val cost = msg.costUsd ?: 0.0
+                if (cost > 0.0) add(String.format(Locale.US, "$%.4f", cost))
+            }
+
+            Surface(
+                color = p.s1,
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = hPad, vertical = vPad),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (msg.body.isNotEmpty()) {
+                        MarkdownText(text = msg.body)
+                    }
+                    MediaGrid(store = store, media = msg.media.orEmpty(), onPreviewMedia = onPreviewMedia)
+                    if (footerMeta.isNotEmpty()) {
+                        Text(
+                            text = footerMeta.joinToString(" \u00b7 "),
+                            color = p.mute,
+                            fontSize = PebbleFont.caption,
+                        )
+                    }
                 }
             }
         }

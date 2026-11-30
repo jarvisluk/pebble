@@ -129,3 +129,33 @@ func formatDurationMs(_ ms: Double?) -> String {
     }
     return "\(mins)m \(rem)s"
 }
+
+func isSameTurnAssistant(_ candidate: ChatMessage, for agentReply: ChatMessage) -> Bool {
+    guard agentReply.role == "agent_reply", candidate.role == "assistant" else { return false }
+    guard let turn = agentReply.turn, turn > 0, candidate.turn == turn else { return false }
+    let sidA = (agentReply.sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let sidB = (candidate.sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !sidA.isEmpty || !sidB.isEmpty {
+        return sidA == sidB
+    }
+    return true
+}
+
+func isRedundantAgentReply(_ msg: ChatMessage, in list: [ChatMessage], currentLast: ChatMessage? = nil) -> Bool {
+    guard msg.role == "agent_reply" else { return false }
+    if let currentLast, isSameTurnAssistant(currentLast, for: msg) {
+        return true
+    }
+    return list.contains(where: { isSameTurnAssistant($0, for: msg) })
+}
+
+func pickLastPreviewMessage(from list: [ChatMessage]) -> ChatMessage? {
+    if let m = list.last(where: { msg in
+        if msg.role == "context_rotation" || msg.role == "system" { return false }
+        if isRedundantAgentReply(msg, in: list) { return false }
+        return true
+    }) {
+        return m
+    }
+    return list.last(where: { $0.role != "context_rotation" }) ?? list.last
+}

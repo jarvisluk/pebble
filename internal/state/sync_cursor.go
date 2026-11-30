@@ -273,7 +273,7 @@ func (s *Store) RecentMessagesForHandoff(botID string, limit int) ([]SyncMessage
 		       text, media_json, tools_json, duration_ms, cost_usd,
 		       input_tokens, output_tokens, created_at
 		FROM messages
-		WHERE bot_id = ? AND role IN ('user', 'assistant') AND text != ''
+		WHERE bot_id = ? AND role IN ('user', 'assistant', 'agent_reply') AND text != ''
 		ORDER BY id DESC
 		LIMIT ?
 	`, botID, limit)

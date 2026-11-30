@@ -1146,4 +1146,6 @@ export const zhCN: Record<string, string> = {
   ctxFillThermalColdTitle: '上下文占用 {used} / {window}（{pct}%）· 提示词缓存已冷（窗口 {ttl}）',
   chatErrorTitle: '执行失败',
   chatErrorShowDetails: '查看详情',
+  agentReplyLabel: 'Agent 回复',
+  agentReplyPreview: 'Agent 回复：{text}',
 };

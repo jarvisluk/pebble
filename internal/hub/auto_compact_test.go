@@ -111,13 +111,13 @@ func TestAutoCompactQueuesSilentlyAndEmitsDivider(t *testing.T) {
 		t.Fatalf("expected /compact to target same runtime session, got %q", calls[1].SessionID)
 	}
 
-	// Inspect chat messages: user message + assistant message + ONE auto_compact divider.
-	// Neither a fake "/compact" user bubble nor the raw compact assistant reply should exist.
+	// Inspect chat messages: user message + collapsed agent_reply (since no message_user was called) + ONE auto_compact divider.
+	// Neither a fake "/compact" user bubble nor the raw compact output should exist in visible chat.
 	msgs, err := h.Messages("coder", 50)
 	if err != nil {
 		t.Fatalf("Messages failed: %v", err)
 	}
-	var userCount, assistantCount, dividerCount int
+	var userCount, agentReplyCount, assistantCount, dividerCount int
 	var divider state.ChatMessage
 	for _, m := range msgs {
 		switch m.Role {
@@ -128,16 +128,18 @@ func TestAutoCompactQueuesSilentlyAndEmitsDivider(t *testing.T) {
 			}
 		case "assistant":
 			assistantCount++
+		case "agent_reply":
+			agentReplyCount++
 			if m.Text != "Finished refactoring the module." {
-				t.Fatalf("auto_compact must not insert raw assistant reply into chat: %q", m.Text)
+				t.Fatalf("auto_compact must not insert raw agent_reply into chat: %q", m.Text)
 			}
 		case "context_rotation":
 			dividerCount++
 			divider = m
 		}
 	}
-	if userCount != 1 || assistantCount != 1 || dividerCount != 1 {
-		t.Fatalf("expected 1 user, 1 assistant, 1 divider; got user=%d assistant=%d divider=%d (msgs=%+v)", userCount, assistantCount, dividerCount, msgs)
+	if userCount != 1 || assistantCount != 0 || agentReplyCount != 1 || dividerCount != 1 {
+		t.Fatalf("expected 1 user, 0 assistant, 1 agent_reply, 1 divider; got user=%d assistant=%d agentReply=%d divider=%d (msgs=%+v)", userCount, assistantCount, agentReplyCount, dividerCount, msgs)
 	}
 	if divider.Rotation == nil || divider.Rotation.Reason != "auto_compact" ||
 		divider.Rotation.PrevContextTokens != 232000 ||

@@ -53,6 +53,7 @@ type botLane struct {
 	activeSessionID string
 	activeTurn      int
 	turnLastMsgID   string
+	turnSentTexts   []string
 
 	rotateMu       sync.Mutex
 	pendingRotate  bool
@@ -262,6 +263,8 @@ func formatSeedMessageLine(m state.ChatMessage) string {
 	}
 	speaker := m.Role
 	switch m.Role {
+	case "agent_reply":
+		speaker = "assistant"
 	case "bot_in":
 		if m.From != "" {
 			speaker = m.From
@@ -765,6 +768,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		lane.activeSessionID = sess.ID
 		lane.activeTurn = turnNum
 		lane.turnLastMsgID = ""
+		lane.turnSentTexts = nil
 		lane.turnMu.Unlock()
 
 		res, err := runner.RunTurn(ctx, harness.RunOptions{
@@ -1059,28 +1063,13 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				})
 			}
 		} else {
-			if strings.TrimSpace(res.Text) != "" {
-				h.appendInternalMessage(state.ChatMessage{
-					BotID:            bot.ID,
-					SessionID:        sess.ID,
-					Turn:             turnNum,
-					From:             "bot:" + bot.ID,
-					Text:             res.Text,
-					Tools:            tools,
-					DurationMs:       res.DurationMs,
-					CostUSD:          res.Usage.CostUSD,
-					InputTokens:      res.Usage.InputTokens,
-					OutputTokens:     res.Usage.OutputTokens,
-					CacheReadTokens:  res.Usage.CacheReadTokens,
-					CacheWriteTokens: res.Usage.CacheWriteTokens,
-					ContextTokens:    actualContextTokens,
-					CacheHitRate:     cacheHitRate,
-				})
-			}
-			if lane.turnSentCount.Load() > 0 {
-				lane.turnMu.Lock()
-				lastMsgID := lane.turnLastMsgID
-				lane.turnMu.Unlock()
+			sentCount := lane.turnSentCount.Load()
+			lane.turnMu.Lock()
+			lastMsgID := lane.turnLastMsgID
+			sentTexts := append([]string(nil), lane.turnSentTexts...)
+			lane.turnMu.Unlock()
+
+			if sentCount > 0 {
 				h.updateMessageTurnMeta(lastMsgID, state.MessageTurnMeta{
 					Tools:            tools,
 					DurationMs:       res.DurationMs,
@@ -1092,24 +1081,56 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 					ContextTokens:    actualContextTokens,
 					CacheHitRate:     cacheHitRate,
 				})
-			} else if strings.TrimSpace(res.Text) != "" && isUserDirectSource(opts) {
-				h.appendMessage(state.ChatMessage{
-					BotID:            bot.ID,
-					SessionID:        sess.ID,
-					Turn:             turnNum,
-					Role:             "assistant",
-					From:             "bot:" + bot.ID,
-					Text:             res.Text,
-					Tools:            tools,
-					DurationMs:       res.DurationMs,
-					CostUSD:          res.Usage.CostUSD,
-					InputTokens:      res.Usage.InputTokens,
-					OutputTokens:     res.Usage.OutputTokens,
-					CacheReadTokens:  res.Usage.CacheReadTokens,
-					CacheWriteTokens: res.Usage.CacheWriteTokens,
-					ContextTokens:    actualContextTokens,
-					CacheHitRate:     cacheHitRate,
-				})
+			}
+
+			if trimmedText := strings.TrimSpace(res.Text); trimmedText != "" {
+				if isUserDirectSource(opts) {
+					dupOfOutbound := false
+					if sentCount > 0 {
+						for _, st := range sentTexts {
+							if st == trimmedText {
+								dupOfOutbound = true
+								break
+							}
+						}
+					}
+					if !dupOfOutbound {
+						h.appendMessage(state.ChatMessage{
+							BotID:            bot.ID,
+							SessionID:        sess.ID,
+							Turn:             turnNum,
+							Role:             "agent_reply",
+							From:             "bot:" + bot.ID,
+							Text:             res.Text,
+							Tools:            tools,
+							DurationMs:       res.DurationMs,
+							CostUSD:          res.Usage.CostUSD,
+							InputTokens:      res.Usage.InputTokens,
+							OutputTokens:     res.Usage.OutputTokens,
+							CacheReadTokens:  res.Usage.CacheReadTokens,
+							CacheWriteTokens: res.Usage.CacheWriteTokens,
+							ContextTokens:    actualContextTokens,
+							CacheHitRate:     cacheHitRate,
+						})
+					}
+				} else {
+					h.appendInternalMessage(state.ChatMessage{
+						BotID:            bot.ID,
+						SessionID:        sess.ID,
+						Turn:             turnNum,
+						From:             "bot:" + bot.ID,
+						Text:             res.Text,
+						Tools:            tools,
+						DurationMs:       res.DurationMs,
+						CostUSD:          res.Usage.CostUSD,
+						InputTokens:      res.Usage.InputTokens,
+						OutputTokens:     res.Usage.OutputTokens,
+						CacheReadTokens:  res.Usage.CacheReadTokens,
+						CacheWriteTokens: res.Usage.CacheWriteTokens,
+						ContextTokens:    actualContextTokens,
+						CacheHitRate:     cacheHitRate,
+					})
+				}
 			}
 		}
 

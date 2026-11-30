@@ -141,8 +141,8 @@ private suspend fun PebbleStore.connectEndpoint(
 
         for (b in list) {
             scope.launch {
-                runCatching { client.call<MessagesResp>("/api/bots/${encodeURIComponent(b.id)}/messages?limit=1") }
-                    .getOrNull()?.messages?.lastOrNull()?.let { m ->
+                runCatching { client.call<MessagesResp>("/api/bots/${encodeURIComponent(b.id)}/messages?limit=10") }
+                    .getOrNull()?.messages?.let { pickLastPreviewMessage(it) }?.let { m ->
                         if (seq == connSeq) last[b.id] = m
                     }
             }
@@ -193,7 +193,9 @@ internal suspend fun PebbleStore.resumeImpl() {
         startStream(url, tok)
         activeChat?.let { bid ->
             val m = api.call<MessagesResp>("/api/bots/${encodeURIComponent(bid)}/messages?limit=200")
-            msgs[bid] = m.messages.orEmpty()
+            val list = m.messages.orEmpty()
+            msgs[bid] = list
+            pickLastPreviewMessage(list)?.let { last[bid] = it }
         }
     } catch (_: Throwable) {
         connectProfile(cur)

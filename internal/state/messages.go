@@ -39,7 +39,7 @@ type StageRef struct {
 type ChatMessage struct {
 	ID               string                 `json:"id"`
 	BotID            string                 `json:"botId"`
-	Role             string                 `json:"role"` // "user" | "assistant" | "bot_in" | "bot_out" | "stage" | "system" | "internal" | "context_rotation"
+	Role             string                 `json:"role"` // "user" | "assistant" | "agent_reply" | "bot_in" | "bot_out" | "stage" | "system" | "internal" | "context_rotation"
 	From             string                 `json:"from,omitempty"`
 	To               string                 `json:"to,omitempty"`
 	Text             string                 `json:"text"`

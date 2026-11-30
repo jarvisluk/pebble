@@ -121,8 +121,8 @@ extension HubStore {
 
             for b in list {
                 Task {
-                    if let r: MessagesResp = try? await client.call("/api/bots/\(enc(b.id))/messages?limit=1"),
-                       let m = r.messages?.last, seq == connSeq { last[b.id] = m }
+                    if let r: MessagesResp = try? await client.call("/api/bots/\(enc(b.id))/messages?limit=10"),
+                       let m = pickLastPreviewMessage(from: r.messages ?? []), seq == connSeq { last[b.id] = m }
                 }
                 Task {
                     if let t: TasksResp = try? await client.call("/api/bots/\(enc(b.id))/tasks?limit=50"),
@@ -317,8 +317,8 @@ extension HubStore {
 
             for b in list {
                 Task {
-                    if let r: MessagesResp = try? await client.call("/api/bots/\(enc(b.id))/messages?limit=1"),
-                       let m = r.messages?.last, seq == connSeq { last[b.id] = m }
+                    if let r: MessagesResp = try? await client.call("/api/bots/\(enc(b.id))/messages?limit=10"),
+                       let m = pickLastPreviewMessage(from: r.messages ?? []), seq == connSeq { last[b.id] = m }
                 }
                 Task {
                     if let t: TasksResp = try? await client.call("/api/bots/\(enc(b.id))/tasks?limit=50"),

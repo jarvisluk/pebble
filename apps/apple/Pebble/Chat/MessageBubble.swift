@@ -59,6 +59,13 @@ struct MessageBubble: View {
             .padding(.horizontal, hPad).padding(.vertical, vPad)
             .background(inSidebar ? p.s1 : p.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
             .padding(.trailing, inSidebar ? 8 : 24)
+        case "agent_reply":
+            AgentReplyBubble(
+                msg: msg,
+                botId: botId,
+                inSidebar: inSidebar,
+                onPreviewMedia: onPreviewMedia
+            )
         case "bot_out", "bot_in":
             let isOut = msg.role == "bot_out"
             let rawPeer = (isOut ? msg.to : msg.from) ?? ""
@@ -122,7 +129,121 @@ struct MessageBubble: View {
 
     @ViewBuilder
     private var mediaGrid: some View {
-        let all = msg.media ?? []
+        MessageMediaGrid(media: msg.media, onPreviewMedia: onPreviewMedia)
+    }
+}
+
+struct AgentReplyBubble: View {
+    @Environment(HubStore.self) private var hub
+    @Environment(\.palette) private var p
+    var msg: ChatMessage
+    var botId: String = ""
+    var inSidebar: Bool = false
+    var onPreviewMedia: ((MessageMedia) -> Void)? = nil
+
+    @State private var expanded = false
+
+    private var pillMeta: String {
+        let toolCalls = countToolCalls(msg.tools)
+        let dur = (msg.durationMs ?? 0) >= 1000 ? formatDurationMs(msg.durationMs) : ""
+        let parts: [String] = [
+            toolCalls > 0 ? hub.t("msgToolCalls", ["count": "\(toolCalls)"]) : nil,
+            dur.isEmpty ? nil : dur,
+        ].compactMap { $0 }
+        return parts.joined(separator: " · ")
+    }
+
+    private var footerMeta: [String] {
+        let clock = formatClockTime(msg.createdAt)
+        let contextMeta = hub.showContextStatsInChat(for: botId)
+            ? formatAssistantContextFooter(msg: msg, hub: hub)
+            : nil
+        return [
+            clock.isEmpty ? nil : clock,
+            contextMeta,
+        ].compactMap { $0 }
+    }
+
+    var body: some View {
+        let surface = inSidebar ? p.s2 : p.s1
+        let radius: CGFloat = inSidebar ? 16 : 20
+        let label = hub.t("agentReplyLabel")
+        let meta = pillMeta
+        let accessibilityTitle = meta.isEmpty ? label : "\(label), \(meta)"
+
+        HStack(alignment: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        expanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: AppFont.caption, weight: .semibold))
+                            .foregroundStyle(p.mute)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                            .fixedSize()
+                        Text(label)
+                            .font(.system(size: AppFont.caption, weight: .medium))
+                            .foregroundStyle(p.text2)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        if !meta.isEmpty {
+                            Text("·")
+                                .font(.system(size: AppFont.caption))
+                                .foregroundStyle(p.mute)
+                                .fixedSize()
+                            Text(meta)
+                                .font(.system(size: AppFont.caption))
+                                .monospacedDigit()
+                                .foregroundStyle(p.mute)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(surface, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(accessibilityTitle)
+                .accessibilityHint(hub.t(expanded ? "agentReplyCollapseHint" : "agentReplyExpandHint"))
+
+                if expanded {
+                    let footer = footerMeta
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !msg.body.isEmpty {
+                            MarkdownText(text: msg.body)
+                        }
+                        MessageMediaGrid(media: msg.media, onPreviewMedia: onPreviewMedia)
+                        if !footer.isEmpty {
+                            Text(footer.joined(separator: " · "))
+                                .font(.system(size: AppFont.caption))
+                                .monospacedDigit()
+                                .foregroundStyle(p.mute)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(surface, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                    .transition(.opacity)
+                }
+            }
+            .layoutPriority(1)
+            Spacer(minLength: inSidebar ? 8 : 36)
+        }
+    }
+}
+
+struct MessageMediaGrid: View {
+    var media: [MessageMedia]?
+    var onPreviewMedia: ((MessageMedia) -> Void)? = nil
+
+    var body: some View {
+        let all = media ?? []
         let imageItems = all.filter(\.isImage)
         let fileItems = all.filter { !$0.isImage }
         if !imageItems.isEmpty {

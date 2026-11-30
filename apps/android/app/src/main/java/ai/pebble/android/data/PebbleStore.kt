@@ -386,9 +386,16 @@ class PebbleStore(context: Context) {
         }
         msgs[botId] = next
         if (msg.role != "system" && msg.role != "context_rotation") {
-            last[botId] = msg
-            if (activeChat != botId) {
-                unread[botId] = (unread[botId] ?: 0) + 1
+            val suppressed = shouldSuppressAgentReplyPreview(
+                incoming = msg,
+                currentLast = last[botId],
+                history = list,
+            )
+            if (!suppressed) {
+                last[botId] = msg
+                if (activeChat != botId) {
+                    unread[botId] = (unread[botId] ?: 0) + 1
+                }
             }
         }
     }

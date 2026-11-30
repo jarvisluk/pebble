@@ -44,13 +44,17 @@ import ai.pebble.android.data.formatCacheTargetLabel
 import ai.pebble.android.data.formatCacheWindowTtl
 import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatDurationMs
+import ai.pebble.android.data.formatLastMessagePreview
 import ai.pebble.android.data.formatPercent
 import ai.pebble.android.data.localizedRotationReason
 import ai.pebble.android.data.mapToJsonObject
 import ai.pebble.android.data.maskedPairingLink
 import ai.pebble.android.data.normalizeAddress
+import ai.pebble.android.data.pickLastPreviewMessage
 import ai.pebble.android.data.resolveDefaultModel
+import ai.pebble.android.data.shouldSuppressAgentReplyPreview
 import ai.pebble.android.data.stripLinkFragment
+import ai.pebble.android.ui.chat.formatAgentReplyPillMeta
 import ai.pebble.android.ui.chat.formatContextFillText
 import ai.pebble.android.ui.chat.formatReplyContextMeta
 import ai.pebble.android.ui.chat.formatRotationSummary
@@ -923,5 +927,82 @@ class PebbleCoreTest {
         assertEquals("Auto-compacted \u00b7 232K", sumPending.headline)
         assertEquals("232K", sumPending.deltaText)
         assertEquals(0, sumPending.savedTokens)
+    }
+
+    @Test
+    fun agentReplyPreviewPrecedenceAndFormattingWork() {
+        val decoded = HubJson.decodeFromString<ChatMessage>(
+            """
+            {
+              "id": "m_ar_1",
+              "botId": "assistant",
+              "sessionId": "s1",
+              "turn": 2,
+              "role": "agent_reply",
+              "text": "**Summary** complete",
+              "tools": ["bash×2", "read_file"],
+              "durationMs": 4200
+            }
+            """.trimIndent(),
+        )
+        assertEquals("agent_reply", decoded.role)
+        assertEquals("s1", decoded.sessionId)
+        assertEquals(2, decoded.turn)
+
+        val userT1 = ChatMessage(id = "u1", sessionId = "s1", turn = 1, role = "user", text = "Hi")
+        val formalT1 = ChatMessage(id = "a1", sessionId = "s1", turn = 1, role = "assistant", text = "Formal reply")
+        val agentT1 = ChatMessage(id = "ar1", sessionId = "s1", turn = 1, role = "agent_reply", text = "Native wrap-up")
+        val rot = ChatMessage(id = "rot1", sessionId = "s2", turn = 0, role = "context_rotation")
+        val userT2 = ChatMessage(id = "u2", sessionId = "s1", turn = 2, role = "user", text = "Next")
+        val agentT2 = ChatMessage(id = "ar2", sessionId = "s1", turn = 2, role = "agent_reply", text = "Direct native answer")
+        val agentNewSessionT1 = ChatMessage(id = "ar_s2_1", sessionId = "s2", turn = 1, role = "agent_reply", text = "Fresh session reply")
+
+        // Same turn & session: formal assistant message wins over trailing agent_reply.
+        assertEquals(formalT1, pickLastPreviewMessage(listOf(userT1, formalT1, agentT1)))
+        assertEquals(formalT1, pickLastPreviewMessage(listOf(userT1, formalT1, agentT1, rot)))
+        assertTrue(shouldSuppressAgentReplyPreview(incoming = agentT1, currentLast = formalT1, history = listOf(userT1, formalT1)))
+        assertTrue(shouldSuppressAgentReplyPreview(incoming = agentT1, currentLast = formalT1, history = emptyList()))
+
+        // Same turn & session with intermediate stage card still suppresses agent_reply overwrite.
+        val stageT1 = ChatMessage(id = "st1", sessionId = "s1", turn = 1, role = "stage", stage = StageRef(id = "f1", kind = "file", title = "Report"))
+        assertTrue(shouldSuppressAgentReplyPreview(incoming = agentT1, currentLast = stageT1, history = listOf(userT1, formalT1, stageT1)))
+        assertEquals(stageT1, pickLastPreviewMessage(listOf(userT1, formalT1, stageT1, agentT1)))
+
+        // Turn without formal assistant message uses agent_reply as preview and is NOT suppressed.
+        assertEquals(agentT2, pickLastPreviewMessage(listOf(userT1, formalT1, agentT1, userT2, agentT2)))
+        assertFalse(shouldSuppressAgentReplyPreview(incoming = agentT2, currentLast = formalT1, history = listOf(userT1, formalT1, userT2)))
+
+        // Same turn number in a different session is NOT suppressed.
+        assertEquals(agentNewSessionT1, pickLastPreviewMessage(listOf(formalT1, rot, agentNewSessionT1)))
+        assertFalse(shouldSuppressAgentReplyPreview(incoming = agentNewSessionT1, currentLast = formalT1, history = listOf(formalT1)))
+
+        // Sidebar preview formatting.
+        val fakeT: (String) -> String = { key ->
+            when (key) {
+                "agentReplyLabel" -> "Agent reply"
+                "youPrefix" -> "You: "
+                "stageCardSubmitted" -> "Sent to Stage"
+                "stageLatestTab" -> "Stage"
+                "attachments" -> "Attachments"
+                else -> key
+            }
+        }
+        assertEquals("Agent reply: Summary complete", formatLastMessagePreview(decoded, fakeT))
+        assertEquals("Agent reply", formatLastMessagePreview(decoded.copy(text = "   "), fakeT))
+        assertEquals("Formal reply", formatLastMessagePreview(formalT1, fakeT))
+        assertEquals("You: Hi", formatLastMessagePreview(userT1, fakeT))
+        assertEquals("Sent to Stage: Report", formatLastMessagePreview(stageT1, fakeT))
+
+        // Collapsed pill metadata formatting.
+        val fakeTVars: (String, Map<String, Any>) -> String = { key, vars ->
+            when (key) {
+                "msgToolCalls" -> "${vars["count"]} calls"
+                else -> key
+            }
+        }
+        assertEquals("3 calls \u00b7 4.2s", formatAgentReplyPillMeta(fakeTVars, decoded))
+        assertEquals("3 calls", formatAgentReplyPillMeta(fakeTVars, decoded.copy(durationMs = 850.0)))
+        assertEquals("4.2s", formatAgentReplyPillMeta(fakeTVars, decoded.copy(tools = emptyList())))
+        assertEquals("", formatAgentReplyPillMeta(fakeTVars, decoded.copy(tools = null, durationMs = 500.0)))
     }
 }

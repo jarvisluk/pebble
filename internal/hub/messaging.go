@@ -166,6 +166,9 @@ func (h *Hub) SendOutboundMessage(botID, text string, images []OutboundImage, fi
 	})
 	lane.turnMu.Lock()
 	lane.turnLastMsgID = saved.ID
+	if trimmed := strings.TrimSpace(text); trimmed != "" {
+		lane.turnSentTexts = append(lane.turnSentTexts, trimmed)
+	}
 	lane.turnMu.Unlock()
 	lane.turnSentCount.Add(1)
 	return saved, nil

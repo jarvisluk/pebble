@@ -1148,4 +1148,6 @@ export const en: Record<string, string> = {
   ctxFillThermalColdTitle: 'Context {used} / {window} ({pct}%) · Prompt cache cold ({ttl} TTL)',
   chatErrorTitle: 'Execution failed',
   chatErrorShowDetails: 'Show details',
+  agentReplyLabel: 'Agent reply',
+  agentReplyPreview: 'Agent reply: {text}',
 };

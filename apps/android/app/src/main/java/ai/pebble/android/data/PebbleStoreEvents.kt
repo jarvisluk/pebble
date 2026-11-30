@@ -54,7 +54,7 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
                 val hadBusy = activeBusyBots.remove(st.id) || wasBusy
                 val steps = botSteps.remove(st.id) ?: 0
                 if (hadBusy && !inForeground) {
-                    val preview = last[st.id]?.let { plainPreview(it.body) }.orEmpty()
+                    val preview = last[st.id]?.let { formatLastMessagePreview(it) { key -> L.t(key) } }.orEmpty()
                     val summary = if (preview.isNotEmpty()) {
                         preview.take(90)
                     } else if (steps == 1) {

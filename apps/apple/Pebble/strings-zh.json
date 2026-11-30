@@ -1053,5 +1053,8 @@
   "ctxRotationReason_auto_compact": "自动压缩",
   "ctxCompactingStatus": "正在压缩上下文…",
   "chatErrorTitle": "执行失败",
-  "chatErrorShowDetails": "查看详情"
+  "chatErrorShowDetails": "查看详情",
+  "agentReplyLabel": "Agent 回复",
+  "agentReplyExpandHint": "展开 Agent 回复",
+  "agentReplyCollapseHint": "收起 Agent 回复"
 }

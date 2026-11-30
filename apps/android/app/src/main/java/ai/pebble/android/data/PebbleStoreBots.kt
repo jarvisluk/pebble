@@ -12,6 +12,42 @@ internal suspend fun PebbleStore.refreshBotsImpl() {
     bots = d.bots.orEmpty()
 }
 
+internal fun isSameTurnSession(a: ChatMessage, b: ChatMessage): Boolean {
+    val aTurn = a.turn ?: return false
+    val bTurn = b.turn ?: return false
+    if (aTurn <= 0 || aTurn != bTurn) return false
+    val aSid = a.sessionId?.trim().orEmpty()
+    val bSid = b.sessionId?.trim().orEmpty()
+    return aSid.isNotEmpty() && aSid == bSid
+}
+
+internal fun shouldSuppressAgentReplyPreview(
+    incoming: ChatMessage,
+    currentLast: ChatMessage?,
+    history: List<ChatMessage>,
+): Boolean {
+    if (incoming.role != "agent_reply") return false
+    if (currentLast != null && currentLast.role == "assistant" && isSameTurnSession(currentLast, incoming)) {
+        return true
+    }
+    return history.any { it.role == "assistant" && isSameTurnSession(it, incoming) }
+}
+
+internal fun pickLastPreviewMessage(messages: List<ChatMessage>): ChatMessage? {
+    for (i in messages.lastIndex downTo 0) {
+        val m = messages[i]
+        if (m.role == "context_rotation" || m.role == "system") continue
+        if (m.role == "agent_reply") {
+            val hasFormalReply = messages.any { other ->
+                other.role == "assistant" && isSameTurnSession(other, m)
+            }
+            if (hasFormalReply) continue
+        }
+        return m
+    }
+    return messages.lastOrNull { it.role != "context_rotation" }
+}
+
 internal suspend fun PebbleStore.loadMessagesImpl(botId: String) {
     if (baseURL.isEmpty()) return
     val seq = (messageLoadSeq[botId] ?: 0) + 1
@@ -19,7 +55,7 @@ internal suspend fun PebbleStore.loadMessagesImpl(botId: String) {
     val list = api.call<MessagesResp>("/api/bots/${encodeURIComponent(botId)}/messages?limit=200").messages.orEmpty()
     if (messageLoadSeq[botId] != seq) return
     msgs[botId] = list
-    list.lastOrNull { it.role != "context_rotation" }?.let { last[botId] = it }
+    pickLastPreviewMessage(list)?.let { last[botId] = it }
 }
 
 internal suspend fun PebbleStore.loadCollabMessagesImpl(botId: String, peerId: String, limit: Int = 200): List<ChatMessage> {

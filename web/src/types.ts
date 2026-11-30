@@ -173,7 +173,7 @@ export interface ChatMessage {
   botId: string;
   sessionId?: string;
   turn?: number;
-  role: 'user' | 'assistant' | 'bot_out' | 'bot_in' | 'stage' | 'system' | 'context_rotation' | string;
+  role: 'user' | 'assistant' | 'agent_reply' | 'bot_out' | 'bot_in' | 'stage' | 'system' | 'context_rotation' | string;
   from?: string;
   to?: string;
   text: string;

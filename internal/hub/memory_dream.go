@@ -179,7 +179,7 @@ func (h *Hub) collectDreamMessages(botID string, sinceRowID int64) (excerpts []s
 	rows, err := h.store.DB().Query(`
 		SELECT id, session_id, role, text, created_at
 		FROM messages
-		WHERE bot_id = ? AND id > ? AND role IN ('user', 'assistant', 'bot_in', 'bot_out')
+		WHERE bot_id = ? AND id > ? AND role IN ('user', 'assistant', 'agent_reply', 'bot_in', 'bot_out')
 		ORDER BY id ASC
 		LIMIT 200
 	`, botID, sinceRowID)

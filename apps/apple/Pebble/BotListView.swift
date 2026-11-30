@@ -423,6 +423,11 @@ struct BotRow: View {
                     let lbl = (st.title ?? st.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     return (lbl.isEmpty ? st.kind : lbl, p.text2)
                 }
+                if m.role == "agent_reply" {
+                    let snippet = plainPreview(m.body)
+                    let label = hub.t("agentReplyLabel")
+                    return (snippet.isEmpty ? label : "\(label): \(snippet)", p.text2)
+                }
                 let pre = m.role == "user" ? hub.t("youPrefix") : ""
                 var rawBody = m.body
                 if rawBody.isEmpty, let first = m.media?.first {

@@ -14,6 +14,7 @@ import type {
   TakeoverRequest,
 } from '../types';
 import { api, fetchBotTasks, fetchNodes } from '../lib/api';
+import { pickLastPreviewMessage } from '../lib/messagePreview';
 
 export interface UseHubDataOpts {
   t: (k: string, vars?: Record<string, string | number>) => string;
@@ -90,7 +91,7 @@ export function useHubData(opts: UseHubDataOpts) {
         if (msgLoadSeqRef.current[id] !== seq) return;
         const list = data.messages || [];
         setMsgsMap((prev) => ({ ...prev, [id]: list }));
-        const lastVisible = [...list].reverse().find((m) => m.role !== 'context_rotation');
+        const lastVisible = pickLastPreviewMessage(list);
         if (lastVisible) {
           setLastMap((prev) => ({ ...prev, [id]: lastVisible }));
         }
@@ -146,10 +147,10 @@ export function useHubData(opts: UseHubDataOpts) {
         .map(async (b) => {
           try {
             const d = await api<{ messages?: ChatMessage[] }>(
-              `/api/bots/${encodeURIComponent(b.id)}/messages?limit=1`
+              `/api/bots/${encodeURIComponent(b.id)}/messages?limit=10`
             );
-            const m = d.messages?.[d.messages.length - 1];
-            if (m && m.role !== 'context_rotation') setLastMap((prev) => ({ ...prev, [b.id]: m }));
+            const m = pickLastPreviewMessage(d.messages || []);
+            if (m) setLastMap((prev) => ({ ...prev, [b.id]: m }));
           } catch {}
         })
     );

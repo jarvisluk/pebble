@@ -385,6 +385,79 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                     )}
                   </div>
                 );
+              } else if (m.role === 'agent_reply') {
+                const summaryDur = (m.durationMs || 0) >= 1000 ? durText : '';
+                const summaryMeta = [
+                  toolCount > 0 ? t('msgToolCalls', { count: toolCount }) : '',
+                  summaryDur,
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+                const tools = m.tools?.filter(Boolean) || [];
+                body = (
+                  <div className={`msg bot agent-reply-row${fresh}`}>
+                    <details className="agent-reply-card">
+                      <summary className="agent-reply-summary">
+                        <svg
+                          className="agent-reply-chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="m9 18 6-6-6-6" />
+                        </svg>
+                        <span className="agent-reply-label">{t('agentReplyLabel')}</span>
+                        {summaryMeta && (
+                          <span className="agent-reply-meta">{`· ${summaryMeta}`}</span>
+                        )}
+                      </summary>
+                      <div className="agent-reply-body">
+                        {m.text ? (
+                          <div
+                            className="agent-reply-content"
+                            dangerouslySetInnerHTML={{
+                              __html: renderMarkdownHtml(m.text, t('copy'), {
+                                details: t('mdDetails'),
+                                image: t('mdImage'),
+                              }),
+                            }}
+                          />
+                        ) : null}
+                        {mediaEl}
+                        {tools.length > 0 && (
+                          <div className="agent-reply-tools">
+                            {tools.map((tool, idx) => (
+                              <span key={`${tool}-${idx}`} className="agent-reply-tool">
+                                {tool}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {(baseFoot || ctxFoot || costFoot) && (
+                          <div className="agent-reply-foot">
+                            {baseFoot}
+                            {ctxFoot && (
+                              <span className="foot-ctx">
+                                {baseFoot ? ' · ' : ''}
+                                {ctxFoot}
+                              </span>
+                            )}
+                            {costFoot && (
+                              <span>
+                                {baseFoot || ctxFoot ? ' · ' : ''}
+                                {costFoot}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </details>
+                  </div>
+                );
               } else if (m.role === 'stage' && m.stage) {
                 body = (
                   <div className={`msg bot stage-jump-row${fresh}`}>

@@ -1053,5 +1053,8 @@
   "ctxRotationReason_auto_compact": "Auto-compact",
   "ctxCompactingStatus": "Compacting context…",
   "chatErrorTitle": "Execution failed",
-  "chatErrorShowDetails": "Show details"
+  "chatErrorShowDetails": "Show details",
+  "agentReplyLabel": "Agent reply",
+  "agentReplyExpandHint": "Show agent reply",
+  "agentReplyCollapseHint": "Hide agent reply"
 }

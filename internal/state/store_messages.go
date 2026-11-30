@@ -294,7 +294,7 @@ func (s *Store) RecentContextMessagesBefore(botID string, limit int, beforeMsgUI
 				FROM messages
 				WHERE bot_id = ?
 				  AND id < ?
-				  AND role IN ('user', 'assistant', 'bot_in', 'bot_out')
+				  AND role IN ('user', 'assistant', 'agent_reply', 'bot_in', 'bot_out')
 				  AND sender NOT LIKE 'routine:%'
 				  AND TRIM(text) != ''
 				ORDER BY id DESC
@@ -309,7 +309,7 @@ func (s *Store) RecentContextMessagesBefore(botID string, limit int, beforeMsgUI
 				SELECT `+messageSelectCols+`, id AS _row_id
 				FROM messages
 				WHERE bot_id = ?
-				  AND role IN ('user', 'assistant', 'bot_in', 'bot_out')
+				  AND role IN ('user', 'assistant', 'agent_reply', 'bot_in', 'bot_out')
 				  AND sender NOT LIKE 'routine:%'
 				  AND TRIM(text) != ''
 				ORDER BY id DESC

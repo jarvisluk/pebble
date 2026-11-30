@@ -72,6 +72,30 @@ fun plainPreview(s: String): String {
     return out.trim()
 }
 
+fun formatLastMessagePreview(
+    msg: ChatMessage,
+    t: (String) -> String,
+): String = when (msg.role) {
+    "stage" -> {
+        val st = msg.stage
+        val label = st?.title?.takeIf { it.isNotBlank() }
+            ?: st?.path?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: t("stageLatestTab")
+        "${t("stageCardSubmitted")}: $label"
+    }
+    "agent_reply" -> {
+        val snippet = plainPreview(msg.body)
+        val label = t("agentReplyLabel")
+        if (snippet.isNotEmpty()) "$label: $snippet" else label
+    }
+    else -> {
+        val prefix = if (msg.role == "user") t("youPrefix") else ""
+        val txt = plainPreview(msg.body)
+        val display = if (txt.isEmpty() && !msg.media.isNullOrEmpty()) "[${t("attachments")}]" else txt
+        "$prefix$display"
+    }
+}
+
 fun countToolCalls(tools: List<String>?): Int {
     if (tools.isNullOrEmpty()) return 0
     var total = 0

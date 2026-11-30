@@ -163,6 +163,8 @@ export default function App() {
   const esRef = useRef<EventSource | null>(null);
   const lastEventIdRef = useRef<number>(0);
   const activeBotIdRef = useRef(activeBotId);
+  const msgsMapRef = useRef(msgsMap);
+  const lastMapRef = useRef(lastMap);
   const viewRef = useRef(view);
   const deskOpenRef = useRef(deskOpen);
   const deskTargetRef = useRef(deskTarget);
@@ -177,6 +179,8 @@ export default function App() {
   const filterInputRef = useRef<HTMLInputElement>(null);
 
   activeBotIdRef.current = activeBotId;
+  msgsMapRef.current = msgsMap;
+  lastMapRef.current = lastMap;
   viewRef.current = view;
   deskOpenRef.current = deskOpen;
   deskTargetRef.current = deskTarget;
@@ -563,6 +567,8 @@ export default function App() {
     esRef,
     lastEventIdRef,
     activeBotIdRef,
+    msgsMapRef,
+    lastMapRef,
     deskOpenRef,
     deskTargetRef,
     panelOpenRef,

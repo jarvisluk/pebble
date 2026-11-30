@@ -18,7 +18,7 @@ extension HubStore {
         guard messageLoadSeq[botId] == seq, !Task.isCancelled else { return }
         let list = d.messages ?? []
         msgs[botId] = list
-        if let m = list.last(where: { $0.role != "context_rotation" }) ?? list.last { last[botId] = m }
+        if let m = pickLastPreviewMessage(from: list) { last[botId] = m }
     }
 
     func loadCollabMessages(_ botId: String, peerId: String, limit: Int = 200) async throws -> [ChatMessage] {
