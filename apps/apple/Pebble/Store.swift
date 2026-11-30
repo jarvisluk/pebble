@@ -84,6 +84,8 @@ final class HubStore {
     @ObservationIgnored let stream = EventStream()
     @ObservationIgnored let desktopStream = DesktopStreamHub()
     @ObservationIgnored var modelLoadTasks: [String: (UUID, Task<[String], Error>)] = [:]
+    @ObservationIgnored var messageLoadSeq: [String: Int] = [:]
+    @ObservationIgnored var taskLoadSeq: [String: Int] = [:]
     @ObservationIgnored let mediaCache = NSCache<NSString, NSData>()
 
     func supports(_ cap: String) -> Bool {

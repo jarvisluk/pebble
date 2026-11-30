@@ -85,8 +85,11 @@ class PebbleRouter {
         if (sheet is SheetRoute.BotInfo) sheet = null
         leaveSettings()
         selectedBotId = id
-        if (desktop != null && desktop?.botId != id) {
-            desktop = desktop?.copy(botId = id)
+        if (desktop != null) {
+            if (desktop?.botId != id) {
+                desktop = desktop?.copy(botId = id)
+            }
+            clearUnreadLatestStage(id)
         }
     }
 
@@ -146,6 +149,12 @@ class PebbleRouter {
 
     fun hasUnreadLatestStage(botId: String): Boolean =
         !botStages[botId]?.unreadLatestStageId.isNullOrEmpty()
+
+    fun clearUnreadLatestStage(botId: String) {
+        val cur = botStages[botId] ?: return
+        if (cur.unreadLatestStageId.isNullOrEmpty()) return
+        botStages = botStages + (botId to cur.copy(unreadLatestStageId = null))
+    }
 
     fun selectStageTab(botId: String, tabId: String) {
         val st = StageStateOps.ensureNonEmpty(botStages[botId] ?: BotStageState(), newTabTitle = translate("stageNewTab"))

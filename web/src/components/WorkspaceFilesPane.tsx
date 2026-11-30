@@ -34,6 +34,7 @@ export const WorkspaceFilesPane: React.FC<WorkspaceFilesPaneProps> = ({
   const [listLoading, setListLoading] = useState(false);
   const [listErr, setListErr] = useState('');
   const listSeqRef = useRef(0);
+  const prevScopeRef = useRef('');
 
   const loadDir = useCallback(
     async (targetPath: string, hidden: boolean) => {
@@ -57,8 +58,22 @@ export const WorkspaceFilesPane: React.FC<WorkspaceFilesPaneProps> = ({
   );
 
   useEffect(() => {
-    if (!botId) return;
+    const scope = `${botId}\0${initialDir}`;
+    if (prevScopeRef.current !== scope) {
+      prevScopeRef.current = scope;
+      setListData(null);
+      setDirPath(initialDir);
+      setListErr('');
+    }
+    if (!botId) {
+      listSeqRef.current += 1;
+      setListLoading(false);
+      return;
+    }
     void loadDir(initialDir, showHidden);
+    return () => {
+      listSeqRef.current += 1;
+    };
   }, [botId, initialDir, openSeq]);
 
   const handleToggleHidden = () => {

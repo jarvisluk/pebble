@@ -10,6 +10,7 @@ import ai.pebble.android.data.HubJson
 import ai.pebble.android.data.NodeInfo
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.PendingApproval
+import ai.pebble.android.data.PendingChatInsert
 import ai.pebble.android.data.PendingQuestion
 import ai.pebble.android.data.ServerInfo
 import ai.pebble.android.data.StageKind
@@ -26,6 +27,7 @@ import ai.pebble.android.data.resolveDefaultModel
 import ai.pebble.android.data.stripLinkFragment
 import ai.pebble.android.ui.desktop.BotStageState
 import ai.pebble.android.ui.desktop.StageStateOps
+import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.chat.MarkdownBlock
 import ai.pebble.android.ui.chat.MarkdownParser
 import ai.pebble.android.ui.chat.TableAlign
@@ -360,5 +362,77 @@ class PebbleCoreTest {
             ),
         )
         assertEquals(listOf("t_run", "t_wait"), stripFiltered.map { it.id })
+    }
+
+    @Test
+    fun stageBotSwitchingStressPreservesPerBotTabsAndClearsUnread() {
+        val router = PebbleRouter()
+        router.translate = { it }
+        val bots = (1..8).map { "bot-$it" }
+
+        // Seed distinct stage tabs and unread stage markers for every bot.
+        bots.forEachIndexed { idx, botId ->
+            router.openStage(
+                botId = botId,
+                tab = StageStateOps.fileTab(path = "docs/$botId.md"),
+                replaceNew = false,
+            )
+            if (idx % 2 == 0) {
+                router.openStage(
+                    botId = botId,
+                    tab = StageStateOps.filesTab(title = "Files"),
+                    replaceNew = false,
+                )
+            }
+            router.handleStageOpen(
+                StageOpenEvent(
+                    id = "ev-$botId",
+                    botId = botId,
+                    kind = "file",
+                    path = "inbox/$botId.txt",
+                    autoOpen = false,
+                ),
+            )
+        }
+
+        // Open Stage on bot-1 and stress-switch 1,000 times across all 8 bots.
+        router.openBot("bot-1")
+        assertEquals("bot-1", router.desktop?.botId)
+        assertFalse(router.hasUnreadLatestStage("bot-1"))
+
+        for (step in 0 until 1000) {
+            val targetBot = bots[(step * 3 + 1) % bots.size]
+            router.openBot(targetBot)
+            assertEquals(targetBot, router.selectedBotId)
+            assertEquals(targetBot, router.desktop?.botId)
+            assertFalse("unread stage should clear on switch to $targetBot", router.hasUnreadLatestStage(targetBot))
+
+            if (step % 17 == 0) {
+                router.openStage(
+                    botId = targetBot,
+                    tab = StageStateOps.fileTab(path = "step/$targetBot-$step.md"),
+                    replaceNew = false,
+                )
+                assertEquals(targetBot, router.desktop?.botId)
+            }
+        }
+
+        // Verify strict per-bot tab isolation: no bot contains another bot's file tabs.
+        bots.forEach { botId ->
+            val st = router.botStages[botId]!!
+            assertTrue(st.tabs.isNotEmpty())
+            val otherBots = bots.filter { it != botId }
+            st.tabs.forEach { tab ->
+                val path = tab.path.orEmpty()
+                otherBots.forEach { other ->
+                    assertFalse("tab $path in $botId leaked from $other", path.contains(other))
+                }
+            }
+        }
+
+        // Verify PendingChatInsert bot scoping metadata.
+        val scopedInsert = PendingChatInsert(seq = 1, text = "@docs/bot-1.md ", botId = "bot-1")
+        assertEquals("bot-1", scopedInsert.botId)
+        assertEquals("@docs/bot-1.md ", scopedInsert.text)
     }
 }

@@ -85,7 +85,9 @@ internal fun StageBotDropdownMenu(
                 },
                 onClick = {
                     onDismissRequest()
-                    onSelectBot(bot.id)
+                    if (bot.id != selectedBotId) {
+                        onSelectBot(bot.id)
+                    }
                 },
             )
         }

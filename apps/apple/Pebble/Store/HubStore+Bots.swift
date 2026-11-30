@@ -12,7 +12,10 @@ extension HubStore {
 
     func loadMessages(_ botId: String) async throws {
         guard !baseURL.isEmpty else { return }
+        let seq = (messageLoadSeq[botId] ?? 0) + 1
+        messageLoadSeq[botId] = seq
         let d: MessagesResp = try await callAPI("/api/bots/\(enc(botId))/messages?limit=200")
+        guard messageLoadSeq[botId] == seq, !Task.isCancelled else { return }
         let list = d.messages ?? []
         msgs[botId] = list
         if let m = list.last { last[botId] = m }
@@ -146,6 +149,12 @@ extension HubStore {
 
     @discardableResult
     func fetchBotTasks(_ botId: String, kind: String? = nil, status: String? = nil, limit: Int = 50) async throws -> [BotTask] {
+        let isUnfiltered = (kind ?? "").isEmpty && (status ?? "").isEmpty
+        var seq = 0
+        if isUnfiltered {
+            seq = (taskLoadSeq[botId] ?? 0) + 1
+            taskLoadSeq[botId] = seq
+        }
         var items = [URLQueryItem(name: "limit", value: "\(limit)")]
         if let kind, !kind.isEmpty { items.append(URLQueryItem(name: "kind", value: kind)) }
         if let status, !status.isEmpty { items.append(URLQueryItem(name: "status", value: status)) }
@@ -154,7 +163,7 @@ extension HubStore {
         let qs = comps.percentEncodedQuery.map { "?\($0)" } ?? ""
         let r: TasksResp = try await callAPI("/api/bots/\(enc(botId))/tasks\(qs)")
         let list = r.tasks ?? []
-        if (kind ?? "").isEmpty && (status ?? "").isEmpty {
+        if isUnfiltered, taskLoadSeq[botId] == seq, !Task.isCancelled {
             tasks[botId] = list
             LiveActivityManager.shared.handleTasks(botId: botId, tasks: list)
         }
@@ -265,8 +274,14 @@ extension HubStore {
         try await performAPI { try await $0.downloadWorkspaceFileToTemp(botId: botId, path: path, fileName: fileName) }
     }
 
-    func insertIntoChat(_ text: String) {
+    func insertIntoChat(_ text: String, botId: String? = nil) {
         let nextSeq = (pendingChatInsert?.seq ?? 0) + 1
-        pendingChatInsert = PendingChatInsert(seq: nextSeq, text: text)
+        pendingChatInsert = PendingChatInsert(seq: nextSeq, text: text, botId: botId)
+    }
+
+    func consumePendingChatInsert(seq: Int) {
+        if pendingChatInsert?.seq == seq {
+            pendingChatInsert = nil
+        }
     }
 }

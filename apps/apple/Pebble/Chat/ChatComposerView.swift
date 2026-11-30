@@ -202,11 +202,13 @@ struct ChatComposerView: View {
             mentions = []
             acDismissed = false
         }
-        .onChange(of: hub.pendingChatInsert?.seq) { _, seq in
+        .onChange(of: hub.pendingChatInsert?.seq, initial: true) { _, seq in
             guard seq != nil, let insert = hub.pendingChatInsert, !insert.text.isEmpty else { return }
+            if let targetBot = insert.botId, !targetBot.isEmpty, targetBot != botId { return }
             let needsSpace = !input.isEmpty && !(input.last?.isWhitespace ?? false)
             input += (needsSpace ? " " : "") + insert.text
             focused = true
+            hub.consumePendingChatInsert(seq: insert.seq)
         }
         .onChange(of: pendingDrop?.seq) { _, _ in
             if let urls = pendingDrop?.urls {

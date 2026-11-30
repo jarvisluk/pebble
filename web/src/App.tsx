@@ -131,7 +131,7 @@ export default function App() {
 
   const [deskOpen, setDeskOpen] = useState(false);
   const [botStages, setBotStages] = useState<Record<string, BotStageState>>({});
-  const [stageInsert, setStageInsert] = useState<{ seq: number; text: string } | null>(null);
+  const [stageInsert, setStageInsert] = useState<{ seq: number; botId: string; text: string } | null>(null);
   const [deskTarget, setDeskTarget] = useState('local');
   const [activeDeskTarget, setActiveDeskTarget] = useState<ActiveDesktopTarget>({
     target: 'local',
@@ -386,6 +386,8 @@ export default function App() {
     t,
     showToast,
     activeBotId,
+    activeBotIdRef,
+    deskOpenRef,
     viewRef,
     settingsDirtyRef,
     panelDetailRef,
@@ -441,6 +443,12 @@ export default function App() {
       return { ...prev, [botId]: { ...cur, unreadLatestStageId: undefined } };
     });
   }, []);
+
+  useEffect(() => {
+    if (deskOpen && activeBotId) {
+      clearUnreadLatestStage(activeBotId);
+    }
+  }, [deskOpen, activeBotId, clearUnreadLatestStage]);
 
   const openStageWithTab = useCallback(
     (botId: string, tab: StageTab, replaceNew = false) => {

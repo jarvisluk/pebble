@@ -11,7 +11,7 @@ struct StageBotSwitcherMenuContent: View {
         let selection = Binding<String>(
             get: { selectedBotId },
             set: { nextId in
-                if !nextId.isEmpty {
+                if !nextId.isEmpty, nextId != selectedBotId {
                     onSelect(nextId)
                 }
             }

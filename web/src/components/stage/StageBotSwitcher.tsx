@@ -27,6 +27,10 @@ export const StageBotSwitcher: React.FC<StageBotSwitcherProps> = ({
   const activeBot = bots.find((b) => b.id === activeBotId) || bots[0] || null;
 
   useEffect(() => {
+    setOpen(false);
+  }, [activeBotId, bots.length]);
+
+  useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {

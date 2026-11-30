@@ -175,13 +175,20 @@ struct StageFilePreviewView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(inWideStage ? p.card : p.page)
             .task(id: "\(botId)|\(filePath)") {
-            await loadFile()
-        }
+                preview = nil
+                imageURL = nil
+                toastMsg = ""
+                err = ""
+                await loadFile()
+            }
         .quickLookPreview($quickLookURL)
     }
 
     private func loadFile() async {
-        guard !botId.isEmpty, !filePath.isEmpty else { return }
+        guard !botId.isEmpty, !filePath.isEmpty else {
+            loading = false
+            return
+        }
         seq += 1
         let cur = seq
         loading = true
@@ -189,19 +196,23 @@ struct StageFilePreviewView: View {
         imageURL = nil
         do {
             let doc = try await hub.readWorkspaceFile(botId: botId, path: filePath)
-            guard cur == seq else { return }
+            guard cur == seq, !Task.isCancelled else { return }
             preview = doc
             if doc.kind == "image" {
                 let url = try await hub.workspaceFileImageURL(botId: botId, path: filePath)
-                guard cur == seq else { return }
+                guard cur == seq, !Task.isCancelled else { return }
                 imageURL = url
             }
+        } catch is CancellationError {
+            return
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            return
         } catch {
-            guard cur == seq else { return }
+            guard cur == seq, !Task.isCancelled else { return }
             preview = nil
             err = error.localizedDescription
         }
-        if cur == seq {
+        if cur == seq, !Task.isCancelled {
             loading = false
         }
     }

@@ -200,7 +200,7 @@ struct StageTaskView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(inWideStage ? p.card : p.page)
             .confirmAlert($confirm)
-        .task(id: taskId) {
+        .task(id: "\(botId)|\(taskId)") {
             await loadInspectorData()
         }
         .onChange(of: task?.status) { _, _ in
@@ -501,28 +501,48 @@ struct StageTaskView: View {
     }
 
     private func loadInspectorData() async {
+        let targetId = taskId
         fallbackTask = nil
+        followUp = ""
+        confirm = nil
         diff = nil
         diffErr = ""
         patchOpen = false
         err = ""
-        if let fetched: BotTask = try? await hub.callAPI("/api/tasks/\(enc(taskId))") {
+        guard !targetId.isEmpty else { return }
+        if let fetched: BotTask = try? await hub.callAPI("/api/tasks/\(enc(targetId))") {
+            guard !Task.isCancelled, taskId == targetId else { return }
             fallbackTask = fetched
             hub.upsertBotTask(fetched)
         }
-        _ = try? await hub.fetchTaskEvents(taskId)
+        guard !Task.isCancelled, taskId == targetId else { return }
+        _ = try? await hub.fetchTaskEvents(targetId)
+        guard !Task.isCancelled, taskId == targetId else { return }
         if hasWorktreeInfo {
             await loadDiff()
         }
     }
 
     private func loadDiff() async {
+        let targetId = taskId
+        guard !targetId.isEmpty else { return }
         diffLoading = true
-        defer { diffLoading = false }
+        defer {
+            if taskId == targetId {
+                diffLoading = false
+            }
+        }
         do {
-            diff = try await hub.fetchTaskDiff(taskId)
+            let fetched = try await hub.fetchTaskDiff(targetId)
+            guard !Task.isCancelled, taskId == targetId else { return }
+            diff = fetched
             diffErr = ""
+        } catch is CancellationError {
+            return
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled, taskId == targetId else { return }
             diffErr = errText(error, hub.t("opFailed"))
         }
     }

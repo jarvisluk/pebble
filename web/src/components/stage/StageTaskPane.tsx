@@ -96,6 +96,7 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
 
   const lastSeqRef = useRef(0);
   const prevGlobalChunkLenRef = useRef(0);
+  const diffSeqRef = useRef(0);
 
   const active = Boolean(task && isTaskActive(task.status));
   const hasWorktreeInfo = Boolean(
@@ -111,19 +112,24 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
 
   const loadDiff = useCallback(async () => {
     if (!taskId) return;
+    const seq = ++diffSeqRef.current;
     setDiffLoading(true);
     setDiffErr('');
     try {
       const res = await fetchTaskDiff(taskId);
+      if (seq !== diffSeqRef.current) return;
       setDiff(res);
     } catch (e) {
+      if (seq !== diffSeqRef.current) return;
       if (e instanceof Error && e.message !== 'unauthorized') setDiffErr(e.message);
     } finally {
-      setDiffLoading(false);
+      if (seq === diffSeqRef.current) setDiffLoading(false);
     }
   }, [taskId]);
 
   useEffect(() => {
+    diffSeqRef.current += 1;
+    setDiffLoading(false);
     if (!taskId) {
       setEvents([]);
       setLiveTail('');
@@ -140,6 +146,8 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
     let cancelled = false;
     lastSeqRef.current = 0;
     prevGlobalChunkLenRef.current = liveChunk.length;
+    setEvents([]);
+    setFollowUp('');
     setLiveTail('');
     setDiff(null);
     setDiffErr('');
@@ -179,6 +187,7 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
 
     return () => {
       cancelled = true;
+      diffSeqRef.current += 1;
     };
   }, [taskId]);
 

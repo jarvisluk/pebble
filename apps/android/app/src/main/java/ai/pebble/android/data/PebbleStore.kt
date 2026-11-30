@@ -195,6 +195,8 @@ class PebbleStore(context: Context) {
     internal val activeTakeoverIds = mutableSetOf<String>()
     internal val activeApprovalIds = mutableSetOf<String>()
     internal val modelLoadJobs = mutableMapOf<String, Deferred<List<String>>>()
+    internal val messageLoadSeq = mutableMapOf<String, Int>()
+    internal val taskLoadSeq = mutableMapOf<String, Int>()
 
     init {
         L.lang = resolvedLang
@@ -299,6 +301,12 @@ class PebbleStore(context: Context) {
         activeChat = botId
         if (botId != null) {
             unread.remove(botId)
+        }
+    }
+
+    fun clearActiveChatIf(botId: String) {
+        if (activeChat == botId) {
+            activeChat = null
         }
     }
 
@@ -498,7 +506,8 @@ class PebbleStore(context: Context) {
     suspend fun readWorkspaceFile(botId: String, path: String): WorkspaceFileContent = readWorkspaceFileImpl(botId, path)
     suspend fun workspaceFileImageURL(botId: String, path: String) : String = workspaceFileImageURLImpl(botId, path)
     suspend fun downloadWorkspaceFileToTemp(botId: String, path: String, fileName: String) : java.io.File = downloadWorkspaceFileToTempImpl(botId, path, fileName)
-    fun insertIntoChat(text: String) = insertIntoChatImpl(text)
+    fun insertIntoChat(text: String, botId: String? = null) = insertIntoChatImpl(text, botId)
+    fun consumePendingChatInsert(seq: Int) = consumePendingChatInsertImpl(seq)
     fun consumePendingStageOpen() = consumePendingStageOpenImpl()
     suspend fun refreshUpdateStatus() = refreshUpdateStatusImpl()
     suspend fun checkForUpdates() = checkForUpdatesImpl()

@@ -331,6 +331,12 @@ final class Router {
         leaveSettings()
         selected = id
         preferredColumn = .detail
+        if desktop != nil {
+            if desktop?.botId != id {
+                desktop?.botId = id
+            }
+            clearUnreadLatestStage(botId: id)
+        }
     }
 
     func closeBot() {
@@ -426,6 +432,14 @@ final class Router {
         }
     }
 
+    func ensureStageTab(botId: String, newTabTitle: String) {
+        let bid = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bid.isEmpty else { return }
+        if botStages[bid]?.tabs.isEmpty ?? true {
+            botStages[bid] = StageStateOps.ensureNonEmpty(botStages[bid] ?? BotStageState(), newTabTitle: newTabTitle)
+        }
+    }
+
     func openStage(botId: String?, tab: StageTab, replaceNew: Bool = false) {
         let bid = (botId ?? selected ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         sheet = nil
@@ -441,8 +455,16 @@ final class Router {
             }
         }
         let target = (tab.kind == .desktop ? (tab.target ?? "local") : "local")
-        if desktop == nil || desktop?.botId != bid {
-            desktop = DesktopPresentation(target: target, botId: bid.isEmpty ? nil : bid)
+        let presBotId = bid.isEmpty ? nil : bid
+        if desktop == nil {
+            desktop = DesktopPresentation(target: target, botId: presBotId)
+        } else {
+            if desktop?.botId != presBotId {
+                desktop?.botId = presBotId
+            }
+            if tab.kind == .desktop, desktop?.target != target {
+                desktop?.target = target
+            }
         }
     }
 
@@ -467,8 +489,16 @@ final class Router {
             sheet = nil
             leaveSettings()
             detailOpen = false
-            if desktop == nil || desktop?.botId != botId {
-                desktop = DesktopPresentation(target: existing.activeTab?.target ?? "local", botId: botId)
+            let target = existing.activeTab?.target ?? "local"
+            if desktop == nil {
+                desktop = DesktopPresentation(target: target, botId: botId)
+            } else {
+                if desktop?.botId != botId {
+                    desktop?.botId = botId
+                }
+                if !target.isEmpty, desktop?.target != target {
+                    desktop?.target = target
+                }
             }
             return
         }

@@ -127,7 +127,8 @@ struct ChatView: View {
             }
         }
             .task(id: botId) {
-                if let list = try? await hub.fetchCommands(botId) {
+                commands = []
+                if let list = try? await hub.fetchCommands(botId), !Task.isCancelled {
                     commands = list
                 }
             }
@@ -155,7 +156,7 @@ struct ChatView: View {
                 try? await hub.loadMessages(botId)
                 _ = try? await hub.fetchBotTasks(botId)
             }
-            .onDisappear { hub.setActiveChat(nil) }
+            .onDisappear { hub.clearActiveChat(ifMatching: botId) }
             .onChange(of: hub.bots.map(\.id)) { _, ids in
                 if !inDesktopSidebar, !ids.isEmpty, !ids.contains(botId) {
                     router.closeBot()

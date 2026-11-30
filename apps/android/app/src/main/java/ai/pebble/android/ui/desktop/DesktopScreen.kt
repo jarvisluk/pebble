@@ -72,6 +72,7 @@ import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.PebbleIcons
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -147,6 +148,17 @@ fun DesktopScreen(
 
     var keyMenuOpen by remember { mutableStateOf(false) }
     var settingsMenuOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(resolvedBotId) {
+        val bid = resolvedBotId ?: return@LaunchedEffect
+        router.clearUnreadLatestStage(bid)
+        try {
+            store.fetchBotTasks(bid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
 
     LaunchedEffect(activeTab?.id, activeTab?.target) {
         if (activeKind == StageKind.DESKTOP) {
@@ -351,9 +363,11 @@ fun DesktopScreen(
                             botId = resolvedBotId,
                             compact = true,
                             inDesktopSidebar = true,
-                            onSelectBot = {
-                                chatBotId = it
-                                router.openBot(it)
+                            onSelectBot = { nextId ->
+                                if (nextId != resolvedBotId) {
+                                    chatBotId = nextId
+                                    router.openBot(nextId)
+                                }
                             },
                             onOpenStageRef = { bid, ref ->
                                 router.openStageRef(bid, ref)
@@ -402,8 +416,10 @@ fun DesktopScreen(
                             store = store,
                             selectedBotId = resolvedBotId,
                             onSelectBot = { nextId ->
-                                chatBotId = nextId
-                                router.openBot(nextId)
+                                if (nextId != resolvedBotId) {
+                                    chatBotId = nextId
+                                    router.openBot(nextId)
+                                }
                             },
                         )
                     },
@@ -655,7 +671,7 @@ fun DesktopScreen(
                                     refreshTrigger = filesRefreshSeq,
                                     inWideStage = isWide,
                                     onQuotePath = { relPath ->
-                                        store.insertIntoChat("@$relPath ")
+                                        store.insertIntoChat("@$relPath ", botId = resolvedBotId)
                                         if (isWide) showChatSidebarWide = true else showChatSidebarCompact = true
                                     },
                                     onCloseTab = {
