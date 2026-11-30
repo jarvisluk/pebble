@@ -230,7 +230,12 @@ func pickModelVariant(_ group: GroupedModel, preferredLevel: String?, query: Str
     return group.defaultModelId
 }
 
-func splitCompactModelDisplay(_ rawModel: String, catalogModels: [String]?, fallback: String) -> (label: String, thinkingLevel: String?) {
+func splitCompactModelDisplay(
+    _ rawModel: String,
+    catalogModels: [String]?,
+    displayNames: [String: String]? = nil,
+    fallback: String
+) -> (label: String, thinkingLevel: String?) {
     let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return (fallback, nil) }
     if let catalogModels, !catalogModels.isEmpty {
@@ -238,10 +243,159 @@ func splitCompactModelDisplay(_ rawModel: String, catalogModels: [String]?, fall
         if let match = findGroupedModel(groups, rawModel: trimmed),
            match.group.hasVariants,
            !match.variant.level.isEmpty {
-            return (formatCompactModelName(match.group.id, fallback: fallback), match.variant.level)
+            let label = resolveGroupDisplayName(match.group, displayNames: displayNames)
+            return (label.isEmpty ? fallback : label, match.variant.level)
         }
     }
-    return (formatCompactModelName(trimmed, fallback: fallback), nil)
+    let label = formatModelDisplayName(trimmed, displayNames: displayNames, stripThinking: false)
+    return (label.isEmpty ? fallback : label, nil)
+}
+
+private let parenThinkingRegex = try? NSRegularExpression(
+    pattern: "\\s*\\((?:off|minimal|low|medium|high|xhigh|extra|max)\\)\\s*$",
+    options: .caseInsensitive
+)
+private let sizeTokenRegex = try? NSRegularExpression(pattern: "^\\d+(?:\\.\\d+)?[bkmt]$", options: .caseInsensitive)
+private let versionPrefixTokenRegex = try? NSRegularExpression(pattern: "^[vmrk]\\d+(?:\\.\\d+)*$", options: .caseInsensitive)
+private let shortIntTokenRegex = try? NSRegularExpression(pattern: "^\\d{1,2}$")
+private let modelBrandTokens: [String: String] = [
+    "gpt": "GPT",
+    "oss": "OSS",
+    "glm": "GLM",
+    "deepseek": "DeepSeek",
+    "minimax": "MiniMax",
+    "chatgpt": "ChatGPT",
+    "openai": "OpenAI",
+    "ai": "AI",
+    "it": "IT",
+    "vl": "VL",
+    "o1": "o1",
+    "o3": "o3",
+    "o4": "o4",
+    "xhigh": "Extra",
+]
+
+private func matchesRegex(_ re: NSRegularExpression?, _ s: String) -> Bool {
+    guard let re else { return false }
+    return re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+}
+
+func stripParenthesizedThinkingLevel(_ label: String) -> String {
+    let s = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let re = parenThinkingRegex else { return s }
+    let stripped = re.stringByReplacingMatches(
+        in: s,
+        range: NSRange(s.startIndex..., in: s),
+        withTemplate: ""
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    return stripped.isEmpty ? s : stripped
+}
+
+func splitModelRoutePrefix(_ rawModel: String) -> (prefix: String, tail: String) {
+    let s = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let slashIdx = s.lastIndex(of: "/"), slashIdx > s.startIndex, s.index(after: slashIdx) < s.endIndex else {
+        return ("", s)
+    }
+    return (
+        String(s[..<slashIdx]).trimmingCharacters(in: .whitespacesAndNewlines),
+        String(s[s.index(after: slashIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    )
+}
+
+func humanizeModelSlug(_ rawModel: String) -> String {
+    let tail = splitModelRoutePrefix(rawModel).tail
+    guard !tail.isEmpty else { return "" }
+    var core = tail
+    if let re = compactModelDateRegex {
+        core = re.stringByReplacingMatches(
+            in: core,
+            range: NSRange(core.startIndex..., in: core),
+            withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var ctxSuffix = ""
+    if let atIdx = core.firstIndex(of: "@"), atIdx > core.startIndex, core.index(after: atIdx) < core.endIndex {
+        ctxSuffix = String(core[core.index(after: atIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        core = String(core[..<atIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let rawTokens = core.split { $0 == "-" || $0 == "_" }.map(String.init).filter { !$0.isEmpty }
+    guard !rawTokens.isEmpty else { return tail }
+
+    func formatToken(_ tok: String) -> String {
+        let low = tok.lowercased()
+        if let mapped = modelBrandTokens[low] { return mapped }
+        if matchesRegex(sizeTokenRegex, tok) { return tok.uppercased() }
+        if matchesRegex(versionPrefixTokenRegex, tok) {
+            return tok.prefix(1).uppercased() + tok.dropFirst()
+        }
+        if tok.contains(where: { $0.isUppercase }) { return tok }
+        return tok.prefix(1).uppercased() + tok.dropFirst()
+    }
+
+    var out = ""
+    var prevLow = ""
+    var i = 0
+    while i < rawTokens.count {
+        var tok = rawTokens[i]
+        let low = tok.lowercased()
+        if matchesRegex(shortIntTokenRegex, tok),
+           i + 1 < rawTokens.count,
+           matchesRegex(shortIntTokenRegex, rawTokens[i + 1]),
+           prevLow != "gpt",
+           prevLow != "glm" {
+            tok = "\(tok).\(rawTokens[i + 1])"
+            i += 1
+        }
+        let formatted = formatToken(tok)
+        if out.isEmpty {
+            out = formatted
+        } else if (prevLow == "gpt" && ((tok.first?.isNumber == true) || low == "oss"))
+            || (prevLow == "glm" && (tok.first?.isNumber == true))
+            || ((prevLow == "o1" || prevLow == "o3" || prevLow == "o4") && (low == "mini" || low == "pro")) {
+            out += "-" + formatted
+        } else {
+            out += " " + formatted
+        }
+        prevLow = low
+        i += 1
+    }
+
+    if !ctxSuffix.isEmpty {
+        out += " (\(ctxSuffix.uppercased()))"
+    }
+    return out.isEmpty ? tail : out
+}
+
+func formatModelDisplayName(
+    _ rawModel: String,
+    displayNames: [String: String]? = nil,
+    stripThinking: Bool = false
+) -> String {
+    let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    if let direct = displayNames?[trimmed]?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+        return stripThinking ? stripParenthesizedThinkingLevel(direct) : direct
+    }
+    return humanizeModelSlug(trimmed)
+}
+
+func resolveGroupDisplayName(_ group: GroupedModel, displayNames: [String: String]? = nil) -> String {
+    if let displayNames {
+        if let direct = displayNames[group.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+            return group.hasVariants ? stripParenthesizedThinkingLevel(direct) : direct
+        }
+        if group.hasVariants {
+            if let defName = displayNames[group.defaultModelId]?.trimmingCharacters(in: .whitespacesAndNewlines), !defName.isEmpty {
+                return stripParenthesizedThinkingLevel(defName)
+            }
+            for v in group.variants {
+                if let vn = displayNames[v.modelId]?.trimmingCharacters(in: .whitespacesAndNewlines), !vn.isEmpty {
+                    return stripParenthesizedThinkingLevel(vn)
+                }
+            }
+        }
+    }
+    return humanizeModelSlug(group.id)
 }
 
 private let isoLock = NSLock()

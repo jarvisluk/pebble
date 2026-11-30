@@ -87,6 +87,8 @@ export default function App() {
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [modelsMap, setModelsMap] = useState<Record<string, string[]>>({});
   const modelsRef = useRef<Record<string, string[]>>({});
+  const [modelNamesMap, setModelNamesMap] = useState<Record<string, Record<string, string>>>({});
+  const modelNamesRef = useRef<Record<string, Record<string, string>>>({});
   const modelsInFlightRef = useRef<Record<string, Promise<string[]> | undefined>>({});
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
   const [nodesFromEvents, setNodesFromEvents] = useState<NodeInfo[] | null>(null);
@@ -391,6 +393,7 @@ export default function App() {
     panelDetailRef,
     seenIdsRef,
     modelsRef,
+    modelNamesRef,
     modelsInFlightRef,
     setBots,
     setTasksMap,
@@ -402,6 +405,7 @@ export default function App() {
     setToolMap,
     setSettings,
     setModelsMap,
+    setModelNamesMap,
     setTakeovers,
     setApprovals,
     setQuestions,
@@ -835,6 +839,7 @@ export default function App() {
             settings={settings}
             harnesses={settings?.harnesses}
             models={modelsMap}
+            modelNames={modelNamesMap}
             showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
             fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
             contextWindowTokens={
@@ -986,6 +991,7 @@ export default function App() {
         settings={settings}
         harnesses={settings?.harnesses}
         models={modelsMap}
+        modelNames={modelNamesMap}
         showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
         fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
         contextWindowTokens={

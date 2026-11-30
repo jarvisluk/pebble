@@ -89,6 +89,7 @@ class PebbleStore(context: Context) {
     var localEmbedStatus by mutableStateOf<LocalEmbedStatus?>(null)
         internal set
     val models = mutableStateMapOf<String, List<String>>()
+    val modelNames = mutableStateMapOf<String, Map<String, String>>()
     var modelsGeneration by mutableIntStateOf(0)
         internal set
     var nodes by mutableStateOf<List<NodeInfo>>(emptyList())

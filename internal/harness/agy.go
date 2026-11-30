@@ -24,8 +24,9 @@ type AgyHarness struct {
 	pool    procPool[*agyProc]
 	acpPool procPool[*agyACPProc]
 
-	modelsMu sync.Mutex
-	models   []string
+	modelsMu   sync.Mutex
+	models     []string
+	modelNames map[string]string
 
 	acpProbeMu   sync.Mutex
 	acpSupported map[string]bool
@@ -245,6 +246,7 @@ func (h *AgyHarness) Models(ctx context.Context) ([]string, error) {
 		return nil, nil
 	}
 	var list []string
+	names := make(map[string]string)
 	for _, line := range strings.Split(string(out), "\n") {
 		if i := strings.LastIndexByte(line, '\r'); i >= 0 {
 			line = line[i+1:]
@@ -257,12 +259,41 @@ func (h *AgyHarness) Models(ctx context.Context) ([]string, error) {
 		if len(f) == 0 || strings.Contains(f[0], ":") {
 			continue
 		}
-		list = append(list, f[0])
+		slug := f[0]
+		list = append(list, slug)
+		if label := strings.TrimSpace(trimmed[len(slug):]); label != "" && label != slug {
+			names[slug] = label
+		}
 	}
 	if len(list) > 0 {
 		h.models = list
+		if len(names) > 0 {
+			h.modelNames = names
+		} else {
+			h.modelNames = nil
+		}
 	}
 	return append([]string(nil), h.models...), nil
+}
+
+// ModelDisplayNames returns human-readable labels reported by `agy models`.
+func (h *AgyHarness) ModelDisplayNames(ctx context.Context) map[string]string {
+	h.modelsMu.Lock()
+	hasModels := len(h.models) > 0
+	h.modelsMu.Unlock()
+	if !hasModels {
+		_, _ = h.Models(ctx)
+	}
+	h.modelsMu.Lock()
+	defer h.modelsMu.Unlock()
+	if len(h.modelNames) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(h.modelNames))
+	for k, v := range h.modelNames {
+		out[k] = v
+	}
+	return out
 }
 
 func (h *AgyHarness) Close() {
@@ -277,6 +308,7 @@ func (h *AgyHarness) Reload() {
 	h.acpPool.clear()
 	h.modelsMu.Lock()
 	h.models = nil
+	h.modelNames = nil
 	h.modelsMu.Unlock()
 	h.acpProbeMu.Lock()
 	h.acpSupported = make(map[string]bool)

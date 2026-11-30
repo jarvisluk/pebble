@@ -55,6 +55,7 @@ struct ChatComposerView: View {
         return splitCompactModelDisplay(
             effectiveRawModel,
             catalogModels: hub.models[effectiveHarnessId],
+            displayNames: hub.modelNames[effectiveHarnessId],
             fallback: fallback
         )
     }
@@ -376,7 +377,7 @@ struct ChatComposerView: View {
                 .task(id: "\(effectiveHarness)|\(effectiveRawModel)") {
                     guard hub.isConnected,
                           !effectiveHarness.isEmpty,
-                          splitThinkingLevelSuffix(effectiveRawModel) != nil,
+                          !effectiveRawModel.isEmpty,
                           (hub.models[effectiveHarness] ?? []).isEmpty else { return }
                     _ = try? await hub.loadModels(effectiveHarness)
                 }

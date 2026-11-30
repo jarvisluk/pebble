@@ -62,6 +62,15 @@ func (h *CodexHarness) Models(context.Context) ([]string, error) {
 	return []string{"gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "o3"}, nil
 }
 
+func (h *CodexHarness) ModelDisplayNames(context.Context) map[string]string {
+	return map[string]string{
+		"gpt-5.4":       "GPT-5.4",
+		"gpt-5.3-codex": "GPT-5.3 Codex",
+		"gpt-5.2-codex": "GPT-5.2 Codex",
+		"o3":            "o3",
+	}
+}
+
 func (h *CodexHarness) Close() {
 	h.pool.close()
 }

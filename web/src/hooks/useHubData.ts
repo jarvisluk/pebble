@@ -26,6 +26,7 @@ export interface UseHubDataOpts {
   panelDetailRef: React.MutableRefObject<BotDetail | null>;
   seenIdsRef: React.MutableRefObject<Set<string>>;
   modelsRef: React.MutableRefObject<Record<string, string[]>>;
+  modelNamesRef: React.MutableRefObject<Record<string, Record<string, string>>>;
   modelsInFlightRef: React.MutableRefObject<Record<string, Promise<string[]> | undefined>>;
   setBots: React.Dispatch<React.SetStateAction<BotStatus[]>>;
   setTasksMap: React.Dispatch<React.SetStateAction<Record<string, BotTask[]>>>;
@@ -37,6 +38,7 @@ export interface UseHubDataOpts {
   setToolMap: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   setSettings: React.Dispatch<React.SetStateAction<SettingsData | null>>;
   setModelsMap: React.Dispatch<React.SetStateAction<Record<string, string[]>>>;
+  setModelNamesMap: React.Dispatch<React.SetStateAction<Record<string, Record<string, string>>>>;
   setTakeovers: React.Dispatch<React.SetStateAction<TakeoverRequest[]>>;
   setApprovals: React.Dispatch<React.SetStateAction<PendingApproval[]>>;
   setQuestions: React.Dispatch<React.SetStateAction<PendingQuestion[]>>;
@@ -57,6 +59,7 @@ export function useHubData(opts: UseHubDataOpts) {
     panelDetailRef,
     seenIdsRef,
     modelsRef,
+    modelNamesRef,
     modelsInFlightRef,
     setBots,
     setTasksMap,
@@ -68,6 +71,7 @@ export function useHubData(opts: UseHubDataOpts) {
     setToolMap,
     setSettings,
     setModelsMap,
+    setModelNamesMap,
     setTakeovers,
     setApprovals,
     setQuestions,
@@ -170,12 +174,23 @@ export function useHubData(opts: UseHubDataOpts) {
     if (!force && inflight) {
       return inflight;
     }
-    const req = api<{ models?: string[] }>(`/api/models?harness=${encodeURIComponent(harness)}`)
+    const req = api<{ models?: string[]; modelNames?: Record<string, string> }>(
+      `/api/models?harness=${encodeURIComponent(harness)}`
+    )
       .then((d) => {
         const list = d.models || [];
         if (list.length > 0 || force || modelsRef.current[harness] === undefined) {
           modelsRef.current = { ...modelsRef.current, [harness]: list };
           setModelsMap(modelsRef.current);
+        }
+        if (d.modelNames && Object.keys(d.modelNames).length > 0) {
+          modelNamesRef.current = { ...modelNamesRef.current, [harness]: d.modelNames };
+          setModelNamesMap(modelNamesRef.current);
+        } else if (force && modelNamesRef.current[harness]) {
+          const next = { ...modelNamesRef.current };
+          delete next[harness];
+          modelNamesRef.current = next;
+          setModelNamesMap(next);
         }
         return modelsRef.current[harness] || list;
       })
@@ -191,8 +206,10 @@ export function useHubData(opts: UseHubDataOpts) {
 
   const resetModels = useCallback(() => {
     modelsRef.current = {};
+    modelNamesRef.current = {};
     modelsInFlightRef.current = {};
     setModelsMap({});
+    setModelNamesMap({});
   }, []);
 
   const refreshTakeovers = useCallback(async () => {

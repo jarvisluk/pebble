@@ -156,6 +156,10 @@ func TestAgyModelsStripsSpinner(t *testing.T) {
 	if len(models) != 2 || models[0] != "gemini-4-neon-high" || models[1] != "claude-opus-5-5-high" {
 		t.Fatalf("unexpected parsed agy models: %#v", models)
 	}
+	names := h.ModelDisplayNames(context.Background())
+	if names["gemini-4-neon-high"] != "Gemini 4 Neon (High)" || names["claude-opus-5-5-high"] != "Claude Opus 5.5 (High)" {
+		t.Fatalf("unexpected parsed agy display names: %#v", names)
+	}
 }
 
 func TestAgyEphemeralDoesNotReuseOrPollutePool(t *testing.T) {

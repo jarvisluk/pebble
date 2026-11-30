@@ -140,6 +140,20 @@ func (h *Hub) Models(ctx context.Context, kind string) ([]string, error) {
 	return r.Models(ctx)
 }
 
+// ModelDisplayNames returns optional human-readable display names for a
+// harness's models when exposed by the underlying runtime.
+func (h *Hub) ModelDisplayNames(ctx context.Context, kind string) map[string]string {
+	r, err := h.registry.Get(kind)
+	if err != nil {
+		return nil
+	}
+	nl, ok := r.(harness.ModelNameLister)
+	if !ok {
+		return nil
+	}
+	return nl.ModelDisplayNames(ctx)
+}
+
 // WarmModelsCache pre-populates model lists for installed harnesses in parallel
 // so slow CLIs are ready before Settings opens.
 func (h *Hub) WarmModelsCache(ctx context.Context) {

@@ -22,7 +22,14 @@ internal suspend fun PebbleStore.loadModelsImpl(harness: String, force: Boolean 
         modelLoadJobs[harness]?.let { return it.await() }
     }
     val job = scope.async {
-        api.call<ModelsResp>("/api/models?harness=${encodeURIComponent(harness)}").models.orEmpty()
+        val resp = api.call<ModelsResp>("/api/models?harness=${encodeURIComponent(harness)}")
+        val names = resp.modelNames
+        if (!names.isNullOrEmpty()) {
+            modelNames[harness] = names
+        } else if (force) {
+            modelNames.remove(harness)
+        }
+        resp.models.orEmpty()
     }
     modelLoadJobs[harness] = job
     return try {
@@ -42,6 +49,7 @@ internal fun PebbleStore.resetModelsCacheImpl() {
     modelLoadJobs.values.forEach { it.cancel() }
     modelLoadJobs.clear()
     models.clear()
+    modelNames.clear()
     modelsGeneration += 1
 }
 

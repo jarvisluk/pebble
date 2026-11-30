@@ -64,6 +64,7 @@ interface StageShellProps {
   settings?: SettingsData | null;
   harnesses?: HarnessInfo[];
   models?: Record<string, string[]>;
+  modelNames?: Record<string, Record<string, string>>;
   showContextStats?: boolean;
   fallbackCacheTtlSec?: number;
   contextWindowTokens?: number;
@@ -134,6 +135,7 @@ export const StageShell: React.FC<StageShellProps> = ({
   settings,
   harnesses,
   models,
+  modelNames,
   showContextStats = false,
   fallbackCacheTtlSec = 300,
   contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
@@ -287,6 +289,7 @@ export const StageShell: React.FC<StageShellProps> = ({
             settings={settings}
             harnesses={harnesses}
             models={models}
+            modelNames={modelNames}
             showContextStats={showContextStats}
             fallbackCacheTtlSec={fallbackCacheTtlSec}
             contextWindowTokens={contextWindowTokens}

@@ -5,12 +5,15 @@ import {
   clampPermissionMode,
   findGroupedModel,
   formatCompactModelName,
+  formatModelDisplayName,
   groupModelVariants,
+  humanizeModelSlug,
   normalizePermissionMode,
   pickModelVariant,
   resolveDefaultModel,
   resolveEffectiveBotModel,
   resolveExplicitBotModel,
+  resolveGroupDisplayName,
   resolveHarnessDefaultModel,
   resolveHarnessPermissionModes,
   splitCompactModelDisplay,
@@ -267,13 +270,35 @@ test('groupModelVariants merges multi-level thinking suffixes and preserves sing
   assert.equal(pickModelVariant(opus, 'xhigh'), 'claude-opus-5-5-high');
   assert.equal(pickModelVariant(neon, 'low', 'xhigh'), 'gemini-4-neon-xhigh');
 
-  // Compact composer display splits merged models cleanly
-  assert.deepEqual(splitCompactModelDisplay('gemini-4-neon-xhigh', rawAgy, 'Default'), {
-    label: 'gemini-4-neon',
+  // Compact composer display splits merged models cleanly with readable names
+  const agyNames = {
+    'gemini-4-neon-high': 'Gemini 4 Neon (High)',
+    'gemini-4-neon-xhigh': 'Gemini 4 Neon (XHigh)',
+    'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)',
+    'gpt-oss-120b-medium': 'GPT-OSS 120B (Medium)',
+  };
+  assert.deepEqual(splitCompactModelDisplay('gemini-4-neon-xhigh', rawAgy, 'Default', agyNames), {
+    label: 'Gemini 4 Neon',
     thinkingLevel: 'xhigh',
   });
-  assert.deepEqual(splitCompactModelDisplay('gpt-oss-120b-medium', rawAgy, 'Default'), {
-    label: 'gpt-oss-120b-medium',
+  assert.deepEqual(splitCompactModelDisplay('gemini-pro-orchestrator-neon', rawAgy, 'Default', agyNames), {
+    label: 'Orchestrator (Neon)',
     thinkingLevel: null,
   });
+  assert.deepEqual(splitCompactModelDisplay('gpt-oss-120b-medium', rawAgy, 'Default', agyNames), {
+    label: 'GPT-OSS 120B (Medium)',
+    thinkingLevel: null,
+  });
+
+  // Fallback slug humanizer (when upstream modelNames is absent)
+  assert.equal(humanizeModelSlug('gemini-4-neon'), 'Gemini 4 Neon');
+  assert.equal(humanizeModelSlug('claude-opus-5-5'), 'Claude Opus 5.5');
+  assert.equal(humanizeModelSlug('gpt-5.3-codex'), 'GPT-5.3 Codex');
+  assert.equal(humanizeModelSlug('gpt-oss-120b'), 'GPT-OSS 120B');
+  assert.equal(humanizeModelSlug('magpie/acer/auto/deepseek-v4.1-flash'), 'DeepSeek V4.1 Flash');
+  assert.equal(humanizeModelSlug('magpie/acer/grok/grok-4.7@500k'), 'Grok 4.7 (500K)');
+  assert.equal(humanizeModelSlug('o3'), 'o3');
+  assert.equal(formatModelDisplayName('gemini-4-neon-high', agyNames, true), 'Gemini 4 Neon');
+  assert.equal(resolveGroupDisplayName(neon, agyNames), 'Gemini 4 Neon');
+  assert.equal(resolveGroupDisplayName(opus, null), 'Claude Opus 5.5');
 });

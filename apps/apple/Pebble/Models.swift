@@ -1034,7 +1034,10 @@ struct TaskRollbackResult: Codable, Hashable {
     var branch: String?
     var worktreePath: String?
 }
-struct ModelsResp: Decodable { var models: [String]? }
+struct ModelsResp: Decodable {
+    var models: [String]?
+    var modelNames: [String: String]?
+}
 struct TextResp: Decodable { var text: String? }
 struct InterruptResp: Decodable { var interrupted: Bool? }
 struct OkResp: Decodable { var ok: Bool?; var output: String?; var error: String? }

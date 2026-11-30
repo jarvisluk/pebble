@@ -122,6 +122,14 @@ func (h *ClaudeHarness) Models(context.Context) ([]string, error) {
 	return []string{"sonnet", "opus", "haiku"}, nil
 }
 
+func (h *ClaudeHarness) ModelDisplayNames(context.Context) map[string]string {
+	return map[string]string{
+		"sonnet": "Claude Sonnet",
+		"opus":   "Claude Opus",
+		"haiku":  "Claude Haiku",
+	}
+}
+
 func (h *ClaudeHarness) ListCommands(_ context.Context, bot config.BotConfig) ([]SlashCommand, error) {
 	builtins := []SlashCommand{
 		{Name: "compact", Description: "Compact current session context", Source: "harness"},

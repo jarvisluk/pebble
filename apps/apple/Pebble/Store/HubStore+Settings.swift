@@ -25,6 +25,11 @@ extension HubStore {
         let token = UUID()
         let task = Task<[String], Error> {
             let d: ModelsResp = try await self.callAPI("/api/models?harness=\(enc(harness))")
+            if let names = d.modelNames, !names.isEmpty {
+                self.modelNames[harness] = names
+            } else if force {
+                self.modelNames.removeValue(forKey: harness)
+            }
             return d.models ?? []
         }
         modelLoadTasks[harness] = (token, task)
@@ -44,6 +49,7 @@ extension HubStore {
         for (_, entry) in modelLoadTasks { entry.1.cancel() }
         modelLoadTasks.removeAll()
         models = [:]
+        modelNames = [:]
         modelsGeneration += 1
     }
 

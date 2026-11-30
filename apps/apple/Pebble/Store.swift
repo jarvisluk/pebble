@@ -55,6 +55,7 @@ final class HubStore {
     var activeCacheProbes: [CacheProbeJob] = []
     var contextStats: ContextStatsSummary?
     var models: [String: [String]] = [:]
+    var modelNames: [String: [String: String]] = [:]
     var modelsGeneration = 0
     var nodes: [NodeInfo] = []
     var tailcat: TailcatStatus?

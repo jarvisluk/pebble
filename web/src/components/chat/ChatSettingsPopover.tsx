@@ -9,12 +9,14 @@ import type {
 import {
   clampPermissionMode,
   findGroupedModel,
-  formatCompactModelName,
+  formatModelDisplayName,
   groupModelVariants,
   pickModelVariant,
   resolveExplicitBotModel,
+  resolveGroupDisplayName,
   resolveHarnessDefaultModel,
   resolveHarnessPermissionModes,
+  splitModelRoutePrefix,
   type GroupedModel,
 } from '../../lib/composerModel';
 import { installedHarnesses as getInstalledHarnesses } from '../../lib/harnesses';
@@ -33,6 +35,7 @@ interface ChatSettingsPopoverProps {
   settings?: SettingsData | null;
   harnesses?: HarnessInfo[];
   models: Record<string, string[]>;
+  modelNames?: Record<string, Record<string, string>>;
   lang: ResolvedLang;
   anchorRef: React.RefObject<HTMLButtonElement | null>;
   onLoadModels?: (harness: string, force?: boolean) => Promise<string[]>;
@@ -46,6 +49,7 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
   settings,
   harnesses,
   models,
+  modelNames = {},
   lang,
   anchorRef,
   onLoadModels,
@@ -238,6 +242,7 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
   const lowerQuery = trimmedQuery.toLowerCase();
 
   const draftGroups = groupModelVariants(models[draftHarness] || []);
+  const draftNames = modelNames[draftHarness];
   const effectiveDraftModel = draftModel || resolveHarnessDefaultModel(draftHarness, settings);
   const activeThinkingMatch = findGroupedModel(draftGroups, effectiveDraftModel);
   const thinkingGroup = activeThinkingMatch?.group.hasVariants ? activeThinkingMatch.group : null;
@@ -250,6 +255,7 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
     draftGroups.some(
       (g) =>
         g.id.toLowerCase() === lowerQuery ||
+        resolveGroupDisplayName(g, draftNames).toLowerCase() === lowerQuery ||
         g.variants.some((v) => v.modelId.toLowerCase() === lowerQuery)
     ) ||
     draftModel.toLowerCase() === lowerQuery;
@@ -271,6 +277,7 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
   );
 
   const renderModelList = (h: HarnessInfo, includeCustomRow: boolean) => {
+    const hNames = modelNames[h.id];
     const groupedBase = groupModelVariants(models[h.id] || []);
     const groupedWithSelected: GroupedModel[] =
       draftHarness === h.id && draftModel && !findGroupedModel(groupedBase, draftModel)
@@ -288,23 +295,25 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
     const filteredGroups = !lowerQuery
       ? groupedWithSelected
       : groupedWithSelected.filter((g) => {
-          const compact = formatCompactModelName(g.id, g.id).toLowerCase();
+          const display = resolveGroupDisplayName(g, hNames).toLowerCase();
           return (
             g.id.toLowerCase().includes(lowerQuery) ||
-            compact.includes(lowerQuery) ||
+            display.includes(lowerQuery) ||
             g.variants.some((v) => v.modelId.toLowerCase().includes(lowerQuery))
           );
         });
 
     const resolvedDefRaw = resolveHarnessDefaultModel(h.id, settings);
-    const resolvedDefCompact = resolvedDefRaw ? formatCompactModelName(resolvedDefRaw, '') : '';
+    const resolvedDefDisplay = resolvedDefRaw
+      ? formatModelDisplayName(resolvedDefRaw, hNames, true)
+      : '';
     const defaultLabel = t('defaultModelLabel');
     const showDefaultRow =
       !lowerQuery ||
       defaultLabel.toLowerCase().includes(lowerQuery) ||
       'default'.includes(lowerQuery) ||
       resolvedDefRaw.toLowerCase().includes(lowerQuery) ||
-      resolvedDefCompact.toLowerCase().includes(lowerQuery);
+      resolvedDefDisplay.toLowerCase().includes(lowerQuery);
 
     const isLoading = Boolean(loadingMap[h.id]);
     const isDefaultSelected = draftHarness === h.id && draftModel === '';
@@ -320,9 +329,9 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
             onClick={() => selectHarnessModel(h.id, '')}
           >
             <span className="cset-row-name">{defaultLabel}</span>
-            {resolvedDefCompact && (
+            {resolvedDefDisplay && (
               <span className="cset-row-sub" title={resolvedDefRaw}>
-                {resolvedDefCompact}
+                {resolvedDefDisplay}
               </span>
             )}
             {renderCheckmark(isDefaultSelected)}
@@ -334,6 +343,8 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
             draftHarness === h.id &&
             Boolean(draftModel) &&
             (draftModel === group.id || group.variants.some((v) => v.modelId === draftModel));
+          const displayName = resolveGroupDisplayName(group, hNames);
+          const { prefix: routePrefix } = splitModelRoutePrefix(group.id);
           return (
             <button
               key={group.id}
@@ -349,7 +360,14 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
                 )
               }
             >
-              <span className="cset-row-name cset-mono">{group.id}</span>
+              {routePrefix ? (
+                <span className="cset-row-stack">
+                  <span className="cset-row-name">{displayName}</span>
+                  <span className="cset-row-route">{routePrefix}</span>
+                </span>
+              ) : (
+                <span className="cset-row-name">{displayName}</span>
+              )}
               {renderCheckmark(selected)}
             </button>
           );

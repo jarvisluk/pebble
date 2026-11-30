@@ -53,6 +53,7 @@ interface ChatViewProps {
   settings?: SettingsData | null;
   harnesses?: HarnessInfo[];
   models?: Record<string, string[]>;
+  modelNames?: Record<string, Record<string, string>>;
   showContextStats?: boolean;
   fallbackCacheTtlSec?: number;
   contextWindowTokens?: number;
@@ -110,6 +111,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   settings,
   harnesses,
   models,
+  modelNames,
   showContextStats = false,
   fallbackCacheTtlSec = 300,
   contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
@@ -511,6 +513,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             settings={settings}
             harnesses={effectiveHarnesses}
             models={models}
+            modelNames={modelNames}
             lang={lang}
             draft={draft}
             dragging={dragging}

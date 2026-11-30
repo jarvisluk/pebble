@@ -203,6 +203,7 @@ fun splitCompactModelDisplay(
     rawModel: String?,
     catalogModels: List<String>?,
     fallback: String,
+    displayNames: Map<String, String>? = null,
 ): CompactModelDisplay {
     val trimmed = rawModel.orEmpty().trim()
     if (trimmed.isEmpty()) return CompactModelDisplay(fallback, null)
@@ -210,13 +211,144 @@ fun splitCompactModelDisplay(
         val groups = groupModelVariants(catalogModels)
         val matched = findGroupedModel(groups, trimmed)
         if (matched != null && matched.group.hasVariants && matched.variant.level.isNotEmpty()) {
+            val label = resolveGroupDisplayName(matched.group, displayNames).ifEmpty { fallback }
             return CompactModelDisplay(
-                label = formatCompactModelName(matched.group.id, fallback),
+                label = label,
                 thinkingLevel = matched.variant.level,
             )
         }
     }
-    return CompactModelDisplay(formatCompactModelName(trimmed, fallback), null)
+    val label = formatModelDisplayName(trimmed, displayNames, stripThinking = false).ifEmpty { fallback }
+    return CompactModelDisplay(label, null)
+}
+
+private val parenThinkingRegex = Regex("\\s*\\((?:off|minimal|low|medium|high|xhigh|extra|max)\\)\\s*$", RegexOption.IGNORE_CASE)
+private val sizeTokenRegex = Regex("^\\d+(?:\\.\\d+)?[bkmt]$", RegexOption.IGNORE_CASE)
+private val versionPrefixTokenRegex = Regex("^[vmrk]\\d+(?:\\.\\d+)*$", RegexOption.IGNORE_CASE)
+private val shortIntTokenRegex = Regex("^\\d{1,2}$")
+private val modelBrandTokens = mapOf(
+    "gpt" to "GPT",
+    "oss" to "OSS",
+    "glm" to "GLM",
+    "deepseek" to "DeepSeek",
+    "minimax" to "MiniMax",
+    "chatgpt" to "ChatGPT",
+    "openai" to "OpenAI",
+    "ai" to "AI",
+    "it" to "IT",
+    "vl" to "VL",
+    "o1" to "o1",
+    "o3" to "o3",
+    "o4" to "o4",
+    "xhigh" to "Extra",
+)
+
+fun stripParenthesizedThinkingLevel(label: String): String {
+    val s = label.trim()
+    val stripped = s.replace(parenThinkingRegex, "").trim()
+    return stripped.ifEmpty { s }
+}
+
+fun splitModelRoutePrefix(rawModel: String?): Pair<String, String> {
+    val s = rawModel.orEmpty().trim()
+    val slashIdx = s.lastIndexOf('/')
+    if (slashIdx <= 0 || slashIdx >= s.length - 1) return "" to s
+    return s.substring(0, slashIdx).trim() to s.substring(slashIdx + 1).trim()
+}
+
+fun humanizeModelSlug(rawModel: String?): String {
+    val (_, tail) = splitModelRoutePrefix(rawModel)
+    if (tail.isEmpty()) return ""
+    var core = tail.replace(modelDateSuffixRegex, "").trim()
+    var ctxSuffix = ""
+    val atIdx = core.indexOf('@')
+    if (atIdx > 0 && atIdx < core.length - 1) {
+        ctxSuffix = core.substring(atIdx + 1).trim()
+        core = core.substring(0, atIdx).trim()
+    }
+    val rawTokens = core.split('-', '_').filter { it.isNotEmpty() }
+    if (rawTokens.isEmpty()) return tail
+
+    fun formatToken(tok: String): String {
+        val low = tok.lowercase(Locale.ROOT)
+        modelBrandTokens[low]?.let { return it }
+        if (sizeTokenRegex.matches(tok)) return tok.uppercase(Locale.ROOT)
+        if (versionPrefixTokenRegex.matches(tok)) {
+            return tok.substring(0, 1).uppercase(Locale.ROOT) + tok.substring(1)
+        }
+        if (tok.any { it.isUpperCase() }) return tok
+        return tok.substring(0, 1).uppercase(Locale.ROOT) + tok.substring(1)
+    }
+
+    val sb = StringBuilder()
+    var prevLow = ""
+    var i = 0
+    while (i < rawTokens.size) {
+        var tok = rawTokens[i]
+        val low = tok.lowercase(Locale.ROOT)
+        if (shortIntTokenRegex.matches(tok) &&
+            i + 1 < rawTokens.size &&
+            shortIntTokenRegex.matches(rawTokens[i + 1]) &&
+            prevLow != "gpt" &&
+            prevLow != "glm"
+        ) {
+            tok = "$tok.${rawTokens[i + 1]}"
+            i += 1
+        }
+        val formatted = formatToken(tok)
+        if (sb.isEmpty()) {
+            sb.append(formatted)
+        } else if ((prevLow == "gpt" && (tok.first().isDigit() || low == "oss")) ||
+            (prevLow == "glm" && tok.first().isDigit()) ||
+            ((prevLow == "o1" || prevLow == "o3" || prevLow == "o4") && (low == "mini" || low == "pro"))
+        ) {
+            sb.append('-').append(formatted)
+        } else {
+            sb.append(' ').append(formatted)
+        }
+        prevLow = low
+        i += 1
+    }
+
+    if (ctxSuffix.isNotEmpty()) {
+        sb.append(" (").append(ctxSuffix.uppercase(Locale.ROOT)).append(')')
+    }
+    return sb.toString().ifEmpty { tail }
+}
+
+fun formatModelDisplayName(
+    rawModel: String?,
+    displayNames: Map<String, String>? = null,
+    stripThinking: Boolean = false,
+): String {
+    val trimmed = rawModel.orEmpty().trim()
+    if (trimmed.isEmpty()) return ""
+    val direct = displayNames?.get(trimmed)?.trim()
+    if (!direct.isNullOrEmpty()) {
+        return if (stripThinking) stripParenthesizedThinkingLevel(direct) else direct
+    }
+    return humanizeModelSlug(trimmed)
+}
+
+fun resolveGroupDisplayName(
+    group: GroupedModel,
+    displayNames: Map<String, String>? = null,
+): String {
+    if (displayNames != null) {
+        val direct = displayNames[group.id]?.trim()
+        if (!direct.isNullOrEmpty()) {
+            return if (group.hasVariants) stripParenthesizedThinkingLevel(direct) else direct
+        }
+        if (group.hasVariants) {
+            val defName = displayNames[group.defaultModelId]?.trim()
+            if (!defName.isNullOrEmpty()) return stripParenthesizedThinkingLevel(defName)
+            for (v in group.variants) {
+                val vn = displayNames[v.modelId]?.trim()
+                if (!vn.isNullOrEmpty()) return stripParenthesizedThinkingLevel(vn)
+            }
+        }
+    }
+    return humanizeModelSlug(group.id)
 }
 
 fun parseIsoInstant(s: String?): Instant? {

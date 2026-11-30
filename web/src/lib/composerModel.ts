@@ -189,7 +189,8 @@ export function pickModelVariant(
 export function splitCompactModelDisplay(
   rawModel: string | null | undefined,
   catalogModels: readonly string[] | null | undefined,
-  fallbackLabel = ''
+  fallbackLabel = '',
+  displayNames?: Readonly<Record<string, string>> | null
 ): { label: string; thinkingLevel: ThinkingLevel | null } {
   const trimmed = (rawModel || '').trim();
   if (!trimmed) {
@@ -200,15 +201,155 @@ export function splitCompactModelDisplay(
     const matched = findGroupedModel(groups, trimmed);
     if (matched && matched.group.hasVariants && matched.variant.level) {
       return {
-        label: formatCompactModelName(matched.group.id, fallbackLabel),
+        label: resolveGroupDisplayName(matched.group, displayNames) || fallbackLabel,
         thinkingLevel: matched.variant.level,
       };
     }
   }
   return {
-    label: formatCompactModelName(trimmed, fallbackLabel),
+    label: formatModelDisplayName(trimmed, displayNames, false) || fallbackLabel,
     thinkingLevel: null,
   };
+}
+
+const PAREN_THINKING_RE = /\s*\((?:off|minimal|low|medium|high|xhigh|extra|max)\)\s*$/i;
+const MODEL_BRAND_TOKENS: Record<string, string> = {
+  gpt: 'GPT',
+  oss: 'OSS',
+  glm: 'GLM',
+  deepseek: 'DeepSeek',
+  minimax: 'MiniMax',
+  chatgpt: 'ChatGPT',
+  openai: 'OpenAI',
+  ai: 'AI',
+  it: 'IT',
+  vl: 'VL',
+  o1: 'o1',
+  o3: 'o3',
+  o4: 'o4',
+  xhigh: 'Extra',
+};
+const SIZE_TOKEN_RE = /^\d+(?:\.\d+)?[bkmt]$/i;
+const VERSION_PREFIX_TOKEN_RE = /^[vmrk]\d+(?:\.\d+)*$/i;
+const SHORT_INT_RE = /^\d{1,2}$/;
+
+export function stripParenthesizedThinkingLevel(label: string): string {
+  const s = (label || '').trim();
+  const stripped = s.replace(PAREN_THINKING_RE, '').trim();
+  return stripped || s;
+}
+
+export function splitModelRoutePrefix(rawModel: string | null | undefined): {
+  prefix: string;
+  tail: string;
+} {
+  const s = (rawModel || '').trim();
+  const slashIdx = s.lastIndexOf('/');
+  if (slashIdx <= 0 || slashIdx >= s.length - 1) {
+    return { prefix: '', tail: s };
+  }
+  return {
+    prefix: s.slice(0, slashIdx).trim(),
+    tail: s.slice(slashIdx + 1).trim(),
+  };
+}
+
+export function humanizeModelSlug(rawModel: string | null | undefined): string {
+  const { tail } = splitModelRoutePrefix(rawModel);
+  if (!tail) return '';
+  let core = tail.replace(/-\d{8}$/, '').trim();
+  let ctxSuffix = '';
+  const atIdx = core.indexOf('@');
+  if (atIdx > 0 && atIdx < core.length - 1) {
+    ctxSuffix = core.slice(atIdx + 1).trim();
+    core = core.slice(0, atIdx).trim();
+  }
+  const rawTokens = core.split(/[-_]+/).filter(Boolean);
+  if (rawTokens.length === 0) return tail;
+
+  const formatToken = (tok: string): string => {
+    const low = tok.toLowerCase();
+    if (low in MODEL_BRAND_TOKENS) return MODEL_BRAND_TOKENS[low];
+    if (SIZE_TOKEN_RE.test(tok)) return tok.toUpperCase();
+    if (VERSION_PREFIX_TOKEN_RE.test(tok)) return tok[0].toUpperCase() + tok.slice(1);
+    if (/[A-Z]/.test(tok)) return tok;
+    return tok[0].toUpperCase() + tok.slice(1);
+  };
+
+  let out = '';
+  let prevLow = '';
+  for (let i = 0; i < rawTokens.length; i++) {
+    let tok = rawTokens[i];
+    const low = tok.toLowerCase();
+
+    // Join adjacent 1-2 digit version tokens (e.g. claude-opus-5-5 -> 5.5),
+    // except directly after gpt/glm where version already has dot or stands alone.
+    if (
+      SHORT_INT_RE.test(tok) &&
+      i + 1 < rawTokens.length &&
+      SHORT_INT_RE.test(rawTokens[i + 1]) &&
+      prevLow !== 'gpt' &&
+      prevLow !== 'glm'
+    ) {
+      tok = `${tok}.${rawTokens[i + 1]}`;
+      i += 1;
+    }
+
+    const formatted = formatToken(tok);
+    if (!out) {
+      out = formatted;
+    } else if (
+      (prevLow === 'gpt' && (/^\d/.test(tok) || low === 'oss')) ||
+      (prevLow === 'glm' && /^\d/.test(tok)) ||
+      ((prevLow === 'o1' || prevLow === 'o3' || prevLow === 'o4') &&
+        (low === 'mini' || low === 'pro'))
+    ) {
+      out += '-' + formatted;
+    } else {
+      out += ' ' + formatted;
+    }
+    prevLow = low;
+  }
+
+  if (ctxSuffix) {
+    out += ` (${ctxSuffix.toUpperCase()})`;
+  }
+  return out || tail;
+}
+
+export function formatModelDisplayName(
+  rawModel: string | null | undefined,
+  displayNames?: Readonly<Record<string, string>> | null,
+  stripThinking = false
+): string {
+  const trimmed = (rawModel || '').trim();
+  if (!trimmed) return '';
+  const direct = displayNames?.[trimmed]?.trim();
+  if (direct) {
+    return stripThinking ? stripParenthesizedThinkingLevel(direct) : direct;
+  }
+  return humanizeModelSlug(trimmed);
+}
+
+export function resolveGroupDisplayName(
+  group: GroupedModel,
+  displayNames?: Readonly<Record<string, string>> | null
+): string {
+  if (displayNames) {
+    const direct = displayNames[group.id]?.trim();
+    if (direct) {
+      return group.hasVariants ? stripParenthesizedThinkingLevel(direct) : direct;
+    }
+    if (group.hasVariants) {
+      const defName = displayNames[group.defaultModelId]?.trim();
+      if (defName) return stripParenthesizedThinkingLevel(defName);
+      for (const v of group.variants) {
+        const vn = displayNames[v.modelId]?.trim();
+        if (vn) return stripParenthesizedThinkingLevel(vn);
+      }
+    }
+  }
+  return humanizeModelSlug(group.id);
 }
 
 export function resolveDefaultModel(globalModel: string, harnessId: string): string {

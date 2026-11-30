@@ -64,7 +64,6 @@ import ai.pebble.android.data.PendingAttachment
 import ai.pebble.android.data.SlashCommandItem
 import ai.pebble.android.data.resolveEffectiveBotModel
 import ai.pebble.android.data.splitCompactModelDisplay
-import ai.pebble.android.data.splitThinkingLevelSuffix
 import ai.pebble.android.ui.theme.BotAccent
 import ai.pebble.android.ui.theme.HarnessIcon
 import ai.pebble.android.ui.theme.LocalPalette
@@ -119,12 +118,18 @@ internal fun BoxScope.ChatComposer(
         ?: bot?.harness?.trim()?.takeIf { it.isNotEmpty() }
         ?: store.t("defaultModelLabel")
     val activeCatalog = store.models[effectiveHarness]
-    val compactDisplay = splitCompactModelDisplay(rawEffectiveModel, activeCatalog, fallbackModelLabel)
+    val activeModelNames = store.modelNames[effectiveHarness]
+    val compactDisplay = splitCompactModelDisplay(
+        rawEffectiveModel,
+        activeCatalog,
+        fallbackModelLabel,
+        activeModelNames,
+    )
 
     LaunchedEffect(effectiveHarness, rawEffectiveModel, store.isConnected, store.modelsGeneration) {
         if (effectiveHarness.isNotEmpty() &&
             store.isConnected &&
-            splitThinkingLevelSuffix(rawEffectiveModel) != null &&
+            rawEffectiveModel.isNotEmpty() &&
             store.models[effectiveHarness].isNullOrEmpty()
         ) {
             runCatching { store.loadModels(effectiveHarness) }
