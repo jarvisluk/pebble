@@ -281,6 +281,7 @@ struct ChatComposerView: View {
                 .foregroundStyle(p.text)
                 .lineLimit(1...6)
                 .focused($focused)
+                .accessibilityIdentifier("chat.composer.input")
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -374,6 +375,7 @@ struct ChatComposerView: View {
                 .help(hub.t("chatSettings"))
                 .accessibilityLabel(hub.t("chatSettings"))
                 .accessibilityValue(compactModelDisplay.label)
+                .accessibilityIdentifier("chat.composer.modelTrigger")
                 .task(id: "\(effectiveHarness)|\(effectiveRawModel)") {
                     guard hub.isConnected,
                           !effectiveHarness.isEmpty,
@@ -400,6 +402,7 @@ struct ChatComposerView: View {
                 .disabled(!showStop && (!hasContent || hasUploading || sending))
                 .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityLabel(showStop ? hub.t("stopOutput") : hub.t("sendMsg"))
+                .accessibilityIdentifier("chat.composer.send")
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 8)

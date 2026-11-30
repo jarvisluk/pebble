@@ -430,6 +430,7 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
           <h3 className="cset-title">{t('chatSettings')}</h3>
           <button
             type="button"
+            data-testid="chatSettings.done"
             className={`cset-confirm-btn${saving ? ' loading' : ''}`}
             aria-label={t('save')}
             title={t('save')}
@@ -614,6 +615,7 @@ export const ChatSettingsPopover: React.FC<ChatSettingsPopoverProps> = ({
             <input
               ref={searchRef}
               type="text"
+              data-testid="chatSettings.search"
               value={query}
               placeholder={t('findModelPh')}
               aria-label={t('findModelPh')}

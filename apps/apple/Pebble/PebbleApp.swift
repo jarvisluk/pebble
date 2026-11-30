@@ -112,6 +112,11 @@ private struct MacWindowRootView: View {
     var regressionConfig: RegressionLaunchConfig? = nil
     @State private var showMacPermsUnbox = false
     @State private var checkingMacPerms = false
+    @State private var pendingRemoteConnect: (link: String, token: String)? = nil
+
+    private var skipMacPermsUnbox: Bool {
+        ProcessInfo.processInfo.environment["PEBBLE_E2E_SKIP_UNBOX"] == "1"
+    }
 
     private var isRegressionMode: Bool {
         regressionConfig != nil
@@ -123,7 +128,7 @@ private struct MacWindowRootView: View {
     }
 
     private func checkAndShowMacPermsUnbox() async {
-        guard !isRegressionMode, !checkingMacPerms, !showMacPermsUnbox, !PermissionsManager.shared.unboxDone else { return }
+        guard !isRegressionMode, !skipMacPermsUnbox, !checkingMacPerms, !showMacPermsUnbox, !PermissionsManager.shared.unboxDone else { return }
         checkingMacPerms = true
         defer { checkingMacPerms = false }
         await PermissionsManager.shared.refresh()
@@ -139,6 +144,24 @@ private struct MacWindowRootView: View {
             return "regression|\(reg.url)|\(reg.token)"
         }
         return "\(host.snapshot.mode)|\(host.snapshot.activeUrl)|\(host.snapshot.activeToken)"
+    }
+
+    private func handleMacDeepLink(_ url: URL) {
+        handleAppDeepLink(
+            url,
+            hub: hub,
+            router: router,
+            compact: false,
+            canNavigate: !showSetup && !showMacPermsUnbox,
+            regressionConfig: regressionConfig,
+            onMacConnect: { link, token in
+                if host.ready {
+                    Task { await host.startRemote(link: link, token: token) }
+                } else {
+                    pendingRemoteConnect = (link: link, token: token)
+                }
+            }
+        )
     }
 
     var body: some View {
@@ -164,44 +187,39 @@ private struct MacWindowRootView: View {
             appDelegate.onReopenWindow = {
                 openWindow(id: "main")
             }
+            if let envBot = ProcessInfo.processInfo.environment["PEBBLE_E2E_BOT_ID"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !envBot.isEmpty {
+                router.queueOpenBot(envBot)
+            }
             PushManager.shared.onDeepLink = { url in
-                handleAppDeepLink(
-                    url,
-                    hub: hub,
-                    router: router,
-                    compact: false,
-                    canNavigate: !showSetup && !showMacPermsUnbox,
-                    regressionConfig: regressionConfig
-                )
+                handleMacDeepLink(url)
             }
             if !isRegressionMode {
                 host.startDaemonIfNeeded()
             }
         }
         .onOpenURL { url in
-            handleAppDeepLink(
-                url,
-                hub: hub,
-                router: router,
-                compact: false,
-                canNavigate: !showSetup && !showMacPermsUnbox,
-                regressionConfig: regressionConfig
-            )
+            handleMacDeepLink(url)
         }
         .onChange(of: host.ready) { _, ready in
             if ready && !isRegressionMode {
                 Task { await PermissionsManager.shared.refresh() }
+                if let pending = pendingRemoteConnect {
+                    pendingRemoteConnect = nil
+                    Task { await host.startRemote(link: pending.link, token: pending.token) }
+                }
             }
         }
         .onChange(of: showSetup) { wasSetup, isSetup in
             if isSetup {
                 showMacPermsUnbox = false
-            } else if !isRegressionMode && wasSetup && !PermissionsManager.shared.unboxDone {
+            } else if !isRegressionMode && !skipMacPermsUnbox && wasSetup && !PermissionsManager.shared.unboxDone {
                 Task { await checkAndShowMacPermsUnbox() }
             }
         }
         .onChange(of: hub.settings?.onboarding?.needsSetup) { _, needs in
-            if needs == true && !isRegressionMode && !showSetup && !PermissionsManager.shared.unboxDone {
+            if needs == true && !isRegressionMode && !skipMacPermsUnbox && !showSetup && !PermissionsManager.shared.unboxDone {
                 Task { await checkAndShowMacPermsUnbox() }
             }
         }
@@ -379,6 +397,7 @@ struct DesktopPresentation: Identifiable, Equatable {
 @Observable
 final class Router {
     var selected: String?
+    var pendingBotId: String? = nil
     var preferredColumn: NavigationSplitViewColumn = .sidebar
     var sheet: SheetRoute?
     var detailOpen = false
@@ -396,7 +415,21 @@ final class Router {
     @ObservationIgnored var settingsSaveAction: (() async -> Bool)? = nil
     @ObservationIgnored var settingsDiscardAction: (() -> Void)? = nil
 
+    func queueOpenBot(_ id: String) {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingBotId = trimmed
+    }
+
+    func consumePendingBotIfAvailable(bots: [BotStatus]) {
+        guard let target = pendingBotId, !target.isEmpty else { return }
+        guard bots.contains(where: { $0.id == target }) else { return }
+        pendingBotId = nil
+        openBot(target)
+    }
+
     func openBot(_ id: String) {
+        if pendingBotId == id { pendingBotId = nil }
         if case .botInfo = sheet { sheet = nil }
         leaveSettings()
         selected = id
@@ -828,6 +861,9 @@ struct RootView: View {
                 router.closeBot()
             } else {
                 applyPendingDeepLinkIfReady(compact: compact)
+                if hub.connState == .connected {
+                    router.consumePendingBotIfAvailable(bots: hub.bots)
+                }
             }
         }
         .onChange(of: phase) { old, new in
@@ -847,17 +883,33 @@ struct RootView: View {
             }
             #endif
             applyPendingDeepLinkIfReady(compact: compact)
+            if hub.connState == .connected {
+                router.consumePendingBotIfAvailable(bots: hub.bots)
+            }
         }
         #if os(iOS)
         .onOpenURL { url in
             handleAppDeepLink(url, hub: hub, router: router, compact: compact)
         }
         #endif
-        .onChange(of: hub.connState) { _, _ in
+        .onChange(of: hub.bots.map(\.id)) { _, _ in
+            if hub.connState == .connected {
+                router.consumePendingBotIfAvailable(bots: hub.bots)
+            }
+        }
+        .onChange(of: hub.connState) { _, st in
             applyPendingDeepLinkIfReady(compact: compact)
+            if st == .connected {
+                router.consumePendingBotIfAvailable(bots: hub.bots)
+            }
         }
         .onChange(of: router.pendingDeepLink) { _, _ in
             applyPendingDeepLinkIfReady(compact: compact)
+        }
+        .onChange(of: router.pendingBotId) { _, _ in
+            if hub.connState == .connected {
+                router.consumePendingBotIfAvailable(bots: hub.bots)
+            }
         }
     }
 
@@ -881,7 +933,8 @@ private func handleAppDeepLink(
     router: Router,
     compact: Bool,
     canNavigate: Bool = true,
-    regressionConfig: RegressionLaunchConfig? = nil
+    regressionConfig: RegressionLaunchConfig? = nil,
+    onMacConnect: ((String, String) -> Void)? = nil
 ) {
     guard let route = DeepLinkRoute.parse(url) else { return }
 
@@ -895,7 +948,11 @@ private func handleAppDeepLink(
     switch route.action {
     case .appearance:
         return
-    case let .connect(link, token):
+    case let .connect(link, token, botId):
+        router.pendingDeepLink = nil
+        if let botId, !botId.isEmpty {
+            router.queueOpenBot(botId)
+        }
         #if os(iOS)
         if !normalizeAddress(link).cleanAddress.isEmpty {
             hub.connState = .connecting
@@ -907,6 +964,8 @@ private func handleAppDeepLink(
                 hub.connState = .connecting
                 Task { await hub.connectManagedEndpoint(url: validURL, token: token ?? "", isRemote: false) }
             }
+        } else if let onMacConnect {
+            onMacConnect(link, token ?? "")
         } else {
             Task { await DesktopHostManager.shared.startRemote(link: link, token: token ?? "") }
         }
@@ -940,10 +999,14 @@ private func applyDeepLinkAction(
     case let .bot(botId, panel):
         switch panel {
         case .chat:
-            router.sheet = nil
-            router.desktop = nil
-            router.detailOpen = false
-            router.openBot(botId)
+            if hub.bots.contains(where: { $0.id == botId }) {
+                router.sheet = nil
+                router.desktop = nil
+                router.detailOpen = false
+                router.openBot(botId)
+            } else {
+                router.queueOpenBot(botId)
+            }
         case .detail:
             router.sheet = nil
             router.desktop = nil

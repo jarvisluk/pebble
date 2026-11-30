@@ -35,7 +35,7 @@ enum DeepLinkSettingsTab: String, CaseIterable, Equatable, Hashable, Sendable {
 }
 
 enum DeepLinkAction: Equatable, Sendable {
-    case connect(link: String, token: String?)
+    case connect(link: String, token: String?, botId: String? = nil)
     case bot(id: String, panel: DeepLinkBotPanel)
     case settings(tab: DeepLinkSettingsTab?)
     case closeSettings
@@ -122,7 +122,8 @@ struct DeepLinkRoute: Equatable, Sendable {
         case "connect":
             guard let link = queryValue("link") else { return nil }
             let token = queryValue("token")
-            action = .connect(link: link, token: token)
+            let botId = queryValue("bot")
+            action = .connect(link: link, token: token, botId: botId)
         case "bot":
             guard let botId = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !botId.isEmpty else {

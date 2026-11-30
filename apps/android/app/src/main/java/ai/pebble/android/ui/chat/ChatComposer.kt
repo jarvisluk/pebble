@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -371,7 +372,9 @@ internal fun BoxScope.ChatComposer(
                             ),
                             cursorBrush = SolidColor(pal.accent),
                             maxLines = 6,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("chat.composer.input"),
                         )
                     }
 
@@ -425,7 +428,9 @@ internal fun BoxScope.ChatComposer(
                                 onClick = { chatSettingsOpen = true },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                 colors = ButtonDefaults.textButtonColors(contentColor = p.text),
-                                modifier = Modifier.heightIn(min = 34.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 34.dp)
+                                    .testTag("chat.composer.modelTrigger"),
                             ) {
                                 if (effectiveHarness.isNotEmpty()) {
                                     HarnessIcon(
@@ -501,7 +506,9 @@ internal fun BoxScope.ChatComposer(
                                 disabledContainerColor = btnBg,
                                 disabledContentColor = btnFg,
                             ),
-                            modifier = Modifier.size(36.dp),
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("chat.composer.send"),
                         ) {
                             Icon(
                                 painter = painterResource(if (showStop) PebbleIcons.Stop else PebbleIcons.ArrowUpward),

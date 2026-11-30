@@ -41,3 +41,5 @@
 ## 4. 版本号与对外发版流程
 
 全仓统一 SemVer 版本管理（[`version.json`](../../version.json)）、Changelog 生成与多端 Release 打包/GitHub Actions 发布流程见 [版本号管理与发版流程](release-and-versioning.md)。
+
+按需执行的跨端真实远端模型回归流程（含远端 Mac mini 换包与临时 Bot 验证）见 [真实远端模型回归手册](remote-regression.md)。

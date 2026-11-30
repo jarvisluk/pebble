@@ -30,10 +30,14 @@ import ai.pebble.android.ui.desktop.BotStageState
 import ai.pebble.android.ui.desktop.DesktopStreamHub
 import ai.pebble.android.ui.desktop.StageStateOps
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.ConnState
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.StageKind
@@ -67,6 +71,7 @@ data class DesktopPresentation(
 
 class PebbleRouter {
     var selectedBotId by mutableStateOf<String?>(null)
+    var pendingBotId by mutableStateOf<String?>(null)
     var sheet by mutableStateOf<SheetRoute?>(null)
     var detailOpen by mutableStateOf(false)
     var desktop by mutableStateOf<DesktopPresentation?>(null)
@@ -86,7 +91,23 @@ class PebbleRouter {
     var pendingDeepLink by mutableStateOf<DeepLinkAction?>(null)
     val desktopStream = DesktopStreamHub()
 
+    fun queueOpenBot(id: String) {
+        val trimmed = id.trim()
+        if (trimmed.isNotEmpty()) {
+            pendingBotId = trimmed
+        }
+    }
+
+    fun consumePendingBotIfAvailable(bots: List<BotStatus>) {
+        val target = pendingBotId?.trim().orEmpty()
+        if (target.isEmpty()) return
+        if (bots.none { it.id == target }) return
+        pendingBotId = null
+        openBot(target)
+    }
+
     fun openBot(id: String) {
+        if (pendingBotId == id) pendingBotId = null
         if (sheet is SheetRoute.BotInfo) sheet = null
         leaveSettings()
         selectedBotId = id
@@ -332,6 +353,7 @@ class PebbleRouter {
     ): Boolean {
         when (action) {
             is DeepLinkAction.Bot -> {
+                if (pendingBotId == action.botId) pendingBotId = null
                 when (action.panel) {
                     DeepLinkBotPanel.CHAT -> {
                         leaveSettings()
@@ -410,6 +432,19 @@ internal fun dispatchConnectedDeepLink(
                 runCatching { store.interruptBot(action.botId) }
             }
         }
+        is DeepLinkAction.Bot -> {
+            if (action.panel == DeepLinkBotPanel.CHAT && store.bots.none { it.id == action.botId }) {
+                router.queueOpenBot(action.botId)
+            } else {
+                router.applyDeepLink(
+                    action = action,
+                    compact = router.isCompact,
+                    latestStageForBot = { botId ->
+                        store.bots.firstOrNull { it.id == botId }?.latestStage
+                    },
+                )
+            }
+        }
         else -> {
             router.applyDeepLink(
                 action = action,
@@ -422,7 +457,7 @@ internal fun dispatchConnectedDeepLink(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun RootScaffold(
     store: PebbleStore,
@@ -456,6 +491,12 @@ fun RootScaffold(
         store.consumePendingStageOpen()
     }
 
+    LaunchedEffect(store.connState, store.bots, router.pendingBotId) {
+        if (store.connState == ConnState.CONNECTED) {
+            router.consumePendingBotIfAvailable(store.bots)
+        }
+    }
+
     LaunchedEffect(store.bots) {
         val sel = router.selectedBotId
         if (sel != null && store.bots.isNotEmpty() && store.bots.none { it.id == sel }) {
@@ -473,6 +514,7 @@ fun RootScaffold(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
+            .semantics { testTagsAsResourceId = true }
             .background(p.page),
     ) {
         val compact = maxWidth < 600.dp

@@ -16,6 +16,7 @@ sealed interface DeepLinkAction {
     data class Connect(
         val link: String,
         val token: String = "",
+        val botId: String? = null,
     ) : DeepLinkAction
 
     data class Bot(
@@ -89,7 +90,8 @@ data class DeepLinkRoute(
                     val link = query["link"]?.trim().orEmpty()
                     if (link.isEmpty()) return null
                     val token = query["token"]?.trim().orEmpty()
-                    DeepLinkAction.Connect(link = link, token = token)
+                    val botId = query["bot"]?.trim()?.takeIf { it.isNotEmpty() }
+                    DeepLinkAction.Connect(link = link, token = token, botId = botId)
                 }
                 "bot" -> {
                     val botId = pathSegments.firstOrNull()?.trim().orEmpty()

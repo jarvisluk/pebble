@@ -1,5 +1,6 @@
 package ai.pebble.android
 
+import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.StageKind
 import ai.pebble.android.data.StageRef
 import ai.pebble.android.ui.nav.DeepLinkAction
@@ -61,6 +62,34 @@ class DeepLinkRouteTest {
                 action = DeepLinkAction.Connect(link = "http://10.0.2.2:3789", token = "a+b/c="),
             ),
             literalPlusToken,
+        )
+
+        val connectWithBot = DeepLinkRoute.parse(
+            "pebble://connect?link=tailcat%3A%2F%2Fconnect%2Ftc123%3Fport%3D3789%23token%3Dabc%252B1&bot=e2e-reg-01",
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Connect(
+                    link = "tailcat://connect/tc123?port=3789#token=abc%2B1",
+                    token = "",
+                    botId = "e2e-reg-01",
+                ),
+            ),
+            connectWithBot,
+        )
+
+        val connectBlankBot = DeepLinkRoute.parse(
+            "pebble://connect?link=http://127.0.0.1:18999&bot=%20",
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Connect(
+                    link = "http://127.0.0.1:18999",
+                    token = "",
+                    botId = null,
+                ),
+            ),
+            connectBlankBot,
         )
 
         assertNull(DeepLinkRoute.parse("pebble://connect"))
@@ -343,5 +372,15 @@ class DeepLinkRouteTest {
         assertFalse(router.applyDeepLink(DeepLinkAction.Interrupt(botId = "coder")))
         assertEquals("mac-mini", router.desktop?.target)
         assertEquals("coder", router.selectedBotId)
+
+        // 13. Queued pendingBotId waits until target bot appears in bots list.
+        router.queueOpenBot("e2e-reg-01")
+        assertEquals("e2e-reg-01", router.pendingBotId)
+        router.consumePendingBotIfAvailable(listOf(BotStatus(id = "assistant")))
+        assertEquals("e2e-reg-01", router.pendingBotId)
+        assertEquals("coder", router.selectedBotId)
+        router.consumePendingBotIfAvailable(listOf(BotStatus(id = "assistant"), BotStatus(id = "e2e-reg-01")))
+        assertNull(router.pendingBotId)
+        assertEquals("e2e-reg-01", router.selectedBotId)
     }
 }

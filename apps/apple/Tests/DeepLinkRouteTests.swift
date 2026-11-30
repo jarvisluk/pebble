@@ -78,6 +78,16 @@ enum DeepLinkRouteTests {
             DeepLinkRoute(action: .connect(link: "tailcat://node.ts.net?token=abc", token: nil), theme: nil, lang: nil),
             "connect blank token becomes nil"
         )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://connect?link=tailcat%3A%2F%2Fconnect%2Ftc123%3Fport%3D3789%23token%3Dabc%252B1&bot=e2e-reg-01"),
+            DeepLinkRoute(action: .connect(link: "tailcat://connect/tc123?port=3789#token=abc%2B1", token: nil, botId: "e2e-reg-01"), theme: nil, lang: nil),
+            "connect with bot query param"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://connect?link=http%3A%2F%2F127.0.0.1%3A45678&token=tok&bot=%20&theme=light"),
+            DeepLinkRoute(action: .connect(link: "http://127.0.0.1:45678", token: "tok", botId: nil), theme: "light", lang: nil),
+            "connect blank bot becomes nil"
+        )
         expectNil(DeepLinkRoute.parse("pebble://connect"), "connect missing link")
         expectNil(DeepLinkRoute.parse("pebble://connect?link=&token=abc"), "connect empty link")
 

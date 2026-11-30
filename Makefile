@@ -1,4 +1,4 @@
-.PHONY: worktree-bootstrap web build desktop verify-wails app app-fast app-ui app-wails serve chat status test test-fast check-i18n check-native test-web ios-tunnel ios-sim android-tunnel android-native android-native-debug android-fast regress-sandbox regress-ui version version-check version-sync release-prepare release-cli release-macos release-android release-ios release-checksums
+.PHONY: worktree-bootstrap web build desktop verify-wails app app-fast app-ui app-wails serve chat status test test-fast check-i18n check-native test-web e2e-remote ios-tunnel ios-sim android-tunnel android-native android-native-debug android-fast regress-sandbox regress-ui version version-check version-sync release-prepare release-cli release-macos release-android release-ios release-checksums
 
 VERSION ?= $(shell python3 scripts/version.py show --field version)
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -376,6 +376,10 @@ check-native:
 
 test-web:
 	cd web && npm test
+
+# On-demand real remote model regression (opt-in; never run by make test).
+e2e-remote:
+	python3 scripts/e2e/remote_regression.py $(E2E_ARGS)
 
 ios-tunnel:
 	./scripts/build-tunnel-ios.sh

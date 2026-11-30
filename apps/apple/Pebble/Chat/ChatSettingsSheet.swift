@@ -91,8 +91,10 @@ struct ChatSettingsSheet: View {
             actionDisabled: false,
             loading: saving,
             onAction: { Task { await saveAndClose() } },
+            actionIdentifier: "chatSettings.done",
             searchText: $searchQuery,
-            searchPrompt: hub.t("findModelPh")
+            searchPrompt: hub.t("findModelPh"),
+            searchIdentifier: "chatSettings.search"
         ) {
             formBody
         }

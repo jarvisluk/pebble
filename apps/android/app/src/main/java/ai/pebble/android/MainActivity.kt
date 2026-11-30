@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
             DeepLinkAction.Appearance -> Unit
             is DeepLinkAction.Connect -> {
                 router.pendingDeepLink = null
+                action.botId?.let { router.queueOpenBot(it) }
                 appStore.scope.launch {
                     runCatching {
                         appStore.addAndConnectServer(
