@@ -324,8 +324,10 @@ final class Router {
     var inSettings = false
     var settingsTab: SettingsTab? = nil
     var settingsDirty = false
+    var settingsSaving = false
     var requestLeaveSettings = false
     var pendingSettingsTab: SettingsTab? = nil
+    @ObservationIgnored private var settingsHandlerOwner: SettingsTab? = nil
     @ObservationIgnored var settingsSaveAction: (() async -> Bool)? = nil
     @ObservationIgnored var settingsDiscardAction: (() -> Void)? = nil
 
@@ -365,7 +367,7 @@ final class Router {
     }
 
     func selectSettingsTab(_ tab: SettingsTab) {
-        if settingsTab == tab { return }
+        if settingsTab == tab || settingsSaving { return }
         if settingsDirty {
             pendingSettingsTab = tab
         } else {
@@ -373,15 +375,41 @@ final class Router {
         }
     }
 
+    func registerSettingsHandlers(
+        for tab: SettingsTab,
+        dirty: Bool,
+        save: @escaping () async -> Bool,
+        discard: @escaping () -> Void
+    ) {
+        settingsHandlerOwner = tab
+        settingsDirty = dirty
+        settingsSaveAction = save
+        settingsDiscardAction = discard
+    }
+
+    func updateSettingsDirty(for tab: SettingsTab, dirty: Bool) {
+        guard settingsHandlerOwner == nil || settingsHandlerOwner == tab else { return }
+        settingsHandlerOwner = tab
+        settingsDirty = dirty
+    }
+
+    func clearSettingsHandlers(for tab: SettingsTab) {
+        guard settingsHandlerOwner == tab else { return }
+        clearSettingsDirty()
+    }
+
     func clearSettingsDirty() {
         settingsDirty = false
+        settingsSaving = false
         requestLeaveSettings = false
         pendingSettingsTab = nil
+        settingsHandlerOwner = nil
         settingsSaveAction = nil
         settingsDiscardAction = nil
     }
 
     func requestSettingsBack(fallback: (() -> Void)? = nil) {
+        if settingsSaving { return }
         if settingsDirty {
             requestLeaveSettings = true
         } else if let fallback {

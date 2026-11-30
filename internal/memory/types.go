@@ -35,6 +35,7 @@ const (
 	AuthorUser         = "user"
 	AuthorAgent        = "agent"
 	AuthorDream        = "dream"
+	AuthorImport       = "import"
 	AuthorMagpieImport = "magpie_import"
 
 	OriginMemory  = "memory"

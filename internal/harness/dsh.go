@@ -83,6 +83,14 @@ func (h *DshHarness) Models(context.Context) ([]string, error) {
 	return []string{"deepseek-account/deepseek-flash", "deepseek-account/deepseek-v4-pro", "deepseek-official/deepseek-v4-flash"}, nil
 }
 
+func (h *DshHarness) ModelDisplayNames(context.Context) map[string]string {
+	return map[string]string{
+		"deepseek-account/deepseek-flash":     "DeepSeek Flash",
+		"deepseek-account/deepseek-v4-pro":    "DeepSeek V4 Pro",
+		"deepseek-official/deepseek-v4-flash": "DeepSeek V4 Flash",
+	}
+}
+
 func (h *DshHarness) Close() {
 	h.mu.Lock()
 	p := h.proc

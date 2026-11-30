@@ -946,7 +946,10 @@ data class TaskRollbackResult(
     val branch: String? = null,
     val worktreePath: String? = null,
 )
-@Serializable data class ModelsResp(val models: List<String>? = null)
+@Serializable data class ModelsResp(
+    val models: List<String>? = null,
+    val modelNames: Map<String, String>? = null,
+)
 @Serializable data class TextResp(val text: String? = null)
 @Serializable data class InterruptResp(val interrupted: Boolean? = null)
 @Serializable data class OkResp(val ok: Boolean? = null, val output: String? = null, val error: String? = null)

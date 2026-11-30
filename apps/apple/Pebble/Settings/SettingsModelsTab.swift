@@ -78,7 +78,8 @@ struct SettingsModelsTab: View {
     private var dirty: Bool { settingsChanged || !botUpdates.isEmpty }
 
     var body: some View {
-        defaultsAndBotsSection
+        defaultsSection
+        botModelsSection
         enginesSection
             .task(id: hub.isConnected) {
                 guard hub.isConnected else { return }
@@ -97,13 +98,14 @@ struct SettingsModelsTab: View {
             .onDisappear {
                 for (_, t) in pollTasks { t.cancel() }
                 pollTasks.removeAll()
-                router.settingsDirty = false
-                router.settingsSaveAction = nil
-                router.settingsDiscardAction = nil
+                router.clearSettingsHandlers(for: .models)
             }
             .onChange(of: dirty) { _, v in
-                router.settingsDirty = v
-                if v { registerHandlers() }
+                if v {
+                    registerHandlers()
+                } else {
+                    router.updateSettingsDirty(for: .models, dirty: false)
+                }
             }
             .onChange(of: hub.settings?.defaultHarness) { _, _ in sync() }
             .onChange(of: hub.settings?.defaultPermissionMode) { _, _ in sync() }
@@ -113,10 +115,10 @@ struct SettingsModelsTab: View {
             .onChange(of: botSnapshotKeys) { _, _ in syncDrafts() }
     }
 
-    // MARK: Card 3 - Defaults & Bot Overrides
+    // MARK: Section 1 - Defaults
 
-    private var defaultsAndBotsSection: some View {
-        Section(hub.t("globalAndBotModels")) {
+    private var defaultsSection: some View {
+        Section {
             VStack(alignment: .leading, spacing: 3) {
                 HubMenuPicker(
                     title: hub.t("defaultHarness"),
@@ -163,25 +165,30 @@ struct SettingsModelsTab: View {
                 )
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                HubMenuPicker(
-                    title: hub.t("permDefaultMode"),
-                    selection: Binding(
-                        get: { defaultPermMode },
-                        set: {
-                            guard $0 != defaultPermMode else { return }
-                            defaultPermMode = $0
-                            defaultPermModeTouched = true
-                            saved = ""
-                        }
-                    ),
-                    options: PermissionModes.canonical.map { ($0, hub.t("permMode_\($0)")) }
-                )
-                Text(hub.t("permDefaultModeDesc"))
-                    .font(.system(size: AppFont.caption))
-                    .foregroundStyle(p.mute)
-            }
+            HubMenuPicker(
+                title: hub.t("permDefaultMode"),
+                selection: Binding(
+                    get: { defaultPermMode },
+                    set: {
+                        guard $0 != defaultPermMode else { return }
+                        defaultPermMode = $0
+                        defaultPermModeTouched = true
+                        saved = ""
+                    }
+                ),
+                options: PermissionModes.canonical.map { ($0, hub.t("permMode_\($0)")) }
+            )
+        } header: {
+            Text(hub.t("globalDefaults"))
+        } footer: {
+            Text(hub.t("permDefaultModeDesc"))
+        }
+    }
 
+    // MARK: Section 2 - Bot Overrides
+
+    private var botModelsSection: some View {
+        Section(hub.t("botModelsSection")) {
             if hub.bots.isEmpty {
                 Text(hub.t("noBotsInSettings")).foregroundStyle(.secondary)
             } else {
@@ -280,31 +287,38 @@ struct SettingsModelsTab: View {
     }
 
     private func registerHandlers() {
-        router.settingsDirty = dirty
-        router.settingsSaveAction = { await saveAll() }
-        router.settingsDiscardAction = {
-            defaultHarnessTouched = false
-            defaultPermModeTouched = false
-            defaultTouched = false
-            touchedBots = []
-            drafts = [:]
-            sync()
-        }
+        router.registerSettingsHandlers(
+            for: .models,
+            dirty: dirty,
+            save: { await saveAll() },
+            discard: {
+                defaultHarnessTouched = false
+                defaultPermModeTouched = false
+                defaultTouched = false
+                touchedBots = []
+                drafts = [:]
+                sync()
+            }
+        )
     }
 
     private func saveAll() async -> Bool {
         error = ""
         saved = ""
         do {
+            let harnessChanged = defaultHarnessTouched && defaultHarness != baseDefaultHarness
+            let permModeChanged = defaultPermModeTouched && defaultPermMode != baseDefaultPermMode
+            let trimmedDefaultModel = defaultModel.trimmingCharacters(in: .whitespaces)
+            let modelChanged = defaultTouched && trimmedDefaultModel != baseDefaultModel
             let hasLegacyOverride = !(hub.settings?.defaultModels?[defaultHarness] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
-            let patch: [String: String]? = (defaultTouched || defaultHarnessTouched) && hasLegacyOverride
+            let patch: [String: String]? = (modelChanged || harnessChanged) && hasLegacyOverride
                 ? [defaultHarness: ""]
                 : nil
             try await hub.saveModelsSettings(
                 changed: settingsChanged,
-                defaultHarness: defaultHarness,
-                defaultPermissionMode: defaultPermMode,
-                defaultModel: defaultModel.trimmingCharacters(in: .whitespaces),
+                defaultHarness: harnessChanged ? defaultHarness : nil,
+                defaultPermissionMode: permModeChanged ? defaultPermMode : nil,
+                defaultModel: (modelChanged || patch != nil) ? trimmedDefaultModel : nil,
                 defaultModelsPatch: patch,
                 botUpdates: botUpdates
             )
@@ -314,7 +328,7 @@ struct SettingsModelsTab: View {
             touchedBots = []
             drafts = [:]
             sync()
-            router.settingsDirty = false
+            router.updateSettingsDirty(for: .models, dirty: false)
             saved = hub.t("settingsSaved")
             return true
         } catch {

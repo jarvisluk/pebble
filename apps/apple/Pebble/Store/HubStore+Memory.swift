@@ -139,19 +139,19 @@ extension HubStore {
     func triggerMemoryDream(botId: String? = nil) async throws -> MemoryDreamResp {
         var body: [String: Any] = [:]
         if let botId, !botId.isEmpty { body["botId"] = botId }
-        return try await callAPI("/api/memory/dream", method: "POST", body: body)
+        return try await callAPI("/api/memory/dream", method: "POST", body: body, timeout: 330)
     }
 
     @discardableResult
     func triggerMemoryReindex() async throws -> MemoryReindexResp {
-        try await callAPI("/api/memory/reindex", method: "POST", body: [:])
+        try await callAPI("/api/memory/reindex", method: "POST", body: [:], timeout: 150)
     }
 
     @discardableResult
     func importMemoryFromMagpie(mode: String, botId: String? = nil) async throws -> MemoryImportResp {
         var body: [String: Any] = ["mode": mode]
         if let botId, !botId.isEmpty { body["botId"] = botId }
-        return try await callAPI("/api/memory/import/magpie", method: "POST", body: body)
+        return try await callAPI("/api/memory/import/magpie", method: "POST", body: body, timeout: 90)
     }
 
     func saveMemoryConfig(_ memory: [String: Any]) async throws {

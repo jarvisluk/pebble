@@ -154,13 +154,14 @@ struct SettingsContextTab: View {
                 registerHandlers()
             }
             .onDisappear {
-                router.settingsDirty = false
-                router.settingsSaveAction = nil
-                router.settingsDiscardAction = nil
+                router.clearSettingsHandlers(for: .context)
             }
             .onChange(of: dirty) { _, v in
-                router.settingsDirty = v
-                if v { registerHandlers() }
+                if v {
+                    registerHandlers()
+                } else {
+                    router.updateSettingsDirty(for: .context, dirty: false)
+                }
             }
             .onChange(of: hub.settings?.sessionContext) { _, _ in sync() }
             .onChange(of: hub.settings?.defaultHarness) { _, _ in sync() }
@@ -172,7 +173,7 @@ struct SettingsContextTab: View {
     private var autoCompactSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 5) {
-                HubFormField(label: hub.t("ctxWindowLabel")) {
+                HubInlineField(label: hub.t("ctxWindowLabel")) {
                     TextField(
                         hub.t("ctxWindowLabel"),
                         text: scBinding($scContextWindowTokens),
@@ -180,7 +181,6 @@ struct SettingsContextTab: View {
                     )
                     .monoInput()
                     .numberPadKeyboard()
-                    .hubInputField()
                 }
                 Text(hub.t("ctxWindowHint"))
                     .font(.system(size: AppFont.caption))
@@ -190,6 +190,7 @@ struct SettingsContextTab: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 Toggle(hub.t("ctxAutoCompactLabel"), isOn: scBinding($scAutoCompact))
+                    .tint(p.sageInk)
                 Text(hub.t("ctxAutoCompactHint"))
                     .font(.system(size: AppFont.caption))
                     .foregroundStyle(p.mute)
@@ -198,7 +199,7 @@ struct SettingsContextTab: View {
 
             if scAutoCompact {
                 VStack(alignment: .leading, spacing: 5) {
-                    HubFormField(label: hub.t("ctxAutoCompactThresholdLabel")) {
+                    HubInlineField(label: hub.t("ctxAutoCompactThresholdLabel")) {
                         TextField(
                             hub.t("ctxAutoCompactThresholdLabel"),
                             text: scBinding($scAutoCompactThresholdPct),
@@ -206,7 +207,6 @@ struct SettingsContextTab: View {
                         )
                         .monoInput()
                         .numberPadKeyboard()
-                        .hubInputField()
                     }
                     Text(hub.t("ctxAutoCompactThresholdHint", [
                         "tokens": formatCompactTokens(previewAutoCompactTriggerTokens),
@@ -294,9 +294,11 @@ struct SettingsContextTab: View {
     private var sessionContextSection: some View {
         Section {
             Toggle(hub.t("sessionContextAutoRotate"), isOn: scBinding($scAutoRotate))
+                .tint(p.sageInk)
             Toggle(hub.t("sessionContextShowStats"), isOn: scBinding($scShowContextStats))
+                .tint(p.sageInk)
 
-            HubFormField(label: hub.t("sessionContextRecentMessages")) {
+            HubInlineField(label: hub.t("sessionContextRecentMessages")) {
                 TextField(
                     hub.t("sessionContextRecentMessages"),
                     text: scBinding($scRecentMessages),
@@ -304,10 +306,9 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
-                .hubInputField()
             }
 
-            HubFormField(label: hub.t("sessionContextMinRotateTokens")) {
+            HubInlineField(label: hub.t("sessionContextMinRotateTokens")) {
                 TextField(
                     hub.t("sessionContextMinRotateTokens"),
                     text: scBinding($scMinRotateTokens),
@@ -315,10 +316,9 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
-                .hubInputField()
             }
 
-            HubFormField(label: hub.t("sessionSeedMaxChars")) {
+            HubInlineField(label: hub.t("sessionSeedMaxChars")) {
                 TextField(
                     hub.t("sessionSeedMaxChars"),
                     text: scBinding($scSeedMaxChars),
@@ -326,10 +326,9 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
-                .hubInputField()
             }
 
-            HubFormField(label: hub.t("sessionContextFallbackTtl")) {
+            HubInlineField(label: hub.t("sessionContextFallbackTtl")) {
                 TextField(
                     hub.t("sessionContextFallbackTtl"),
                     text: scBinding($scFallbackTtlSec),
@@ -337,7 +336,6 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
-                .hubInputField()
             }
         } header: {
             Text(hub.t("sessionContextTitle"))
@@ -380,12 +378,15 @@ struct SettingsContextTab: View {
     }
 
     private func registerHandlers() {
-        router.settingsDirty = dirty
-        router.settingsSaveAction = { await saveAll() }
-        router.settingsDiscardAction = {
-            scTouched = false
-            sync()
-        }
+        router.registerSettingsHandlers(
+            for: .context,
+            dirty: dirty,
+            save: { await saveAll() },
+            discard: {
+                scTouched = false
+                sync()
+            }
+        )
     }
 
     private func saveAll() async -> Bool {
@@ -438,7 +439,7 @@ struct SettingsContextTab: View {
             try await hub.saveSessionContext(payload)
             scTouched = false
             sync()
-            router.settingsDirty = false
+            router.updateSettingsDirty(for: .context, dirty: false)
             saved = hub.t("settingsSaved")
             return true
         } catch {

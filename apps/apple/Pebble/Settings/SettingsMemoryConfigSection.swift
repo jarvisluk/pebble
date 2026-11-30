@@ -35,42 +35,22 @@ extension SettingsMemoryTab {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HubFormField(label: hub.t("memCoexistence")) {
-                    HubSegmentedPicker(
-                        selection: cfgBinding($cfgCoexistence),
-                        options: [
-                            ("auto", hub.t("memCoexistAuto")),
-                            ("isolated", hub.t("memCoexistIsolated")),
-                        ]
-                    )
-                }
-                Text(hub.t("memCoexistHint"))
-                    .font(.system(size: AppFont.caption))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Toggle(hub.t("memDisableClaudeAuto"), isOn: cfgBinding($cfgDisableClaudeAuto))
-
             Toggle(hub.t("memDreamEnabled"), isOn: cfgBinding($cfgDreamEnabled))
+                .tint(p.sageInk)
 
             if cfgDreamEnabled {
-                HubFormField(label: hub.t("memDreamDailyAt")) {
+                HubInlineField(label: hub.t("memDreamDailyAt")) {
                     TextField(hub.t("memDreamDailyAt"), text: cfgBinding($cfgDreamDailyAt), prompt: Text(hub.t("memDreamDailyAtPh")))
                         .monoInput()
-                        .hubInputField()
                 }
                 HubFormField(label: hub.t("memDreamModel")) {
                     TextField(hub.t("memDreamModel"), text: cfgBinding($cfgDreamModel), prompt: Text(hub.t("memDreamModelPh")))
                         .monoInput()
-                        .hubInputField()
                 }
-                HubFormField(label: hub.t("memDreamMinMsgs")) {
+                HubInlineField(label: hub.t("memDreamMinMsgs")) {
                     TextField(hub.t("memDreamMinMsgs"), text: cfgBinding($cfgDreamMinMsgs), prompt: Text(hub.t("memDreamMinMsgsPh")))
                         .monoInput()
                         .numberPadKeyboard()
-                        .hubInputField()
                 }
             }
 
@@ -130,6 +110,68 @@ extension SettingsMemoryTab {
                 .padding(.top, 8)
             }
 
+            DisclosureGroup(hub.t("memAdvSection"), isExpanded: $advExpanded) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle(hub.t("memDisableClaudeAuto"), isOn: cfgBinding($cfgDisableClaudeAuto))
+                        .tint(p.sageInk)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle(
+                            hub.t("memDedupExternal"),
+                            isOn: Binding(
+                                get: { cfgCoexistence == "auto" },
+                                set: { next in
+                                    let val = next ? "auto" : "isolated"
+                                    guard val != cfgCoexistence else { return }
+                                    cfgCoexistence = val
+                                    cfgTouched = true
+                                    saved = ""
+                                }
+                            )
+                        )
+                        .tint(p.sageInk)
+                        Text(hub.t("memDedupExternalHint"))
+                            .font(.system(size: AppFont.caption))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    let legacyCount = effectiveMagpie?.legacyCount ?? 0
+                    if effectiveMagpie?.hasLegacyItems == true || legacyCount > 0 {
+                        Divider()
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(hub.t("memLegacyImportLabel"))
+                                    .font(.system(size: AppFont.secondary))
+                                    .foregroundStyle(p.text2)
+                                if legacyCount > 0 {
+                                    Text(hub.t("memLegacyImportCount", ["n": legacyCount]))
+                                        .font(.system(size: AppFont.caption, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Menu {
+                                Button(hub.t("memImportBotsOnly")) {
+                                    importMagpie(mode: "bots_only", key: "mem:import:bots")
+                                }
+                                Button(hub.t("memImportAll")) {
+                                    importMagpie(mode: "all", key: "mem:import:all")
+                                }
+                            } label: {
+                                HubLoadingLabel(loading: busy.hasPrefix("mem:import:")) {
+                                    Text(hub.t("memImportBtn"))
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!busy.isEmpty)
+                        }
+                    }
+                }
+                .padding(.top, 8)
+            }
+
             HStack {
                 FlowLayout(spacing: 8) {
                     MemoryChipButton(
@@ -165,35 +207,6 @@ extension SettingsMemoryTab {
                 }
                 .buttonStyle(HubPrimaryButtonStyle())
                 .disabled(!cfgTouched || !busy.isEmpty || cfgSaving)
-            }
-
-            if effectiveMagpie?.installed == true {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(hub.t("memImportTitle"))
-                        .font(.system(size: AppFont.secondary, weight: .semibold))
-                        .foregroundStyle(p.text)
-                    let legacyCount = effectiveMagpie?.legacyCount ?? 0
-                    Text(legacyCount > 0
-                        ? hub.t("memImportHint", ["count": legacyCount])
-                        : hub.t("memImportHintGeneric"))
-                        .font(.system(size: AppFont.caption))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    FlowLayout(spacing: 8) {
-                        MemoryChipButton(
-                            title: busy == "mem:import:bots" ? hub.t("memImportImporting") : hub.t("memImportBotsOnly"),
-                            systemImage: "square.and.arrow.down",
-                            disabled: !busy.isEmpty,
-                            action: { importMagpie(mode: "bots_only", key: "mem:import:bots") }
-                        )
-                        MemoryChipButton(
-                            title: busy == "mem:import:all" ? hub.t("memImportImporting") : hub.t("memImportAll"),
-                            systemImage: "tray.and.arrow.down",
-                            disabled: !busy.isEmpty,
-                            action: { importMagpie(mode: "all", key: "mem:import:all") }
-                        )
-                    }
-                }
             }
         } header: {
             Text(hub.t("memSettingsTitle"))

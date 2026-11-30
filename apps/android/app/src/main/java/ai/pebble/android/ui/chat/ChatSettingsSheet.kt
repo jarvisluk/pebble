@@ -54,16 +54,17 @@ import ai.pebble.android.data.ModelVariant
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.errText
 import ai.pebble.android.data.findGroupedModel
-import ai.pebble.android.data.formatCompactModelName
+import ai.pebble.android.data.formatModelDisplayName
 import ai.pebble.android.data.groupModelVariants
 import ai.pebble.android.data.pickModelVariant
+import ai.pebble.android.data.resolveGroupDisplayName
 import ai.pebble.android.data.resolveHarnessDefaultModel
+import ai.pebble.android.data.splitModelRoutePrefix
 import ai.pebble.android.ui.settings.installedHarnessList
 import ai.pebble.android.ui.theme.BotAccent
 import ai.pebble.android.ui.theme.HarnessIcon
 import ai.pebble.android.ui.theme.LoadingContent
 import ai.pebble.android.ui.theme.LocalPalette
-import ai.pebble.android.ui.theme.MonoFont
 import ai.pebble.android.ui.theme.PebbleDimens
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.PebbleIcons
@@ -510,8 +511,14 @@ internal fun ChatSettingsSheet(
                     val isExpanded = harnessInfo.id in expandedHarnesses || orderedHarnesses.size == 1
                     val isLoading = harnessInfo.id in loadingHarnesses
                     val cachedModels = store.models[harnessInfo.id]
+                    val harnessNames = store.modelNames[harnessInfo.id]
                     val allModels = cachedModels.orEmpty()
                     val harnessDefault = resolveHarnessDefaultModel(harnessInfo.id, store.settings)
+                    val harnessDefaultDisplay = if (harnessDefault.isNotEmpty()) {
+                        formatModelDisplayName(harnessDefault, harnessNames, stripThinking = true)
+                    } else {
+                        ""
+                    }
                     val defaultLabel = store.t("defaultModelLabel")
 
                     val groupedCatalog = remember(allModels) { groupModelVariants(allModels) }
@@ -529,21 +536,23 @@ internal fun ChatSettingsSheet(
                             groupedCatalog
                         }
                     }
-                    val filteredGroups = remember(baseGroups, trimmedQuery) {
+                    val filteredGroups = remember(baseGroups, harnessNames, trimmedQuery) {
                         if (trimmedQuery.isEmpty()) baseGroups
                         else baseGroups.filter { g ->
                             g.id.contains(trimmedQuery, ignoreCase = true) ||
-                                formatCompactModelName(g.id, g.id).contains(trimmedQuery, ignoreCase = true) ||
+                                resolveGroupDisplayName(g, harnessNames).contains(trimmedQuery, ignoreCase = true) ||
                                 g.variants.any { it.modelId.contains(trimmedQuery, ignoreCase = true) }
                         }
                     }
                     val showDefaultRow = trimmedQuery.isEmpty() ||
                         defaultLabel.contains(trimmedQuery, ignoreCase = true) ||
-                        harnessDefault.contains(trimmedQuery, ignoreCase = true)
+                        harnessDefault.contains(trimmedQuery, ignoreCase = true) ||
+                        harnessDefaultDisplay.contains(trimmedQuery, ignoreCase = true)
                     val showCustomRow = isActiveHarness &&
                         trimmedQuery.isNotEmpty() &&
                         baseGroups.none { g ->
                             g.id.equals(trimmedQuery, ignoreCase = true) ||
+                                resolveGroupDisplayName(g, harnessNames).equals(trimmedQuery, ignoreCase = true) ||
                                 g.variants.any { it.modelId.equals(trimmedQuery, ignoreCase = true) }
                         }
 
@@ -665,12 +674,11 @@ internal fun ChatSettingsSheet(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
-                                            if (harnessDefault.isNotEmpty()) {
+                                            if (harnessDefaultDisplay.isNotEmpty()) {
                                                 Text(
-                                                    text = harnessDefault,
+                                                    text = harnessDefaultDisplay,
                                                     color = p.mute,
                                                     fontSize = PebbleFont.caption,
-                                                    fontFamily = MonoFont,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
@@ -728,6 +736,8 @@ internal fun ChatSettingsSheet(
                                         val selected = isActiveHarness &&
                                             draftModel.isNotEmpty() &&
                                             (draftModel == group.id || group.variants.any { it.modelId == draftModel })
+                                        val displayName = resolveGroupDisplayName(group, harnessNames)
+                                        val (routePrefix, _) = splitModelRoutePrefix(group.id)
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -740,16 +750,28 @@ internal fun ChatSettingsSheet(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
-                                            Text(
-                                                text = group.id,
-                                                color = p.text,
-                                                fontSize = PebbleFont.body,
-                                                fontFamily = MonoFont,
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
+                                            Column(
                                                 modifier = Modifier.weight(1f),
-                                            )
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Text(
+                                                    text = displayName,
+                                                    color = p.text,
+                                                    fontSize = PebbleFont.body,
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (routePrefix.isNotEmpty()) {
+                                                    Text(
+                                                        text = routePrefix,
+                                                        color = p.mute,
+                                                        fontSize = PebbleFont.caption,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
                                             if (selected) {
                                                 Icon(
                                                     painter = painterResource(PebbleIcons.Check),

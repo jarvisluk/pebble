@@ -87,6 +87,8 @@ export default function App() {
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [modelsMap, setModelsMap] = useState<Record<string, string[]>>({});
   const modelsRef = useRef<Record<string, string[]>>({});
+  const [modelNamesMap, setModelNamesMap] = useState<Record<string, Record<string, string>>>({});
+  const modelNamesRef = useRef<Record<string, Record<string, string>>>({});
   const modelsInFlightRef = useRef<Record<string, Promise<string[]> | undefined>>({});
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
   const [nodesFromEvents, setNodesFromEvents] = useState<NodeInfo[] | null>(null);
@@ -114,6 +116,7 @@ export default function App() {
   const viewTx = useViewTransition(view, VIEW_ORDER);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const settingsDirtyRef = useRef(false);
+  const settingsSavingRef = useRef(false);
   const settingsSaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const settingsResetRef = useRef<(() => void) | null>(null);
   const [sideCollapsed, setSideCollapsed] = useState<boolean>(() => {
@@ -330,6 +333,7 @@ export default function App() {
 
   const confirmLeaveSettingsThen = useCallback(
     (proceed: () => void, isTabSwitch = false) => {
+      if (settingsSavingRef.current) return;
       if (!settingsDirtyRef.current) {
         proceed();
         return;
@@ -346,8 +350,14 @@ export default function App() {
         okText: isTabSwitch ? t('saveAndSwitch') : t('saveAndLeave'),
         okClass: 'go',
         onOk: async () => {
-          const ok = await settingsSaveRef.current?.();
-          if (ok !== false) proceed();
+          if (settingsSavingRef.current) return;
+          settingsSavingRef.current = true;
+          try {
+            const ok = await settingsSaveRef.current?.();
+            if (ok !== false) proceed();
+          } finally {
+            settingsSavingRef.current = false;
+          }
         },
       });
     },
@@ -391,6 +401,7 @@ export default function App() {
     panelDetailRef,
     seenIdsRef,
     modelsRef,
+    modelNamesRef,
     modelsInFlightRef,
     setBots,
     setTasksMap,
@@ -402,6 +413,7 @@ export default function App() {
     setToolMap,
     setSettings,
     setModelsMap,
+    setModelNamesMap,
     setTakeovers,
     setApprovals,
     setQuestions,
@@ -835,6 +847,7 @@ export default function App() {
             settings={settings}
             harnesses={settings?.harnesses}
             models={modelsMap}
+            modelNames={modelNamesMap}
             showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
             fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
             contextWindowTokens={
@@ -986,6 +999,7 @@ export default function App() {
         settings={settings}
         harnesses={settings?.harnesses}
         models={modelsMap}
+        modelNames={modelNamesMap}
         showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
         fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
         contextWindowTokens={

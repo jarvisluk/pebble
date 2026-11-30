@@ -157,10 +157,9 @@ struct ModelFieldRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(p.s2, lineWidth: 1)
+        .background(
+            Color.primary.opacity(p.dark ? 0.07 : 0.045),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .task(id: "\(harness)|\(hub.isConnected)|\(hub.modelsGeneration)") {
             guard hub.isConnected, !harness.isEmpty, (hub.models[harness] ?? []).isEmpty else { return }
@@ -261,10 +260,9 @@ struct GlobalModelFieldRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(p.s2, lineWidth: 1)
+        .background(
+            Color.primary.opacity(p.dark ? 0.07 : 0.045),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
     }
 

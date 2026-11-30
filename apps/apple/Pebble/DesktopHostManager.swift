@@ -54,6 +54,7 @@ final class DesktopHostManager {
 
     @ObservationIgnored private var process: Process?
     @ObservationIgnored private var stdinPipe: Pipe?
+    @ObservationIgnored private var stderrHandle: FileHandle?
     @ObservationIgnored private var controlURL = ""
     @ObservationIgnored private var controlToken = ""
     @ObservationIgnored private var sseTask: Task<Void, Never>?
@@ -80,9 +81,10 @@ final class DesktopHostManager {
 
         let outPipe = Pipe()
         let inPipe = Pipe()
+        let logHandle = Self.openDaemonLogHandle()
         proc.standardOutput = outPipe
         proc.standardInput = inPipe
-        proc.standardError = FileHandle.standardError
+        proc.standardError = logHandle ?? FileHandle.standardError
 
         proc.terminationHandler = { [weak self] p in
             Task { @MainActor in
@@ -91,6 +93,8 @@ final class DesktopHostManager {
                 if wasRunning {
                     self.process = nil
                     self.stdinPipe = nil
+                    try? self.stderrHandle?.close()
+                    self.stderrHandle = nil
                     self.sseTask?.cancel()
                     self.sseTask = nil
                     self.ready = false
@@ -106,6 +110,7 @@ final class DesktopHostManager {
         do {
             try proc.run()
         } catch {
+            try? logHandle?.close()
             starting = false
             daemonError = error.localizedDescription
             return
@@ -113,6 +118,7 @@ final class DesktopHostManager {
 
         process = proc
         stdinPipe = inPipe
+        stderrHandle = logHandle
 
         let handle = outPipe.fileHandleForReading
         Task.detached { [weak self] in
@@ -158,6 +164,10 @@ final class DesktopHostManager {
             try? pipe.fileHandleForWriting.close()
             stdinPipe = nil
         }
+        if let fh = stderrHandle {
+            try? fh.close()
+            stderrHandle = nil
+        }
         if let proc = process, proc.isRunning {
             proc.terminate()
         }
@@ -165,6 +175,45 @@ final class DesktopHostManager {
         ready = false
         starting = false
         daemonProtocol = 0
+    }
+
+    private static let maxDaemonLogBytes: UInt64 = 5 * 1024 * 1024
+
+    /// Opens ~/Library/Logs/Pebble/host-daemon.log in append mode (rotating to .1 above 5 MiB)
+    /// so daemon diagnostics are preserved when Pebble.app is launched from Finder or Login Items.
+    private static func openDaemonLogHandle() -> FileHandle? {
+        let fm = FileManager.default
+        guard let libraryDir = fm.urls(for: .libraryDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let logDir = libraryDir.appendingPathComponent("Logs/Pebble", isDirectory: true)
+        do {
+            try fm.createDirectory(at: logDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return nil
+        }
+        let logURL = logDir.appendingPathComponent("host-daemon.log")
+        let backupURL = logDir.appendingPathComponent("host-daemon.log.1")
+        if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+           let size = attrs[.size] as? UInt64,
+           size >= maxDaemonLogBytes {
+            try? fm.removeItem(at: backupURL)
+            try? fm.moveItem(at: logURL, to: backupURL)
+        }
+        if !fm.fileExists(atPath: logURL.path) {
+            fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logURL.path)
+        }
+        guard let fh = try? FileHandle(forWritingTo: logURL) else {
+            return nil
+        }
+        _ = try? fh.seekToEnd()
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        if let banner = "\n--- host-daemon started at \(stamp) ---\n".data(using: .utf8) {
+            try? fh.write(contentsOf: banner)
+        }
+        return fh
     }
 
     private func resolveBinaryPath() -> String? {

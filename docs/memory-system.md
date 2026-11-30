@@ -67,7 +67,7 @@ Supported values:
 - `scope`: `global` | `bot`
 - `kind`: `profile` | `preference` | `rule` | `fact` | `decision` | `procedure` | `reference` | `episode`
 - `status`: `active` | `candidate` | `superseded` | `archived`
-- `source_author`: `user` | `agent` | `dream` | `magpie_import`
+- `source_author`: `user` | `agent` | `dream` | `import` | `magpie_import` (legacy)
 
 ## Incremental Indexing & Hybrid Retrieval
 
@@ -88,13 +88,12 @@ Supported values:
 ### Pre-Write Duplicate Detection
 When creating a new durable item (`Save` without `ID`), Pebble computes lexical n-gram overlap (English word tokens + CJK character bigrams) against active items in the same scope and returns high-overlap matches in `SaveResult.SimilarExisting`.
 
-## Magpie Memory Coexistence & Migration
+## External Memory Compatibility & Legacy Migration
 
-- **Detection (`DetectMagpieMemory`)**: Inspects `~/.config/magpie/library.json` (the `magpie-memory` MCP entry's `agents` list) and `~/.config/magpie/memory/index.json` (or `m_*.md` fallback) with a 30s TTL cache. Exposes `HarnessHasMagpieMemory(harnessKind)`.
-- **Coexistence Modes**:
-  - `auto` (default): When the bot's active harness has `magpie-memory` injected, `BuildSnapshot` omits global items with `source_author: "magpie_import"` from the rendered global summary and appends a concise 2-line single-source boundary directive (use Pebble for bot/team memory, treat ambient Magpie memory as read-only, never double-write; private bots must never write to external `magpie-memory`).
-  - `isolated` (with legacy aliases `pebble_only` / `dual`): Disables automatic Magpie omission while preserving private-session boundaries.
-- **Direct Importer (`ImportFromMagpie`)**: Reads `~/.config/magpie/memory/m_*.md` directly without spawning subprocesses:
+- **External Memory Deduplication (`coexistence`)**:
+  - `auto` (default): Automatically detects if the bot's active harness loads an external memory MCP adapter (currently optional Magpie Memory via `~/.config/magpie/library.json`, TTL-cached for 30s). When detected, `BuildSnapshot` omits externally imported global items (`source_author: "import"` / `"magpie_import"`) from the global snapshot section and appends a concise, vendor-neutral 2-line single-source boundary directive so bots never double-write or leak private bot memories outside Pebble.
+  - `isolated` (with legacy aliases `pebble_only` / `dual`): Disables automatic snapshot deduplication while preserving private-session write boundaries when an external memory provider is present.
+- **Legacy Magpie Migration (`ImportFromMagpie`)**: Optional compatibility importer reading `~/.config/magpie/memory/m_*.md` directly without spawning subprocesses (exposed via `POST /api/memory/import/magpie`, `pebble memory import-magpie`, and a compact entry inside collapsed Advanced memory settings when legacy items are detected):
   - `mode="bots_only"` (default): Migrates items tagged `#bot:<id>` into `workspaces/<bot>/memory/items/`.
   - `mode="all"`: Also migrates active `scope: global` items into `workspaces/_shared/memory/items/`.
   - Tags migrated items with `source_author: "magpie_import"`, validates via SecretGuard, and deduplicates idempotently by deterministic ID (`imp_<id>`) and content fingerprint.
@@ -116,10 +115,10 @@ When creating a new durable item (`Save` without `ID`), Pebble computes lexical 
 
 Exported DTO JSON shapes in `internal/memory`:
 
-- **`ListResponse`**: `backend`, `installed`, `available`, `error`, `magpie`, `semantic`, `counts`, `items`
+- **`ListResponse`**: `backend`, `installed`, `available`, `error`, `semantic`, `counts`, `items`
 - **`Item`**: `id`, `path`, `scope`, `botId`, `kind`, `title`, `text`, `snippet`, `why`, `tags`, `status`, `pin`, `confidence`, `validFrom`, `validUntil`, `supersededBy`, `sourceSession`, `sourceAuthor`, `origin`, `score`, `createdAt`, `updatedAt`
 - **`IndexDoc`**: `path`, `content`, `lines`, `maxLines`
-- **`StatusSummary`**: `backend`, `config` (redacted, never exposes `apiKey`), `docCount`, `chunkCount`, `counts`, `semantic`, `magpie`, `recentDreams`
+- **`StatusSummary`**: `backend`, `config` (redacted, never exposes `apiKey`), `docCount`, `chunkCount`, `counts`, `semantic`, `magpie` (omitted when absent), `recentDreams`
 
 Typical Wave-2 wiring surfaces:
 - **HTTP API**: `GET /api/memory`, `POST /api/memory`, `GET /api/memory/{id}`, `PATCH /api/memory/{id}`, `DELETE /api/memory/{id}`, `GET/PUT /api/memory/index`, `GET /api/memory/status`, `POST /api/memory/reindex`, `POST /api/memory/import/magpie`, `POST /api/memory/dream`.

@@ -12,7 +12,6 @@ import type {
 import {
   resolveEffectiveBotModel,
   splitCompactModelDisplay,
-  splitThinkingLevelSuffix,
 } from '../../lib/composerModel';
 import { translate } from '../../lib/i18n';
 import { HarnessIcon } from '../HarnessIcon';
@@ -29,6 +28,7 @@ interface ChatComposerProps {
   settings?: SettingsData | null;
   harnesses?: HarnessInfo[];
   models?: Record<string, string[]>;
+  modelNames?: Record<string, Record<string, string>>;
   lang: ResolvedLang;
   draft: string;
   dragging: boolean;
@@ -71,6 +71,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   settings,
   harnesses,
   models = {},
+  modelNames = {},
   lang,
   draft,
   dragging,
@@ -121,17 +122,18 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     activeHarnessInfo?.label || activeHarnessId || t('defaultModelLabel');
   const effectiveRawModel = resolveEffectiveBotModel(activeBot, settings);
   const activeCatalog = models[activeHarnessId];
+  const activeModelNames = modelNames[activeHarnessId];
   const compactDisplay = splitCompactModelDisplay(
     effectiveRawModel,
     activeCatalog,
-    activeHarnessLabel
+    activeHarnessLabel,
+    activeModelNames
   );
 
   useEffect(() => {
     if (
       activeHarnessId &&
       effectiveRawModel &&
-      splitThinkingLevelSuffix(effectiveRawModel) &&
       (!activeCatalog || activeCatalog.length === 0) &&
       onLoadModels
     ) {
@@ -388,6 +390,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             settings={settings}
             harnesses={effectiveHarnesses}
             models={models}
+            modelNames={modelNames}
             lang={lang}
             anchorRef={modelBtnRef}
             onLoadModels={onLoadModels}

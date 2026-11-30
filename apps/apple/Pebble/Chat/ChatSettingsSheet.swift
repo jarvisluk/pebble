@@ -200,7 +200,8 @@ struct ChatSettingsSheet: View {
     @ViewBuilder
     private func secondaryHarnessDisclosure(_ harness: HarnessInfo) -> some View {
         let catalog = groupedCatalogModels(for: harness.id)
-        let filtered = filteredGroupedModels(from: catalog)
+        let names = hub.modelNames[harness.id]
+        let filtered = filteredGroupedModels(from: catalog, displayNames: names)
         let isLoading = loadingHarnesses.contains(harness.id)
         let autoExpandForSearch = !trimmedQuery.isEmpty && !filtered.isEmpty
         let isSelectedHarness = draftHarness == harness.id
@@ -257,15 +258,22 @@ struct ChatSettingsSheet: View {
         insideDisclosure: Bool = false
     ) -> some View {
         let catalog = groupedCatalogModels(for: harness.id)
-        let filtered = filteredGroupedModels(from: catalog)
+        let names = hub.modelNames[harness.id]
+        let filtered = filteredGroupedModels(from: catalog, displayNames: names)
         let isLoading = loadingHarnesses.contains(harness.id)
         let resolvedDefault = resolveHarnessDefaultModel(harness.id, settings: hub.settings)
-        let showDefaultRow = matchesDefaultRow(resolvedDefault: resolvedDefault)
+        let resolvedDefaultDisplay = resolvedDefault.isEmpty
+            ? ""
+            : formatModelDisplayName(resolvedDefault, displayNames: names, stripThinking: true)
+        let showDefaultRow = matchesDefaultRow(resolvedDefault: resolvedDefault, displayName: resolvedDefaultDisplay)
         let savedCustomModel: String? = {
             guard draftHarness == harness.id, !draftModel.isEmpty, findGroupedModel(catalog, rawModel: draftModel) == nil else {
                 return nil
             }
-            if trimmedQuery.isEmpty || draftModel.localizedCaseInsensitiveContains(trimmedQuery) {
+            let display = formatModelDisplayName(draftModel, displayNames: names)
+            if trimmedQuery.isEmpty
+                || draftModel.localizedCaseInsensitiveContains(trimmedQuery)
+                || display.localizedCaseInsensitiveContains(trimmedQuery) {
                 return draftModel
             }
             return nil
@@ -273,6 +281,7 @@ struct ChatSettingsSheet: View {
         let isTargetForCustom = (draftHarness == harness.id) || (draftHarness.isEmpty && isPrimary)
         let matchesExactCatalog = catalog.contains { g in
             g.id.caseInsensitiveCompare(trimmedQuery) == .orderedSame ||
+            resolveGroupDisplayName(g, displayNames: names).caseInsensitiveCompare(trimmedQuery) == .orderedSame ||
             g.variants.contains { $0.modelId.caseInsensitiveCompare(trimmedQuery) == .orderedSame }
         }
         let showCustomQueryRow = isTargetForCustom
@@ -294,9 +303,9 @@ struct ChatSettingsSheet: View {
                         .font(.system(size: AppFont.body, weight: isSelected ? .semibold : .regular))
                         .foregroundStyle(p.text)
                         .lineLimit(1)
-                    if !resolvedDefault.isEmpty {
-                        Text(formatCompactModelName(resolvedDefault, fallback: resolvedDefault))
-                            .font(.system(size: AppFont.caption, design: .monospaced))
+                    if !resolvedDefaultDisplay.isEmpty {
+                        Text(resolvedDefaultDisplay)
+                            .font(.system(size: AppFont.caption))
                             .foregroundStyle(p.mute)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -314,8 +323,10 @@ struct ChatSettingsSheet: View {
         }
 
         if let customModel = savedCustomModel {
+            let routePrefix = splitModelRoutePrefix(customModel).prefix
             modelOptionRow(
-                model: customModel,
+                title: formatModelDisplayName(customModel, displayNames: names),
+                subtitle: routePrefix.isEmpty ? nil : routePrefix,
                 isSelected: draftHarness == harness.id && draftModel == customModel,
                 insideDisclosure: insideDisclosure
             ) {
@@ -358,8 +369,10 @@ struct ChatSettingsSheet: View {
                 let isSelected = draftHarness == harness.id
                     && !draftModel.isEmpty
                     && (draftModel == group.id || group.variants.contains { $0.modelId == draftModel })
+                let routePrefix = splitModelRoutePrefix(group.id).prefix
                 modelOptionRow(
-                    model: group.id,
+                    title: resolveGroupDisplayName(group, displayNames: names),
+                    subtitle: routePrefix.isEmpty ? nil : routePrefix,
                     isSelected: isSelected,
                     insideDisclosure: insideDisclosure
                 ) {
@@ -397,18 +410,28 @@ struct ChatSettingsSheet: View {
     }
 
     private func modelOptionRow(
-        model: String,
+        title: String,
+        subtitle: String?,
         isSelected: Bool,
         insideDisclosure: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Text(model)
-                    .font(.system(size: AppFont.secondary, weight: isSelected ? .semibold : .regular, design: .monospaced))
-                    .foregroundStyle(p.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: AppFont.body, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(p.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: AppFont.caption))
+                            .foregroundStyle(p.mute)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
                 Spacer(minLength: 8)
                 if isSelected {
                     Image(systemName: "checkmark")
@@ -425,22 +448,23 @@ struct ChatSettingsSheet: View {
         groupModelVariants(hub.models[harnessId] ?? [])
     }
 
-    private func filteredGroupedModels(from catalog: [GroupedModel]) -> [GroupedModel] {
+    private func filteredGroupedModels(from catalog: [GroupedModel], displayNames: [String: String]?) -> [GroupedModel] {
         let q = trimmedQuery
         guard !q.isEmpty else { return catalog }
         return catalog.filter { g in
             g.id.localizedCaseInsensitiveContains(q) ||
-            formatCompactModelName(g.id, fallback: g.id).localizedCaseInsensitiveContains(q) ||
+            resolveGroupDisplayName(g, displayNames: displayNames).localizedCaseInsensitiveContains(q) ||
             g.variants.contains { $0.modelId.localizedCaseInsensitiveContains(q) }
         }
     }
 
-    private func matchesDefaultRow(resolvedDefault: String) -> Bool {
+    private func matchesDefaultRow(resolvedDefault: String, displayName: String) -> Bool {
         let q = trimmedQuery
         if q.isEmpty { return true }
         if hub.t("defaultModelLabel").localizedCaseInsensitiveContains(q) { return true }
         if "default".localizedCaseInsensitiveContains(q) { return true }
         if !resolvedDefault.isEmpty && resolvedDefault.localizedCaseInsensitiveContains(q) { return true }
+        if !displayName.isEmpty && displayName.localizedCaseInsensitiveContains(q) { return true }
         return false
     }
 

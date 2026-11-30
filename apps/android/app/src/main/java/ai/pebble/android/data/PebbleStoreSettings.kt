@@ -22,7 +22,14 @@ internal suspend fun PebbleStore.loadModelsImpl(harness: String, force: Boolean 
         modelLoadJobs[harness]?.let { return it.await() }
     }
     val job = scope.async {
-        api.call<ModelsResp>("/api/models?harness=${encodeURIComponent(harness)}").models.orEmpty()
+        val resp = api.call<ModelsResp>("/api/models?harness=${encodeURIComponent(harness)}")
+        val names = resp.modelNames
+        if (!names.isNullOrEmpty()) {
+            modelNames[harness] = names
+        } else if (force) {
+            modelNames.remove(harness)
+        }
+        resp.models.orEmpty()
     }
     modelLoadJobs[harness] = job
     return try {
@@ -42,23 +49,26 @@ internal fun PebbleStore.resetModelsCacheImpl() {
     modelLoadJobs.values.forEach { it.cancel() }
     modelLoadJobs.clear()
     models.clear()
+    modelNames.clear()
     modelsGeneration += 1
 }
 
 internal suspend fun PebbleStore.saveModelsSettingsImpl(
     changed: Boolean,
-    defaultHarness: String,
+    defaultHarness: String? = null,
     defaultPermissionMode: String? = null,
-    defaultModel: String,
+    defaultModel: String? = null,
     defaultModelsPatch: Map<String, String>? = null,
     sessionContext: Map<String, Any?>? = null,
     botUpdates: List<Triple<String, String, String>>,
 ) {
+    var needsSettingsReload = false
     if (changed) {
-        val body = mutableMapOf<String, Any?>(
-            "defaultModel" to defaultModel,
-        )
-        if (defaultHarness.isNotEmpty()) {
+        val body = mutableMapOf<String, Any?>()
+        if (defaultModel != null) {
+            body["defaultModel"] = defaultModel
+        }
+        if (!defaultHarness.isNullOrEmpty()) {
             body["defaultHarness"] = defaultHarness
         }
         if (!defaultModelsPatch.isNullOrEmpty()) {
@@ -71,13 +81,24 @@ internal suspend fun PebbleStore.saveModelsSettingsImpl(
         if (sessionContext != null) {
             body["sessionContext"] = sessionContext
         }
-        settings = api.call("/api/settings", method = "PUT", body = body)
+        if (body.isNotEmpty()) {
+            val updated: SettingsData = api.call("/api/settings", method = "PUT", body = body)
+            if (updated.harnesses != null || updated.defaultHarness != null || updated.defaultModel != null || updated.defaultPermissionMode != null) {
+                settings = updated
+            } else {
+                needsSettingsReload = true
+            }
+        }
     }
     for ((bid, h, m) in botUpdates) {
         updateBot(bid, mapOf("harness" to h, "model" to m))
     }
-    loadSettings()
-    refreshBots()
+    if (needsSettingsReload) {
+        loadSettings()
+    }
+    if (botUpdates.isNotEmpty() || defaultModel != null || !defaultModelsPatch.isNullOrEmpty()) {
+        refreshBots()
+    }
 }
 
 internal suspend fun PebbleStore.saveSessionContextImpl(

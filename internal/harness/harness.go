@@ -274,6 +274,12 @@ type AgentLister interface {
 	ListAgents(ctx context.Context, bot config.BotConfig) ([]AgentInfo, error)
 }
 
+// ModelNameLister is optionally implemented by harnesses that expose
+// human-readable display names alongside model IDs.
+type ModelNameLister interface {
+	ModelDisplayNames(ctx context.Context) map[string]string
+}
+
 // Reloader is optionally implemented by harnesses whose cached runtime process
 // or catalog should be restarted after CLI model/provider changes.
 type Reloader interface {

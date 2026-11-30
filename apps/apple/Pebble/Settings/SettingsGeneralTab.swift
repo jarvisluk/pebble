@@ -41,40 +41,29 @@ struct SettingsGeneralTab: View {
 
     private var notificationsSection: some View {
         let pm = PushManager.shared
-        #if os(iOS)
-        let granted = pm.authStatus == .authorized || pm.authStatus == .provisional || pm.authStatus == .ephemeral
-        #else
-        let granted = pm.authStatus == .authorized || pm.authStatus == .provisional
-        #endif
+        let granted = pm.isAuthorized
         return Section(hub.t(platformNotificationSectionTitleKey)) {
-            HStack {
-                Text(hub.t("pushSystemPerm"))
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { granted },
-                    set: { next in
-                        if next {
-                            if pm.authStatus == .denied {
-                                if let u = platformNotificationSettingsURL { openURL(u) }
-                            } else {
-                                Task { await pm.requestPermissionAndRegister() }
-                            }
-                        } else {
+            Toggle(hub.t("pushSystemPerm"), isOn: Binding(
+                get: { granted },
+                set: { next in
+                    if next {
+                        if pm.authStatus == .denied {
                             if let u = platformNotificationSettingsURL { openURL(u) }
+                        } else {
+                            Task { await pm.requestPermissionAndRegister() }
                         }
+                    } else {
+                        if let u = platformNotificationSettingsURL { openURL(u) }
                     }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .tint(p.sageInk)
-                .controlSize(platformSwitchControlSize)
-                .accessibilityLabel(hub.t("pushSystemPerm"))
-            }
+                }
+            ))
+            .tint(p.sageInk)
             .task { await pm.refreshAuthorizationStatus() }
             PlatformNotificationExtrasRows()
         }
     }
 
+    @ViewBuilder
     private var updateSection: some View {
         let st = hub.updateStatus
         let isApplying = st?.isApplying ?? false
@@ -87,7 +76,7 @@ struct SettingsGeneralTab: View {
         let interval = st?.config.interval ?? "6h"
         let channel = st?.config.channel ?? "stable"
 
-        return Section(hub.t("updateSection")) {
+        Section {
             HStack(spacing: 8) {
                 if isApplying, let st {
                     VStack(alignment: .leading, spacing: 4) {
@@ -109,7 +98,7 @@ struct SettingsGeneralTab: View {
                         .foregroundStyle(p.danger)
                 } else {
                     Text(checkedStr.isEmpty ? hub.t("updateNeverChecked") : hub.t("updateUpToDate"))
-                        .font(.system(size: AppFont.secondary))
+                        .font(.system(size: AppFont.body))
                         .foregroundStyle(p.text2)
                 }
                 Spacer()
@@ -134,11 +123,8 @@ struct SettingsGeneralTab: View {
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: AppFont.secondary, weight: .semibold))
+                    .foregroundStyle(p.text)
                 }
-            }
-
-            if !checkedStr.isEmpty {
-                LabeledContent(hub.t("updateLastChecked", ["time": ""]).trimmingCharacters(in: .whitespaces), value: checkedStr)
             }
 
             if !isApplying && hasUpdate && canSelfUpdate {
@@ -154,8 +140,15 @@ struct SettingsGeneralTab: View {
 
             if hasUpdate, let latest, let url = URL(string: latest.url) {
                 Link(destination: url) {
-                    Label(hub.t("updateViewRelease"), systemImage: "arrow.up.right.square")
-                        .foregroundStyle(p.text)
+                    HStack {
+                        Text(hub.t("updateViewRelease"))
+                            .foregroundStyle(p.text)
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: AppFont.caption, weight: .semibold))
+                            .foregroundStyle(p.mute)
+                    }
+                    .contentShape(Rectangle())
                 }
             }
 
@@ -166,24 +159,29 @@ struct SettingsGeneralTab: View {
                         .foregroundStyle(p.text2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
-                        .padding(.top, 4)
+                        .padding(.top, 6)
                 }
             }
+        } header: {
+            Text(hub.t("updateSection"))
+        } footer: {
+            if !checkedStr.isEmpty {
+                Text(hub.t("updateLastChecked", ["time": checkedStr]))
+            }
+        }
+        .task {
+            if hub.updateStatus == nil {
+                await hub.refreshUpdateStatus()
+            }
+        }
 
-            if st != nil {
-                HStack {
-                    Text(hub.t("updateAutoCheck"))
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { autoCheck },
-                        set: { next in Task { await hub.saveUpdateConfig(autoCheck: next) } }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .tint(p.sageInk)
-                    .controlSize(platformSwitchControlSize)
-                    .accessibilityLabel(hub.t("updateAutoCheck"))
-                }
+        if st != nil {
+            Section {
+                Toggle(hub.t("updateAutoCheck"), isOn: Binding(
+                    get: { autoCheck },
+                    set: { next in Task { await hub.saveUpdateConfig(autoCheck: next) } }
+                ))
+                .tint(p.sageInk)
 
                 if autoCheck {
                     HubMenuPicker(
@@ -212,11 +210,6 @@ struct SettingsGeneralTab: View {
                         ("prerelease", hub.t("updateChannel_prerelease")),
                     ]
                 )
-            }
-        }
-        .task {
-            if hub.updateStatus == nil {
-                await hub.refreshUpdateStatus()
             }
         }
     }
@@ -283,17 +276,24 @@ struct SettingsGeneralTab: View {
     }
 
     private var aboutSection: some View {
-        Section(hub.t("aboutSection")) {
+        Section {
             LabeledContent(hub.t("appVersionLbl"), value: platformAppVersionString)
             LabeledContent(hub.t("serverVersionLbl"), value: hub.serverInfo?.version ?? "—")
-            Text(hub.t("openSourceDesc"))
-                .font(.system(size: AppFont.secondary))
-                .foregroundStyle(p.text2)
             Link(destination: URL(string: "https://github.com/jarvisluk/pebble")!) {
-                Label(hub.t("openSourceLinkBtn"), systemImage: "star")
-                    .foregroundStyle(p.text)
+                HStack {
+                    Text(hub.t("openSourceLinkBtn"))
+                        .foregroundStyle(p.text)
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: AppFont.caption, weight: .semibold))
+                        .foregroundStyle(p.mute)
+                }
+                .contentShape(Rectangle())
             }
-            .foregroundStyle(p.text)
+        } header: {
+            Text(hub.t("aboutSection"))
+        } footer: {
+            Text(hub.t("openSourceDesc"))
         }
     }
 }

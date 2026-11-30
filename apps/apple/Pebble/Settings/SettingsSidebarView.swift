@@ -9,6 +9,7 @@ struct SettingsSidebarView: View {
 
     var body: some View {
         if compact {
+            let rowFill = p.dark ? Color(hex: "#1c1c1e") : p.card
             List {
                 ForEach(SettingsGroup.allCases) { group in
                     Section {
@@ -16,11 +17,11 @@ struct SettingsSidebarView: View {
                             NavigationLink(value: tab) {
                                 tabLabel(tab)
                             }
-                            .listRowBackground(p.card)
+                            .listRowBackground(rowFill)
                         }
                     } header: {
                         Text(hub.t(group.titleKey))
-                            .font(.system(size: AppFont.caption, weight: .medium))
+                            .font(.system(size: AppFont.secondary, weight: .semibold))
                             .foregroundStyle(p.mute)
                     }
                 }
@@ -81,6 +82,7 @@ struct SettingsSidebarView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(router.settingsSaving)
                     .help(hub.t("backToChat"))
                     Spacer()
                     Text(hub.t("settings"))

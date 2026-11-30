@@ -128,7 +128,7 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
 - `read_memory(id?, path?, botId?, startLine?, endLine?)`: Read a complete L2 memory item by `id` or a line-sliced workspace memory file (`path` jailed to `_shared/USER.md` and `<owner>/memory/`).
 - `save_memory(text, title?, scope?, kind?, tags?, why?, id?, pin?, validFrom?, supersedes?, daily?)`: Create/update a durable memory item (`scope="bot"` default, or `"global"`) or append to today's working log (`daily=true`). Enforces SecretGuard (rejects plaintext API keys/tokens).
 - `search_history(query, botId?, sessionId?, before?, after?, limit?, maxChars?)`: Full-text search across rotated and active conversation sessions to retrieve older decisions, commands, or details.
-- `recall_session(sessionId?, botId?, tail?, offset?, limit?, query?, maxChars?, messageId?)`: Read sliced messages from `previous`, `active`, or `<sessionId>` (keep slices small; fetch oversized single messages via `messageId`). If `pebble session list` returns a `magpieSession`, pass it to `magpie-sessions__read_session` for raw tool transcripts.
+- `recall_session(sessionId?, botId?, tail?, offset?, limit?, query?, maxChars?, messageId?)`: Read sliced messages from `previous`, `active`, or `<sessionId>` (keep slices small; fetch oversized single messages via `messageId`).
 - `open_stage(kind, path?, taskId?, title?, subtitle?, url?, target?, autoOpen?)`: Submit a side tab in the user's Stage UI (`file` | `files` | `desktop` | `task` | `browser` | `artifact` | `mcp-app`) and post a clickable jump card in chat (`autoOpen` defaults to `false`).
 - `desktop_task(goal, nodeId?, app?, timeoutSec?)`: Delegate multi-step visible desktop GUI or visible-browser tasks to an isolated computer-use worker (omit `nodeId` to use this bot's bound `desktopTarget` or the active desktop target).
 - `request_takeover(reason, nodeId?, app?)`: Pause automation and request human intervention in Remote Desktop (QR login, 2FA, CAPTCHA, payment) until resumed.
@@ -171,7 +171,6 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
   - `pebble memory status [--bot <id>]`
   - `pebble memory dream [--bot <id>] [--force=true|false]`
   - `pebble memory reindex`
-  - `pebble memory import-magpie [--mode bots_only|all] [--bot <id>] [--dry-run]`
   - `pebble memory embed <status|install|cancel|uninstall|stop> [--model embeddinggemma-300m|qwen3-embedding-0.6b] [--mirror <url>] [--activate=true|false] [--remove-runtime]`
 - **Stage**:
   - `pebble stage open --kind <file|files|desktop|task|browser|artifact|mcp-app> [--path <p>] [--task-id <id>] [--title <t>] [--subtitle <s>] [--url <u>] [--target <t>] [--auto-open]`
@@ -213,7 +212,7 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
   - `_shared/USER.md`: Hub-wide user preferences shared across all bots (read-only by the memory engine; update via `pebble settings set --shared-user-md-file`).
   - `_shared/memory/` and `<bot>/memory/`: Native Pebble file-first Markdown memory (`MEMORY.md`, `items/`, `daily/`, `dreams/`) indexed in SQLite for hybrid search. Use `recall_memory`, `read_memory`, `save_memory`, `forget_memory` (or `pebble memory ...`).
   - `AGENTS.md`: This bot's role and workspace instructions (never modified by the memory engine).
-  - **Magpie Coexistence Single-Source Boundary**: When ambient Magpie Memory tools (`memory_search` / `memory_save`) are also present on a harness, treat Magpie memory as read-only and never double-write the same fact to both systems. Store bot-scoped and team notes in Pebble; bots with `privateSessions=true` must never write to external Magpie memory.
+  - **External Memory Boundary**: Treat Pebble Memory as the single source of truth for bot and team memory. If the harness also exposes external memory tools, treat them as read-only and never double-write; bots with `privateSessions=true` must never write outside Pebble.
 - **Local Desktop & Browser CLI**:
   - Desktop GUI (`agent-desktop`): inspect via accessibility-tree `snapshot` and act via `@ref` instead of blind coordinates.
   - Browser (`agent-browser`): `AGENT_BROWSER_SESSION` (`bot-<id>`) and `AGENT_BROWSER_PROFILE` (when `browserMode=isolated`) are pre-set per bot. Always pass `--session <bot-id>` inside shared-server harnesses such as `opencode`. Prefer `agent-browser --auto-connect --pin-tab` in `auto`/`attach` mode; use headless (or `--headed` when takeover is needed) in `isolated` mode.

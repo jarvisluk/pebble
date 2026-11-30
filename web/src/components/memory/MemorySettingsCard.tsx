@@ -6,7 +6,6 @@ import type {
   LocalEmbedStatusEvent,
   MemoryConfig,
   MemoryEmbeddingConfig,
-  MemoryMagpieInfo,
   MemoryStatus,
   ResolvedLang,
   SettingsData,
@@ -23,6 +22,7 @@ import {
 import {
   cancelLocalEmbedInstall,
   fetchLocalEmbedStatus,
+  importFromMagpie,
   installLocalEmbed,
   stopLocalEmbedServer,
   triggerMemoryDream,
@@ -37,7 +37,6 @@ interface MemorySettingsCardProps {
   settings: SettingsData | null;
   memStatus: MemoryStatus | null;
   localEmbedEvent: LocalEmbedStatusEvent | null;
-  magpieInfo?: MemoryMagpieInfo;
   lang: ResolvedLang;
   onToast: (msg: string) => void;
   onConfirm?: (opts: ConfirmOptions) => void;
@@ -60,7 +59,6 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
   settings,
   memStatus,
   localEmbedEvent,
-  magpieInfo,
   lang,
   onToast,
   onConfirm,
@@ -124,6 +122,8 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
   const [saving, setSaving] = useState(false);
   const [dreamRunning, setDreamRunning] = useState(false);
   const [reindexing, setReindexing] = useState(false);
+  const [importMode, setImportMode] = useState<'bots_only' | 'all'>('bots_only');
+  const [importing, setImporting] = useState(false);
   const [err, setErr] = useState('');
 
   const [localEmbed, setLocalEmbed] = useState<LocalEmbedStatus | null>(
@@ -340,7 +340,9 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
           parsedIdle < 0 ||
           parsedIdle > MAX_LOCAL_EMBED_IDLE_SEC
         ) {
-          setErr(translate(lang, 'memLocalIdleRangeErr'));
+          const msg = translate(lang, 'memLocalIdleRangeErr');
+          setErr(msg);
+          onToast(msg);
           return false;
         }
         embeddingPayload = {
@@ -386,7 +388,10 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
       await onRefreshAll();
       return true;
     } catch (e) {
-      if (e instanceof Error && e.message !== 'unauthorized') setErr(e.message);
+      if (e instanceof Error && e.message !== 'unauthorized') {
+        setErr(e.message);
+        onToast(e.message);
+      }
       return false;
     } finally {
       setSaving(false);
@@ -603,7 +608,28 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
     }
   };
 
-  const effectiveMagpie = memStatus?.magpie ?? magpieInfo;
+  const handleLegacyImport = async () => {
+    setImporting(true);
+    setErr('');
+    try {
+      const res = await importFromMagpie({ mode: importMode });
+      onToast(
+        t('memImportDone', {
+          imported: res.imported ?? 0,
+          skipped: res.skipped ?? 0,
+        })
+      );
+      await onRefreshAll();
+    } catch (e) {
+      if (e instanceof Error && e.message !== 'unauthorized') setErr(e.message);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const legacyCompat = memStatus?.magpie;
+  const legacyCount = legacyCompat?.legacyCount ?? 0;
+  const showLegacyImport = Boolean(legacyCompat?.hasLegacyItems || legacyCount > 0);
   const recentDreams = memStatus?.recentDreams || [];
 
   return (
@@ -653,22 +679,6 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
         >
           {reindexing ? t('memReindexing') : t('memReindexBtn')}
         </button>
-      </div>
-
-      <div className="fld">
-        <label htmlFor="sMemCoexistence">{t('memCoexistenceLbl')}</label>
-        <select
-          id="sMemCoexistence"
-          value={coexistence}
-          onChange={(e) => {
-            setCoexistence(e.target.value === 'isolated' ? 'isolated' : 'auto');
-            setTouched(true);
-          }}
-        >
-          <option value="auto">{t('memCoexistenceAuto')}</option>
-          <option value="isolated">{t('memCoexistenceIsolated')}</option>
-        </select>
-        <div className="hint mt-4">{t('memCoexistenceHint')}</div>
       </div>
 
       <div className="mem-cfg-sec">
@@ -877,17 +887,61 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
               }}
             />
           </div>
+          <div>
+            <div className="mem-toggle-row">
+              <label htmlFor="sMemDedupExternal">{t('memDedupExternal')}</label>
+              <button
+                type="button"
+                id="sMemDedupExternal"
+                role="switch"
+                aria-checked={coexistence === 'auto'}
+                className={`sw${coexistence === 'auto' ? ' on' : ''}`}
+                onClick={() => {
+                  setCoexistence((v) => (v === 'auto' ? 'isolated' : 'auto'));
+                  setTouched(true);
+                }}
+              />
+            </div>
+            <div className="hint mt-4">{t('memDedupExternalHint')}</div>
+          </div>
+          {showLegacyImport && (
+            <div className="mem-compat-row" id="sMemLegacyImport">
+              <div className="mem-compat-info">
+                <span>{t('memLegacyImportLabel')}</span>
+                {legacyCount > 0 && (
+                  <span className="mem-compat-count">
+                    {t('memLegacyImportCount', { n: legacyCount })}
+                  </span>
+                )}
+              </div>
+              <div className="mem-compat-acts">
+                <select
+                  id="sMemImportMode"
+                  aria-label={t('memLegacyImportLabel')}
+                  value={importMode}
+                  onChange={(e) =>
+                    setImportMode(e.target.value === 'all' ? 'all' : 'bots_only')
+                  }
+                >
+                  <option value="bots_only">{t('memImportModeBots')}</option>
+                  <option value="all">{t('memImportModeAll')}</option>
+                </select>
+                <button
+                  type="button"
+                  id="sMemImportBtn"
+                  className="mp"
+                  disabled={importing}
+                  onClick={() => void handleLegacyImport()}
+                >
+                  {importing ? t('memImporting') : t('memImportBtn')}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </details>
 
-      <MemoryExtrasSection
-        magpie={effectiveMagpie}
-        recentDreams={recentDreams}
-        lang={lang}
-        onToast={onToast}
-        onError={setErr}
-        onRefreshAll={onRefreshAll}
-      />
+      <MemoryExtrasSection recentDreams={recentDreams} lang={lang} />
 
       {err && <div className="msg-err">{err}</div>}
     </section>

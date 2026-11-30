@@ -406,7 +406,8 @@ func (s *HTTPServer) handleHarnessLoginStatus(w http.ResponseWriter, r *http.Req
 func (s *HTTPServer) handleModels(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	models, err := s.hub.Models(ctx, r.URL.Query().Get("harness"))
+	kind := r.URL.Query().Get("harness")
+	models, err := s.hub.Models(ctx, kind)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -414,5 +415,9 @@ func (s *HTTPServer) handleModels(w http.ResponseWriter, r *http.Request) {
 	if models == nil {
 		models = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+	resp := map[string]any{"models": models}
+	if names := s.hub.ModelDisplayNames(ctx, kind); len(names) > 0 {
+		resp["modelNames"] = names
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

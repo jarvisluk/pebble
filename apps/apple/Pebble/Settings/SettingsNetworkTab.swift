@@ -377,7 +377,6 @@ struct SettingsNetworkTab: View {
             if !isOn && !hasTok {
                 TextField(hub.t("accessTokenOptional"), text: $tcTokenIn, prompt: Text(hub.t("accessTokenPh")))
                     .monoInput()
-                    .hubInputField()
             }
 
             if hasTok {
@@ -563,18 +562,33 @@ struct SettingsNetworkTab: View {
                     HubFormField(label: hub.t("tsHostname")) {
                         TextField("", text: $tsHostnameIn, prompt: Text(hub.t("tsHostnamePh")))
                             .monoInput()
-                            .hubInputField()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                Color.primary.opacity(p.dark ? 0.07 : 0.045),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
                     }
                     HubFormField(label: "Auth Key") {
                         SecureField("", text: $tsAuthKeyIn, prompt: Text(hub.t("tsAuthKeyPh")))
                             .monoInput()
-                            .hubInputField()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                Color.primary.opacity(p.dark ? 0.07 : 0.045),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
                             .disabled(!authEnv.isEmpty)
                     }
                     HubFormField(label: "Control URL") {
                         TextField("", text: $tsControlUrlIn, prompt: Text(hub.t("tsControlUrlPh")))
                             .monoInput()
-                            .hubInputField()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                Color.primary.opacity(p.dark ? 0.07 : 0.045),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
                     }
                 }
                 .padding(.top, 8)

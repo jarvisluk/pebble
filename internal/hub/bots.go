@@ -670,7 +670,7 @@ func (h *Hub) DeleteBot(botID string) error {
 	cancel := lane.cancel
 	lane.cancelMu.Unlock()
 	if cancel != nil {
-		cancel()
+		cancel(errTurnUserStopped)
 	}
 	h.cancelIsolatedByBot(botID)
 	h.cancelTasksByBot(botID)

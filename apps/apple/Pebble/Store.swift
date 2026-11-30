@@ -55,6 +55,7 @@ final class HubStore {
     var activeCacheProbes: [CacheProbeJob] = []
     var contextStats: ContextStatsSummary?
     var models: [String: [String]] = [:]
+    var modelNames: [String: [String: String]] = [:]
     var modelsGeneration = 0
     var nodes: [NodeInfo] = []
     var tailcat: TailcatStatus?
@@ -258,12 +259,12 @@ final class HubStore {
         }
     }
 
-    func callAPI<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, as: T.Type = T.self) async throws -> T {
-        try await performAPI { try await $0.call(path, method: method, body: body, as: T.self) }
+    func callAPI<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, as: T.Type = T.self) async throws -> T {
+        try await performAPI { try await $0.call(path, method: method, body: body, timeout: timeout, as: T.self) }
     }
 
-    func rawAPI(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Data {
-        try await performAPI { try await $0.raw(path, method: method, body: body) }
+    func rawAPI(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45) async throws -> Data {
+        try await performAPI { try await $0.raw(path, method: method, body: body, timeout: timeout) }
     }
 
     func persistServers() {

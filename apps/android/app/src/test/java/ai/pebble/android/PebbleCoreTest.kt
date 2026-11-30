@@ -51,8 +51,10 @@ import ai.pebble.android.data.formatCompactModelName
 import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatDurationMs
 import ai.pebble.android.data.formatLastMessagePreview
+import ai.pebble.android.data.formatModelDisplayName
 import ai.pebble.android.data.formatPercent
 import ai.pebble.android.data.groupModelVariants
+import ai.pebble.android.data.humanizeModelSlug
 import ai.pebble.android.data.localizedRotationReason
 import ai.pebble.android.data.mapToJsonObject
 import ai.pebble.android.data.maskedPairingLink
@@ -62,6 +64,7 @@ import ai.pebble.android.data.normalizeSupportedPermissionModes
 import ai.pebble.android.data.pickLastPreviewMessage
 import ai.pebble.android.data.pickModelVariant
 import ai.pebble.android.data.resolveDefaultModel
+import ai.pebble.android.data.resolveGroupDisplayName
 import ai.pebble.android.data.splitCompactModelDisplay
 import ai.pebble.android.data.splitThinkingLevelSuffix
 import ai.pebble.android.data.resolveEffectiveBotModel
@@ -1247,13 +1250,34 @@ class PebbleCoreTest {
         assertEquals("claude-opus-5-5-high", pickModelVariant(opus, "xhigh"))
         assertEquals("gemini-4-neon-xhigh", pickModelVariant(neon, "low", "xhigh"))
 
-        assertEquals(
-            CompactModelDisplay("gemini-4-neon", "xhigh"),
-            splitCompactModelDisplay("gemini-4-neon-xhigh", rawAgy, "Default"),
+        val agyNames = mapOf(
+            "gemini-4-neon-high" to "Gemini 4 Neon (High)",
+            "gemini-4-neon-xhigh" to "Gemini 4 Neon (XHigh)",
+            "gemini-pro-orchestrator-neon" to "Orchestrator (Neon)",
+            "gpt-oss-120b-medium" to "GPT-OSS 120B (Medium)",
         )
         assertEquals(
-            CompactModelDisplay("gpt-oss-120b-medium", null),
-            splitCompactModelDisplay("gpt-oss-120b-medium", rawAgy, "Default"),
+            CompactModelDisplay("Gemini 4 Neon", "xhigh"),
+            splitCompactModelDisplay("gemini-4-neon-xhigh", rawAgy, "Default", agyNames),
         )
+        assertEquals(
+            CompactModelDisplay("Orchestrator (Neon)", null),
+            splitCompactModelDisplay("gemini-pro-orchestrator-neon", rawAgy, "Default", agyNames),
+        )
+        assertEquals(
+            CompactModelDisplay("GPT-OSS 120B (Medium)", null),
+            splitCompactModelDisplay("gpt-oss-120b-medium", rawAgy, "Default", agyNames),
+        )
+
+        assertEquals("Gemini 4 Neon", humanizeModelSlug("gemini-4-neon"))
+        assertEquals("Claude Opus 5.5", humanizeModelSlug("claude-opus-5-5"))
+        assertEquals("GPT-5.3 Codex", humanizeModelSlug("gpt-5.3-codex"))
+        assertEquals("GPT-OSS 120B", humanizeModelSlug("gpt-oss-120b"))
+        assertEquals("DeepSeek V4.1 Flash", humanizeModelSlug("magpie/acer/auto/deepseek-v4.1-flash"))
+        assertEquals("Grok 4.7 (500K)", humanizeModelSlug("magpie/acer/grok/grok-4.7@500k"))
+        assertEquals("o3", humanizeModelSlug("o3"))
+        assertEquals("Gemini 4 Neon", formatModelDisplayName("gemini-4-neon-high", agyNames, stripThinking = true))
+        assertEquals("Gemini 4 Neon", resolveGroupDisplayName(neon, agyNames))
+        assertEquals("Claude Opus 5.5", resolveGroupDisplayName(opus, null))
     }
 }

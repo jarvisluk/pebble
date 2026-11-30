@@ -89,6 +89,7 @@ class PebbleStore(context: Context) {
     var localEmbedStatus by mutableStateOf<LocalEmbedStatus?>(null)
         internal set
     val models = mutableStateMapOf<String, List<String>>()
+    val modelNames = mutableStateMapOf<String, Map<String, String>>()
     var modelsGeneration by mutableIntStateOf(0)
         internal set
     var nodes by mutableStateOf<List<NodeInfo>>(emptyList())
@@ -525,9 +526,9 @@ class PebbleStore(context: Context) {
     fun resetModelsCache() = resetModelsCacheImpl()
     suspend fun saveModelsSettings(
         changed: Boolean,
-        defaultHarness: String,
+        defaultHarness: String? = null,
         defaultPermissionMode: String? = null,
-        defaultModel: String,
+        defaultModel: String? = null,
         defaultModelsPatch: Map<String, String>? = null,
         sessionContext: Map<String, Any?>? = null,
         botUpdates: List<Triple<String, String, String>>,

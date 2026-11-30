@@ -110,6 +110,7 @@ let hubAPISession: URLSession = {
     cfg.httpShouldSetCookies = false
     cfg.httpCookieAcceptPolicy = .never
     cfg.httpCookieStorage = nil
+    cfg.timeoutIntervalForRequest = 3600
     return URLSession(configuration: cfg)
 }()
 
@@ -127,11 +128,11 @@ struct APIClient {
         req.setValue(appVersion, forHTTPHeaderField: "X-Pebble-Version")
     }
 
-    func raw(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Data {
+    func raw(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45) async throws -> Data {
         guard let url = URL(string: base + path) else { throw HubError(message: L.t("enterValidAddr")) }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = 30
+        req.timeoutInterval = timeout
         Self.attachClientHeaders(&req)
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -152,8 +153,8 @@ struct APIClient {
         return data
     }
 
-    func call<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, as: T.Type = T.self) async throws -> T {
-        let data = try await raw(path, method: method, body: body)
+    func call<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, as: T.Type = T.self) async throws -> T {
+        let data = try await raw(path, method: method, body: body, timeout: timeout)
         return try JSONDecoder().decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
     }
 

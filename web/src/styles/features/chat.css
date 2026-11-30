@@ -807,9 +807,25 @@
   .cset-row:hover { background: var(--s1); }
 }
 .cset-row.sel { background: var(--sel); font-weight: 600; }
+.cset-row-stack {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
 .cset-row-name {
   flex: 1;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cset-row-stack .cset-row-name { flex: none; }
+.cset-row-route {
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  color: var(--mute);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -818,7 +834,6 @@
 .cset-row-sub {
   flex: 0 1 46%;
   min-width: 0;
-  font-family: var(--mono);
   font-size: var(--fs-xs);
   font-weight: 400;
   color: var(--mute);

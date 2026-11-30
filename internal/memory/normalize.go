@@ -82,6 +82,8 @@ func NormalizeAuthor(author string) string {
 		return AuthorUser
 	case AuthorDream:
 		return AuthorDream
+	case AuthorImport:
+		return AuthorImport
 	case AuthorMagpieImport:
 		return AuthorMagpieImport
 	case AuthorAgent, "":

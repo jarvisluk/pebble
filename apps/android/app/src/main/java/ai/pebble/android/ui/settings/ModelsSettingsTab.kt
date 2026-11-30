@@ -84,18 +84,24 @@ fun ModelsSettingsTab(
 
     val harnesses = settingsHarnessList(store)
     val installedHarnesses = installedHarnessList(store)
-    val primaryHarness = installedHarnesses.firstOrNull()?.id.orEmpty()
-    val baseDefaultHarness = store.settings?.defaultHarness?.takeIf { it.isNotEmpty() } ?: primaryHarness
-    val baseDefaultModel = store.settings?.defaultModels?.get(baseDefaultHarness)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: store.settings?.defaultModel.orEmpty().trim()
-    val baseDefaultPermMode = normalizePermissionMode(store.settings?.defaultPermissionMode)
-        .takeIf { it in CANONICAL_PERMISSION_MODES } ?: "auto"
+    fun currentBaseDefaultHarness(): String {
+        val primary = installedHarnessList(store).firstOrNull()?.id.orEmpty()
+        return store.settings?.defaultHarness?.takeIf { it.isNotEmpty() } ?: primary
+    }
+    fun currentBaseDefaultModel(): String {
+        val baseH = currentBaseDefaultHarness()
+        return store.settings?.defaultModels?.get(baseH)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: store.settings?.defaultModel.orEmpty().trim()
+    }
+    fun currentBaseDefaultPermMode(): String =
+        normalizePermissionMode(store.settings?.defaultPermissionMode)
+            .takeIf { it in CANONICAL_PERMISSION_MODES } ?: "auto"
 
-    var defaultHarness by remember { mutableStateOf(baseDefaultHarness) }
+    var defaultHarness by remember { mutableStateOf(currentBaseDefaultHarness()) }
     var defaultHarnessTouched by remember { mutableStateOf(false) }
-    var defaultPermMode by remember { mutableStateOf(baseDefaultPermMode) }
+    var defaultPermMode by remember { mutableStateOf(currentBaseDefaultPermMode()) }
     var defaultPermModeTouched by remember { mutableStateOf(false) }
-    var defaultModel by remember { mutableStateOf(baseDefaultModel) }
+    var defaultModel by remember { mutableStateOf(currentBaseDefaultModel()) }
     var defaultTouched by remember { mutableStateOf(false) }
     val drafts = remember { mutableStateMapOf<String, BotModelDraft>() }
     var touchedBots by remember { mutableStateOf(setOf<String>()) }
@@ -123,27 +129,33 @@ fun ModelsSettingsTab(
     }
 
     fun sync() {
-        val s = store.settings ?: return
-        if (!defaultHarnessTouched) defaultHarness = baseDefaultHarness
-        if (!defaultPermModeTouched) defaultPermMode = baseDefaultPermMode
-        if (!defaultTouched) defaultModel = baseDefaultModel
+        store.settings ?: return
+        if (!defaultHarnessTouched) defaultHarness = currentBaseDefaultHarness()
+        if (!defaultPermModeTouched) defaultPermMode = currentBaseDefaultPermMode()
+        if (!defaultTouched) defaultModel = currentBaseDefaultModel()
         syncDrafts()
     }
 
-    val botUpdates = store.bots.mapNotNull { b ->
+    fun currentBotUpdates(): List<Triple<String, String, String>> = store.bots.mapNotNull { b ->
         if (b.id !in touchedBots) return@mapNotNull null
         val d = drafts[b.id] ?: return@mapNotNull null
         val m = d.model.trim()
         if (d.harness != b.harness.orEmpty() || m != origModel(b)) Triple(b.id, d.harness, m) else null
     }
 
-    val settingsChanged = run {
-        val s = store.settings ?: return@run false
-        (defaultHarnessTouched && defaultHarness != baseDefaultHarness) ||
-            (defaultPermModeTouched && defaultPermMode != baseDefaultPermMode) ||
-            (defaultTouched && defaultModel.trim() != baseDefaultModel)
-    }
-    val dirty = settingsChanged || botUpdates.isNotEmpty()
+    fun currentHarnessChanged(): Boolean =
+        store.settings != null && defaultHarnessTouched && defaultHarness != currentBaseDefaultHarness()
+
+    fun currentPermModeChanged(): Boolean =
+        store.settings != null && defaultPermModeTouched && defaultPermMode != currentBaseDefaultPermMode()
+
+    fun currentModelChanged(): Boolean =
+        store.settings != null && defaultTouched && defaultModel.trim() != currentBaseDefaultModel()
+
+    fun currentSettingsChanged(): Boolean =
+        currentHarnessChanged() || currentPermModeChanged() || currentModelChanged()
+
+    val dirty = currentSettingsChanged() || currentBotUpdates().isNotEmpty()
 
     fun loadCands(harnessId: String, force: Boolean = false) {
         if (harnessId.isEmpty()) return
@@ -169,19 +181,25 @@ fun ModelsSettingsTab(
         onError("")
         onSaved("")
         return try {
+            val harnessChanged = currentHarnessChanged()
+            val permModeChanged = currentPermModeChanged()
+            val modelChanged = currentModelChanged()
+            val settingsChangedNow = harnessChanged || permModeChanged || modelChanged
+            val botUpdatesNow = currentBotUpdates()
+            val trimmedModel = defaultModel.trim()
             val hasLegacyOverride = !store.settings?.defaultModels?.get(defaultHarness)?.trim().isNullOrEmpty()
-            val patch = if ((defaultTouched || defaultHarnessTouched) && hasLegacyOverride) {
+            val patch = if ((modelChanged || harnessChanged) && hasLegacyOverride) {
                 mapOf(defaultHarness to "")
             } else {
                 null
             }
             store.saveModelsSettings(
-                changed = settingsChanged,
-                defaultHarness = defaultHarness,
-                defaultPermissionMode = defaultPermMode,
-                defaultModel = defaultModel.trim(),
+                changed = settingsChangedNow,
+                defaultHarness = if (harnessChanged) defaultHarness else null,
+                defaultPermissionMode = if (permModeChanged) defaultPermMode else null,
+                defaultModel = if (modelChanged || patch != null) trimmedModel else null,
                 defaultModelsPatch = patch,
-                botUpdates = botUpdates,
+                botUpdates = botUpdatesNow,
             )
             defaultHarnessTouched = false
             defaultPermModeTouched = false
@@ -189,7 +207,7 @@ fun ModelsSettingsTab(
             touchedBots = emptySet()
             drafts.clear()
             sync()
-            router.settingsDirty = false
+            router.updateSettingsDirty(SettingsTab.MODELS, false)
             onSaved(store.t("settingsSaved"))
             true
         } catch (e: Throwable) {
@@ -280,7 +298,7 @@ fun ModelsSettingsTab(
     }
 
     LaunchedEffect(dirty) {
-        router.settingsDirty = dirty
+        router.updateSettingsDirty(SettingsTab.MODELS, dirty)
     }
 
     LaunchedEffect(store.settings, store.bots) {
@@ -303,28 +321,30 @@ fun ModelsSettingsTab(
     }
 
     DisposableEffect(Unit) {
-        router.settingsSaveAction = { saveAll() }
-        router.settingsDiscardAction = {
-            defaultHarnessTouched = false
-            defaultPermModeTouched = false
-            defaultTouched = false
-            touchedBots = emptySet()
-            drafts.clear()
-            sync()
-        }
+        router.registerSettingsHandlers(
+            tab = SettingsTab.MODELS,
+            dirty = dirty,
+            save = { saveAll() },
+            discard = {
+                defaultHarnessTouched = false
+                defaultPermModeTouched = false
+                defaultTouched = false
+                touchedBots = emptySet()
+                drafts.clear()
+                sync()
+            },
+        )
         onDispose {
             pollJobs.values.forEach { it.cancel() }
             pollJobs.clear()
-            router.settingsDirty = false
-            router.settingsSaveAction = null
-            router.settingsDiscardAction = null
+            router.clearSettingsHandlers(SettingsTab.MODELS)
         }
     }
 
     val uninstalledHarnesses = harnesses.filter { it.installed != true }
 
-    // Card 3: Defaults & Bot Models
-    SectionHeader(store.t("globalAndBotModels"))
+    // Section 1: Defaults
+    SectionHeader(store.t("globalDefaults"))
     SectionCard {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -341,10 +361,10 @@ fun ModelsSettingsTab(
                             .padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(store.t("defaultHarness"), color = p.text2, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
+                        Text(store.t("defaultHarness"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
                         Text(
                             text = harnessLabelForSelection(defaultHarness, store),
-                            color = if (installedHarnesses.isEmpty()) p.mute else p.text,
+                            color = if (installedHarnesses.isEmpty()) p.mute else p.text2,
                             fontSize = PebbleFont.body,
                             fontWeight = FontWeight.Medium,
                         )
@@ -378,6 +398,8 @@ fun ModelsSettingsTab(
                 }
             }
 
+            CardDivider()
+
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(store.t("defaultModel"), color = p.text2, fontSize = PebbleFont.secondary, fontWeight = FontWeight.Medium)
                 ModelInputWithMenu(
@@ -398,42 +420,50 @@ fun ModelsSettingsTab(
                 )
             }
 
+            CardDivider()
+
             var defPermOpen by remember { mutableStateOf(false) }
             val permChoices = CANONICAL_PERMISSION_MODES
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Box {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(PebbleDimens.rowShape)
-                            .clickable { defPermOpen = true }
-                            .padding(vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(store.t("permDefaultMode"), color = p.text2, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
-                        Text(store.t("permMode_$defaultPermMode"), color = p.text, fontSize = PebbleFont.body, fontWeight = FontWeight.Medium)
-                        Icon(painterResource(PebbleIcons.ArrowDropDown), contentDescription = null, tint = p.mute)
-                    }
-                    DropdownMenu(expanded = defPermOpen, onDismissRequest = { defPermOpen = false }, containerColor = p.card) {
-                        permChoices.forEach { m ->
-                            DropdownMenuItem(
-                                text = { Text(store.t("permMode_$m"), color = p.text, fontSize = PebbleFont.body) },
-                                onClick = {
-                                    if (m != defaultPermMode) {
-                                        defaultPermMode = m
-                                        defaultPermModeTouched = true
-                                        onSaved("")
-                                    }
-                                    defPermOpen = false
-                                },
-                            )
-                        }
+            Box {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(PebbleDimens.rowShape)
+                        .clickable { defPermOpen = true }
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(store.t("permDefaultMode"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
+                    Text(store.t("permMode_$defaultPermMode"), color = p.text2, fontSize = PebbleFont.body, fontWeight = FontWeight.Medium)
+                    Icon(painterResource(PebbleIcons.ArrowDropDown), contentDescription = null, tint = p.mute)
+                }
+                DropdownMenu(expanded = defPermOpen, onDismissRequest = { defPermOpen = false }, containerColor = p.card) {
+                    permChoices.forEach { m ->
+                        DropdownMenuItem(
+                            text = { Text(store.t("permMode_$m"), color = p.text, fontSize = PebbleFont.body) },
+                            onClick = {
+                                if (m != defaultPermMode) {
+                                    defaultPermMode = m
+                                    defaultPermModeTouched = true
+                                    onSaved("")
+                                }
+                                defPermOpen = false
+                            },
+                        )
                     }
                 }
-                Text(store.t("permDefaultModeDesc"), color = p.mute, fontSize = PebbleFont.caption)
             }
+        }
+    }
+    SectionFooter(store.t("permDefaultModeDesc"))
 
-            CardDivider()
+    // Section 2: Bot Overrides
+    SectionHeader(store.t("botModelsSection"))
+    SectionCard {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             if (store.bots.isEmpty()) {
                 Text(store.t("noBotsInSettings"), color = p.mute, fontSize = PebbleFont.body)
             } else {

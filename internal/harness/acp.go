@@ -270,6 +270,13 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 		return partial, fmt.Errorf("%s failed for bot %q: %w", h.opts.Kind, bot.ID, err)
 	}
 
+	text := acc.text()
+	if promptOut.StopReason == "cancelled" {
+		return acc.partialResult(bot.ID, p.sessionID), ctxErr(ctx, bot.ID, bot.TimeoutSec)
+	}
+	if promptOut.StopReason == "refusal" && text == "" {
+		return acc.partialResult(bot.ID, p.sessionID), fmt.Errorf("%s refused the prompt for bot %q", h.opts.Kind, bot.ID)
+	}
 	usage := promptOut.toUsage(acc.contextUsed, acc.contextSize, len(acc.tools) > 0)
 	prov, mod := splitProviderModel(bot.Model)
 	res := finish(&TurnResult{
@@ -277,7 +284,7 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 		SessionID: p.sessionID,
 		Provider:  prov,
 		Model:     mod,
-	}, acc.text(), usage, started)
+	}, text, usage, started)
 	res.Tools = acc.tools
 	return res, nil
 }

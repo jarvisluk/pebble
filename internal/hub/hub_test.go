@@ -5,6 +5,7 @@ import (
 	"bot-hub/internal/harness"
 	"bot-hub/internal/state"
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -266,5 +267,182 @@ func TestRunTurnInjectsPebbleEnvAndMCP(t *testing.T) {
 	}
 	if opts.MCPEnv["PEBBLE_API_TOKEN"] != "tok-run" {
 		t.Fatalf("unexpected MCPEnv in RunTurn: %+v", opts.MCPEnv)
+	}
+}
+
+type cancelTestHarness struct {
+	started    chan struct{}
+	cancelErr  error
+	mu         sync.Mutex
+}
+
+func (c *cancelTestHarness) Kind() string                          { return "fake" }
+func (c *cancelTestHarness) Label() string                         { return "Fake" }
+func (c *cancelTestHarness) Models(context.Context) ([]string, error) { return nil, nil }
+func (c *cancelTestHarness) Close()                                {}
+func (c *cancelTestHarness) RunTurn(ctx context.Context, opts harness.RunOptions) (*harness.TurnResult, error) {
+	select {
+	case c.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	c.mu.Lock()
+	err := c.cancelErr
+	c.mu.Unlock()
+	if err != nil {
+		return &harness.TurnResult{BotID: opts.Bot.ID, SessionID: "ses-cancel"}, err
+	}
+	return &harness.TurnResult{BotID: opts.Bot.ID, SessionID: "ses-cancel"}, ctx.Err()
+}
+
+func TestTurnCancelCausesDistinguishUserStopFromUnexpectedCancel(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ch := &cancelTestHarness{started: make(chan struct{}, 4)}
+	reg := harness.NewRegistry()
+	reg.Register(ch)
+	cfg := &config.HubConfig{
+		ProjectRoot: tmp,
+		SharedDir:   filepath.Join(tmp, "workspaces", "_shared"),
+		StateFile:   filepath.Join(tmp, "sessions.json"),
+		Bots: []config.BotConfig{
+			{ID: "a", Name: "A", Workspace: filepath.Join(tmp, "workspaces", "a"), Harness: "fake"},
+		},
+	}
+	h := New(cfg, store, nil, reg)
+	defer h.Close()
+
+	// 1. Explicit Interrupt writes "Stopped" without an error card.
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := h.Send(context.Background(), "a", "turn-user-stop", SendOptions{Source: "web"})
+		done1 <- err
+	}()
+	<-ch.started
+	if ok, err := h.Interrupt("a"); err != nil || !ok {
+		t.Fatalf("Interrupt failed: ok=%v err=%v", ok, err)
+	}
+	if err := <-done1; err == nil {
+		t.Fatal("expected error after Interrupt")
+	}
+	msgs, _ := h.Messages("a", 10)
+	if len(msgs) == 0 || msgs[len(msgs)-1].From != "system" || msgs[len(msgs)-1].Text != "Stopped" {
+		t.Fatalf("expected final message to be Stopped system note, got %+v", msgs)
+	}
+	for _, m := range msgs {
+		if m.From == "error" {
+			t.Fatalf("unexpected error card on clean manual Stop: %+v", msgs)
+		}
+	}
+
+	// 2. Explicit Interrupt while runner captured an upstream error records both error and Stopped.
+	ch.mu.Lock()
+	ch.cancelErr = &harness.InterruptedAfterError{Cause: `pi interrupted after error for bot "a": HTTP 429 rate limit`}
+	ch.mu.Unlock()
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := h.Send(context.Background(), "a", "turn-stop-after-err", SendOptions{Source: "web"})
+		done2 <- err
+	}()
+	<-ch.started
+	if ok, err := h.Interrupt("a"); err != nil || !ok {
+		t.Fatalf("Interrupt 2 failed: ok=%v err=%v", ok, err)
+	}
+	<-done2
+	msgs, _ = h.Messages("a", 20)
+	var sawRetryErr, sawStopped bool
+	for _, m := range msgs[len(msgs)-2:] {
+		if m.From == "error" && strings.Contains(m.Text, "HTTP 429 rate limit") {
+			sawRetryErr = true
+		}
+		if m.From == "system" && m.Text == "Stopped" {
+			sawStopped = true
+		}
+	}
+	if !sawRetryErr || !sawStopped {
+		t.Fatalf("expected both upstream error and Stopped, got %+v", msgs[len(msgs)-2:])
+	}
+
+	// 3. Unexpected caller context cancel (not Interrupt) records an error card instead of silent Stopped.
+	ch.mu.Lock()
+	ch.cancelErr = nil
+	ch.mu.Unlock()
+	callerCtx, callerCancel := context.WithCancelCause(context.Background())
+	done3 := make(chan error, 1)
+	go func() {
+		_, err := h.Send(callerCtx, "a", "turn-external-cancel", SendOptions{Source: "web"})
+		done3 <- err
+	}()
+	<-ch.started
+	callerCancel(errors.New("caller connection dropped"))
+	<-done3
+	// Wait for executeTurn to finish persisting its error message after Send unblocked on callerCtx.Done().
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs, _ = h.Messages("a", 30)
+		last := msgs[len(msgs)-1]
+		if last.From == "error" && strings.Contains(last.Text, "caller connection dropped") {
+			return
+		}
+		if last.From == "system" && last.Text == "Stopped" && last.Turn == 3 {
+			t.Fatalf("unexpected silent Stopped on non-user cancellation: %+v", last)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected error message with cancel cause, got %+v", msgs)
+}
+
+type emptyTurnHarness struct{}
+
+func (emptyTurnHarness) Kind() string                          { return "fake" }
+func (emptyTurnHarness) Label() string                         { return "Fake" }
+func (emptyTurnHarness) Models(context.Context) ([]string, error) { return nil, nil }
+func (emptyTurnHarness) Close()                                {}
+func (emptyTurnHarness) RunTurn(_ context.Context, opts harness.RunOptions) (*harness.TurnResult, error) {
+	return &harness.TurnResult{BotID: opts.Bot.ID, SessionID: "ses-empty", Text: ""}, nil
+}
+
+func TestEmptyDirectTurnRecordsNoResponseSystemNote(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	reg := harness.NewRegistry()
+	reg.Register(emptyTurnHarness{})
+	cfg := &config.HubConfig{
+		ProjectRoot: tmp,
+		SharedDir:   filepath.Join(tmp, "workspaces", "_shared"),
+		StateFile:   filepath.Join(tmp, "sessions.json"),
+		Bots: []config.BotConfig{
+			{ID: "a", Name: "A", Workspace: filepath.Join(tmp, "workspaces", "a"), Harness: "fake"},
+		},
+	}
+	h := New(cfg, store, nil, reg)
+	defer h.Close()
+
+	// 1. Direct user turn with empty output & no send_message writes a system notice instead of silent drop.
+	if _, err := h.Send(context.Background(), "a", "hello", SendOptions{Source: "web"}); err != nil {
+		t.Fatalf("direct Send failed: %v", err)
+	}
+	msgs, _ := h.Messages("a", 10)
+	if len(msgs) != 2 || msgs[1].Role != "system" || msgs[1].From != "system" || msgs[1].Text != "No response returned." {
+		t.Fatalf("expected user + No response returned system note, got %+v", msgs)
+	}
+
+	// 2. Background webhook turn with empty output remains silent (no extra system note).
+	if _, err := h.Send(context.Background(), "a", "bg event", SendOptions{Source: "webhook"}); err != nil {
+		t.Fatalf("webhook Send failed: %v", err)
+	}
+	msgs, _ = h.Messages("a", 10)
+	if len(msgs) != 3 || msgs[2].Role != "user" {
+		t.Fatalf("expected webhook empty turn to stay silent, got %+v", msgs)
 	}
 }
