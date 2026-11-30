@@ -29,6 +29,10 @@ func TestMemoryConfigDefaultsValidationAndEnvRefs(t *testing.T) {
 		{Dream: &MemoryDreamConfig{Model: "bad model with space"}},
 		{Embedding: &MemoryEmbedConfig{BaseURL: "ftp://invalid.local"}},
 		{Embedding: &MemoryEmbedConfig{Model: "bad model"}},
+		{Embedding: &MemoryEmbedConfig{Provider: "bogus"}},
+		{Embedding: &MemoryEmbedConfig{Provider: MemoryEmbedProviderLocal, LocalModel: "unknown-model"}},
+		{Embedding: &MemoryEmbedConfig{IdleTimeoutSec: MaxMemoryEmbedIdleSec + 1}},
+		{Embedding: &MemoryEmbedConfig{MirrorURL: "ftp://bad.mirror"}},
 	}
 	for i, tc := range invalidCases {
 		if err := ValidateMemoryConfig(tc); err == nil {

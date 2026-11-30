@@ -172,6 +172,7 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
   - `pebble memory dream [--bot <id>] [--force=true|false]`
   - `pebble memory reindex`
   - `pebble memory import-magpie [--mode bots_only|all] [--bot <id>] [--dry-run]`
+  - `pebble memory embed <status|install|cancel|uninstall|stop> [--model embeddinggemma-300m|qwen3-embedding-0.6b] [--mirror <url>] [--activate=true|false] [--remove-runtime]`
 - **Stage**:
   - `pebble stage open --kind <file|files|desktop|task|browser|artifact|mcp-app> [--path <p>] [--task-id <id>] [--title <t>] [--subtitle <s>] [--url <u>] [--target <t>] [--auto-open]`
 - **Tasks (Background Workers & Approvals)**:

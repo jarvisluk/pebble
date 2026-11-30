@@ -1,6 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  ConfirmOptions,
+  LocalEmbedModelInfo,
+  LocalEmbedStatus,
+  LocalEmbedStatusEvent,
   MemoryConfig,
+  MemoryEmbeddingConfig,
   MemoryMagpieInfo,
   MemoryStatus,
   ResolvedLang,
@@ -8,29 +13,59 @@ import type {
 } from '../../types';
 import { api } from '../../lib/api';
 import { translate } from '../../lib/i18n';
-import { triggerMemoryDream, triggerMemoryReindex } from '../../lib/memoryApi';
+import {
+  DEFAULT_LOCAL_EMBED_IDLE_SEC,
+  DEFAULT_LOCAL_EMBED_MODEL,
+  MAX_LOCAL_EMBED_IDLE_SEC,
+  resolveMemoryEmbedMode,
+  type MemoryEmbedMode,
+} from '../../lib/localEmbed';
+import {
+  cancelLocalEmbedInstall,
+  fetchLocalEmbedStatus,
+  installLocalEmbed,
+  stopLocalEmbedServer,
+  triggerMemoryDream,
+  triggerMemoryReindex,
+  uninstallLocalEmbed,
+} from '../../lib/memoryApi';
+import { LocalEmbedSection } from './LocalEmbedSection';
 import { MemoryExtrasSection } from './MemoryExtrasSection';
 
 interface MemorySettingsCardProps {
+  active: boolean;
   settings: SettingsData | null;
   memStatus: MemoryStatus | null;
+  localEmbedEvent: LocalEmbedStatusEvent | null;
   magpieInfo?: MemoryMagpieInfo;
   lang: ResolvedLang;
   onToast: (msg: string) => void;
+  onConfirm?: (opts: ConfirmOptions) => void;
   onSettingsUpdated: (s: SettingsData) => void;
+  onReloadSettings: (fresh?: boolean) => Promise<SettingsData>;
   onRefreshAll: () => Promise<void>;
   onConfigDirtyChange: (dirty: boolean) => void;
   saveConfigRef: React.MutableRefObject<(() => Promise<boolean>) | null>;
   resetConfigRef: React.MutableRefObject<(() => void) | null>;
 }
 
+const EMBED_MODES: readonly [MemoryEmbedMode, string][] = [
+  ['off', 'memEmbedModeOff'],
+  ['local', 'memEmbedModeLocal'],
+  ['custom', 'memEmbedModeCustom'],
+] as const;
+
 export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
+  active,
   settings,
   memStatus,
+  localEmbedEvent,
   magpieInfo,
   lang,
   onToast,
+  onConfirm,
   onSettingsUpdated,
+  onReloadSettings,
   onRefreshAll,
   onConfigDirtyChange,
   saveConfigRef,
@@ -51,7 +86,16 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
     typeof baseCfg.dream?.minNewMessages === 'number' && baseCfg.dream.minNewMessages > 0
       ? String(baseCfg.dream.minNewMessages)
       : '';
-  const baseEmbedEnabled = Boolean(baseCfg.embedding?.enabled);
+  const baseEmbedMode = resolveMemoryEmbedMode(baseCfg.embedding);
+  const baseEmbedLocalModel = (
+    baseCfg.embedding?.localModel || DEFAULT_LOCAL_EMBED_MODEL
+  ).trim();
+  const baseEmbedIdleSec =
+    typeof baseCfg.embedding?.idleTimeoutSec === 'number' &&
+    baseCfg.embedding.idleTimeoutSec > 0
+      ? String(baseCfg.embedding.idleTimeoutSec)
+      : String(DEFAULT_LOCAL_EMBED_IDLE_SEC);
+  const baseEmbedMirrorUrl = (baseCfg.embedding?.mirrorUrl || '').trim();
   const baseEmbedBaseUrl = (baseCfg.embedding?.baseUrl || '').trim();
   const baseEmbedModel = (baseCfg.embedding?.model || '').trim();
   const hasSavedEmbedKey = Boolean(baseCfg.embedding?.hasApiKey || baseCfg.embedding?.apiKey);
@@ -66,7 +110,10 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
   const [dreamDailyAt, setDreamDailyAt] = useState(baseDreamDailyAt);
   const [dreamModel, setDreamModel] = useState(baseDreamModel);
   const [dreamMinMsgs, setDreamMinMsgs] = useState(baseDreamMinMsgs);
-  const [embedEnabled, setEmbedEnabled] = useState(baseEmbedEnabled);
+  const [embedMode, setEmbedMode] = useState<MemoryEmbedMode>(baseEmbedMode);
+  const [embedLocalModel, setEmbedLocalModel] = useState(baseEmbedLocalModel);
+  const [embedIdleSec, setEmbedIdleSec] = useState(baseEmbedIdleSec);
+  const [embedMirrorUrl, setEmbedMirrorUrl] = useState(baseEmbedMirrorUrl);
   const [embedBaseUrl, setEmbedBaseUrl] = useState(baseEmbedBaseUrl);
   const [embedModel, setEmbedModel] = useState(baseEmbedModel);
   const [embedApiKey, setEmbedApiKey] = useState('');
@@ -79,13 +126,121 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
   const [reindexing, setReindexing] = useState(false);
   const [err, setErr] = useState('');
 
+  const [localEmbed, setLocalEmbed] = useState<LocalEmbedStatus | null>(
+    () => memStatus?.localEmbed ?? memStatus?.semantic?.local ?? null
+  );
+  const [localEmbedLoading, setLocalEmbedLoading] = useState(false);
+  const [installingModelId, setInstallingModelId] = useState<string | null>(null);
+  const [cancellingInstall, setCancellingInstall] = useState(false);
+  const [switchingModelId, setSwitchingModelId] = useState<string | null>(null);
+  const [uninstallingModelId, setUninstallingModelId] = useState<string | null>(null);
+  const [unloadingServer, setUnloadingServer] = useState(false);
+
+  const mountedRef = useRef(true);
+  const lastLocalEmbedSeqRef = useRef(0);
+  const lastStatusLocalEmbedRef = useRef<LocalEmbedStatus | null>(null);
+  const prevInstallRef = useRef<{ active: boolean; modelId?: string }>({
+    active: Boolean((memStatus?.localEmbed ?? memStatus?.semantic?.local)?.install?.active),
+    modelId: (memStatus?.localEmbed ?? memStatus?.semantic?.local)?.install?.modelId,
+  });
+  const cancelRequestedRef = useRef(false);
+  const callbacksRef = useRef({ lang, onRefreshAll, onReloadSettings, onToast });
+  callbacksRef.current = { lang, onRefreshAll, onReloadSettings, onToast };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const applyLocalEmbedStatus = useCallback(
+    (next: LocalEmbedStatus, source: 'sse' | 'status' | 'action' = 'action') => {
+      const prev = prevInstallRef.current;
+      const isActive = Boolean(next.install?.active);
+
+      if (source === 'status' && prev.active && !isActive) {
+        const hasErr = Boolean(next.install?.error) || next.install?.stage === 'error';
+        const targetInstalled =
+          !prev.modelId || next.models.some((m) => m.id === prev.modelId && m.installed);
+        if (!hasErr && !cancelRequestedRef.current && !targetInstalled) {
+          // Ignore a stale pre-install /api/memory/status snapshot while an install is active.
+          return;
+        }
+      }
+
+      prevInstallRef.current = { active: isActive, modelId: next.install?.modelId };
+      setLocalEmbed(next);
+
+      if (prev.active && !isActive) {
+        const {
+          lang: curLang,
+          onRefreshAll: refreshAll,
+          onReloadSettings: reloadSettings,
+          onToast: toast,
+        } = callbacksRef.current;
+        if (cancelRequestedRef.current) {
+          cancelRequestedRef.current = false;
+          void refreshAll();
+          return;
+        }
+        const hasErr = Boolean(next.install?.error) || next.install?.stage === 'error';
+        if (!hasErr) {
+          void Promise.all([reloadSettings().catch(() => {}), refreshAll()]);
+          toast(translate(curLang, 'memLocalInstallDone'));
+        }
+      }
+    },
+    []
+  );
+
+  const statusLocalEmbed = memStatus?.localEmbed ?? memStatus?.semantic?.local ?? null;
+
+  useEffect(() => {
+    if (!statusLocalEmbed || statusLocalEmbed === lastStatusLocalEmbedRef.current) return;
+    lastStatusLocalEmbedRef.current = statusLocalEmbed;
+    applyLocalEmbedStatus(statusLocalEmbed, 'status');
+  }, [statusLocalEmbed, applyLocalEmbedStatus]);
+
+  useEffect(() => {
+    if (!localEmbedEvent || localEmbedEvent.seq === lastLocalEmbedSeqRef.current) return;
+    lastLocalEmbedSeqRef.current = localEmbedEvent.seq;
+    applyLocalEmbedStatus(localEmbedEvent.status, 'sse');
+  }, [localEmbedEvent, applyLocalEmbedStatus]);
+
+  useEffect(() => {
+    if (!active || embedMode !== 'local' || localEmbed !== null) return;
+    let cancelled = false;
+    setLocalEmbedLoading(true);
+    fetchLocalEmbedStatus()
+      .then((st) => {
+        if (!cancelled && mountedRef.current) {
+          applyLocalEmbedStatus(st, 'status');
+        }
+      })
+      .catch(() => {
+        // Endpoint may be unavailable on older servers.
+      })
+      .finally(() => {
+        if (!cancelled && mountedRef.current) {
+          setLocalEmbedLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, embedMode, localEmbed, applyLocalEmbedStatus]);
+
   const resetDraft = useCallback(() => {
     setCoexistence(baseCoexistence);
     setDreamEnabled(baseDreamEnabled);
     setDreamDailyAt(baseDreamDailyAt);
     setDreamModel(baseDreamModel);
     setDreamMinMsgs(baseDreamMinMsgs);
-    setEmbedEnabled(baseEmbedEnabled);
+    setEmbedMode(baseEmbedMode);
+    setEmbedLocalModel(baseEmbedLocalModel);
+    setEmbedIdleSec(baseEmbedIdleSec);
+    setEmbedMirrorUrl(baseEmbedMirrorUrl);
     setEmbedBaseUrl(baseEmbedBaseUrl);
     setEmbedModel(baseEmbedModel);
     setEmbedApiKey('');
@@ -99,7 +254,10 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
     baseDreamDailyAt,
     baseDreamModel,
     baseDreamMinMsgs,
-    baseEmbedEnabled,
+    baseEmbedMode,
+    baseEmbedLocalModel,
+    baseEmbedIdleSec,
+    baseEmbedMirrorUrl,
     baseEmbedBaseUrl,
     baseEmbedModel,
     baseSnapshotMaxChars,
@@ -113,7 +271,10 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
       setDreamDailyAt(baseDreamDailyAt);
       setDreamModel(baseDreamModel);
       setDreamMinMsgs(baseDreamMinMsgs);
-      setEmbedEnabled(baseEmbedEnabled);
+      setEmbedMode(baseEmbedMode);
+      setEmbedLocalModel(baseEmbedLocalModel);
+      setEmbedIdleSec(baseEmbedIdleSec);
+      setEmbedMirrorUrl(baseEmbedMirrorUrl);
       setEmbedBaseUrl(baseEmbedBaseUrl);
       setEmbedModel(baseEmbedModel);
       setEmbedApiKey('');
@@ -127,7 +288,10 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
     baseDreamDailyAt,
     baseDreamModel,
     baseDreamMinMsgs,
-    baseEmbedEnabled,
+    baseEmbedMode,
+    baseEmbedLocalModel,
+    baseEmbedIdleSec,
+    baseEmbedMirrorUrl,
     baseEmbedBaseUrl,
     baseEmbedModel,
     baseSnapshotMaxChars,
@@ -141,10 +305,15 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
         dreamDailyAt.trim() !== baseDreamDailyAt ||
         dreamModel.trim() !== baseDreamModel ||
         dreamMinMsgs.trim() !== baseDreamMinMsgs ||
-        embedEnabled !== baseEmbedEnabled ||
-        embedBaseUrl.trim() !== baseEmbedBaseUrl ||
-        embedModel.trim() !== baseEmbedModel ||
-        embedApiKey.trim() !== '' ||
+        embedMode !== baseEmbedMode ||
+        (embedMode === 'local' &&
+          (embedLocalModel !== baseEmbedLocalModel ||
+            embedIdleSec.trim() !== baseEmbedIdleSec ||
+            embedMirrorUrl.trim() !== baseEmbedMirrorUrl)) ||
+        (embedMode === 'custom' &&
+          (embedBaseUrl.trim() !== baseEmbedBaseUrl ||
+            embedModel.trim() !== baseEmbedModel ||
+            embedApiKey.trim() !== '')) ||
         snapshotMaxChars.trim() !== baseSnapshotMaxChars ||
         disableClaudeAuto !== baseDisableClaudeAuto)
   );
@@ -157,6 +326,40 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
     setSaving(true);
     setErr('');
     try {
+      let embeddingPayload: MemoryEmbeddingConfig;
+      if (embedMode === 'off') {
+        embeddingPayload = {
+          enabled: false,
+          provider: baseCfg.embedding?.provider === 'local' ? 'local' : 'custom',
+        };
+      } else if (embedMode === 'local') {
+        const rawIdle = embedIdleSec.trim();
+        const parsedIdle = rawIdle === '' ? 0 : Number.parseInt(rawIdle, 10);
+        if (
+          !Number.isFinite(parsedIdle) ||
+          parsedIdle < 0 ||
+          parsedIdle > MAX_LOCAL_EMBED_IDLE_SEC
+        ) {
+          setErr(translate(lang, 'memLocalIdleRangeErr'));
+          return false;
+        }
+        embeddingPayload = {
+          enabled: true,
+          provider: 'local',
+          localModel: embedLocalModel || DEFAULT_LOCAL_EMBED_MODEL,
+          idleTimeoutSec: parsedIdle,
+          mirrorUrl: embedMirrorUrl.trim(),
+        };
+      } else {
+        embeddingPayload = {
+          enabled: true,
+          provider: 'custom',
+          baseUrl: embedBaseUrl.trim() || undefined,
+          model: embedModel.trim() || undefined,
+          ...(embedApiKey.trim() ? { apiKey: embedApiKey.trim() } : {}),
+        };
+      }
+
       const parsedMin = parseInt(dreamMinMsgs.trim(), 10);
       const parsedSnap = parseInt(snapshotMaxChars.trim(), 10);
       const memoryPayload: MemoryConfig = {
@@ -170,12 +373,7 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
           model: dreamModel.trim() || undefined,
           ...(Number.isFinite(parsedMin) && parsedMin > 0 ? { minNewMessages: parsedMin } : {}),
         },
-        embedding: {
-          enabled: embedEnabled,
-          baseUrl: embedBaseUrl.trim() || undefined,
-          model: embedModel.trim() || undefined,
-          ...(embedApiKey.trim() ? { apiKey: embedApiKey.trim() } : {}),
-        },
+        embedding: embeddingPayload,
       };
       const next = await api<SettingsData>('/api/settings', {
         method: 'PUT',
@@ -195,6 +393,7 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
     }
   }, [
     baseCfg.enabled,
+    baseCfg.embedding?.provider,
     coexistence,
     disableClaudeAuto,
     dreamDailyAt,
@@ -203,7 +402,10 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
     dreamModel,
     embedApiKey,
     embedBaseUrl,
-    embedEnabled,
+    embedIdleSec,
+    embedLocalModel,
+    embedMirrorUrl,
+    embedMode,
     embedModel,
     lang,
     onRefreshAll,
@@ -220,6 +422,153 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
       resetConfigRef.current = null;
     };
   }, [saveConfigRef, resetConfigRef, saveConfig, resetDraft]);
+
+  const handleInstallLocalModel = useCallback(
+    async (modelId: string) => {
+      setInstallingModelId(modelId);
+      setErr('');
+      cancelRequestedRef.current = false;
+      const seqBefore = lastLocalEmbedSeqRef.current;
+      try {
+        const st = await installLocalEmbed({
+          modelId,
+          mirrorUrl: embedMirrorUrl.trim() || undefined,
+          activate: true,
+        });
+        if (!mountedRef.current) return;
+        setEmbedMode('local');
+        setEmbedLocalModel(modelId);
+        if (lastLocalEmbedSeqRef.current === seqBefore) {
+          applyLocalEmbedStatus(st);
+        }
+      } catch (e) {
+        if (mountedRef.current && e instanceof Error && e.message !== 'unauthorized') {
+          setErr(e.message);
+        }
+      } finally {
+        if (mountedRef.current) setInstallingModelId(null);
+      }
+    },
+    [applyLocalEmbedStatus, embedMirrorUrl]
+  );
+
+  const handleCancelLocalInstall = useCallback(async () => {
+    setCancellingInstall(true);
+    setErr('');
+    cancelRequestedRef.current = true;
+    const seqBefore = lastLocalEmbedSeqRef.current;
+    try {
+      const res = await cancelLocalEmbedInstall();
+      if (!mountedRef.current) return;
+      if (res?.status && lastLocalEmbedSeqRef.current === seqBefore) {
+        applyLocalEmbedStatus(res.status);
+      }
+    } catch (e) {
+      cancelRequestedRef.current = false;
+      if (mountedRef.current && e instanceof Error && e.message !== 'unauthorized') {
+        setErr(e.message);
+      }
+    } finally {
+      if (mountedRef.current) setCancellingInstall(false);
+    }
+  }, [applyLocalEmbedStatus]);
+
+  const handleUseLocalModel = useCallback(
+    async (model: LocalEmbedModelInfo) => {
+      setSwitchingModelId(model.id);
+      setErr('');
+      try {
+        const next = await api<SettingsData>('/api/settings', {
+          method: 'PUT',
+          body: {
+            memory: {
+              embedding: {
+                enabled: true,
+                provider: 'local',
+                localModel: model.id,
+              },
+            },
+          },
+        });
+        if (!mountedRef.current) return;
+        onSettingsUpdated(next);
+        setEmbedMode('local');
+        setEmbedLocalModel(model.id);
+        onToast(translate(lang, 'memLocalModelSwitched', { name: model.name }));
+        await onRefreshAll();
+      } catch (e) {
+        if (mountedRef.current && e instanceof Error && e.message !== 'unauthorized') {
+          setErr(e.message);
+        }
+      } finally {
+        if (mountedRef.current) setSwitchingModelId(null);
+      }
+    },
+    [lang, onRefreshAll, onSettingsUpdated, onToast]
+  );
+
+  const executeUninstallLocalModel = useCallback(
+    async (model: LocalEmbedModelInfo) => {
+      setUninstallingModelId(model.id);
+      setErr('');
+      try {
+        const st = await uninstallLocalEmbed({ modelId: model.id });
+        if (!mountedRef.current) return;
+        applyLocalEmbedStatus(st);
+        if (model.active) {
+          setEmbedMode('off');
+        }
+        onToast(translate(lang, 'memLocalUninstalled', { name: model.name }));
+        await Promise.all([onReloadSettings().catch(() => {}), onRefreshAll()]);
+      } catch (e) {
+        if (mountedRef.current && e instanceof Error && e.message !== 'unauthorized') {
+          setErr(e.message);
+        }
+      } finally {
+        if (mountedRef.current) setUninstallingModelId(null);
+      }
+    },
+    [applyLocalEmbedStatus, lang, onRefreshAll, onReloadSettings, onToast]
+  );
+
+  const handleUninstallLocalModel = useCallback(
+    (model: LocalEmbedModelInfo) => {
+      const desc = model.active
+        ? translate(lang, 'memLocalUninstallActiveDesc', { name: model.name })
+        : translate(lang, 'memLocalUninstallDesc', { name: model.name });
+      if (onConfirm) {
+        onConfirm({
+          title: translate(lang, 'memLocalUninstallTitle'),
+          text: desc,
+          okText: translate(lang, 'memLocalUninstallBtn'),
+          okClass: 'bad',
+          onOk: () => executeUninstallLocalModel(model),
+        });
+      } else {
+        void executeUninstallLocalModel(model);
+      }
+    },
+    [executeUninstallLocalModel, lang, onConfirm]
+  );
+
+  const handleUnloadLocalServer = useCallback(async () => {
+    setUnloadingServer(true);
+    setErr('');
+    try {
+      const res = await stopLocalEmbedServer();
+      if (!mountedRef.current) return;
+      if (res?.status) {
+        applyLocalEmbedStatus(res.status);
+      }
+      onToast(translate(lang, 'memLocalUnloaded'));
+    } catch (e) {
+      if (mountedRef.current && e instanceof Error && e.message !== 'unauthorized') {
+        setErr(e.message);
+      }
+    } finally {
+      if (mountedRef.current) setUnloadingServer(false);
+    }
+  }, [applyLocalEmbedStatus, lang, onToast]);
 
   const handleRunDream = async () => {
     setDreamRunning(true);
@@ -378,21 +727,57 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
       </div>
 
       <div className="mem-cfg-sec">
-        <div className="mem-toggle-row">
-          <label htmlFor="sMemEmbedEnable">{t('memEmbedEnable')}</label>
-          <button
-            type="button"
-            id="sMemEmbedEnable"
-            role="switch"
-            aria-checked={embedEnabled}
-            className={`sw${embedEnabled ? ' on' : ''}`}
-            onClick={() => {
-              setEmbedEnabled((v) => !v);
+        <div className="mem-cfg-sec-hd">
+          <h3>{t('memEmbedSection')}</h3>
+          <div className="mem-scope-seg" role="radiogroup" aria-label={t('memEmbedSection')}>
+            {EMBED_MODES.map(([mode, lblKey]) => (
+              <button
+                key={mode}
+                type="button"
+                id={`sMemEmbedMode_${mode}`}
+                role="radio"
+                aria-checked={embedMode === mode}
+                className={`mp${embedMode === mode ? ' on' : ''}`}
+                onClick={() => {
+                  setEmbedMode(mode);
+                  setTouched(true);
+                }}
+              >
+                {t(lblKey)}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {embedMode === 'local' && (
+          <LocalEmbedSection
+            localEmbed={localEmbed}
+            loading={localEmbedLoading}
+            idleSec={embedIdleSec}
+            mirrorUrl={embedMirrorUrl}
+            installingModelId={installingModelId}
+            cancellingInstall={cancellingInstall}
+            switchingModelId={switchingModelId}
+            uninstallingModelId={uninstallingModelId}
+            unloadingServer={unloadingServer}
+            lang={lang}
+            onIdleSecChange={(val) => {
+              setEmbedIdleSec(val);
               setTouched(true);
             }}
+            onMirrorUrlChange={(val) => {
+              setEmbedMirrorUrl(val);
+              setTouched(true);
+            }}
+            onInstallModel={(id) => void handleInstallLocalModel(id)}
+            onCancelInstall={() => void handleCancelLocalInstall()}
+            onUseModel={(m) => void handleUseLocalModel(m)}
+            onUninstallModel={handleUninstallLocalModel}
+            onUnloadServer={() => void handleUnloadLocalServer()}
           />
-        </div>
-        {embedEnabled && (
+        )}
+
+        {embedMode === 'custom' && (
           <div className="set-stack">
             <div className="two">
               <div className="fld">

@@ -420,12 +420,58 @@ export interface MemoryItem {
   updatedAt?: string;
 }
 
+export type MemoryEmbedProvider = 'local' | 'custom';
+
+export interface LocalEmbedModelInfo {
+  id: string;
+  name: string;
+  filename: string;
+  sizeBytes: number;
+  dims: number;
+  contextLen: number;
+  recommended?: boolean;
+  installed: boolean;
+  active?: boolean;
+}
+
+export interface LocalEmbedInstallState {
+  active: boolean;
+  modelId?: string;
+  stage?: 'runtime' | 'extracting' | 'model' | 'verifying' | 'indexing' | 'error' | string;
+  bytesDone?: number;
+  bytesTotal?: number;
+  error?: string;
+}
+
+export interface LocalEmbedStatus {
+  supported: boolean;
+  platform?: string;
+  runtimeTag?: string;
+  runtimeInstalled: boolean;
+  runtimeBytes?: number;
+  running: boolean;
+  runningModel?: string;
+  idleTimeoutSec: number;
+  install?: LocalEmbedInstallState;
+  models: LocalEmbedModelInfo[];
+}
+
+export interface LocalEmbedStatusEvent {
+  seq: number;
+  status: LocalEmbedStatus;
+}
+
 export interface MemorySemanticStatus {
   enabled?: boolean;
+  provider?: MemoryEmbedProvider | string;
   modelReady?: boolean;
   indexReady?: boolean;
   active?: boolean;
   model?: string;
+  embeddedChunks?: number;
+  totalChunks?: number;
+  error?: string;
+  local?: LocalEmbedStatus;
 }
 
 export interface MemoryResponse {
@@ -448,9 +494,14 @@ export interface MemoryDreamConfig {
 
 export interface MemoryEmbeddingConfig {
   enabled?: boolean;
+  provider?: MemoryEmbedProvider | string;
+  localModel?: string;
+  idleTimeoutSec?: number;
+  mirrorUrl?: string;
   baseUrl?: string;
   apiKey?: string;
   hasApiKey?: boolean;
+  clearApiKey?: boolean;
   model?: string;
 }
 
@@ -486,6 +537,7 @@ export interface MemoryStatus {
   chunkCount?: number;
   counts?: MemoryCounts;
   semantic?: MemorySemanticStatus;
+  localEmbed?: LocalEmbedStatus;
   magpie?: MemoryMagpieInfo;
   recentDreams?: MemoryDreamEntry[];
 }

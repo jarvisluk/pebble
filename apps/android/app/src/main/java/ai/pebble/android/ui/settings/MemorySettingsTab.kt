@@ -68,11 +68,15 @@ fun MemorySettingsTab(
     var cfgDreamEnabled by remember { mutableStateOf(false) }
     var cfgDreamDailyAt by remember { mutableStateOf("03:00") }
     var cfgDreamModel by remember { mutableStateOf("") }
-    var cfgEmbEnabled by remember { mutableStateOf(false) }
+    var cfgEmbMode by remember { mutableStateOf("off") }
+    var cfgEmbLocalModel by remember { mutableStateOf("embeddinggemma-300m") }
+    var cfgEmbIdleTimeoutSec by remember { mutableStateOf("300") }
+    var cfgEmbMirrorUrl by remember { mutableStateOf("") }
     var cfgEmbBaseUrl by remember { mutableStateOf("") }
     var cfgEmbModel by remember { mutableStateOf("") }
     var cfgEmbApiKey by remember { mutableStateOf("") }
     var cfgTouched by remember { mutableStateOf(false) }
+    var prevLocalInstallActive by remember { mutableStateOf(false) }
 
     // Card 4: Memory Items Browser
     var mem by remember { mutableStateOf<MemoryList?>(null) }
@@ -87,6 +91,12 @@ fun MemorySettingsTab(
 
     fun rtrim(x: String) = x.replace(Regex("\\s+$"), "")
 
+    fun effectiveLocalModel(cfg: MemoryConfig?): String =
+        cfg?.embedding?.localModel.orEmpty().trim().ifBlank { "embeddinggemma-300m" }
+
+    fun effectiveIdleTimeout(cfg: MemoryConfig?): Int =
+        cfg?.embedding?.idleTimeoutSec?.takeIf { it > 0 } ?: 300
+
     fun syncUserMd() {
         if (!userMdTouched) {
             userMd = store.settings?.sharedUserMd.orEmpty()
@@ -99,7 +109,10 @@ fun MemorySettingsTab(
             cfgDreamEnabled = cfg.dream?.enabled ?: false
             cfgDreamDailyAt = cfg.dream?.dailyAt.orEmpty().ifBlank { "03:00" }
             cfgDreamModel = cfg.dream?.model.orEmpty()
-            cfgEmbEnabled = cfg.embedding?.enabled == true
+            cfgEmbMode = resolveEmbeddingMode(cfg.embedding)
+            cfgEmbLocalModel = effectiveLocalModel(cfg)
+            cfgEmbIdleTimeoutSec = effectiveIdleTimeout(cfg).toString()
+            cfgEmbMirrorUrl = cfg.embedding?.mirrorUrl.orEmpty()
             cfgEmbBaseUrl = cfg.embedding?.baseUrl.orEmpty()
             cfgEmbModel = cfg.embedding?.model.orEmpty()
             cfgEmbApiKey = ""
@@ -118,12 +131,18 @@ fun MemorySettingsTab(
 
     fun isConfigDirty(): Boolean {
         val cfg = currentBaseCfg()
+        val baseIdle = effectiveIdleTimeout(cfg)
+        val idleTrim = cfgEmbIdleTimeoutSec.trim()
+        val idleDirty = if (idleTrim.isEmpty()) baseIdle != 300 else idleTrim.toIntOrNull() != baseIdle
         return cfgTouched && (
             cfgCoexistence != (cfg?.coexistence?.takeIf { it == "auto" || it == "isolated" } ?: "auto") ||
                 cfgDreamEnabled != (cfg?.dream?.enabled ?: false) ||
                 cfgDreamDailyAt.trim() != (cfg?.dream?.dailyAt.orEmpty().ifBlank { "03:00" }) ||
                 cfgDreamModel.trim() != cfg?.dream?.model.orEmpty().trim() ||
-                cfgEmbEnabled != (cfg?.embedding?.enabled == true) ||
+                cfgEmbMode != resolveEmbeddingMode(cfg?.embedding) ||
+                cfgEmbLocalModel.trim().ifEmpty { "embeddinggemma-300m" } != effectiveLocalModel(cfg) ||
+                idleDirty ||
+                cfgEmbMirrorUrl.trim() != cfg?.embedding?.mirrorUrl.orEmpty().trim() ||
                 cfgEmbBaseUrl.trim() != cfg?.embedding?.baseUrl.orEmpty().trim() ||
                 cfgEmbModel.trim() != cfg?.embedding?.model.orEmpty().trim() ||
                 cfgEmbApiKey.trim().isNotEmpty()
@@ -145,6 +164,9 @@ fun MemorySettingsTab(
         runCatching { store.fetchMemoryStatus() }.getOrNull()?.let { st ->
             memStatus = st
             syncConfig(store.settings?.memory ?: st.config)
+            if (st.localEmbed == null && st.semantic?.local == null && store.localEmbedStatus == null) {
+                runCatching { store.fetchLocalEmbedStatus() }
+            }
         }
     }
 
@@ -200,6 +222,12 @@ fun MemorySettingsTab(
     suspend fun saveConfig(): Boolean {
         onError("")
         onSaved("")
+        val idleTrim = cfgEmbIdleTimeoutSec.trim()
+        val idleVal = if (idleTrim.isEmpty()) 300 else idleTrim.toIntOrNull()
+        if (idleVal == null || idleVal < 0 || idleVal > 3600) {
+            onError(store.t("memLocalIdleInvalid"))
+            return false
+        }
         busy = "mem:config"
         return try {
             val baseCfg = currentBaseCfg()
@@ -209,8 +237,18 @@ fun MemorySettingsTab(
                 "model" to cfgDreamModel.trim(),
             )
             baseCfg?.dream?.minNewMessages?.let { dreamMap["minNewMessages"] = it }
+            val enabled = cfgEmbMode != "off"
+            val provider = when (cfgEmbMode) {
+                "local" -> "local"
+                "custom" -> "custom"
+                else -> baseCfg?.embedding?.provider?.takeIf { it == "local" || it == "custom" } ?: "custom"
+            }
             val embMap = mutableMapOf<String, Any?>(
-                "enabled" to cfgEmbEnabled,
+                "enabled" to enabled,
+                "provider" to provider,
+                "localModel" to cfgEmbLocalModel.trim().ifEmpty { "embeddinggemma-300m" },
+                "idleTimeoutSec" to idleVal,
+                "mirrorUrl" to cfgEmbMirrorUrl.trim(),
                 "baseUrl" to cfgEmbBaseUrl.trim(),
                 "model" to cfgEmbModel.trim(),
             )
@@ -260,6 +298,34 @@ fun MemorySettingsTab(
     LaunchedEffect(store.settings?.sharedUserMd, store.settings?.memory) {
         syncUserMd()
         syncConfig(store.settings?.memory)
+    }
+
+    LaunchedEffect(store.localEmbedStatus) {
+        val inst = store.localEmbedStatus?.install
+        val active = inst?.active == true
+        val hadActive = prevLocalInstallActive
+        prevLocalInstallActive = active
+        if (active && !cfgTouched && cfgEmbMode == "off") {
+            cfgEmbMode = "local"
+        }
+        if (hadActive && !active && inst?.error.isNullOrBlank()) {
+            runCatching { store.loadSettings(fresh = true) }
+            val freshCfg = store.settings?.memory
+            if (freshCfg != null) {
+                if (!cfgTouched) {
+                    syncConfig(freshCfg)
+                } else {
+                    val freshMode = resolveEmbeddingMode(freshCfg.embedding)
+                    if (freshMode == "local") {
+                        cfgEmbMode = freshMode
+                        cfgEmbLocalModel = effectiveLocalModel(freshCfg)
+                        cfgEmbMirrorUrl = freshCfg.embedding?.mirrorUrl.orEmpty()
+                        if (!isConfigDirty()) cfgTouched = false
+                    }
+                }
+            }
+            loadStatus()
+        }
     }
 
     LaunchedEffect(store.isConnected) {
@@ -359,16 +425,20 @@ fun MemorySettingsTab(
     // Card 3: Pebble Memory Settings & Maintenance
     val liveBaseCfg = currentBaseCfg()
     val hasSavedEmbeddingApiKey = (liveBaseCfg?.embedding?.hasApiKey == true) || !liveBaseCfg?.embedding?.apiKey.isNullOrBlank()
+    val liveLocalEmbedStatus = store.localEmbedStatus ?: memStatus?.localEmbed ?: memStatus?.semantic?.local ?: mem?.semantic?.local
     MemoryMaintenanceCard(
         store = store,
         status = memStatus,
         magpie = memStatus?.magpie ?: mem?.magpie,
         semantic = memStatus?.semantic ?: mem?.semantic,
+        localStatus = liveLocalEmbedStatus,
         coexistence = cfgCoexistence,
         dreamEnabled = cfgDreamEnabled,
         dreamDailyAt = cfgDreamDailyAt,
         dreamModel = cfgDreamModel,
-        embeddingEnabled = cfgEmbEnabled,
+        embeddingMode = cfgEmbMode,
+        embeddingIdleTimeoutSec = cfgEmbIdleTimeoutSec,
+        embeddingMirrorUrl = cfgEmbMirrorUrl,
         embeddingBaseUrl = cfgEmbBaseUrl,
         embeddingModel = cfgEmbModel,
         embeddingApiKey = cfgEmbApiKey,
@@ -379,10 +449,77 @@ fun MemorySettingsTab(
         onDreamEnabledChange = { cfgDreamEnabled = it; cfgTouched = true; onSaved("") },
         onDreamDailyAtChange = { cfgDreamDailyAt = it; cfgTouched = true; onSaved("") },
         onDreamModelChange = { cfgDreamModel = it; cfgTouched = true; onSaved("") },
-        onEmbeddingEnabledChange = { cfgEmbEnabled = it; cfgTouched = true; onSaved("") },
+        onEmbeddingModeChange = { nextMode ->
+            cfgEmbMode = nextMode
+            cfgTouched = true
+            onSaved("")
+            if (nextMode == "local") {
+                if (liveLocalEmbedStatus == null) {
+                    scope.launch { runCatching { store.fetchLocalEmbedStatus() } }
+                } else if (liveLocalEmbedStatus.models.none { it.id == cfgEmbLocalModel && it.installed }) {
+                    liveLocalEmbedStatus.models.firstOrNull { it.installed }?.id?.let { cfgEmbLocalModel = it }
+                }
+            }
+        },
+        onEmbeddingIdleTimeoutChange = { cfgEmbIdleTimeoutSec = it; cfgTouched = true; onSaved("") },
+        onEmbeddingMirrorUrlChange = { cfgEmbMirrorUrl = it; cfgTouched = true; onSaved("") },
         onEmbeddingBaseUrlChange = { cfgEmbBaseUrl = it; cfgTouched = true; onSaved("") },
         onEmbeddingModelChange = { cfgEmbModel = it; cfgTouched = true; onSaved("") },
         onEmbeddingApiKeyChange = { cfgEmbApiKey = it; cfgTouched = true; onSaved("") },
+        onInstallLocalModel = { modelId ->
+            runOp("mem:local:install:$modelId", "opFailed") {
+                store.installLocalEmbed(
+                    modelId = modelId,
+                    mirrorUrl = cfgEmbMirrorUrl.trim(),
+                    activate = true,
+                )
+                store.t("memLocalInstallStarted")
+            }
+        },
+        onUseLocalModel = { modelId ->
+            runOp("mem:local:use:$modelId", "saveFailed") {
+                val embMap = mutableMapOf<String, Any?>(
+                    "enabled" to true,
+                    "provider" to "local",
+                    "localModel" to modelId,
+                )
+                val idleVal = cfgEmbIdleTimeoutSec.trim().toIntOrNull()
+                if (idleVal != null && idleVal in 0..3600) {
+                    embMap["idleTimeoutSec"] = idleVal
+                }
+                store.saveMemoryConfig(mapOf("embedding" to embMap))
+                cfgEmbMode = "local"
+                cfgEmbLocalModel = modelId
+                if (!isConfigDirty()) cfgTouched = false
+                loadStatus()
+                store.t("memLocalActivated")
+            }
+        },
+        onCancelLocalInstall = {
+            runOp("mem:local:cancel", "opFailed") {
+                store.cancelLocalEmbedInstall()
+                loadStatus()
+                store.t("memLocalCancelled")
+            }
+        },
+        onUninstallLocalModel = { modelId ->
+            runOp("mem:local:uninstall:$modelId", "delFailed") {
+                store.uninstallLocalEmbed(modelId = modelId, removeRuntime = false)
+                runCatching { store.loadSettings(fresh = true) }
+                if (!cfgTouched) {
+                    syncConfig(store.settings?.memory)
+                }
+                loadStatus()
+                store.t("memLocalUninstalled")
+            }
+        },
+        onStopLocalServer = {
+            runOp("mem:local:stop", "opFailed") {
+                store.stopLocalEmbedServer()
+                loadStatus()
+                store.t("memLocalUnloaded")
+            }
+        },
         onSaveConfig = { scope.launch { saveConfig() } },
         onRunDream = {
             runOp("mem:dream", "opFailed") {

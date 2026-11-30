@@ -13,18 +13,24 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,15 +41,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ai.pebble.android.data.LocalEmbedInstallState
+import ai.pebble.android.data.LocalEmbedModelInfo
+import ai.pebble.android.data.LocalEmbedStatus
+import ai.pebble.android.data.MemoryEmbeddingConfig
 import ai.pebble.android.data.MemoryMagpieStatus
 import ai.pebble.android.data.MemorySemanticStatus
 import ai.pebble.android.data.MemoryStatusResp
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.ui.theme.CardDivider
+import ai.pebble.android.ui.theme.LoadingContent
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
 import ai.pebble.android.ui.theme.PebbleDimens
@@ -53,6 +65,55 @@ import ai.pebble.android.ui.theme.SectionCard
 import ai.pebble.android.ui.theme.SectionHeader
 import ai.pebble.android.ui.theme.TagPill
 import ai.pebble.android.ui.theme.pebbleFieldColors
+import java.util.Locale
+import kotlin.math.roundToInt
+
+internal fun resolveEmbeddingMode(emb: MemoryEmbeddingConfig?): String {
+    if (emb?.enabled != true) return "off"
+    return if (emb.provider?.trim()?.lowercase() == "local") "local" else "custom"
+}
+
+internal fun formatLocalEmbedModelSpecs(model: LocalEmbedModelInfo): String {
+    val sizePart = when {
+        model.sizeBytes >= 1024L * 1024L * 1024L ->
+            String.format(Locale.US, "~%.1f GB", model.sizeBytes / (1024.0 * 1024.0 * 1024.0))
+        model.sizeBytes > 0L ->
+            "~${(model.sizeBytes.toDouble() / (1024.0 * 1024.0)).roundToInt().coerceAtLeast(1)} MB"
+        else -> ""
+    }
+    val dimsPart = if (model.dims > 0) "${model.dims}d" else ""
+    val ctxPart = when {
+        model.contextLen >= 1024 && model.contextLen % 1024 == 0 -> "${model.contextLen / 1024}K"
+        model.contextLen >= 1000 && model.contextLen % 1000 == 0 -> "${model.contextLen / 1000}K"
+        model.contextLen > 0 -> "${model.contextLen}"
+        else -> ""
+    }
+    return listOf(sizePart, dimsPart, ctxPart).filter { it.isNotEmpty() }.joinToString(" · ")
+}
+
+internal fun formatLocalEmbedProgress(done: Long, total: Long): String {
+    if (total <= 0L) return ""
+    val safeDone = done.coerceAtLeast(0L)
+    val pct = ((safeDone.toDouble() / total.toDouble()).coerceIn(0.0, 1.0) * 100.0).roundToInt()
+    return when {
+        total >= 1024L * 1024L -> {
+            val mb = 1024.0 * 1024.0
+            String.format(Locale.US, "%.1f / %.1f MB (%d%%)", safeDone / mb, total / mb, pct)
+        }
+        total >= 1024L ->
+            String.format(Locale.US, "%d / %d KB (%d%%)", safeDone / 1024L, total / 1024L, pct)
+        else -> "$safeDone / $total B ($pct%)"
+    }
+}
+
+internal fun localEmbedStageKey(stage: String?): String = when (stage?.trim()?.lowercase()) {
+    "runtime" -> "memLocalStageRuntime"
+    "extracting" -> "memLocalStageExtracting"
+    "model" -> "memLocalStageModel"
+    "verifying" -> "memLocalStageVerifying"
+    "indexing" -> "memLocalStageIndexing"
+    else -> "memLocalStageWorking"
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -61,11 +122,14 @@ internal fun MemoryMaintenanceCard(
     status: MemoryStatusResp?,
     magpie: MemoryMagpieStatus?,
     semantic: MemorySemanticStatus?,
+    localStatus: LocalEmbedStatus?,
     coexistence: String,
     dreamEnabled: Boolean,
     dreamDailyAt: String,
     dreamModel: String,
-    embeddingEnabled: Boolean,
+    embeddingMode: String,
+    embeddingIdleTimeoutSec: String,
+    embeddingMirrorUrl: String,
     embeddingBaseUrl: String,
     embeddingModel: String,
     embeddingApiKey: String,
@@ -76,19 +140,77 @@ internal fun MemoryMaintenanceCard(
     onDreamEnabledChange: (Boolean) -> Unit,
     onDreamDailyAtChange: (String) -> Unit,
     onDreamModelChange: (String) -> Unit,
-    onEmbeddingEnabledChange: (Boolean) -> Unit,
+    onEmbeddingModeChange: (String) -> Unit,
+    onEmbeddingIdleTimeoutChange: (String) -> Unit,
+    onEmbeddingMirrorUrlChange: (String) -> Unit,
     onEmbeddingBaseUrlChange: (String) -> Unit,
     onEmbeddingModelChange: (String) -> Unit,
     onEmbeddingApiKeyChange: (String) -> Unit,
+    onInstallLocalModel: (String) -> Unit,
+    onUseLocalModel: (String) -> Unit,
+    onCancelLocalInstall: () -> Unit,
+    onUninstallLocalModel: (String) -> Unit,
+    onStopLocalServer: () -> Unit,
     onSaveConfig: () -> Unit,
     onRunDream: () -> Unit,
     onReindex: () -> Unit,
     onImportMagpie: (String) -> Unit,
 ) {
     val p = LocalPalette.current
-    var embeddingOpen by remember { mutableStateOf(false) }
+    val installActive = localStatus?.install?.active == true
+    var embeddingOpen by remember { mutableStateOf(embeddingMode != "off" || installActive) }
     var dreamsOpen by remember { mutableStateOf(false) }
     var showApiKey by remember { mutableStateOf(false) }
+    var pendingUninstallModel by remember { mutableStateOf<LocalEmbedModelInfo?>(null) }
+
+    LaunchedEffect(embeddingMode, installActive) {
+        if (embeddingMode != "off" || installActive) {
+            embeddingOpen = true
+        }
+    }
+
+    pendingUninstallModel?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingUninstallModel = null },
+            containerColor = p.card,
+            titleContentColor = p.text,
+            textContentColor = p.text2,
+            title = {
+                Text(
+                    text = store.t("memLocalUninstallTitle", mapOf("name" to target.name)),
+                    fontSize = PebbleFont.title,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Text(
+                    text = store.t("memLocalUninstallConfirm"),
+                    fontSize = PebbleFont.body,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = target.id
+                        pendingUninstallModel = null
+                        onUninstallLocalModel(id)
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = p.danger),
+                ) {
+                    Text(
+                        text = store.t("memLocalUninstall"),
+                        fontSize = PebbleFont.body,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingUninstallModel = null }) {
+                    Text(store.t("cancel"), color = p.text2, fontSize = PebbleFont.body)
+                }
+            },
+        )
+    }
 
     SectionHeader(store.t("memSettingsTitle"))
     SectionCard {
@@ -325,66 +447,106 @@ internal fun MemoryMaintenanceCard(
                 )
             }
             AnimatedVisibility(visible = embeddingOpen) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = store.t("memEmbeddingEnabled"),
-                            color = p.text,
-                            fontSize = PebbleFont.secondary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        PebbleSwitch(checked = embeddingEnabled, onCheckedChange = onEmbeddingEnabledChange)
-                    }
-                    Text(store.t("memEmbeddingBaseUrl"), color = p.text2, fontSize = PebbleFont.caption)
-                    OutlinedTextField(
-                        value = embeddingBaseUrl,
-                        onValueChange = onEmbeddingBaseUrlChange,
-                        placeholder = { Text(store.t("memEmbeddingBaseUrlPh"), fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
-                        singleLine = true,
-                        textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
-                        shape = PebbleDimens.rowShape,
-                        colors = pebbleFieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val embedModes = listOf(
+                        "off" to store.t("memEmbedModeOff"),
+                        "local" to store.t("memEmbedModeLocal"),
+                        "custom" to store.t("memEmbedModeCustom"),
                     )
-                    Text(store.t("memEmbeddingModel"), color = p.text2, fontSize = PebbleFont.caption)
-                    OutlinedTextField(
-                        value = embeddingModel,
-                        onValueChange = onEmbeddingModelChange,
-                        placeholder = { Text(store.t("memEmbeddingModelPh"), fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
-                        singleLine = true,
-                        textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
-                        shape = PebbleDimens.rowShape,
-                        colors = pebbleFieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(store.t("memEmbeddingApiKey"), color = p.text2, fontSize = PebbleFont.caption)
-                    OutlinedTextField(
-                        value = embeddingApiKey,
-                        onValueChange = onEmbeddingApiKeyChange,
-                        placeholder = {
-                            Text(
-                                store.t(if (hasSavedEmbeddingApiKey) "memEmbeddingApiKeySetPh" else "memEmbeddingApiKeyPh"),
-                                fontSize = PebbleFont.secondary,
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        embedModes.forEachIndexed { idx, (mode, label) ->
+                            SegmentedButton(
+                                selected = embeddingMode == mode,
+                                onClick = { onEmbeddingModeChange(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(idx, embedModes.size),
+                                label = {
+                                    Text(
+                                        text = label,
+                                        fontSize = PebbleFont.secondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                             )
-                        },
-                        singleLine = true,
-                        visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { showApiKey = !showApiKey }) {
-                                Icon(
-                                    painter = painterResource(if (showApiKey) PebbleIcons.VisibilityOff else PebbleIcons.Visibility),
-                                    contentDescription = store.t(if (showApiKey) "hide" else "show"),
-                                    tint = p.mute,
+                        }
+                    }
+
+                    when (embeddingMode) {
+                        "local" -> {
+                            LocalEmbeddingContent(
+                                store = store,
+                                localStatus = localStatus,
+                                idleTimeoutSec = embeddingIdleTimeoutSec,
+                                mirrorUrl = embeddingMirrorUrl,
+                                busy = busy,
+                                onIdleTimeoutChange = onEmbeddingIdleTimeoutChange,
+                                onMirrorUrlChange = onEmbeddingMirrorUrlChange,
+                                onInstallModel = onInstallLocalModel,
+                                onUseModel = onUseLocalModel,
+                                onCancelInstall = onCancelLocalInstall,
+                                onRequestUninstall = { pendingUninstallModel = it },
+                                onStopServer = onStopLocalServer,
+                            )
+                        }
+                        "custom" -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(store.t("memEmbeddingBaseUrl"), color = p.text2, fontSize = PebbleFont.caption)
+                                OutlinedTextField(
+                                    value = embeddingBaseUrl,
+                                    onValueChange = onEmbeddingBaseUrlChange,
+                                    placeholder = { Text(store.t("memEmbeddingBaseUrlPh"), fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
+                                    singleLine = true,
+                                    textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
+                                    shape = PebbleDimens.rowShape,
+                                    colors = pebbleFieldColors(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Text(store.t("memEmbeddingModel"), color = p.text2, fontSize = PebbleFont.caption)
+                                OutlinedTextField(
+                                    value = embeddingModel,
+                                    onValueChange = onEmbeddingModelChange,
+                                    placeholder = { Text(store.t("memEmbeddingModelPh"), fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
+                                    singleLine = true,
+                                    textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
+                                    shape = PebbleDimens.rowShape,
+                                    colors = pebbleFieldColors(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Text(store.t("memEmbeddingApiKey"), color = p.text2, fontSize = PebbleFont.caption)
+                                OutlinedTextField(
+                                    value = embeddingApiKey,
+                                    onValueChange = onEmbeddingApiKeyChange,
+                                    placeholder = {
+                                        Text(
+                                            store.t(if (hasSavedEmbeddingApiKey) "memEmbeddingApiKeySetPh" else "memEmbeddingApiKeyPh"),
+                                            fontSize = PebbleFont.secondary,
+                                        )
+                                    },
+                                    singleLine = true,
+                                    visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { showApiKey = !showApiKey }) {
+                                            Icon(
+                                                painter = painterResource(if (showApiKey) PebbleIcons.VisibilityOff else PebbleIcons.Visibility),
+                                                contentDescription = store.t(if (showApiKey) "hide" else "show"),
+                                                tint = p.mute,
+                                            )
+                                        }
+                                    },
+                                    shape = PebbleDimens.rowShape,
+                                    colors = pebbleFieldColors(),
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
                             }
-                        },
-                        shape = PebbleDimens.rowShape,
-                        colors = pebbleFieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                        }
+                        else -> {
+                            Text(
+                                text = store.t("memEmbedOffHint"),
+                                color = p.mute,
+                                fontSize = PebbleFont.caption,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -454,6 +616,318 @@ internal fun MemoryMaintenanceCard(
                             Text(store.t("memImporting"), color = p.text, fontSize = PebbleFont.secondary)
                         } else {
                             Text(store.t("memImportAll"), color = p.text, fontSize = PebbleFont.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LocalEmbeddingContent(
+    store: PebbleStore,
+    localStatus: LocalEmbedStatus?,
+    idleTimeoutSec: String,
+    mirrorUrl: String,
+    busy: String,
+    onIdleTimeoutChange: (String) -> Unit,
+    onMirrorUrlChange: (String) -> Unit,
+    onInstallModel: (String) -> Unit,
+    onUseModel: (String) -> Unit,
+    onCancelInstall: () -> Unit,
+    onRequestUninstall: (LocalEmbedModelInfo) -> Unit,
+    onStopServer: () -> Unit,
+) {
+    val p = LocalPalette.current
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            text = store.t("memLocalHint"),
+            color = p.mute,
+            fontSize = PebbleFont.caption,
+        )
+
+        if (localStatus == null) {
+            Text(
+                text = store.t("loading"),
+                color = p.mute,
+                fontSize = PebbleFont.secondary,
+            )
+        } else {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                TagPill(
+                    text = store.t(if (localStatus.runtimeInstalled) "memLocalRuntimeReady" else "memLocalRuntimeMissing"),
+                    bg = if (localStatus.runtimeInstalled) p.sage else p.s1,
+                    fg = if (localStatus.runtimeInstalled) p.sageInk else p.text2,
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                )
+                TagPill(
+                    text = store.t(if (localStatus.running) "memLocalRunning" else "memLocalIdle"),
+                    bg = if (localStatus.running) p.sage else p.s1,
+                    fg = if (localStatus.running) p.sageInk else p.text2,
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                )
+                if (localStatus.running) {
+                    OutlinedButton(
+                        onClick = onStopServer,
+                        enabled = busy.isEmpty(),
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    ) {
+                        LoadingContent(loading = busy == "mem:local:stop", color = p.accent) {
+                            Text(store.t("memLocalUnload"), color = p.text, fontSize = PebbleFont.secondary)
+                        }
+                    }
+                }
+            }
+
+            if (!localStatus.supported) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = p.pink,
+                    shape = PebbleDimens.rowShape,
+                ) {
+                    Text(
+                        text = store.t("memLocalUnsupported"),
+                        color = p.pinkInk,
+                        fontSize = PebbleFont.secondary,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+
+            val install = localStatus.install
+            val anyInstallActive = install?.active == true
+            localStatus.models.forEach { model ->
+                LocalEmbedModelCard(
+                    store = store,
+                    model = model,
+                    supported = localStatus.supported,
+                    runtimeInstalled = localStatus.runtimeInstalled,
+                    install = install,
+                    anyInstallActive = anyInstallActive,
+                    busy = busy,
+                    onInstall = { onInstallModel(model.id) },
+                    onUse = { onUseModel(model.id) },
+                    onCancel = onCancelInstall,
+                    onRequestUninstall = { onRequestUninstall(model) },
+                )
+            }
+
+            val installError = install?.error?.trim().orEmpty()
+            if (installError.isNotEmpty()) {
+                Text(
+                    text = installError,
+                    color = p.danger,
+                    fontSize = PebbleFont.secondary,
+                )
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(store.t("memLocalIdleTimeout"), color = p.text2, fontSize = PebbleFont.caption)
+            OutlinedTextField(
+                value = idleTimeoutSec,
+                onValueChange = { next ->
+                    if (next.all { it.isDigit() } && next.length <= 4) {
+                        onIdleTimeoutChange(next)
+                    }
+                },
+                placeholder = { Text("300", fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
+                shape = PebbleDimens.rowShape,
+                colors = pebbleFieldColors(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(store.t("memLocalIdleHint"), color = p.mute, fontSize = PebbleFont.caption)
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(store.t("memLocalMirrorUrl"), color = p.text2, fontSize = PebbleFont.caption)
+            OutlinedTextField(
+                value = mirrorUrl,
+                onValueChange = onMirrorUrlChange,
+                placeholder = { Text(store.t("memLocalMirrorUrlPh"), fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
+                singleLine = true,
+                textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
+                shape = PebbleDimens.rowShape,
+                colors = pebbleFieldColors(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LocalEmbedModelCard(
+    store: PebbleStore,
+    model: LocalEmbedModelInfo,
+    supported: Boolean,
+    runtimeInstalled: Boolean,
+    install: LocalEmbedInstallState?,
+    anyInstallActive: Boolean,
+    busy: String,
+    onInstall: () -> Unit,
+    onUse: () -> Unit,
+    onCancel: () -> Unit,
+    onRequestUninstall: () -> Unit,
+) {
+    val p = LocalPalette.current
+    val activeInstall = install?.takeIf { it.active && it.modelId == model.id }
+    val specs = formatLocalEmbedModelSpecs(model)
+    val canAct = busy.isEmpty() && !anyInstallActive
+    val isReady = model.installed && runtimeInstalled
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = p.s1,
+        shape = PebbleDimens.rowShape,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = model.name,
+                color = p.text,
+                fontSize = PebbleFont.body,
+                fontWeight = FontWeight.SemiBold,
+            )
+
+            if (model.recommended || model.installed || model.active) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (model.recommended) {
+                        TagPill(
+                            text = store.t("memLocalRecommended"),
+                            bg = p.s2,
+                            fg = p.text,
+                        )
+                    }
+                    if (model.installed) {
+                        TagPill(
+                            text = store.t("memLocalInstalled"),
+                            bg = p.card,
+                            fg = p.text2,
+                        )
+                    }
+                    if (model.active) {
+                        TagPill(
+                            text = store.t("memLocalActive"),
+                            bg = p.sage,
+                            fg = p.sageInk,
+                        )
+                    }
+                }
+            }
+
+            if (specs.isNotEmpty()) {
+                Text(
+                    text = specs,
+                    color = p.mute,
+                    fontSize = PebbleFont.caption,
+                    fontFamily = MonoFont,
+                )
+            }
+
+            if (activeInstall != null) {
+                val stageLabel = store.t(localEmbedStageKey(activeInstall.stage))
+                val progressText = formatLocalEmbedProgress(activeInstall.bytesDone, activeInstall.bytesTotal)
+                val determinate = activeInstall.bytesTotal > 0L && (activeInstall.stage == "runtime" || activeInstall.stage == "model")
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = stageLabel,
+                        color = p.text2,
+                        fontSize = PebbleFont.secondary,
+                    )
+                    if (progressText.isNotEmpty()) {
+                        Text(
+                            text = progressText,
+                            color = p.mute,
+                            fontSize = PebbleFont.caption,
+                            fontFamily = MonoFont,
+                            modifier = Modifier.align(Alignment.CenterVertically),
+                        )
+                    }
+                }
+
+                if (determinate) {
+                    val fraction = (activeInstall.bytesDone.toFloat() / activeInstall.bytesTotal.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = p.accent,
+                        trackColor = p.s2,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = p.accent,
+                        trackColor = p.s2,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onCancel,
+                    enabled = busy.isEmpty(),
+                ) {
+                    LoadingContent(loading = busy == "mem:local:cancel", color = p.accent) {
+                        Text(store.t("cancel"), color = p.text, fontSize = PebbleFont.secondary)
+                    }
+                }
+            } else {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!isReady) {
+                        Button(
+                            onClick = onInstall,
+                            enabled = canAct && (supported || runtimeInstalled),
+                            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
+                        ) {
+                            LoadingContent(loading = busy == "mem:local:install:${model.id}", color = p.onAccent) {
+                                Text(store.t("memLocalInstallEnable"), fontSize = PebbleFont.secondary)
+                            }
+                        }
+                    } else if (!model.active) {
+                        OutlinedButton(
+                            onClick = onUse,
+                            enabled = canAct,
+                        ) {
+                            LoadingContent(loading = busy == "mem:local:use:${model.id}", color = p.accent) {
+                                Text(store.t("memLocalUse"), color = p.text, fontSize = PebbleFont.secondary)
+                            }
+                        }
+                    }
+                    if (model.installed) {
+                        TextButton(
+                            onClick = onRequestUninstall,
+                            enabled = canAct,
+                            colors = ButtonDefaults.textButtonColors(contentColor = p.danger),
+                        ) {
+                            LoadingContent(loading = busy == "mem:local:uninstall:${model.id}", color = p.danger) {
+                                Text(store.t("memLocalUninstall"), fontSize = PebbleFont.secondary)
+                            }
                         }
                     }
                 }

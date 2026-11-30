@@ -159,17 +159,26 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		StopOnlyWhenNoWindows: cfg.Desktop.ShouldStopOnlyWhenNoWindows(),
 	}
 	mediaDir := filepath.Join(os.TempDir(), "pebble-media")
+	localEmbedDir := filepath.Join(os.TempDir(), "pebble-local-embed")
 	if store != nil && store.DBPath() != "" && store.DBPath() != ":memory:" {
-		mediaDir = filepath.Join(filepath.Dir(store.DBPath()), "media")
+		stateDir := filepath.Dir(store.DBPath())
+		mediaDir = filepath.Join(stateDir, "media")
+		localEmbedDir = filepath.Join(stateDir, "local-embed")
 	} else if cfg != nil && cfg.StateFile != "" {
-		mediaDir = filepath.Join(filepath.Dir(cfg.StateFile), "media")
+		stateDir := filepath.Dir(cfg.StateFile)
+		mediaDir = filepath.Join(stateDir, "media")
+		localEmbedDir = filepath.Join(stateDir, "local-embed")
 	} else if cfg != nil && cfg.MessagesDir != "" {
-		mediaDir = filepath.Join(filepath.Dir(cfg.MessagesDir), "media")
+		stateDir := filepath.Dir(cfg.MessagesDir)
+		mediaDir = filepath.Join(stateDir, "media")
+		localEmbedDir = filepath.Join(stateDir, "local-embed")
+	} else if cfg != nil && cfg.ProjectRoot != "" {
+		localEmbedDir = filepath.Join(cfg.ProjectRoot, "state", "local-embed")
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	var memStore *memory.Store
 	if wsDir := resolveWorkspacesDir(cfg); wsDir != "" {
-		if ms, err := memory.NewStore(wsDir, store, buildMemoryEngineConfig(cfg.Memory)); err == nil {
+		if ms, err := memory.NewStore(wsDir, store, buildMemoryEngineConfig(cfg.Memory, localEmbedDir)); err == nil {
 			memStore = ms
 		}
 	}
@@ -210,6 +219,14 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 	}
 	h.probeRunner = newHubProbeRunner(h)
 	h.cacheProber = cachewindow.NewProber(h.probeRunner)
+	if h.memory != nil && h.memory.LocalLlama() != nil {
+		h.memory.LocalLlama().SetOnChange(func(st memory.LocalEmbedStatus) {
+			h.broadcast(Event{
+				Type:    "local_embed_status",
+				Payload: st,
+			})
+		})
+	}
 	if store != nil {
 		_, _ = store.SettleInterruptedTasks("interrupted by hub restart")
 	}
@@ -288,6 +305,9 @@ func (h *Hub) Close() {
 	h.registry.Close()
 	if h.push != nil {
 		h.push.Close()
+	}
+	if h.memory != nil {
+		h.memory.Close()
 	}
 	if h.store != nil {
 		_ = h.store.Close()

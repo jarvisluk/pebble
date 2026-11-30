@@ -68,7 +68,9 @@ internal suspend fun PebbleStore.saveMemoryIndexImpl(
 
 internal suspend fun PebbleStore.fetchMemoryStatusImpl(botId: String? = null): MemoryStatusResp {
     val qs = if (!botId.isNullOrBlank()) "?botId=${encodeURIComponent(botId)}" else ""
-    return api.call("/api/memory/status$qs")
+    val resp = api.call<MemoryStatusResp>("/api/memory/status$qs")
+    (resp.localEmbed ?: resp.semantic?.local)?.let { localEmbedStatus = it }
+    return resp
 }
 
 internal suspend fun PebbleStore.runMemoryDreamImpl(botId: String? = null): MemoryDreamRunResp {
@@ -92,4 +94,51 @@ internal suspend fun PebbleStore.saveMemoryConfigImpl(memory: Map<String, Any?>)
     val updated = api.call<SettingsData>("/api/settings", method = "PUT", body = mapOf("memory" to memory))
     settings = updated
     return updated
+}
+
+internal suspend fun PebbleStore.fetchLocalEmbedStatusImpl(): LocalEmbedStatus {
+    val st = api.call<LocalEmbedStatus>("/api/memory/local-embed")
+    localEmbedStatus = st
+    return st
+}
+
+internal suspend fun PebbleStore.installLocalEmbedImpl(
+    modelId: String,
+    mirrorUrl: String = "",
+    activate: Boolean = true,
+): LocalEmbedStatus {
+    val body = mutableMapOf<String, Any?>(
+        "modelId" to modelId,
+        "activate" to activate,
+    )
+    val mirror = mirrorUrl.trim()
+    if (mirror.isNotEmpty()) body["mirrorUrl"] = mirror
+    val st = api.call<LocalEmbedStatus>("/api/memory/local-embed/install", method = "POST", body = body)
+    localEmbedStatus = st
+    return st
+}
+
+internal suspend fun PebbleStore.cancelLocalEmbedInstallImpl(): LocalEmbedActionResp {
+    val resp = api.call<LocalEmbedActionResp>("/api/memory/local-embed/cancel", method = "POST", body = emptyMap())
+    resp.status?.let { localEmbedStatus = it }
+    return resp
+}
+
+internal suspend fun PebbleStore.uninstallLocalEmbedImpl(
+    modelId: String,
+    removeRuntime: Boolean = false,
+): LocalEmbedStatus {
+    val body = mapOf<String, Any?>(
+        "modelId" to modelId,
+        "removeRuntime" to removeRuntime,
+    )
+    val st = api.call<LocalEmbedStatus>("/api/memory/local-embed/uninstall", method = "POST", body = body)
+    localEmbedStatus = st
+    return st
+}
+
+internal suspend fun PebbleStore.stopLocalEmbedServerImpl(): LocalEmbedActionResp {
+    val resp = api.call<LocalEmbedActionResp>("/api/memory/local-embed/stop", method = "POST", body = emptyMap())
+    resp.status?.let { localEmbedStatus = it }
+    return resp
 }

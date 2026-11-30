@@ -233,6 +233,10 @@ extension HubStore {
             if let st = decodeAny(p, as: UpdateStatus.self) {
                 updateStatus = st
             }
+        case "local_embed_status":
+            if let st = decodeAny(p, as: LocalEmbedStatus.self) {
+                localEmbedStatus = st
+            }
         case "cache_probe_updated":
             let decoded = decodeAny(p, as: CacheProbeJob.self)
                 ?? (p["job"].flatMap { decodeAny($0, as: CacheProbeJob.self) })

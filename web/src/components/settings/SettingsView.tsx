@@ -3,6 +3,7 @@ import type {
   BotStatus,
   ConfirmOptions,
   LangPref,
+  LocalEmbedStatusEvent,
   NodeInfo,
   ResolvedLang,
   ServerInfo,
@@ -35,6 +36,7 @@ interface SettingsViewProps {
   models: Record<string, string[]>;
   nodesFromEvents: NodeInfo[] | null;
   cacheProbeEvent: CacheProbeEvent | null;
+  localEmbedEvent: LocalEmbedStatusEvent | null;
   lang: ResolvedLang;
   langPref: LangPref;
   onOpenMenu: () => void;
@@ -44,6 +46,7 @@ interface SettingsViewProps {
   onToast: (msg: string) => void;
   onConfirm: (opts: ConfirmOptions) => void;
   onSettingsUpdated: (s: SettingsData) => void;
+  onReloadSettings: (fresh?: boolean) => Promise<SettingsData>;
   onReloadBots: () => Promise<void>;
   onLoadModels: (harness: string, force?: boolean) => Promise<string[]>;
   onResetModels: () => void;
@@ -69,6 +72,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   models,
   nodesFromEvents,
   cacheProbeEvent,
+  localEmbedEvent,
   lang,
   langPref,
   onOpenMenu,
@@ -78,6 +82,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onToast,
   onConfirm,
   onSettingsUpdated,
+  onReloadSettings,
   onReloadBots,
   onLoadModels,
   onResetModels,
@@ -306,9 +311,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <MemoryTab
               active={activePane}
               settings={settings}
+              localEmbedEvent={localEmbedEvent}
               lang={lang}
               onToast={onToast}
+              onConfirm={onConfirm}
               onSettingsUpdated={onSettingsUpdated}
+              onReloadSettings={onReloadSettings}
               onDirtyChange={setMemoryDirty}
               saveRef={memorySaveRef}
               resetRef={memoryResetRef}

@@ -30,12 +30,17 @@ func writeMemoryErr(w http.ResponseWriter, err error) {
 		status = http.StatusForbidden
 	case errors.Is(err, hub.ErrBotNotFound), errors.Is(err, memory.ErrNotFound):
 		status = http.StatusNotFound
+	case errors.Is(err, memory.ErrLocalEmbedBusy):
+		status = http.StatusConflict
 	case errors.Is(err, memory.ErrSecretDetected),
 		errors.Is(err, memory.ErrInvalidScope),
 		errors.Is(err, memory.ErrInvalidRequest),
 		errors.Is(err, memory.ErrPathOutsideJail),
 		errors.Is(err, memory.ErrProtectedFile),
-		errors.Is(err, memory.ErrIndexTooLarge):
+		errors.Is(err, memory.ErrIndexTooLarge),
+		errors.Is(err, memory.ErrLocalEmbedUnknown),
+		errors.Is(err, memory.ErrLocalEmbedUnsupported),
+		errors.Is(err, memory.ErrLocalEmbedNotReady):
 		status = http.StatusBadRequest
 	}
 	writeJSON(w, status, map[string]any{"error": err.Error()})
@@ -378,4 +383,69 @@ func (s *HTTPServer) handleMemoryImportMagpie(w http.ResponseWriter, r *http.Req
 		resp["errors"] = res.Errors
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *HTTPServer) handleMemoryLocalEmbedStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.hub.LocalEmbedStatus())
+}
+
+func (s *HTTPServer) handleMemoryLocalEmbedInstall(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ModelID   string `json:"modelId,omitempty"`
+		MirrorURL string `json:"mirrorUrl,omitempty"`
+		Activate  *bool  `json:"activate,omitempty"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil && !strings.Contains(err.Error(), "EOF") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
+			return
+		}
+	}
+	activate := true
+	if body.Activate != nil {
+		activate = *body.Activate
+	}
+	st, err := s.hub.StartLocalEmbedInstall(body.ModelID, body.MirrorURL, activate)
+	if err != nil {
+		writeMemoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, st)
+}
+
+func (s *HTTPServer) handleMemoryLocalEmbedCancel(w http.ResponseWriter, r *http.Request) {
+	cancelled := s.hub.CancelLocalEmbedInstall()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"cancelled": cancelled,
+		"status":    s.hub.LocalEmbedStatus(),
+	})
+}
+
+func (s *HTTPServer) handleMemoryLocalEmbedUninstall(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ModelID       string `json:"modelId,omitempty"`
+		RemoveRuntime bool   `json:"removeRuntime,omitempty"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil && !strings.Contains(err.Error(), "EOF") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
+			return
+		}
+	}
+	st, err := s.hub.UninstallLocalEmbed(body.ModelID, body.RemoveRuntime)
+	if err != nil {
+		writeMemoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *HTTPServer) handleMemoryLocalEmbedStop(w http.ResponseWriter, r *http.Request) {
+	stopped := s.hub.StopLocalEmbedServer()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"stopped": stopped,
+		"status":  s.hub.LocalEmbedStatus(),
+	})
 }

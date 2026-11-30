@@ -7,6 +7,8 @@ import type {
   BotTask,
   CacheProbeJob,
   ChatMessage,
+  LocalEmbedStatus,
+  LocalEmbedStatusEvent,
   NodeInfo,
   PendingApproval,
   PendingQuestion,
@@ -57,6 +59,7 @@ export interface UseHubEventsOpts {
   setRoutineRefreshSeq: React.Dispatch<React.SetStateAction<number>>;
   setUpdateStatus: React.Dispatch<React.SetStateAction<UpdateStatus | null>>;
   setCacheProbeEvent: React.Dispatch<React.SetStateAction<{ seq: number; job: CacheProbeJob } | null>>;
+  setLocalEmbedEvent: React.Dispatch<React.SetStateAction<LocalEmbedStatusEvent | null>>;
   setUnboxStep: React.Dispatch<React.SetStateAction<1 | 2 | 3>>;
   setUnboxOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setBootReady: React.Dispatch<React.SetStateAction<boolean>>;
@@ -102,6 +105,7 @@ export function useHubEvents(opts: UseHubEventsOpts) {
     setRoutineRefreshSeq,
     setUpdateStatus,
     setCacheProbeEvent,
+    setLocalEmbedEvent,
     setUnboxStep,
     setUnboxOpen,
     setBootReady,
@@ -256,6 +260,12 @@ export function useHubEvents(opts: UseHubEventsOpts) {
     on('cache_probe_updated', ({ payload }: { payload?: CacheProbeJob }) => {
       if (payload?.profileKey) {
         setCacheProbeEvent((prev) => ({ seq: (prev?.seq || 0) + 1, job: payload }));
+      }
+    });
+
+    on('local_embed_status', ({ payload }: { payload?: LocalEmbedStatus }) => {
+      if (payload && typeof payload.supported === 'boolean') {
+        setLocalEmbedEvent((prev) => ({ seq: (prev?.seq || 0) + 1, status: payload }));
       }
     });
 

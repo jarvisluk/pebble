@@ -121,7 +121,7 @@ func usageText() string {
   pebble cache    <list|probe|cancel|delete> [flags]             Inspect or manually probe prompt cache TTL windows
   pebble routine  <list|upsert|delete|run> [flags]               Manage and trigger scheduled routines
   pebble task     <list|get|spawn|read|send|cancel|approve|diff|rollback> [flags] Manage durable background bot tasks
-  pebble memory   <search|list|get|save|forget|status|dream|reindex|import-magpie> [flags] Manage native Pebble memories
+  pebble memory   <search|list|get|save|forget|status|dream|reindex|import-magpie|embed> [flags] Manage native Pebble memories
   pebble node     <list|exec|file> [flags]                       List or invoke remote computer nodes
   pebble desktop  <task|takeover|setup|power|targets|focus> [flags] Delegate desktop GUI tasks, inspect viewer focus/targets, setup, or power
   pebble update   [check|auto|channel|proxy] [flags]             Check GitHub Releases for newer versions and configure update checks

@@ -317,3 +317,64 @@ func (c *Client) MemoryImportMagpie(ctx context.Context, req MemoryImportMagpieR
 	}
 	return c.DoJSON(ctx, http.MethodPost, "/api/memory/import/magpie", payload)
 }
+
+type MemoryLocalEmbedInstallRequest struct {
+	ModelID   string
+	MirrorURL string
+	Activate  bool
+}
+
+type MemoryLocalEmbedUninstallRequest struct {
+	ModelID       string
+	RemoveRuntime bool
+}
+
+func (c *Client) MemoryLocalEmbedStatus(ctx context.Context) ([]byte, error) {
+	if err := c.Check(CapMemoryRead, "memory embed status"); err != nil {
+		return nil, err
+	}
+	return c.DoJSON(ctx, http.MethodGet, "/api/memory/local-embed", nil)
+}
+
+func (c *Client) MemoryLocalEmbedInstall(ctx context.Context, req MemoryLocalEmbedInstallRequest) ([]byte, error) {
+	if err := c.Check(CapMemoryMutate, "memory embed install"); err != nil {
+		return nil, err
+	}
+	payload := map[string]any{
+		"activate": req.Activate,
+	}
+	if m := strings.TrimSpace(req.ModelID); m != "" {
+		payload["modelId"] = m
+	}
+	if u := strings.TrimSpace(req.MirrorURL); u != "" {
+		payload["mirrorUrl"] = u
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/memory/local-embed/install", payload)
+}
+
+func (c *Client) MemoryLocalEmbedCancel(ctx context.Context) ([]byte, error) {
+	if err := c.Check(CapMemoryMutate, "memory embed cancel"); err != nil {
+		return nil, err
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/memory/local-embed/cancel", map[string]any{})
+}
+
+func (c *Client) MemoryLocalEmbedUninstall(ctx context.Context, req MemoryLocalEmbedUninstallRequest) ([]byte, error) {
+	if err := c.Check(CapMemoryMutate, "memory embed uninstall"); err != nil {
+		return nil, err
+	}
+	payload := map[string]any{
+		"removeRuntime": req.RemoveRuntime,
+	}
+	if m := strings.TrimSpace(req.ModelID); m != "" {
+		payload["modelId"] = m
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/memory/local-embed/uninstall", payload)
+}
+
+func (c *Client) MemoryLocalEmbedStop(ctx context.Context) ([]byte, error) {
+	if err := c.Check(CapMemoryMutate, "memory embed stop"); err != nil {
+		return nil, err
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/memory/local-embed/stop", map[string]any{})
+}

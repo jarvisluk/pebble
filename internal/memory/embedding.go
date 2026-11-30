@@ -17,6 +17,7 @@ import (
 
 const (
 	defaultEmbeddingTimeout = 15 * time.Second
+	localEmbeddingTimeout   = 60 * time.Second
 	embeddingBatchSize      = 32
 	queryCacheMaxEntries    = 64
 	queryCacheTTL           = 5 * time.Minute
@@ -29,9 +30,11 @@ type cachedQueryVec struct {
 
 // EmbeddingClient calls an OpenAI-compatible /v1/embeddings endpoint using stdlib net/http.
 type EmbeddingClient struct {
-	cfg        EmbeddingConfig
-	endpoint   string
-	httpClient *http.Client
+	cfg              EmbeddingConfig
+	endpoint         string
+	endpointResolver func(ctx context.Context) (string, error)
+	readyFn          func() bool
+	httpClient       *http.Client
 
 	cacheMu sync.Mutex
 	cache   map[string]cachedQueryVec
@@ -48,6 +51,43 @@ func NewEmbeddingClient(cfg EmbeddingConfig) *EmbeddingClient {
 		endpoint:   normalizeEmbeddingEndpoint(cfg.BaseURL),
 		httpClient: &http.Client{Timeout: timeout},
 		cache:      make(map[string]cachedQueryVec),
+	}
+}
+
+// NewLocalEmbeddingClient constructs a lazy Tier 1 embedding client backed by a managed
+// on-demand llama-server process. Ready() checks disk installation without waking the server;
+// Embed() starts llama-server lazily and resets its idle auto-unload timer.
+func NewLocalEmbeddingClient(mgr *LocalLlamaManager, cfg EmbeddingConfig) *EmbeddingClient {
+	preset, ok := FindLocalEmbedPreset(cfg.LocalModel)
+	modelID := strings.TrimSpace(cfg.LocalModel)
+	if ok {
+		modelID = preset.ID
+	}
+	cfg.Provider = EmbedProviderLocal
+	cfg.LocalModel = modelID
+	cfg.Model = modelID
+	cfg.APIKey = ""
+	timeout := localEmbeddingTimeout
+	if cfg.TimeoutSec > 0 {
+		timeout = time.Duration(cfg.TimeoutSec) * time.Second
+	}
+	return &EmbeddingClient{
+		cfg:        cfg,
+		httpClient: &http.Client{Timeout: timeout},
+		cache:      make(map[string]cachedQueryVec),
+		readyFn: func() bool {
+			return cfg.Enabled && ok && mgr != nil && mgr.IsModelInstalled(modelID)
+		},
+		endpointResolver: func(ctx context.Context) (string, error) {
+			if !ok || mgr == nil {
+				return "", ErrLocalEmbedNotReady
+			}
+			base, err := mgr.EnsureEndpoint(ctx, modelID)
+			if err != nil {
+				return "", err
+			}
+			return normalizeEmbeddingEndpoint(base), nil
+		},
 	}
 }
 
@@ -75,7 +115,13 @@ func (c *EmbeddingClient) Model() string {
 
 // Ready reports whether the client has the minimum configuration required to run.
 func (c *EmbeddingClient) Ready() bool {
-	return c != nil && c.cfg.Enabled && c.endpoint != "" && c.Model() != ""
+	if c == nil {
+		return false
+	}
+	if c.readyFn != nil {
+		return c.readyFn()
+	}
+	return c.cfg.Enabled && c.endpoint != "" && c.Model() != ""
 }
 
 // Embed computes float32 embeddings for each input string in order.
@@ -85,6 +131,14 @@ func (c *EmbeddingClient) Embed(ctx context.Context, inputs []string) ([][]float
 	}
 	if len(inputs) == 0 {
 		return nil, nil
+	}
+	endpoint := c.endpoint
+	if c.endpointResolver != nil {
+		var err error
+		endpoint, err = c.endpointResolver(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	payload := map[string]any{
@@ -99,7 +153,7 @@ func (c *EmbeddingClient) Embed(ctx context.Context, inputs []string) ([][]float
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -319,12 +373,30 @@ func (s *Store) syncEmbeddingsLocked(ctx context.Context) (int, error) {
 
 func (s *Store) semanticStatus(ctx context.Context) *SemanticStatus {
 	cfg, embedClient := s.runtimeConfig()
+	provider := normalizeEmbedProvider(cfg.Semantic.Provider)
+	modelName := strings.TrimSpace(cfg.Semantic.Model)
+	if provider == EmbedProviderLocal {
+		if p, ok := FindLocalEmbedPreset(cfg.Semantic.LocalModel); ok {
+			modelName = p.ID
+		} else {
+			modelName = strings.TrimSpace(cfg.Semantic.LocalModel)
+		}
+	}
 	st := &SemanticStatus{
-		Enabled: cfg.Semantic.Enabled,
-		Model:   strings.TrimSpace(cfg.Semantic.Model),
+		Enabled:  cfg.Semantic.Enabled,
+		Provider: provider,
+		Model:    modelName,
 	}
 	if embedClient != nil && embedClient.Ready() {
 		st.ModelReady = true
+	}
+	if s.localLlama != nil {
+		activeLocal := ""
+		if cfg.Semantic.Enabled && provider == EmbedProviderLocal {
+			activeLocal = modelName
+		}
+		ls := s.localLlama.Status(activeLocal)
+		st.Local = &ls
 	}
 	if s.db != nil {
 		st.TotalChunks = fmtDocCountQuery(s.db, ctx, "memory_chunks")
@@ -337,4 +409,11 @@ func (s *Store) semanticStatus(ctx context.Context) *SemanticStatus {
 	}
 	st.Active = st.Enabled && st.ModelReady && (st.IndexReady || st.TotalChunks == 0)
 	return st
+}
+
+func normalizeEmbedProvider(p string) string {
+	if strings.EqualFold(strings.TrimSpace(p), EmbedProviderLocal) {
+		return EmbedProviderLocal
+	}
+	return EmbedProviderCustom
 }

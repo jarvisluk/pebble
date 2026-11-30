@@ -52,7 +52,7 @@ func PlatformInstructionsText() string {
 		"  - Additional compatibility tools (`forget_memory`, `node_exec`, `node_file`, `task_*`) are CLI-first (`pebble memory forget`, `pebble node ...`, `pebble task ...`), remain callable, or can be listed via `PEBBLE_MCP_TOOLSET=full`. Under `PEBBLE_MCP_ROLE=computer_use`, both MCP and CLI are restricted to `node_exec`, `node_file`, and `request_takeover`.",
 		"- **Full `pebble` CLI (auto-reads bot context from flags, `PEBBLE_*` env, `.pebble/context.json`, or workspace MCP config)**:",
 		"  - **Bots & Stage**: `pebble bot list | get | create | update | delete | message [--async] | send` and `pebble stage open --kind <k> [--path <p>] [--task-id <id>] [--auto-open]`.",
-		"  - **Memory**: `pebble memory search | list | get | save | forget | status | dream | reindex | import-magpie`.",
+		"  - **Memory**: `pebble memory search | list | get | save | forget | status | dream | reindex | import-magpie | embed`.",
 		"  - **Sessions & Cache**: `pebble session list | recall | rotate | search <query>` and `pebble cache list | stats | probe | cancel | delete` (NEVER run `pebble cache probe` unless the user explicitly asks — it spends real tokens).",
 		"  - **Tasks & Routines**: `pebble task list | get | spawn | read | send | cancel | approve | diff | rollback` and `pebble routine list | upsert | delete | run`.",
 		"  - **Settings & Models**: `pebble settings get [--fresh] | models [--harness <h>] | set [--dry-run] [--force]`.",

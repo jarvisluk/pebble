@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  ConfirmOptions,
+  LocalEmbedStatusEvent,
   MemoryResponse,
   MemoryStatus,
   MemoryStatusFilter,
@@ -21,9 +23,12 @@ import { MemorySettingsCard } from '../memory/MemorySettingsCard';
 interface MemoryTabProps {
   active: boolean;
   settings: SettingsData | null;
+  localEmbedEvent: LocalEmbedStatusEvent | null;
   lang: ResolvedLang;
   onToast: (msg: string) => void;
+  onConfirm: (opts: ConfirmOptions) => void;
   onSettingsUpdated: (s: SettingsData) => void;
+  onReloadSettings: (fresh?: boolean) => Promise<SettingsData>;
   onDirtyChange: (dirty: boolean) => void;
   saveRef: React.MutableRefObject<(() => Promise<boolean>) | null>;
   resetRef: React.MutableRefObject<(() => void) | null>;
@@ -40,9 +45,12 @@ const STATUS_TABS: readonly [MemoryStatusFilter, string][] = [
 export const MemoryTab: React.FC<MemoryTabProps> = ({
   active,
   settings,
+  localEmbedEvent,
   lang,
   onToast,
+  onConfirm,
   onSettingsUpdated,
+  onReloadSettings,
   onDirtyChange,
   saveRef,
   resetRef,
@@ -440,12 +448,16 @@ export const MemoryTab: React.FC<MemoryTabProps> = ({
       </section>
 
       <MemorySettingsCard
+        active={active}
         settings={settings}
         memStatus={memStatusData}
+        localEmbedEvent={localEmbedEvent}
         magpieInfo={memData?.magpie}
         lang={lang}
         onToast={onToast}
+        onConfirm={onConfirm}
         onSettingsUpdated={onSettingsUpdated}
+        onReloadSettings={onReloadSettings}
         onRefreshAll={refreshAll}
         onConfigDirtyChange={setMemConfigDirty}
         saveConfigRef={memConfigSaveRef}

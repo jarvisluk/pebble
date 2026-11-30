@@ -26,9 +26,15 @@ const (
 	MemoryCoexistenceAuto     = "auto"
 	MemoryCoexistenceIsolated = "isolated"
 
+	MemoryEmbedProviderCustom = "custom"
+	MemoryEmbedProviderLocal  = "local"
+
 	DefaultMemorySnapshotMaxChars = 12000
 	DefaultMemoryDreamDailyAt     = "03:30"
 	DefaultMemoryDreamMinMessages = 4
+	DefaultMemoryEmbedLocalModel  = "embeddinggemma-300m"
+	DefaultMemoryEmbedIdleSec     = 300
+	MaxMemoryEmbedIdleSec         = 3600
 
 	DefaultSessionRecentMessages  = 16
 	MaxSessionRecentMessages      = 100
@@ -502,10 +508,14 @@ type MemoryDreamConfig struct {
 }
 
 type MemoryEmbedConfig struct {
-	Enabled bool   `json:"enabled"`
-	BaseURL string `json:"baseUrl,omitempty"`
-	APIKey  string `json:"apiKey,omitempty"`
-	Model   string `json:"model,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	Provider       string `json:"provider,omitempty"`       // "" / "custom" | "local"
+	LocalModel     string `json:"localModel,omitempty"`     // "embeddinggemma-300m" | "qwen3-embedding-0.6b"
+	IdleTimeoutSec int    `json:"idleTimeoutSec,omitempty"` // default: 300 (auto-unload llama-server)
+	MirrorURL      string `json:"mirrorUrl,omitempty"`      // optional HuggingFace mirror override
+	BaseURL        string `json:"baseUrl,omitempty"`
+	APIKey         string `json:"apiKey,omitempty"`
+	Model          string `json:"model,omitempty"`
 }
 
 type MemoryConfig struct {
@@ -571,13 +581,33 @@ func (m *MemoryConfig) EffectiveDreamMinNewMessages() int {
 
 func (m *MemoryConfig) EffectiveEmbedding() MemoryEmbedConfig {
 	if m == nil || m.Embedding == nil {
-		return MemoryEmbedConfig{}
+		return MemoryEmbedConfig{
+			Provider:       MemoryEmbedProviderCustom,
+			LocalModel:     DefaultMemoryEmbedLocalModel,
+			IdleTimeoutSec: DefaultMemoryEmbedIdleSec,
+		}
+	}
+	provider := strings.ToLower(strings.TrimSpace(m.Embedding.Provider))
+	if provider != MemoryEmbedProviderLocal {
+		provider = MemoryEmbedProviderCustom
+	}
+	localModel := strings.ToLower(strings.TrimSpace(m.Embedding.LocalModel))
+	if localModel == "" {
+		localModel = DefaultMemoryEmbedLocalModel
+	}
+	idleSec := m.Embedding.IdleTimeoutSec
+	if idleSec <= 0 {
+		idleSec = DefaultMemoryEmbedIdleSec
 	}
 	return MemoryEmbedConfig{
-		Enabled: m.Embedding.Enabled,
-		BaseURL: strings.TrimSpace(m.Embedding.BaseURL),
-		APIKey:  strings.TrimSpace(m.Embedding.APIKey),
-		Model:   strings.TrimSpace(m.Embedding.Model),
+		Enabled:        m.Embedding.Enabled,
+		Provider:       provider,
+		LocalModel:     localModel,
+		IdleTimeoutSec: idleSec,
+		MirrorURL:      strings.TrimSpace(m.Embedding.MirrorURL),
+		BaseURL:        strings.TrimSpace(m.Embedding.BaseURL),
+		APIKey:         strings.TrimSpace(m.Embedding.APIKey),
+		Model:          strings.TrimSpace(m.Embedding.Model),
 	}
 }
 

@@ -310,6 +310,25 @@ func ValidateMemoryConfig(m *MemoryConfig) error {
 		}
 	}
 	if m.Embedding != nil {
+		if p := strings.ToLower(strings.TrimSpace(m.Embedding.Provider)); p != "" && p != MemoryEmbedProviderCustom && p != MemoryEmbedProviderLocal {
+			return fmt.Errorf("invalid memory embedding provider %q (expected custom or local)", m.Embedding.Provider)
+		}
+		if lm := strings.ToLower(strings.TrimSpace(m.Embedding.LocalModel)); lm != "" {
+			switch lm {
+			case "embeddinggemma-300m", "qwen3-embedding-0.6b":
+			default:
+				return fmt.Errorf("invalid memory embedding localModel %q (expected embeddinggemma-300m or qwen3-embedding-0.6b)", m.Embedding.LocalModel)
+			}
+		}
+		if m.Embedding.IdleTimeoutSec < 0 || m.Embedding.IdleTimeoutSec > MaxMemoryEmbedIdleSec {
+			return fmt.Errorf("memory embedding idleTimeoutSec must be between 0 and %d", MaxMemoryEmbedIdleSec)
+		}
+		if mirror := strings.TrimSpace(m.Embedding.MirrorURL); mirror != "" && !ContainsEnvRef(mirror) {
+			u, err := url.ParseRequestURI(mirror)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("invalid memory embedding mirrorUrl %q (expected http:// or https:// URL)", m.Embedding.MirrorURL)
+			}
+		}
 		if base := strings.TrimSpace(m.Embedding.BaseURL); base != "" && !ContainsEnvRef(base) {
 			u, err := url.ParseRequestURI(base)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {

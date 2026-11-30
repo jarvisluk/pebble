@@ -76,40 +76,52 @@ extension SettingsMemoryTab {
                 let hasSavedEmbedKey = (existingEmbed?.hasApiKey == true)
                     || !(existingEmbed?.apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 VStack(alignment: .leading, spacing: 10) {
-                    Toggle(hub.t("memEmbeddingEnabled"), isOn: cfgBinding($cfgEmbedEnabled))
-                    HubFormField(label: hub.t("memEmbeddingBaseUrl")) {
-                        TextField(hub.t("memEmbeddingBaseUrl"), text: cfgBinding($cfgEmbedBaseUrl), prompt: Text(hub.t("memEmbeddingBaseUrlPh")))
+                    HubSegmentedPicker(
+                        selection: cfgBinding($cfgEmbedMode),
+                        options: [
+                            ("off", hub.t("memEmbedModeOff")),
+                            ("local", hub.t("memEmbedModeLocal")),
+                            ("custom", hub.t("memEmbedModeCustom")),
+                        ]
+                    )
+
+                    if cfgEmbedMode == "local" {
+                        localEmbedPanel
+                    } else if cfgEmbedMode == "custom" {
+                        HubFormField(label: hub.t("memEmbeddingBaseUrl")) {
+                            TextField(hub.t("memEmbeddingBaseUrl"), text: cfgBinding($cfgEmbedBaseUrl), prompt: Text(hub.t("memEmbeddingBaseUrlPh")))
+                                .monoInput()
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        HubFormField(label: hub.t("memEmbeddingApiKey")) {
+                            SecureField(
+                                hub.t("memEmbeddingApiKey"),
+                                text: Binding(
+                                    get: { cfgEmbedApiKey },
+                                    set: {
+                                        guard $0 != cfgEmbedApiKey else { return }
+                                        cfgEmbedApiKey = $0
+                                        cfgEmbedApiKeyTouched = true
+                                        cfgTouched = true
+                                        saved = ""
+                                    }
+                                ),
+                                prompt: Text(hub.t(hasSavedEmbedKey ? "memEmbeddingApiKeySetPh" : "memEmbeddingApiKeyPh"))
+                            )
                             .monoInput()
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    HubFormField(label: hub.t("memEmbeddingApiKey")) {
-                        SecureField(
-                            hub.t("memEmbeddingApiKey"),
-                            text: Binding(
-                                get: { cfgEmbedApiKey },
-                                set: {
-                                    guard $0 != cfgEmbedApiKey else { return }
-                                    cfgEmbedApiKey = $0
-                                    cfgEmbedApiKeyTouched = true
-                                    cfgTouched = true
-                                    saved = ""
-                                }
-                            ),
-                            prompt: Text(hub.t(hasSavedEmbedKey ? "memEmbeddingApiKeySetPh" : "memEmbeddingApiKeyPh"))
-                        )
-                        .monoInput()
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    HubFormField(label: hub.t("memEmbeddingModel")) {
-                        TextField(hub.t("memEmbeddingModel"), text: cfgBinding($cfgEmbedModel), prompt: Text(hub.t("memEmbeddingModelPh")))
-                            .monoInput()
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        HubFormField(label: hub.t("memEmbeddingModel")) {
+                            TextField(hub.t("memEmbeddingModel"), text: cfgBinding($cfgEmbedModel), prompt: Text(hub.t("memEmbeddingModelPh")))
+                                .monoInput()
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
                     }
                 }
                 .padding(.top, 8)
@@ -185,6 +197,376 @@ extension SettingsMemoryTab {
         }
     }
 
+    @ViewBuilder
+    private var localEmbedPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(hub.t("memLocalHint"))
+                .font(.system(size: AppFont.caption))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let localStatus = effectiveLocalEmbed {
+                let runtimeReady = localStatus.runtimeInstalled == true
+                let isRunning = localStatus.running == true
+
+                HStack(alignment: .center, spacing: 8) {
+                    FlowLayout(spacing: 6) {
+                        Tag(
+                            text: hub.t(runtimeReady ? "memLocalRuntimeReady" : "memLocalRuntimeMissing"),
+                            bg: runtimeReady ? p.sage : p.s1,
+                            fg: runtimeReady ? p.sageInk : .secondary
+                        )
+                        Tag(
+                            text: hub.t(isRunning ? "memLocalRunning" : "memLocalIdle"),
+                            bg: isRunning ? p.sage : p.s1,
+                            fg: isRunning ? p.sageInk : .secondary
+                        )
+                    }
+                    if isRunning {
+                        Spacer(minLength: 4)
+                        Button {
+                            stopLocalEmbed()
+                        } label: {
+                            HubLoadingLabel(loading: busy == "embed:stop") {
+                                Text(hub.t("memLocalUnload"))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!busy.isEmpty)
+                    }
+                }
+
+                if localStatus.supported != true {
+                    Text(hub.t("memLocalUnsupported"))
+                        .font(.system(size: AppFont.caption))
+                        .foregroundStyle(p.busy)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let models = localStatus.models, !models.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(models) { model in
+                            localEmbedModelCard(model, status: localStatus)
+                        }
+                    }
+                }
+
+                if let installErr = localStatus.install?.error?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !installErr.isEmpty {
+                    Text(installErr)
+                        .font(.system(size: AppFont.caption))
+                        .foregroundStyle(p.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                ProgressView().controlSize(.small)
+            }
+
+            HubFormField(label: hub.t("memLocalIdleSec")) {
+                TextField(
+                    hub.t("memLocalIdleSec"),
+                    text: cfgBinding($cfgEmbedIdleSec),
+                    prompt: Text(hub.t("memLocalIdleSecPh"))
+                )
+                .monoInput()
+                .numberPadKeyboard()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            HubFormField(label: hub.t("memLocalMirrorUrl")) {
+                TextField(
+                    hub.t("memLocalMirrorUrl"),
+                    text: cfgBinding($cfgEmbedMirrorUrl),
+                    prompt: Text(hub.t("memLocalMirrorUrlPh"))
+                )
+                .monoInput()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func localEmbedModelCard(_ model: LocalEmbedModelInfo, status: LocalEmbedStatus) -> some View {
+        let inst = status.install
+        let isInstallingThis = inst?.active == true && inst?.modelId == model.id
+        let anyInstalling = inst?.active == true
+        let isInstalled = model.installed == true
+        let isModelReady = isInstalled && status.runtimeInstalled == true
+        let isActive = model.active == true
+        let canInstall = (status.supported == true) || (status.runtimeInstalled == true)
+        let meta = formatModelMeta(model)
+        let installKey = "embed:install:\(model.id)"
+        let useKey = "embed:use:\(model.id)"
+        let uninstallKey = "embed:uninstall:\(model.id)"
+
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.displayName)
+                    .font(.system(size: AppFont.secondary, weight: .semibold))
+                    .foregroundStyle(p.text)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if model.recommended == true || isInstalled || isActive {
+                    FlowLayout(spacing: 6) {
+                        if model.recommended == true {
+                            Tag(text: hub.t("memLocalRecommended"), bg: p.s2, fg: p.text2)
+                        }
+                        if isInstalled {
+                            Tag(text: hub.t("memLocalInstalled"), bg: p.s2, fg: p.text2)
+                        }
+                        if isActive {
+                            Tag(text: hub.t("memLocalActive"), bg: p.sage, fg: p.sageInk)
+                        }
+                    }
+                }
+
+                if !meta.isEmpty {
+                    Text(meta)
+                        .font(.system(size: AppFont.caption, design: .monospaced))
+                        .foregroundStyle(p.mute)
+                }
+            }
+
+            if isInstallingThis, let inst {
+                let done = max(Int64(0), inst.bytesDone ?? 0)
+                let total = max(Int64(0), inst.bytesTotal ?? 0)
+                let stage = (inst.stage ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let showSpinner = total <= 0 || stage == "extracting" || stage == "verifying" || stage == "indexing"
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 6) {
+                        if showSpinner {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(localEmbedStageLabel(stage))
+                            .font(.system(size: AppFont.caption))
+                            .foregroundStyle(p.text2)
+                        Spacer(minLength: 4)
+                        if total > 0 {
+                            Text("\(formatByteSize(done)) / \(formatByteSize(total))")
+                                .font(.system(size: AppFont.caption, design: .monospaced))
+                                .foregroundStyle(p.mute)
+                        }
+                    }
+
+                    if total > 0 {
+                        ProgressView(value: Double(min(done, total)), total: Double(total))
+                            .tint(p.accent)
+                    }
+
+                    HStack {
+                        Button {
+                            cancelLocalEmbed()
+                        } label: {
+                            HubLoadingLabel(loading: busy == "embed:cancel") {
+                                Text(hub.t("cancel"))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(busy == "embed:cancel")
+                        Spacer(minLength: 0)
+                    }
+                }
+            } else {
+                let installDisabled = !canInstall || anyInstalling || !busy.isEmpty
+                FlowLayout(spacing: 8) {
+                    if !isModelReady {
+                        Button {
+                            installLocalEmbed(model.id)
+                        } label: {
+                            HubLoadingLabel(loading: busy == installKey) {
+                                Text(hub.t("memLocalInstallEnable"))
+                                    .foregroundStyle(installDisabled ? p.mute : p.card)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(p.accent)
+                        .controlSize(.small)
+                        .disabled(installDisabled)
+                    } else if !isActive {
+                        Button {
+                            useLocalEmbed(model.id)
+                        } label: {
+                            HubLoadingLabel(loading: busy == useKey) {
+                                Text(hub.t("memLocalUse"))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(anyInstalling || !busy.isEmpty)
+                    }
+
+                    if isInstalled {
+                        Button(role: .destructive) {
+                            confirmUninstallLocalEmbed(model)
+                        } label: {
+                            HubLoadingLabel(loading: busy == uninstallKey) {
+                                Text(hub.t("memLocalUninstall"))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(anyInstalling || !busy.isEmpty)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func localEmbedStageLabel(_ stage: String) -> String {
+        switch stage {
+        case "runtime": return hub.t("memLocalStageRuntime")
+        case "extracting": return hub.t("memLocalStageExtracting")
+        case "model": return hub.t("memLocalStageModel")
+        case "verifying": return hub.t("memLocalStageVerifying")
+        case "indexing": return hub.t("memLocalStageIndexing")
+        default: return hub.t("memLocalStageInstalling")
+        }
+    }
+
+    private func formatModelMeta(_ model: LocalEmbedModelInfo) -> String {
+        var parts: [String] = []
+        if let bytes = model.sizeBytes, bytes > 0 {
+            let mb = Int((Double(bytes) / 1_048_576.0).rounded())
+            parts.append("~\(mb) MB")
+        }
+        if let dims = model.dims, dims > 0 {
+            parts.append("\(dims)d")
+        }
+        if let ctx = model.contextLen, ctx > 0 {
+            if ctx >= 1024 && ctx % 1024 == 0 {
+                parts.append("\(ctx / 1024)K")
+            } else {
+                parts.append("\(ctx)")
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func formatByteSize(_ bytes: Int64) -> String {
+        let clamped = max(Int64(0), bytes)
+        if clamped < 1_048_576 {
+            let kb = max(Int64(1), (clamped + 512) / 1024)
+            return clamped == 0 ? "0 MB" : "\(kb) KB"
+        }
+        let mb = Double(clamped) / 1_048_576.0
+        if mb < 100 {
+            return String(format: "%.1f MB", mb)
+        }
+        return String(format: "%.0f MB", mb)
+    }
+
+    private func installLocalEmbed(_ modelId: String) {
+        let mirror = cfgEmbedMirrorUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        run("embed:install:\(modelId)", "opFailed") {
+            _ = try await hub.installLocalEmbed(modelId: modelId, mirrorUrl: mirror, activate: true)
+            return nil
+        }
+    }
+
+    private func cancelLocalEmbed() {
+        run("embed:cancel", "opFailed") {
+            _ = try await hub.cancelLocalEmbedInstall()
+            return hub.t("memLocalInstallCancelled")
+        }
+    }
+
+    private func useLocalEmbed(_ modelId: String) {
+        let idleRaw = cfgEmbedIdleSec.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mirror = cfgEmbedMirrorUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        run("embed:use:\(modelId)", "opFailed") {
+            var embedObj: [String: Any] = [
+                "enabled": true,
+                "provider": "local",
+                "localModel": modelId,
+                "mirrorUrl": mirror,
+            ]
+            if idleRaw.isEmpty {
+                embedObj["idleTimeoutSec"] = 0
+            } else if let n = Int(idleRaw) {
+                embedObj["idleTimeoutSec"] = n
+            }
+            try await hub.saveMemoryConfig(["embedding": embedObj])
+            cfgEmbedMode = "local"
+            cfgEmbedLocalModel = modelId
+            await loadStatus()
+            syncLocalEmbedPostInstall()
+            return hub.t("memLocalActivated")
+        }
+    }
+
+    private func confirmUninstallLocalEmbed(_ model: LocalEmbedModelInfo) {
+        confirm = ConfirmItem(
+            title: hub.t("memLocalUninstallTitle"),
+            message: hub.t("memLocalUninstallConfirm", ["name": model.displayName])
+        ) {
+            self.error = ""
+            self.saved = ""
+            self.busy = "embed:uninstall:\(model.id)"
+            defer { self.busy = "" }
+            do {
+                _ = try await hub.uninstallLocalEmbed(modelId: model.id, removeRuntime: false)
+                _ = try? await hub.loadSettings()
+                await reloadAll()
+                self.saved = hub.t("memLocalUninstalled")
+            } catch {
+                self.error = errText(error, hub.t("opFailed"))
+            }
+        }
+    }
+
+    private func stopLocalEmbed() {
+        run("embed:stop", "opFailed") {
+            _ = try await hub.stopLocalEmbedServer()
+            return hub.t("memLocalUnloaded")
+        }
+    }
+
+    func syncLocalEmbedPostInstall() {
+        let cfg = hub.settings?.memory ?? memStatus?.config
+        if let emb = cfg?.embedding,
+           emb.enabled == true,
+           (emb.provider ?? "").lowercased() == "local" {
+            cfgEmbedMode = "local"
+            let lm = (emb.localModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lm.isEmpty {
+                cfgEmbedLocalModel = lm
+            }
+            if !hasOtherUnsavedMemoryConfigChanges(against: cfg) {
+                cfgTouched = false
+            }
+        }
+    }
+
+    private func hasOtherUnsavedMemoryConfigChanges(against cfg: MemoryConfig?) -> Bool {
+        let serverCoexist = (cfg?.coexistence == "isolated") ? "isolated" : "auto"
+        if cfgCoexistence != serverCoexist { return true }
+        if cfgDisableClaudeAuto != (cfg?.disableClaudeAutoMemory ?? false) { return true }
+        if cfgDreamEnabled != (cfg?.dream?.enabled ?? false) { return true }
+        let serverDailyAt = (cfg?.dream?.dailyAt ?? "").isEmpty ? "03:00" : (cfg?.dream?.dailyAt ?? "03:00")
+        if cfgDreamDailyAt != serverDailyAt { return true }
+        if cfgDreamModel != (cfg?.dream?.model ?? "") { return true }
+        let serverMinMsgs = (cfg?.dream?.minNewMessages ?? 0) > 0 ? "\(cfg!.dream!.minNewMessages!)" : ""
+        if cfgDreamMinMsgs != serverMinMsgs { return true }
+        let serverIdleInt = cfg?.embedding?.idleTimeoutSec ?? effectiveLocalEmbed?.idleTimeoutSec ?? 300
+        let serverIdle = "\(serverIdleInt > 0 ? serverIdleInt : 300)"
+        if cfgEmbedIdleSec.trimmingCharacters(in: .whitespacesAndNewlines) != serverIdle { return true }
+        if cfgEmbedMirrorUrl.trimmingCharacters(in: .whitespacesAndNewlines) != (cfg?.embedding?.mirrorUrl ?? "") { return true }
+        if cfgEmbedBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines) != (cfg?.embedding?.baseUrl ?? "") { return true }
+        if cfgEmbedModel.trimmingCharacters(in: .whitespacesAndNewlines) != (cfg?.embedding?.model ?? "") { return true }
+        if cfgEmbedApiKeyTouched && !cfgEmbedApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return false
+    }
+
     func cfgBinding<T: Equatable>(_ binding: Binding<T>) -> Binding<T> {
         Binding(
             get: { binding.wrappedValue },
@@ -210,12 +592,26 @@ extension SettingsMemoryTab {
         } else {
             cfgDreamMinMsgs = ""
         }
-        cfgEmbedEnabled = cfg?.embedding?.enabled ?? false
-        cfgEmbedBaseUrl = cfg?.embedding?.baseUrl ?? ""
+        let emb = cfg?.embedding
+        let embedEnabled = emb?.enabled ?? false
+        let embedProvider = (emb?.provider ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !embedEnabled {
+            cfgEmbedMode = "off"
+        } else if embedProvider == "local" {
+            cfgEmbedMode = "local"
+        } else {
+            cfgEmbedMode = "custom"
+        }
+        let lm = (emb?.localModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        cfgEmbedLocalModel = lm.isEmpty ? "embeddinggemma-300m" : lm
+        let idle = emb?.idleTimeoutSec ?? effectiveLocalEmbed?.idleTimeoutSec ?? 300
+        cfgEmbedIdleSec = "\(idle > 0 ? idle : 300)"
+        cfgEmbedMirrorUrl = emb?.mirrorUrl ?? ""
+        cfgEmbedBaseUrl = emb?.baseUrl ?? ""
         cfgEmbedApiKey = ""
         cfgEmbedApiKeyTouched = false
-        cfgEmbedModel = cfg?.embedding?.model ?? ""
-        if cfgEmbedEnabled {
+        cfgEmbedModel = emb?.model ?? ""
+        if cfgEmbedMode != "off" || effectiveLocalEmbed?.install?.active == true {
             embedExpanded = true
         }
     }
@@ -233,16 +629,31 @@ extension SettingsMemoryTab {
         if let n = Int(cfgDreamMinMsgs.trimmingCharacters(in: .whitespacesAndNewlines)), n > 0 {
             dreamObj["minNewMessages"] = n
         }
+        let existingCfg = hub.settings?.memory ?? memStatus?.config
+        let lm = cfgEmbedLocalModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedProvider: String = {
+            if cfgEmbedMode == "local" { return "local" }
+            if cfgEmbedMode == "custom" { return "custom" }
+            return (existingCfg?.embedding?.provider ?? "").lowercased() == "local" ? "local" : "custom"
+        }()
         var embedObj: [String: Any] = [
-            "enabled": cfgEmbedEnabled,
+            "enabled": cfgEmbedMode != "off",
+            "provider": savedProvider,
+            "localModel": lm.isEmpty ? "embeddinggemma-300m" : lm,
+            "mirrorUrl": cfgEmbedMirrorUrl.trimmingCharacters(in: .whitespacesAndNewlines),
             "baseUrl": cfgEmbedBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
             "model": cfgEmbedModel.trimmingCharacters(in: .whitespacesAndNewlines),
         ]
+        let idleRaw = cfgEmbedIdleSec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if idleRaw.isEmpty {
+            embedObj["idleTimeoutSec"] = 0
+        } else if let n = Int(idleRaw) {
+            embedObj["idleTimeoutSec"] = n
+        }
         let keyTrimmed = cfgEmbedApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if cfgEmbedApiKeyTouched && !keyTrimmed.isEmpty {
             embedObj["apiKey"] = keyTrimmed
         }
-        let existingCfg = hub.settings?.memory ?? memStatus?.config
         var body: [String: Any] = [
             "enabled": existingCfg?.enabled ?? true,
             "coexistence": cfgCoexistence,

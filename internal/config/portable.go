@@ -96,9 +96,13 @@ func exportPortableMemory(m *MemoryConfig) *PortableMemoryConfig {
 	if m.Embedding != nil {
 		// Never export APIKey in portable bundles.
 		pm.Embedding = &MemoryEmbedConfig{
-			Enabled: m.Embedding.Enabled,
-			BaseURL: strings.TrimSpace(m.Embedding.BaseURL),
-			Model:   strings.TrimSpace(m.Embedding.Model),
+			Enabled:        m.Embedding.Enabled,
+			Provider:       strings.TrimSpace(m.Embedding.Provider),
+			LocalModel:     strings.TrimSpace(m.Embedding.LocalModel),
+			IdleTimeoutSec: m.Embedding.IdleTimeoutSec,
+			MirrorURL:      strings.TrimSpace(m.Embedding.MirrorURL),
+			BaseURL:        strings.TrimSpace(m.Embedding.BaseURL),
+			Model:          strings.TrimSpace(m.Embedding.Model),
 		}
 	}
 	return pm
@@ -160,10 +164,14 @@ func applyPortableMemory(dst *MemoryConfig, src *PortableMemoryConfig) (*MemoryC
 			existingKey = next.Embedding.APIKey
 		}
 		next.Embedding = &MemoryEmbedConfig{
-			Enabled: src.Embedding.Enabled,
-			BaseURL: strings.TrimSpace(src.Embedding.BaseURL),
-			APIKey:  existingKey, // Strictly preserve local API key / ${ENV_VAR}.
-			Model:   strings.TrimSpace(src.Embedding.Model),
+			Enabled:        src.Embedding.Enabled,
+			Provider:       strings.TrimSpace(src.Embedding.Provider),
+			LocalModel:     strings.TrimSpace(src.Embedding.LocalModel),
+			IdleTimeoutSec: src.Embedding.IdleTimeoutSec,
+			MirrorURL:      strings.TrimSpace(src.Embedding.MirrorURL),
+			BaseURL:        strings.TrimSpace(src.Embedding.BaseURL),
+			APIKey:         existingKey, // Strictly preserve local API key / ${ENV_VAR}.
+			Model:          strings.TrimSpace(src.Embedding.Model),
 		}
 	}
 	if reflect.DeepEqual(dst, next) {

@@ -8,6 +8,7 @@ import type {
   ChatMessage,
   ConfirmOptions,
   LangPref,
+  LocalEmbedStatusEvent,
   NodeInfo,
   PendingApproval,
   PendingQuestion,
@@ -96,6 +97,7 @@ export default function App() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [cacheProbeEvent, setCacheProbeEvent] = useState<{ seq: number; job: CacheProbeJob } | null>(null);
+  const [localEmbedEvent, setLocalEmbedEvent] = useState<LocalEmbedStatusEvent | null>(null);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() => {
     try {
       return localStorage.getItem('pebble.dismissedUpdate') || '';
@@ -595,6 +597,7 @@ export default function App() {
     setRoutineRefreshSeq,
     setUpdateStatus,
     setCacheProbeEvent,
+    setLocalEmbedEvent,
     setUnboxStep,
     setUnboxOpen,
     setBootReady,
@@ -869,6 +872,7 @@ export default function App() {
             models={modelsMap}
             nodesFromEvents={nodesFromEvents}
             cacheProbeEvent={cacheProbeEvent}
+            localEmbedEvent={localEmbedEvent}
             lang={lang}
             langPref={langPref}
             onOpenMenu={() => setMobileSideOpen(true)}
@@ -881,6 +885,7 @@ export default function App() {
             onToast={showToast}
             onConfirm={setConfirmOpts}
             onSettingsUpdated={setSettings}
+            onReloadSettings={loadSettings}
             onReloadBots={loadBots}
             onLoadModels={loadModels}
             onResetModels={resetModels}

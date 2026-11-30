@@ -205,12 +205,62 @@ data class MemoryCounts(
 )
 
 @Serializable
+data class LocalEmbedModelInfo(
+    val id: String,
+    val name: String,
+    val filename: String = "",
+    val sizeBytes: Long = 0L,
+    val dims: Int = 0,
+    val contextLen: Int = 0,
+    val recommended: Boolean = false,
+    val installed: Boolean = false,
+    val active: Boolean = false,
+)
+
+@Serializable
+data class LocalEmbedInstallState(
+    val active: Boolean = false,
+    val modelId: String? = null,
+    val stage: String? = null,
+    val bytesDone: Long = 0L,
+    val bytesTotal: Long = 0L,
+    val error: String? = null,
+)
+
+@Serializable
+data class LocalEmbedStatus(
+    val supported: Boolean = false,
+    val platform: String? = null,
+    val runtimeTag: String? = null,
+    val runtimeInstalled: Boolean = false,
+    val runtimeBytes: Long = 0L,
+    val running: Boolean = false,
+    val runningModel: String? = null,
+    val idleTimeoutSec: Int = 300,
+    val install: LocalEmbedInstallState? = null,
+    val models: List<LocalEmbedModelInfo> = emptyList(),
+)
+
+@Serializable
+data class LocalEmbedActionResp(
+    val ok: Boolean? = null,
+    val cancelled: Boolean? = null,
+    val stopped: Boolean? = null,
+    val status: LocalEmbedStatus? = null,
+)
+
+@Serializable
 data class MemorySemanticStatus(
     val enabled: Boolean? = null,
+    val provider: String? = null,
     val modelReady: Boolean? = null,
     val indexReady: Boolean? = null,
     val active: Boolean? = null,
     val model: String? = null,
+    val embeddedChunks: Int? = null,
+    val totalChunks: Int? = null,
+    val error: String? = null,
+    val local: LocalEmbedStatus? = null,
 )
 
 @Serializable
@@ -245,9 +295,14 @@ data class MemoryDreamConfig(
 @Serializable
 data class MemoryEmbeddingConfig(
     val enabled: Boolean? = null,
+    val provider: String? = null,
+    val localModel: String? = null,
+    val idleTimeoutSec: Int? = null,
+    val mirrorUrl: String? = null,
     val baseUrl: String? = null,
     val apiKey: String? = null,
     val hasApiKey: Boolean? = null,
+    val apiKeyEnvRef: String? = null,
     val model: String? = null,
 )
 
@@ -278,6 +333,7 @@ data class MemoryStatusResp(
     val chunkCount: Int = 0,
     val counts: MemoryCounts? = null,
     val semantic: MemorySemanticStatus? = null,
+    val localEmbed: LocalEmbedStatus? = null,
     val magpie: MemoryMagpieStatus? = null,
     val recentDreams: List<MemoryDreamEntry>? = null,
 )

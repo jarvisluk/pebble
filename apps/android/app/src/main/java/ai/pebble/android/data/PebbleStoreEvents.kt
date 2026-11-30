@@ -205,5 +205,9 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
                 }
             }
         }
+        "local_embed_status" -> {
+            val st = runCatching { HubJson.decodeFromJsonElement<LocalEmbedStatus>(p) }.getOrNull() ?: return
+            localEmbedStatus = st
+        }
     }
 }

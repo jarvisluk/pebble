@@ -21,10 +21,27 @@ type Store struct {
 	cfgMu       sync.RWMutex
 	cfg         Config
 	embedClient *EmbeddingClient
+	localLlama  *LocalLlamaManager
 
 	mu          sync.Mutex
 	magpieCache *magpieDetectCache
 	clock       func() time.Time
+}
+
+func buildStoreEmbedClient(mgr *LocalLlamaManager, sem EmbeddingConfig) *EmbeddingClient {
+	if !sem.Enabled {
+		return nil
+	}
+	if normalizeEmbedProvider(sem.Provider) == EmbedProviderLocal {
+		if mgr == nil {
+			return nil
+		}
+		return NewLocalEmbeddingClient(mgr, sem)
+	}
+	if strings.TrimSpace(sem.BaseURL) != "" {
+		return NewEmbeddingClient(sem)
+	}
+	return nil
 }
 
 // NewStore creates a memory engine backed by workspacesDir (Markdown SoT) and stateStore (derived SQLite index).
@@ -41,18 +58,44 @@ func NewStore(workspacesDir string, st *state.Store, cfg Config) (*Store, error)
 	if st != nil {
 		db = st.DB()
 	}
+	var localMgr *LocalLlamaManager
+	if dir := strings.TrimSpace(cfg.LocalEmbedDir); dir != "" {
+		localMgr = NewLocalLlamaManager(dir)
+		activeLocal := ""
+		if cfg.Semantic.Enabled && normalizeEmbedProvider(cfg.Semantic.Provider) == EmbedProviderLocal {
+			activeLocal = cfg.Semantic.LocalModel
+		}
+		localMgr.SetConfig(activeLocal, cfg.Semantic.IdleTimeoutSec)
+	}
 	s := &Store{
 		workspacesDir: absWS,
 		stateStore:    st,
 		db:            db,
 		cfg:           cfg,
+		localLlama:    localMgr,
 		magpieCache:   newMagpieDetectCache(30 * time.Second),
 		clock:         time.Now,
 	}
-	if cfg.Semantic.Enabled && strings.TrimSpace(cfg.Semantic.BaseURL) != "" {
-		s.embedClient = NewEmbeddingClient(cfg.Semantic)
-	}
+	s.embedClient = buildStoreEmbedClient(localMgr, cfg.Semantic)
 	return s, nil
+}
+
+// LocalLlama returns the managed local llama-server runtime manager (nil if no LocalEmbedDir configured).
+func (s *Store) LocalLlama() *LocalLlamaManager {
+	if s == nil {
+		return nil
+	}
+	return s.localLlama
+}
+
+// Close releases background resources owned by the memory store (such as managed llama-server).
+func (s *Store) Close() {
+	if s == nil {
+		return
+	}
+	if s.localLlama != nil {
+		s.localLlama.Close()
+	}
 }
 
 // WorkspacesDir returns the absolute workspaces root managed by this Store.
@@ -68,11 +111,24 @@ func (s *Store) UpdateConfig(cfg Config) {
 	if s == nil {
 		return
 	}
-	var nextClient *EmbeddingClient
-	if cfg.Semantic.Enabled && strings.TrimSpace(cfg.Semantic.BaseURL) != "" {
-		nextClient = NewEmbeddingClient(cfg.Semantic)
+	s.cfgMu.RLock()
+	localMgr := s.localLlama
+	s.cfgMu.RUnlock()
+
+	if localMgr != nil {
+		activeLocal := ""
+		if cfg.Semantic.Enabled && normalizeEmbedProvider(cfg.Semantic.Provider) == EmbedProviderLocal {
+			activeLocal = cfg.Semantic.LocalModel
+		}
+		localMgr.SetConfig(activeLocal, cfg.Semantic.IdleTimeoutSec)
+		if !cfg.Semantic.Enabled || normalizeEmbedProvider(cfg.Semantic.Provider) != EmbedProviderLocal {
+			localMgr.StopServer()
+		}
 	}
+
+	nextClient := buildStoreEmbedClient(localMgr, cfg.Semantic)
 	s.cfgMu.Lock()
+	cfg.LocalEmbedDir = s.cfg.LocalEmbedDir
 	s.cfg = cfg
 	s.embedClient = nextClient
 	s.cfgMu.Unlock()

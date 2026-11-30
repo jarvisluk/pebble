@@ -30,7 +30,10 @@ struct SettingsMemoryTab: View {
     @State var cfgDreamDailyAt = "03:00"
     @State var cfgDreamModel = ""
     @State var cfgDreamMinMsgs = ""
-    @State var cfgEmbedEnabled = false
+    @State var cfgEmbedMode = "off"
+    @State var cfgEmbedLocalModel = "embeddinggemma-300m"
+    @State var cfgEmbedIdleSec = "300"
+    @State var cfgEmbedMirrorUrl = ""
     @State var cfgEmbedBaseUrl = ""
     @State var cfgEmbedApiKey = ""
     @State var cfgEmbedApiKeyTouched = false
@@ -91,6 +94,10 @@ struct SettingsMemoryTab: View {
         memStatus?.semantic ?? mem?.semantic
     }
 
+    var effectiveLocalEmbed: LocalEmbedStatus? {
+        hub.localEmbedStatus ?? memStatus?.localEmbed ?? effectiveSemantic?.local
+    }
+
     private var candidateCount: Int {
         mem?.counts?.candidate ?? memStatus?.counts?.candidate ?? 0
     }
@@ -129,6 +136,27 @@ struct SettingsMemoryTab: View {
             }
             .onChange(of: hub.settings?.memory) { _, _ in
                 syncMemoryConfig()
+            }
+            .onChange(of: cfgEmbedMode) { _, mode in
+                if mode == "local" && effectiveLocalEmbed == nil && hub.isConnected {
+                    Task { _ = try? await hub.fetchLocalEmbedStatus() }
+                }
+            }
+            .onChange(of: effectiveLocalEmbed?.install?.active == true) { wasInstalling, nowInstalling in
+                if nowInstalling {
+                    embedExpanded = true
+                }
+                if wasInstalling && !nowInstalling {
+                    let installErr = (effectiveLocalEmbed?.install?.error ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if installErr.isEmpty {
+                        Task {
+                            _ = try? await hub.loadSettings()
+                            await reloadAll()
+                            syncLocalEmbedPostInstall()
+                        }
+                    }
+                }
             }
             .onChange(of: anyDirty) { _, dirty in
                 router.settingsDirty = dirty
@@ -402,6 +430,9 @@ struct SettingsMemoryTab: View {
     func loadStatus() async {
         if let st = try? await hub.fetchMemoryStatus() {
             memStatus = st
+            if st.localEmbed == nil && st.semantic?.local == nil {
+                _ = try? await hub.fetchLocalEmbedStatus()
+            }
             syncMemoryConfig()
         }
     }

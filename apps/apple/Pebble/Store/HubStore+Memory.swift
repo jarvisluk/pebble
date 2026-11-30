@@ -72,10 +72,67 @@ extension HubStore {
     }
 
     func fetchMemoryStatus(botId: String? = nil) async throws -> MemoryStatusResp {
+        let resp: MemoryStatusResp
         if let botId, !botId.isEmpty {
-            return try await callAPI("/api/memory/status?botId=\(enc(botId))")
+            resp = try await callAPI("/api/memory/status?botId=\(enc(botId))")
+        } else {
+            resp = try await callAPI("/api/memory/status")
         }
-        return try await callAPI("/api/memory/status")
+        if let local = resp.localEmbed ?? resp.semantic?.local {
+            localEmbedStatus = local
+        }
+        return resp
+    }
+
+    @discardableResult
+    func fetchLocalEmbedStatus() async throws -> LocalEmbedStatus {
+        let st: LocalEmbedStatus = try await callAPI("/api/memory/local-embed")
+        localEmbedStatus = st
+        return st
+    }
+
+    @discardableResult
+    func installLocalEmbed(modelId: String, mirrorUrl: String = "", activate: Bool = true) async throws -> LocalEmbedStatus {
+        var body: [String: Any] = [
+            "modelId": modelId,
+            "activate": activate,
+        ]
+        let mirror = mirrorUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !mirror.isEmpty {
+            body["mirrorUrl"] = mirror
+        }
+        let st: LocalEmbedStatus = try await callAPI("/api/memory/local-embed/install", method: "POST", body: body)
+        localEmbedStatus = st
+        return st
+    }
+
+    @discardableResult
+    func cancelLocalEmbedInstall() async throws -> LocalEmbedActionResp {
+        let resp: LocalEmbedActionResp = try await callAPI("/api/memory/local-embed/cancel", method: "POST", body: [:])
+        if let st = resp.status {
+            localEmbedStatus = st
+        }
+        return resp
+    }
+
+    @discardableResult
+    func uninstallLocalEmbed(modelId: String, removeRuntime: Bool = false) async throws -> LocalEmbedStatus {
+        let body: [String: Any] = [
+            "modelId": modelId,
+            "removeRuntime": removeRuntime,
+        ]
+        let st: LocalEmbedStatus = try await callAPI("/api/memory/local-embed/uninstall", method: "POST", body: body)
+        localEmbedStatus = st
+        return st
+    }
+
+    @discardableResult
+    func stopLocalEmbedServer() async throws -> LocalEmbedActionResp {
+        let resp: LocalEmbedActionResp = try await callAPI("/api/memory/local-embed/stop", method: "POST", body: [:])
+        if let st = resp.status {
+            localEmbedStatus = st
+        }
+        return resp
     }
 
     @discardableResult

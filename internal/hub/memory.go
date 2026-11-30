@@ -14,14 +14,15 @@ import (
 
 // MemoryStatusResponse is the secret-safe status payload returned by GET /api/memory/status.
 type MemoryStatusResponse struct {
-	Backend      string                 `json:"backend"`
-	Config       RedactedMemoryConfig   `json:"config"`
-	DocCount     int                    `json:"docCount"`
-	ChunkCount   int                    `json:"chunkCount"`
-	Counts       memory.Counts          `json:"counts"`
-	Semantic     *memory.SemanticStatus `json:"semantic,omitempty"`
-	Magpie       *memory.MagpieStatus   `json:"magpie,omitempty"`
-	RecentDreams []memory.DreamRecord   `json:"recentDreams,omitempty"`
+	Backend      string                   `json:"backend"`
+	Config       RedactedMemoryConfig     `json:"config"`
+	DocCount     int                      `json:"docCount"`
+	ChunkCount   int                      `json:"chunkCount"`
+	Counts       memory.Counts            `json:"counts"`
+	Semantic     *memory.SemanticStatus   `json:"semantic,omitempty"`
+	LocalEmbed   *memory.LocalEmbedStatus `json:"localEmbed,omitempty"`
+	Magpie       *memory.MagpieStatus     `json:"magpie,omitempty"`
+	RecentDreams []memory.DreamRecord     `json:"recentDreams,omitempty"`
 }
 
 // MemorySaveRequest extends memory.SaveReq with optional supersedes support.
@@ -53,19 +54,24 @@ func mapMemoryCoexistence(m *config.MemoryConfig) string {
 	return memory.CoexistenceAuto
 }
 
-func buildMemoryEngineConfig(m *config.MemoryConfig) memory.Config {
+func buildMemoryEngineConfig(m *config.MemoryConfig, localEmbedDir string) memory.Config {
 	emb := m.EffectiveEmbedding()
 	return memory.Config{
 		Coexistence: mapMemoryCoexistence(m),
 		Semantic: memory.EmbeddingConfig{
-			Enabled: emb.Enabled,
-			BaseURL: emb.BaseURL,
-			APIKey:  emb.APIKey,
-			Model:   emb.Model,
+			Enabled:        emb.Enabled,
+			Provider:       emb.Provider,
+			LocalModel:     emb.LocalModel,
+			IdleTimeoutSec: emb.IdleTimeoutSec,
+			MirrorURL:      emb.MirrorURL,
+			BaseURL:        emb.BaseURL,
+			APIKey:         emb.APIKey,
+			Model:          emb.Model,
 		},
 		SnapshotMaxChars: m.EffectiveSnapshotMaxChars(),
 		DreamEnabled:     m.DreamEnabled(),
 		DreamModel:       m.EffectiveDreamModel(),
+		LocalEmbedDir:    localEmbedDir,
 	}
 }
 
@@ -386,6 +392,14 @@ func (h *Hub) MemoryStatus(ctx context.Context, callerBotID, botID string) (*Mem
 			recent = filtered
 		}
 	}
+	var localEmbed *memory.LocalEmbedStatus
+	if st.Semantic != nil && st.Semantic.Local != nil {
+		cp := *st.Semantic.Local
+		localEmbed = &cp
+	} else if h.memory.LocalLlama() != nil {
+		ls := h.LocalEmbedStatus()
+		localEmbed = &ls
+	}
 	return &MemoryStatusResponse{
 		Backend:      st.Backend,
 		Config:       h.MemoryConfig(),
@@ -393,9 +407,109 @@ func (h *Hub) MemoryStatus(ctx context.Context, callerBotID, botID string) (*Mem
 		ChunkCount:   st.ChunkCount,
 		Counts:       counts,
 		Semantic:     st.Semantic,
+		LocalEmbed:   localEmbed,
 		Magpie:       st.Magpie,
 		RecentDreams: recent,
 	}, nil
+}
+
+// LocalEmbedStatus returns managed on-demand local llama-server embedding status.
+func (h *Hub) LocalEmbedStatus() memory.LocalEmbedStatus {
+	if h == nil || h.memory == nil || h.memory.LocalLlama() == nil {
+		return memory.LocalEmbedStatus{
+			IdleTimeoutSec: config.DefaultMemoryEmbedIdleSec,
+			Models:         []memory.LocalEmbedModelInfo{},
+		}
+	}
+	h.lanesMu.RLock()
+	emb := h.cfg.Memory.EffectiveEmbedding()
+	h.lanesMu.RUnlock()
+	activeModel := ""
+	if emb.Enabled && emb.Provider == config.MemoryEmbedProviderLocal {
+		activeModel = emb.LocalModel
+	}
+	return h.memory.LocalLlama().Status(activeModel)
+}
+
+// StartLocalEmbedInstall starts an asynchronous download/install of llama-server and a GGUF preset.
+// When activate is true, finishing the install enables local embeddings and backfills vectors.
+func (h *Hub) StartLocalEmbedInstall(modelID, mirrorURL string, activate bool) (memory.LocalEmbedStatus, error) {
+	if h == nil || h.memory == nil || h.memory.LocalLlama() == nil {
+		return memory.LocalEmbedStatus{}, memory.ErrLocalEmbedUnsupported
+	}
+	if strings.TrimSpace(mirrorURL) == "" {
+		h.lanesMu.RLock()
+		mirrorURL = h.cfg.Memory.EffectiveEmbedding().MirrorURL
+		h.lanesMu.RUnlock()
+	}
+	return h.memory.LocalLlama().StartInstall(h.bgCtx, modelID, mirrorURL, func(installedModel string, installErr error) {
+		if installErr != nil || !activate {
+			return
+		}
+		enabled := true
+		provider := config.MemoryEmbedProviderLocal
+		patch := MemoryConfigPatch{
+			Embedding: &MemoryEmbedConfigPatch{
+				Enabled:    &enabled,
+				Provider:   &provider,
+				LocalModel: &installedModel,
+			},
+		}
+		if m := strings.TrimSpace(mirrorURL); m != "" {
+			patch.Embedding.MirrorURL = &m
+		}
+		if err := h.SetMemoryConfig(patch); err != nil {
+			log.Printf("[memory] activate local embedding %s failed: %v", installedModel, err)
+			return
+		}
+		syncCtx, cancel := context.WithTimeout(h.bgCtx, 3*time.Minute)
+		defer cancel()
+		if _, err := h.memory.SyncEmbeddings(syncCtx); err != nil && syncCtx.Err() == nil {
+			log.Printf("[memory] initial local embedding sync (%s) failed: %v", installedModel, err)
+		}
+		h.broadcast(Event{Type: "settings_changed"})
+	})
+}
+
+// CancelLocalEmbedInstall cancels an in-flight local embedding download.
+func (h *Hub) CancelLocalEmbedInstall() bool {
+	if h == nil || h.memory == nil || h.memory.LocalLlama() == nil {
+		return false
+	}
+	return h.memory.LocalLlama().CancelInstall()
+}
+
+// UninstallLocalEmbed removes an installed local GGUF model (and optionally the runtime).
+// If the active local model is removed, embedding is cleanly switched off.
+func (h *Hub) UninstallLocalEmbed(modelID string, removeRuntime bool) (memory.LocalEmbedStatus, error) {
+	if h == nil || h.memory == nil || h.memory.LocalLlama() == nil {
+		return memory.LocalEmbedStatus{}, memory.ErrLocalEmbedUnsupported
+	}
+	st, err := h.memory.LocalLlama().Uninstall(modelID, removeRuntime)
+	if err != nil {
+		return st, err
+	}
+	h.lanesMu.RLock()
+	emb := h.cfg.Memory.EffectiveEmbedding()
+	h.lanesMu.RUnlock()
+	normID := strings.ToLower(strings.TrimSpace(modelID))
+	if emb.Enabled && emb.Provider == config.MemoryEmbedProviderLocal &&
+		(removeRuntime || normID == "" || normID == emb.LocalModel || !h.memory.LocalLlama().IsModelInstalled(emb.LocalModel)) {
+		disabled := false
+		_ = h.SetMemoryConfig(MemoryConfigPatch{
+			Embedding: &MemoryEmbedConfigPatch{Enabled: &disabled},
+		})
+		h.broadcast(Event{Type: "settings_changed"})
+	}
+	return h.LocalEmbedStatus(), nil
+}
+
+// StopLocalEmbedServer immediately stops the running local llama-server to free RAM.
+func (h *Hub) StopLocalEmbedServer() bool {
+	if h == nil || h.memory == nil || h.memory.LocalLlama() == nil {
+		return false
+	}
+	return h.memory.LocalLlama().StopServer()
 }
 
 // MemoryReindex rebuilds the SQLite derived index from Markdown files on disk.

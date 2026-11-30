@@ -13,7 +13,7 @@ import (
 
 func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: pebble memory <search|list|get|save|forget|status|dream|reindex|import-magpie> [flags]")
+		return errors.New("usage: pebble memory <search|list|get|save|forget|status|dream|reindex|import-magpie|embed> [flags]")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -254,8 +254,86 @@ func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr
 		}
 		return writeJSONOut(stdout, body)
 
+	case "embed":
+		if len(rest) == 0 {
+			return errors.New("usage: pebble memory embed <status|install|cancel|uninstall|stop> [flags]")
+		}
+		sub := strings.ToLower(strings.TrimSpace(rest[0]))
+		subArgs := rest[1:]
+		switch sub {
+		case "status":
+			fs := newSubFlagSet("memory embed status", stderr, &co)
+			if err := fs.Parse(subArgs); err != nil {
+				return err
+			}
+			c := resolveClient(co, cwd)
+			body, err := c.MemoryLocalEmbedStatus(ctx)
+			if err != nil {
+				return err
+			}
+			return writeJSONOut(stdout, body)
+		case "install":
+			fs := newSubFlagSet("memory embed install", stderr, &co)
+			modelID := fs.String("model", "embeddinggemma-300m", "local GGUF model preset (embeddinggemma-300m or qwen3-embedding-0.6b)")
+			mirrorURL := fs.String("mirror", "", "optional HuggingFace mirror URL")
+			activate := fs.Bool("activate", true, "enable and index with this model once installed")
+			if err := fs.Parse(subArgs); err != nil {
+				return err
+			}
+			c := resolveClient(co, cwd)
+			body, err := c.MemoryLocalEmbedInstall(ctx, pebbleapi.MemoryLocalEmbedInstallRequest{
+				ModelID:   *modelID,
+				MirrorURL: *mirrorURL,
+				Activate:  *activate,
+			})
+			if err != nil {
+				return err
+			}
+			return writeJSONOut(stdout, body)
+		case "cancel":
+			fs := newSubFlagSet("memory embed cancel", stderr, &co)
+			if err := fs.Parse(subArgs); err != nil {
+				return err
+			}
+			c := resolveClient(co, cwd)
+			body, err := c.MemoryLocalEmbedCancel(ctx)
+			if err != nil {
+				return err
+			}
+			return writeJSONOut(stdout, body)
+		case "uninstall":
+			fs := newSubFlagSet("memory embed uninstall", stderr, &co)
+			modelID := fs.String("model", "", "local GGUF model preset ID to remove")
+			removeRuntime := fs.Bool("remove-runtime", false, "also remove the managed llama-server runtime")
+			if err := fs.Parse(subArgs); err != nil {
+				return err
+			}
+			c := resolveClient(co, cwd)
+			body, err := c.MemoryLocalEmbedUninstall(ctx, pebbleapi.MemoryLocalEmbedUninstallRequest{
+				ModelID:       *modelID,
+				RemoveRuntime: *removeRuntime,
+			})
+			if err != nil {
+				return err
+			}
+			return writeJSONOut(stdout, body)
+		case "stop":
+			fs := newSubFlagSet("memory embed stop", stderr, &co)
+			if err := fs.Parse(subArgs); err != nil {
+				return err
+			}
+			c := resolveClient(co, cwd)
+			body, err := c.MemoryLocalEmbedStop(ctx)
+			if err != nil {
+				return err
+			}
+			return writeJSONOut(stdout, body)
+		default:
+			return fmt.Errorf("unknown memory embed action %q (expected status|install|cancel|uninstall|stop)", sub)
+		}
+
 	default:
-		return fmt.Errorf("unknown memory action %q (expected search|list|get|save|forget|status|dream|reindex|import-magpie)", action)
+		return fmt.Errorf("unknown memory action %q (expected search|list|get|save|forget|status|dream|reindex|import-magpie|embed)", action)
 	}
 }
 

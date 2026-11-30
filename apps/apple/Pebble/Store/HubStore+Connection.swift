@@ -18,6 +18,7 @@ extension HubStore {
         dismissedCompatProto = 0
         updateStatus = nil
         updateChecking = false
+        localEmbedStatus = nil
 
         do {
             try await connectEndpoint(profile: profile, rawAddress: profile.address, rawToken: profile.token, isStandby: false, seq: seq)
@@ -383,6 +384,7 @@ extension HubStore {
         dismissedCompatProto = 0
         updateStatus = nil
         updateChecking = false
+        localEmbedStatus = nil
         connState = .idle
         connError = ""
     }

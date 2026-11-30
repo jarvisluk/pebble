@@ -233,14 +233,24 @@ func (c Config) summary() ConfigSummary {
 	if maxChars <= 0 {
 		maxChars = DefaultSnapshotMaxChars
 	}
+	provider := normalizeEmbedProvider(c.Semantic.Provider)
+	model := strings.TrimSpace(c.Semantic.Model)
+	if provider == EmbedProviderLocal {
+		if p, ok := FindLocalEmbedPreset(c.Semantic.LocalModel); ok {
+			model = p.ID
+		} else {
+			model = strings.TrimSpace(c.Semantic.LocalModel)
+		}
+	}
 	return ConfigSummary{
 		Coexistence:      NormalizeCoexistence(c.Coexistence),
 		SnapshotMaxChars: maxChars,
 		DreamEnabled:     c.DreamEnabled,
 		DreamModel:       strings.TrimSpace(c.DreamModel),
 		SemanticEnabled:  c.Semantic.Enabled,
+		SemanticProvider: provider,
 		SemanticBaseURL:  strings.TrimSpace(c.Semantic.BaseURL),
-		SemanticModel:    strings.TrimSpace(c.Semantic.Model),
+		SemanticModel:    model,
 		SemanticHasKey:   strings.TrimSpace(c.Semantic.APIKey) != "",
 	}
 }

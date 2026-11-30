@@ -86,6 +86,8 @@ class PebbleStore(context: Context) {
         internal set
     var contextStats by mutableStateOf<ContextStatsSummary?>(null)
         internal set
+    var localEmbedStatus by mutableStateOf<LocalEmbedStatus?>(null)
+        internal set
     val models = mutableStateMapOf<String, List<String>>()
     var modelsGeneration by mutableIntStateOf(0)
         internal set
@@ -458,6 +460,18 @@ class PebbleStore(context: Context) {
     suspend fun reindexMemory(): MemoryReindexResp = reindexMemoryImpl()
     suspend fun importMagpieMemory(mode: String, botId: String? = null): MemoryImportResp = importMagpieMemoryImpl(mode, botId)
     suspend fun saveMemoryConfig(memory: Map<String, Any?>): SettingsData = saveMemoryConfigImpl(memory)
+    suspend fun fetchLocalEmbedStatus(): LocalEmbedStatus = fetchLocalEmbedStatusImpl()
+    suspend fun installLocalEmbed(
+        modelId: String,
+        mirrorUrl: String = "",
+        activate: Boolean = true,
+    ): LocalEmbedStatus = installLocalEmbedImpl(modelId, mirrorUrl, activate)
+    suspend fun cancelLocalEmbedInstall(): LocalEmbedActionResp = cancelLocalEmbedInstallImpl()
+    suspend fun uninstallLocalEmbed(
+        modelId: String,
+        removeRuntime: Boolean = false,
+    ): LocalEmbedStatus = uninstallLocalEmbedImpl(modelId, removeRuntime)
+    suspend fun stopLocalEmbedServer(): LocalEmbedActionResp = stopLocalEmbedServerImpl()
     suspend fun fetchRoutines(botId: String) : List<RoutineItem> = fetchRoutinesImpl(botId)
     suspend fun createRoutine(botId: String, body: Map<String, Any?>) = createRoutineImpl(botId, body)
     suspend fun updateRoutine(botId: String, rid: String, body: Map<String, Any?>) = updateRoutineImpl(botId, rid, body)

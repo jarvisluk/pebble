@@ -335,12 +335,64 @@ struct MemoryCounts: Codable, Hashable {
     var archived: Int?
 }
 
+struct LocalEmbedModelInfo: Codable, Identifiable, Equatable, Hashable {
+    var id: String
+    var name: String?
+    var filename: String?
+    var sizeBytes: Int64?
+    var dims: Int?
+    var contextLen: Int?
+    var recommended: Bool?
+    var installed: Bool?
+    var active: Bool?
+
+    var displayName: String {
+        let n = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return n.isEmpty ? id : n
+    }
+}
+
+struct LocalEmbedInstallState: Codable, Equatable, Hashable {
+    var active: Bool?
+    var modelId: String?
+    var stage: String?
+    var bytesDone: Int64?
+    var bytesTotal: Int64?
+    var error: String?
+}
+
+struct LocalEmbedStatus: Codable, Equatable, Hashable {
+    var supported: Bool?
+    var platform: String?
+    var runtimeTag: String?
+    var runtimeInstalled: Bool?
+    var runtimeBytes: Int64?
+    var running: Bool?
+    var runningModel: String?
+    var idleTimeoutSec: Int?
+    var install: LocalEmbedInstallState?
+    var models: [LocalEmbedModelInfo]?
+}
+
+struct LocalEmbedActionResp: Codable {
+    var ok: Bool?
+    var cancelled: Bool?
+    var stopped: Bool?
+    var status: LocalEmbedStatus?
+    var error: String?
+}
+
 struct MemorySemanticStatus: Codable, Hashable {
     var enabled: Bool?
+    var provider: String?
     var modelReady: Bool?
     var indexReady: Bool?
     var active: Bool?
     var model: String?
+    var embeddedChunks: Int?
+    var totalChunks: Int?
+    var error: String?
+    var local: LocalEmbedStatus?
 }
 
 struct MemoryList: Codable {
@@ -371,9 +423,14 @@ struct MemoryDreamConfig: Codable, Equatable, Hashable {
 
 struct MemoryEmbeddingConfig: Codable, Equatable, Hashable {
     var enabled: Bool?
+    var provider: String?
+    var localModel: String?
+    var idleTimeoutSec: Int?
+    var mirrorUrl: String?
     var baseUrl: String?
     var apiKey: String?
     var hasApiKey: Bool?
+    var apiKeyEnvRef: String?
     var model: String?
 }
 
@@ -409,6 +466,7 @@ struct MemoryStatusResp: Codable {
     var chunkCount: Int?
     var counts: MemoryCounts?
     var semantic: MemorySemanticStatus?
+    var localEmbed: LocalEmbedStatus?
     var magpie: MemoryMagpieStatus?
     var recentDreams: [MemoryDreamRecord]?
 }
