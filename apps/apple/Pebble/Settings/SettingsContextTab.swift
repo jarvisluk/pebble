@@ -120,6 +120,7 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
+                .hubInputField()
             }
 
             HubFormField(label: hub.t("sessionContextMinRotateTokens")) {
@@ -130,6 +131,7 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
+                .hubInputField()
             }
 
             HubFormField(label: hub.t("sessionSeedMaxChars")) {
@@ -140,6 +142,7 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
+                .hubInputField()
             }
 
             HubFormField(label: hub.t("sessionContextFallbackTtl")) {
@@ -150,6 +153,7 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
+                .hubInputField()
             }
         } header: {
             Text(hub.t("sessionContextTitle"))

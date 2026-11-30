@@ -33,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -187,6 +188,8 @@ fun StatusTextBanner(
     }
 }
 
+val LocalFlatSectionCards = compositionLocalOf { false }
+
 @Composable
 fun SectionHeader(
     title: String,
@@ -194,17 +197,23 @@ fun SectionHeader(
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val p = LocalPalette.current
+    val flat = LocalFlatSectionCards.current
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+            .padding(
+                start = if (flat) 14.dp else 16.dp,
+                end = if (flat) 14.dp else 16.dp,
+                top = if (flat) 8.dp else 6.dp,
+                bottom = if (flat) 2.dp else 6.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = title,
-            color = p.text2,
-            fontSize = PebbleFont.secondary,
-            fontWeight = FontWeight.SemiBold,
+            color = if (flat) p.text else p.text2,
+            fontSize = if (flat) PebbleFont.cardTitle else PebbleFont.secondary,
+            fontWeight = if (flat) FontWeight.Bold else FontWeight.SemiBold,
             modifier = Modifier.weight(1f),
         )
         trailing?.invoke()
@@ -234,15 +243,26 @@ fun SectionCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val p = LocalPalette.current
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        color = p.card,
-        shape = PebbleDimens.cardShape,
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            content = content,
-        )
+    if (LocalFlatSectionCards.current) {
+        Column(modifier = modifier.fillMaxWidth()) {
+            content()
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                thickness = 0.5.dp,
+                color = p.s2,
+            )
+        }
+    } else {
+        Surface(
+            modifier = modifier.fillMaxWidth(),
+            color = p.card,
+            shape = PebbleDimens.cardShape,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                content = content,
+            )
+        }
     }
 }
 

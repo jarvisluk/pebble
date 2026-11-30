@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -907,6 +908,7 @@ private fun QrImageCard(bytes: ByteArray?) {
         Surface(
             color = Color.White,
             shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, p.s2),
         ) {
             Box(
                 modifier = Modifier.size(164.dp).padding(10.dp),

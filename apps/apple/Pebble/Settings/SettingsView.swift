@@ -39,7 +39,7 @@ struct SettingsView: View {
                 SettingsNetworkTab(error: $error, saved: $saved, confirm: $confirm)
             }
         }
-        .hubForm()
+        .hubSettingsForm()
         .navigationTitle(hub.t(tab.titleKey))
         .inlineNavTitle()
         .navigationBarBackButtonHidden(compact && router.settingsDirty)

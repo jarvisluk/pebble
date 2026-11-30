@@ -28,6 +28,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,6 +49,7 @@ import ai.pebble.android.ui.theme.CardDivider
 import ai.pebble.android.ui.theme.ConfirmAlertDialog
 import ai.pebble.android.ui.theme.ConfirmItem
 import ai.pebble.android.ui.theme.LoadingContent
+import ai.pebble.android.ui.theme.LocalFlatSectionCards
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.PebbleDimens
 import ai.pebble.android.ui.theme.PebbleFont
@@ -111,30 +113,53 @@ fun SettingsSidebar(
         ) {
             SettingsGroup.entries.forEach { group ->
                 SectionHeader(store.t(group.titleKey))
-                SectionCard {
-                    group.tabs.forEachIndexed { idx, tab ->
-                        if (idx > 0) CardDivider()
-                        val active = !compact && selectedTab == tab
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(PebbleDimens.rowShape)
-                                .background(if (active) p.sel else p.card)
-                                .clickable { onSelectTab(tab) }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Icon(painterResource(tab.icon), contentDescription = null, tint = if (active) p.text else p.text2, modifier = Modifier.size(20.dp))
-                            Text(
-                                text = store.t(tab.titleKey),
-                                color = if (active) p.text else p.text2,
-                                fontSize = PebbleFont.cardTitle,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (compact) {
+                if (compact) {
+                    SectionCard {
+                        group.tabs.forEachIndexed { idx, tab ->
+                            if (idx > 0) CardDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(PebbleDimens.rowShape)
+                                    .clickable { onSelectTab(tab) }
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(painterResource(tab.icon), contentDescription = null, tint = p.text2, modifier = Modifier.size(20.dp))
+                                Text(
+                                    text = store.t(tab.titleKey),
+                                    color = p.text2,
+                                    fontSize = PebbleFont.cardTitle,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
                                 Icon(painterResource(PebbleIcons.ChevronRight), contentDescription = null, tint = p.mute, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        group.tabs.forEach { tab ->
+                            val active = selectedTab == tab
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(PebbleDimens.rowShape)
+                                    .background(if (active) p.sel else androidx.compose.ui.graphics.Color.Transparent)
+                                    .clickable { onSelectTab(tab) }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(painterResource(tab.icon), contentDescription = null, tint = if (active) p.text else p.text2, modifier = Modifier.size(20.dp))
+                                Text(
+                                    text = store.t(tab.titleKey),
+                                    color = if (active) p.text else p.text2,
+                                    fontSize = PebbleFont.cardTitle,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
                         }
                     }
@@ -337,57 +362,55 @@ fun SettingsDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (error.isNotEmpty()) {
-                    SectionCard {
-                        Box(modifier = Modifier.padding(14.dp)) { StatusTextBanner(error, error = true) }
-                    }
+                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { StatusTextBanner(error, error = true) }
                 }
                 if (saved.isNotEmpty()) {
-                    SectionCard {
-                        Box(modifier = Modifier.padding(14.dp)) { StatusTextBanner(saved, error = false) }
-                    }
+                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { StatusTextBanner(saved, error = false) }
                 }
 
-                key(tab) {
-                    when (tab) {
-                        SettingsTab.GENERAL -> GeneralSettingsTab(store = store)
-                        SettingsTab.MODELS -> ModelsSettingsTab(
-                            store = store,
-                            router = router,
-                            onOpenCreateBot = onOpenCreateBot,
-                            onError = { error = it },
-                            onSaved = { saved = it },
-                        )
-                        SettingsTab.CONTEXT -> ContextSettingsTab(
-                            store = store,
-                            router = router,
-                            saving = saving,
-                            onSavingChange = { saving = it },
-                            onError = { error = it },
-                            onSaved = { saved = it },
-                            onConfirm = { confirm = it },
-                        )
-                        SettingsTab.MEMORY -> MemorySettingsTab(
-                            store = store,
-                            router = router,
-                            onError = { error = it },
-                            onSaved = { saved = it },
-                            onConfirm = { confirm = it },
-                        )
-                        SettingsTab.DESKTOP -> DesktopSettingsTab(
-                            store = store,
-                            router = router,
-                            onOpenDesktop = onOpenDesktop,
-                            onError = { error = it },
-                            onSaved = { saved = it },
-                        )
-                        SettingsTab.REMOTE -> NetworkSettingsTab(
-                            store = store,
-                            onOpenConnect = onOpenConnect,
-                            onOpenDesktop = onOpenDesktop,
-                            onError = { error = it },
-                            onSaved = { saved = it },
-                            onConfirm = { confirm = it },
-                        )
+                CompositionLocalProvider(LocalFlatSectionCards provides true) {
+                    key(tab) {
+                        when (tab) {
+                            SettingsTab.GENERAL -> GeneralSettingsTab(store = store)
+                            SettingsTab.MODELS -> ModelsSettingsTab(
+                                store = store,
+                                router = router,
+                                onOpenCreateBot = onOpenCreateBot,
+                                onError = { error = it },
+                                onSaved = { saved = it },
+                            )
+                            SettingsTab.CONTEXT -> ContextSettingsTab(
+                                store = store,
+                                router = router,
+                                saving = saving,
+                                onSavingChange = { saving = it },
+                                onError = { error = it },
+                                onSaved = { saved = it },
+                                onConfirm = { confirm = it },
+                            )
+                            SettingsTab.MEMORY -> MemorySettingsTab(
+                                store = store,
+                                router = router,
+                                onError = { error = it },
+                                onSaved = { saved = it },
+                                onConfirm = { confirm = it },
+                            )
+                            SettingsTab.DESKTOP -> DesktopSettingsTab(
+                                store = store,
+                                router = router,
+                                onOpenDesktop = onOpenDesktop,
+                                onError = { error = it },
+                                onSaved = { saved = it },
+                            )
+                            SettingsTab.REMOTE -> NetworkSettingsTab(
+                                store = store,
+                                onOpenConnect = onOpenConnect,
+                                onOpenDesktop = onOpenDesktop,
+                                onError = { error = it },
+                                onSaved = { saved = it },
+                                onConfirm = { confirm = it },
+                            )
+                        }
                     }
                 }
 

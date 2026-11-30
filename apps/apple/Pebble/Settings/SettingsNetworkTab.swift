@@ -219,6 +219,10 @@ struct SettingsNetworkTab: View {
             .frame(width: 164, height: 164)
             .padding(10)
             .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(p.s2, lineWidth: 1)
+            )
             Spacer()
         }
         .padding(.vertical, 4)
@@ -373,6 +377,7 @@ struct SettingsNetworkTab: View {
             if !isOn && !hasTok {
                 TextField(hub.t("accessTokenOptional"), text: $tcTokenIn, prompt: Text(hub.t("accessTokenPh")))
                     .monoInput()
+                    .hubInputField()
             }
 
             if hasTok {
@@ -554,19 +559,25 @@ struct SettingsNetworkTab: View {
             }
 
             DisclosureGroup(hub.t("tsAdvanced"), isExpanded: $tsAdvOpen) {
-                HubFormField(label: hub.t("tsHostname")) {
-                    TextField("", text: $tsHostnameIn, prompt: Text(hub.t("tsHostnamePh")))
-                        .monoInput()
+                VStack(alignment: .leading, spacing: 10) {
+                    HubFormField(label: hub.t("tsHostname")) {
+                        TextField("", text: $tsHostnameIn, prompt: Text(hub.t("tsHostnamePh")))
+                            .monoInput()
+                            .hubInputField()
+                    }
+                    HubFormField(label: "Auth Key") {
+                        SecureField("", text: $tsAuthKeyIn, prompt: Text(hub.t("tsAuthKeyPh")))
+                            .monoInput()
+                            .hubInputField()
+                            .disabled(!authEnv.isEmpty)
+                    }
+                    HubFormField(label: "Control URL") {
+                        TextField("", text: $tsControlUrlIn, prompt: Text(hub.t("tsControlUrlPh")))
+                            .monoInput()
+                            .hubInputField()
+                    }
                 }
-                HubFormField(label: "Auth Key") {
-                    SecureField("", text: $tsAuthKeyIn, prompt: Text(hub.t("tsAuthKeyPh")))
-                        .monoInput()
-                        .disabled(!authEnv.isEmpty)
-                }
-                HubFormField(label: "Control URL") {
-                    TextField("", text: $tsControlUrlIn, prompt: Text(hub.t("tsControlUrlPh")))
-                        .monoInput()
-                }
+                .padding(.top, 8)
             }
         } header: {
             Text(hub.t("tsHostStatus"))

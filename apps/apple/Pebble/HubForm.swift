@@ -4,6 +4,12 @@ extension View {
     /// 原生 Form 套 DESIGN 页面底色与卡片圆角。
     func hubForm() -> some View { modifier(HubSurface(form: true)) }
 
+    /// 设置页扁平 Form：分区直接铺在页面底色上，移除最外层大矩形，避免框框套框框。
+    func hubSettingsForm() -> some View { modifier(HubSurface(form: true, flat: true)) }
+
+    /// 统一输入框圆角底块（用于扁平设置页与表单内输入控件）。
+    func hubInputField() -> some View { modifier(HubInputFieldStyle()) }
+
     /// 窄宽度：insetGrouped + page 底。
     @ViewBuilder
     func hubColumnList(compact: Bool, page: Color) -> some View {
@@ -120,58 +126,82 @@ extension ContainerValues {
     }
 }
 
+private struct HubInputFieldStyle: ViewModifier {
+    @Environment(\.palette) private var p
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
 @available(iOS 18.0, macOS 15.0, *)
 struct HubFormStyle: FormStyle {
     @Environment(\.palette) private var p
+    var flat = false
 
     func makeBody(configuration: Configuration) -> some View {
         let cardFill = p.dark ? Color(hex: "#1c1c1e") : p.card
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: flat ? 20 : 20) {
                 Group(sections: configuration.content) { sections in
-                    ForEach(sections) { section in
-                        VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(sections.enumerated()), id: \.element.id) { sIdx, section in
+                        VStack(alignment: .leading, spacing: flat ? 8 : 6) {
+                            if flat && sIdx > 0 {
+                                Rectangle()
+                                    .fill(p.s2)
+                                    .frame(height: 0.5)
+                                    .padding(.bottom, 12)
+                            }
                             if !section.header.isEmpty {
                                 section.header
-                                    .font(.system(size: AppFont.secondary, weight: .regular))
-                                    .foregroundStyle(p.mute)
-                                    .padding(.horizontal, 16)
+                                    .font(.system(size: flat ? AppFont.cardTitle : AppFont.secondary, weight: flat ? .semibold : .regular))
+                                    .foregroundStyle(flat ? p.text : p.mute)
+                                    .padding(.horizontal, flat ? 0 : 16)
                             }
                             if !section.content.isEmpty {
                                 Group(subviews: section.content) { subviews in
-                                    VStack(alignment: .leading, spacing: 0) {
+                                    let rows = VStack(alignment: .leading, spacing: 0) {
                                         ForEach(Array(subviews.enumerated()), id: \.element.id) { idx, subview in
                                             let flush = subview.containerValues.hubFlushRow
                                             if idx > 0 {
                                                 Rectangle()
-                                                    .fill(Color.primary.opacity(p.dark ? 0.10 : 0.08))
+                                                    .fill(flat ? p.s2.opacity(0.75) : Color.primary.opacity(p.dark ? 0.10 : 0.08))
                                                     .frame(height: 0.5)
-                                                    .padding(.leading, flush ? 0 : 16)
+                                                    .padding(.leading, (flat || flush) ? 0 : 16)
                                             }
                                             subview
                                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                                .padding(.horizontal, flush ? 0 : 16)
-                                                .padding(.vertical, flush ? 0 : 12)
+                                                .padding(.horizontal, (flat || flush) ? 0 : 16)
+                                                .padding(.vertical, flush ? 0 : (flat ? 10 : 12))
                                         }
                                     }
                                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                                    .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                                    if flat {
+                                        rows
+                                    } else {
+                                        rows
+                                            .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                                            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                                    }
                                 }
                             }
                             if !section.footer.isEmpty {
                                 section.footer
                                     .font(.system(size: AppFont.caption))
                                     .foregroundStyle(p.mute)
-                                    .padding(.horizontal, 16)
+                                    .padding(.horizontal, flat ? 0 : 16)
                             }
                         }
                     }
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, flat ? 20 : 16)
             .padding(.top, 8)
-            .padding(.bottom, 24)
+            .padding(.bottom, 28)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -180,6 +210,7 @@ struct HubFormStyle: FormStyle {
 struct HubSurface: ViewModifier {
     @Environment(\.palette) private var p
     var form: Bool
+    var flat = false
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
@@ -188,7 +219,7 @@ struct HubSurface: ViewModifier {
                 .labeledContentStyle(HubLabeledContentStyle())
                 .toggleStyle(HubSwitchToggleStyle())
                 .textFieldStyle(.plain)
-                .formStyle(HubFormStyle())
+                .formStyle(HubFormStyle(flat: flat))
                 .scrollDismissesKeyboard(.interactively)
                 .background(p.page.ignoresSafeArea())
                 .font(.system(size: AppFont.body))

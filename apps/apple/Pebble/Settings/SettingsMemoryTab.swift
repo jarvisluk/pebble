@@ -183,6 +183,7 @@ struct SettingsMemoryTab: View {
             )
             .lineLimit(4...20)
             .labelsHidden()
+            .hubInputField()
 
             HStack {
                 Text("_shared/USER.md")

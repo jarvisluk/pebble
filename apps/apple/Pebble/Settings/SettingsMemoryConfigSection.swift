@@ -59,15 +59,18 @@ extension SettingsMemoryTab {
                 HubFormField(label: hub.t("memDreamDailyAt")) {
                     TextField(hub.t("memDreamDailyAt"), text: cfgBinding($cfgDreamDailyAt), prompt: Text(hub.t("memDreamDailyAtPh")))
                         .monoInput()
+                        .hubInputField()
                 }
                 HubFormField(label: hub.t("memDreamModel")) {
                     TextField(hub.t("memDreamModel"), text: cfgBinding($cfgDreamModel), prompt: Text(hub.t("memDreamModelPh")))
                         .monoInput()
+                        .hubInputField()
                 }
                 HubFormField(label: hub.t("memDreamMinMsgs")) {
                     TextField(hub.t("memDreamMinMsgs"), text: cfgBinding($cfgDreamMinMsgs), prompt: Text(hub.t("memDreamMinMsgsPh")))
                         .monoInput()
                         .numberPadKeyboard()
+                        .hubInputField()
                 }
             }
 
