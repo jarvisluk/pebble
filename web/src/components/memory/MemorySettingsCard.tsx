@@ -340,7 +340,9 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
           parsedIdle < 0 ||
           parsedIdle > MAX_LOCAL_EMBED_IDLE_SEC
         ) {
-          setErr(translate(lang, 'memLocalIdleRangeErr'));
+          const msg = translate(lang, 'memLocalIdleRangeErr');
+          setErr(msg);
+          onToast(msg);
           return false;
         }
         embeddingPayload = {
@@ -386,7 +388,10 @@ export const MemorySettingsCard: React.FC<MemorySettingsCardProps> = ({
       await onRefreshAll();
       return true;
     } catch (e) {
-      if (e instanceof Error && e.message !== 'unauthorized') setErr(e.message);
+      if (e instanceof Error && e.message !== 'unauthorized') {
+        setErr(e.message);
+        onToast(e.message);
+      }
       return false;
     } finally {
       setSaving(false);

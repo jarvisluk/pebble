@@ -74,9 +74,11 @@ class PebbleRouter {
     var inSettings by mutableStateOf(false)
     var settingsTab by mutableStateOf<SettingsTab?>(null)
     var settingsDirty by mutableStateOf(false)
+    var settingsSaving by mutableStateOf(false)
     var requestLeaveSettings by mutableStateOf(false)
     var pendingSettingsTab by mutableStateOf<SettingsTab?>(null)
     var pendingBackToSidebar by mutableStateOf(false)
+    private var settingsHandlerOwner: SettingsTab? = null
     var settingsSaveAction: (suspend () -> Boolean)? = null
     var settingsDiscardAction: (() -> Unit)? = null
     val desktopStream = DesktopStreamHub()
@@ -105,7 +107,7 @@ class PebbleRouter {
     }
 
     fun requestSelectSettingsTab(target: SettingsTab) {
-        if (target == settingsTab) return
+        if (target == settingsTab || settingsSaving) return
         if (settingsDirty) {
             pendingSettingsTab = target
         } else {
@@ -114,6 +116,7 @@ class PebbleRouter {
     }
 
     fun requestLeaveSettings(toSidebarOnly: Boolean = false) {
+        if (settingsSaving) return
         if (settingsDirty) {
             pendingBackToSidebar = toSidebarOnly
             requestLeaveSettings = true
@@ -124,11 +127,36 @@ class PebbleRouter {
         }
     }
 
+    fun registerSettingsHandlers(
+        tab: SettingsTab,
+        dirty: Boolean,
+        save: suspend () -> Boolean,
+        discard: () -> Unit,
+    ) {
+        settingsHandlerOwner = tab
+        settingsDirty = dirty
+        settingsSaveAction = save
+        settingsDiscardAction = discard
+    }
+
+    fun updateSettingsDirty(tab: SettingsTab, dirty: Boolean) {
+        if (settingsHandlerOwner != null && settingsHandlerOwner != tab) return
+        settingsHandlerOwner = tab
+        settingsDirty = dirty
+    }
+
+    fun clearSettingsHandlers(tab: SettingsTab) {
+        if (settingsHandlerOwner != tab) return
+        clearSettingsDirty()
+    }
+
     fun clearSettingsDirty() {
         settingsDirty = false
+        settingsSaving = false
         requestLeaveSettings = false
         pendingSettingsTab = null
         pendingBackToSidebar = false
+        settingsHandlerOwner = null
         settingsSaveAction = null
         settingsDiscardAction = null
     }

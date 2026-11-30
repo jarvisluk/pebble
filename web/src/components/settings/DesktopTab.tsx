@@ -101,7 +101,10 @@ export const DesktopTab: React.FC<DesktopTabProps> = ({
       onToast(translate(lang, 'deskWorkerSaved'));
       return true;
     } catch (e) {
-      if (e instanceof Error && e.message !== 'unauthorized') setDeskErr(e.message);
+      if (e instanceof Error && e.message !== 'unauthorized') {
+        setDeskErr(e.message);
+        onToast(e.message);
+      }
       return false;
     } finally {
       setDeskSaving(false);

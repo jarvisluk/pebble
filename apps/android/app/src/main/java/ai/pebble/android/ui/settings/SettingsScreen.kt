@@ -181,11 +181,13 @@ fun SettingsDetailScreen(
 ) {
     val p = LocalPalette.current
     val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
 
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var saved by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf<ConfirmItem?>(null) }
+    var saveErrorDialog by remember { mutableStateOf<String?>(null) }
 
     var showUnsavedAlert by remember { mutableStateOf(false) }
     var alertTargetTab by remember { mutableStateOf<SettingsTab?>(null) }
@@ -202,9 +204,26 @@ fun SettingsDetailScreen(
         router.pendingBackToSidebar = false
     }
 
+    suspend fun runSaveAction(): Boolean {
+        saving = true
+        router.settingsSaving = true
+        return try {
+            router.settingsSaveAction?.invoke() ?: true
+        } finally {
+            saving = false
+            router.settingsSaving = false
+        }
+    }
+
+    suspend fun showSaveError() {
+        saveErrorDialog = error.trim().ifEmpty { store.t("saveFailed") }
+        scrollState.animateScrollTo(0)
+    }
+
     LaunchedEffect(tab) {
         error = ""
         saved = ""
+        saveErrorDialog = null
     }
 
     DisposableEffect(Unit) {
@@ -213,25 +232,42 @@ fun SettingsDetailScreen(
 
     LaunchedEffect(router.requestLeaveSettings) {
         if (router.requestLeaveSettings) {
-            alertToSidebarOnly = router.pendingBackToSidebar
-            alertLeaveRequested = true
-            alertTargetTab = null
+            val toSidebar = router.pendingBackToSidebar
             router.requestLeaveSettings = false
             router.pendingBackToSidebar = false
+            if (saving) return@LaunchedEffect
+            alertToSidebarOnly = toSidebar
+            alertLeaveRequested = true
+            alertTargetTab = null
             showUnsavedAlert = true
         }
     }
 
     LaunchedEffect(router.pendingSettingsTab) {
         val next = router.pendingSettingsTab ?: return@LaunchedEffect
+        router.pendingSettingsTab = null
+        if (saving) return@LaunchedEffect
         alertTargetTab = next
         alertLeaveRequested = false
         alertToSidebarOnly = false
-        router.pendingSettingsTab = null
         showUnsavedAlert = true
     }
 
     ConfirmAlertDialog(item = confirm, onDismiss = { confirm = null })
+
+    saveErrorDialog?.let { errMsg ->
+        AlertDialog(
+            onDismissRequest = { saveErrorDialog = null },
+            containerColor = p.card,
+            title = { Text(store.t("saveFailed"), color = p.text, fontSize = PebbleFont.title, fontWeight = FontWeight.Bold) },
+            text = { Text(errMsg, color = p.text2, fontSize = PebbleFont.body) },
+            confirmButton = {
+                TextButton(onClick = { saveErrorDialog = null }) {
+                    Text(store.t("close"), color = p.accent, fontSize = PebbleFont.body, fontWeight = FontWeight.SemiBold)
+                }
+            },
+        )
+    }
 
     if (showUnsavedAlert) {
         AlertDialog(
@@ -243,25 +279,30 @@ fun SettingsDetailScreen(
                 val target = alertTargetTab
                 val leaving = alertLeaveRequested
                 val sidebarOnly = alertToSidebarOnly
-                TextButton(onClick = {
-                    clearUnsavedPrompt()
-                    scope.launch {
-                        saving = true
-                        val ok = router.settingsSaveAction?.invoke() ?: true
-                        saving = false
-                        if (!ok) return@launch
-                        if (target != null) {
-                            router.settingsTab = target
-                        } else if (leaving) {
-                            if (sidebarOnly) {
-                                router.settingsDirty = false
-                                router.settingsTab = null
-                            } else {
-                                router.leaveSettings()
+                TextButton(
+                    enabled = !saving,
+                    onClick = {
+                        if (saving) return@TextButton
+                        clearUnsavedPrompt()
+                        scope.launch {
+                            val ok = runSaveAction()
+                            if (!ok) {
+                                showSaveError()
+                                return@launch
+                            }
+                            if (target != null) {
+                                router.settingsTab = target
+                            } else if (leaving) {
+                                if (sidebarOnly) {
+                                    router.settingsDirty = false
+                                    router.settingsTab = null
+                                } else {
+                                    router.leaveSettings()
+                                }
                             }
                         }
-                    }
-                }) {
+                    },
+                ) {
                     Text(
                         text = store.t(if (target != null) "saveAndSwitch" else "saveAndLeave"),
                         color = p.accent,
@@ -309,7 +350,7 @@ fun SettingsDetailScreen(
                 ),
                 navigationIcon = {
                     if (compact) {
-                        IconButton(onClick = onBack) {
+                        IconButton(onClick = onBack, enabled = !saving) {
                             Icon(painterResource(PebbleIcons.ArrowBack), contentDescription = store.t("back"), tint = p.text)
                         }
                     }
@@ -321,10 +362,10 @@ fun SettingsDetailScreen(
                     if ((tab == SettingsTab.MODELS || tab == SettingsTab.CONTEXT) && store.isConnected) {
                         TextButton(
                             onClick = {
+                                if (saving) return@TextButton
                                 scope.launch {
-                                    saving = true
-                                    router.settingsSaveAction?.invoke()
-                                    saving = false
+                                    val ok = runSaveAction()
+                                    if (!ok) showSaveError()
                                 }
                             },
                             enabled = router.settingsDirty && !saving,
@@ -354,7 +395,7 @@ fun SettingsDetailScreen(
                 modifier = Modifier
                     .widthIn(max = 680.dp)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState)
                     .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),

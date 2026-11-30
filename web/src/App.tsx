@@ -116,6 +116,7 @@ export default function App() {
   const viewTx = useViewTransition(view, VIEW_ORDER);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const settingsDirtyRef = useRef(false);
+  const settingsSavingRef = useRef(false);
   const settingsSaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const settingsResetRef = useRef<(() => void) | null>(null);
   const [sideCollapsed, setSideCollapsed] = useState<boolean>(() => {
@@ -332,6 +333,7 @@ export default function App() {
 
   const confirmLeaveSettingsThen = useCallback(
     (proceed: () => void, isTabSwitch = false) => {
+      if (settingsSavingRef.current) return;
       if (!settingsDirtyRef.current) {
         proceed();
         return;
@@ -348,8 +350,14 @@ export default function App() {
         okText: isTabSwitch ? t('saveAndSwitch') : t('saveAndLeave'),
         okClass: 'go',
         onOk: async () => {
-          const ok = await settingsSaveRef.current?.();
-          if (ok !== false) proceed();
+          if (settingsSavingRef.current) return;
+          settingsSavingRef.current = true;
+          try {
+            const ok = await settingsSaveRef.current?.();
+            if (ok !== false) proceed();
+          } finally {
+            settingsSavingRef.current = false;
+          }
         },
       });
     },

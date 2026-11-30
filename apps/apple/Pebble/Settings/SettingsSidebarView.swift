@@ -82,6 +82,7 @@ struct SettingsSidebarView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(router.settingsSaving)
                     .help(hub.t("backToChat"))
                     Spacer()
                     Text(hub.t("settings"))

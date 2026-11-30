@@ -204,30 +204,39 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     setErr('');
     try {
       const general = defaultModel.trim();
-      const defaultsChanged =
-        defaultHarness !== baseline.defaultHarness ||
-        defaultPermMode !== baseline.defaultPermMode ||
-        general !== baseline.defaultModel;
+      const harnessChanged = touchedFields.defaultHarness && defaultHarness !== baseline.defaultHarness;
+      const permModeChanged = touchedFields.defaultPermMode && defaultPermMode !== baseline.defaultPermMode;
+      const modelChanged = touchedFields.defaultModel && general !== baseline.defaultModel;
+      const defaultsChanged = harnessChanged || permModeChanged || modelChanged;
+      let sentModelUpdate = modelChanged;
 
       if (defaultsChanged) {
-        const body: Record<string, unknown> = {
-          defaultPermissionMode: defaultPermMode,
-          defaultModel: general,
-        };
-        if (defaultHarness) {
+        const body: Record<string, unknown> = {};
+        if (harnessChanged && defaultHarness) {
           body.defaultHarness = defaultHarness;
         }
-        const hasLegacyOverride = Boolean(settings?.defaultModels?.[defaultHarness]?.trim());
-        if (hasLegacyOverride && (general !== baseline.defaultModel || defaultHarness !== baseline.defaultHarness)) {
-          body.defaultModelsPatch = { [defaultHarness]: '' };
+        if (permModeChanged) {
+          body.defaultPermissionMode = defaultPermMode;
         }
-        const next = await api<SettingsData>('/api/settings', {
-          method: 'PUT',
-          body,
-        });
-        onSettingsUpdated(next);
+        const hasLegacyOverride = Boolean(settings?.defaultModels?.[defaultHarness]?.trim());
+        if (hasLegacyOverride && (modelChanged || harnessChanged)) {
+          body.defaultModelsPatch = { [defaultHarness]: '' };
+          sentModelUpdate = true;
+        }
+        if (modelChanged || body.defaultModelsPatch) {
+          body.defaultModel = general;
+        }
+        if (Object.keys(body).length > 0) {
+          const next = await api<SettingsData>('/api/settings', {
+            method: 'PUT',
+            body,
+          });
+          onSettingsUpdated(next);
+        }
       }
+      let botUpdated = false;
       for (const b of bots) {
+        if (!touchedBots.has(b.id)) continue;
         const draft = botDrafts[b.id];
         if (!draft) continue;
         const cur = (b.modelInherited ? '' : b.model || '').trim();
@@ -236,6 +245,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
           method: 'PATCH',
           body: { harness: draft.harness, model: draft.model.trim() },
         });
+        botUpdated = true;
       }
       setTouchedFields({
         defaultHarness: false,
@@ -244,10 +254,15 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
       });
       setTouchedBots(new Set());
       onToast(t('saved'));
-      await onReloadBots();
+      if (botUpdated || sentModelUpdate) {
+        await onReloadBots();
+      }
       return true;
     } catch (e) {
-      if (e instanceof Error && e.message !== 'unauthorized') setErr(e.message);
+      if (e instanceof Error && e.message !== 'unauthorized') {
+        setErr(e.message);
+        onToast(e.message);
+      }
       return false;
     } finally {
       onSavingChange(false);
@@ -258,6 +273,8 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     baseline,
     defaultHarness,
     defaultPermMode,
+    touchedFields,
+    touchedBots,
     settings?.defaultModels,
     onSettingsUpdated,
     bots,

@@ -295,7 +295,7 @@ fun MemorySettingsTab(
     }
 
     LaunchedEffect(userMdDirty, indexDirty, configDirty) {
-        router.settingsDirty = userMdDirty || indexDirty || configDirty
+        router.updateSettingsDirty(SettingsTab.MEMORY, userMdDirty || indexDirty || configDirty)
     }
 
     LaunchedEffect(store.settings?.sharedUserMd, store.settings?.memory) {
@@ -343,25 +343,27 @@ fun MemorySettingsTab(
     }
 
     DisposableEffect(Unit) {
-        router.settingsSaveAction = {
-            var ok = true
-            if (isUserMdDirty()) ok = ok && saveUserMd()
-            if (isIndexDirty()) ok = ok && saveIndex()
-            if (isConfigDirty()) ok = ok && saveConfig()
-            ok
-        }
-        router.settingsDiscardAction = {
-            userMdTouched = false
-            userMd = store.settings?.sharedUserMd.orEmpty()
-            indexTouched = false
-            indexText = indexDoc?.content.orEmpty()
-            cfgTouched = false
-            syncConfig(currentBaseCfg())
-        }
+        router.registerSettingsHandlers(
+            tab = SettingsTab.MEMORY,
+            dirty = userMdDirty || indexDirty || configDirty,
+            save = {
+                var ok = true
+                if (ok && isUserMdDirty()) ok = saveUserMd()
+                if (ok && isIndexDirty()) ok = saveIndex()
+                if (ok && isConfigDirty()) ok = saveConfig()
+                ok
+            },
+            discard = {
+                userMdTouched = false
+                userMd = store.settings?.sharedUserMd.orEmpty()
+                indexTouched = false
+                indexText = indexDoc?.content.orEmpty()
+                cfgTouched = false
+                syncConfig(currentBaseCfg())
+            },
+        )
         onDispose {
-            router.settingsDirty = false
-            router.settingsSaveAction = null
-            router.settingsDiscardAction = null
+            router.clearSettingsHandlers(SettingsTab.MEMORY)
         }
     }
 

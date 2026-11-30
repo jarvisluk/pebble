@@ -117,7 +117,10 @@ export const MemoryTab: React.FC<MemoryTabProps> = ({
       onToast(translate(lang, 'saved'));
       return true;
     } catch (e) {
-      if (e instanceof Error && e.message !== 'unauthorized') setUserMdErr(e.message);
+      if (e instanceof Error && e.message !== 'unauthorized') {
+        setUserMdErr(e.message);
+        onToast(e.message);
+      }
       return false;
     } finally {
       setUserMdSaving(false);
@@ -126,11 +129,11 @@ export const MemoryTab: React.FC<MemoryTabProps> = ({
 
   const saveAllDirty = useCallback(async (): Promise<boolean> => {
     let ok = true;
-    if (userMdDirty) {
-      ok = (await saveUserMd()) && ok;
+    if (ok && userMdDirty) {
+      ok = await saveUserMd();
     }
-    if (memConfigDirty && memConfigSaveRef.current) {
-      ok = (await memConfigSaveRef.current()) && ok;
+    if (ok && memConfigDirty && memConfigSaveRef.current) {
+      ok = await memConfigSaveRef.current();
     }
     return ok;
   }, [userMdDirty, memConfigDirty, saveUserMd]);

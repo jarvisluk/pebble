@@ -526,9 +526,9 @@ class PebbleStore(context: Context) {
     fun resetModelsCache() = resetModelsCacheImpl()
     suspend fun saveModelsSettings(
         changed: Boolean,
-        defaultHarness: String,
+        defaultHarness: String? = null,
         defaultPermissionMode: String? = null,
-        defaultModel: String,
+        defaultModel: String? = null,
         defaultModelsPatch: Map<String, String>? = null,
         sessionContext: Map<String, Any?>? = null,
         botUpdates: List<Triple<String, String, String>>,
