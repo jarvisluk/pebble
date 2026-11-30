@@ -209,10 +209,9 @@ extension SettingsContextTab {
                 .monoInput()
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(p.s2, lineWidth: 1)
+                .background(
+                    Color.primary.opacity(p.dark ? 0.07 : 0.045),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
             }
 

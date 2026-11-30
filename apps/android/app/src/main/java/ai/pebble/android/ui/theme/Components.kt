@@ -33,7 +33,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -41,7 +40,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import ai.pebble.android.i18n.L
 import androidx.compose.ui.res.painterResource
 
@@ -188,8 +186,6 @@ fun StatusTextBanner(
     }
 }
 
-val LocalFlatSectionCards = compositionLocalOf { false }
-
 @Composable
 fun SectionHeader(
     title: String,
@@ -197,23 +193,17 @@ fun SectionHeader(
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val p = LocalPalette.current
-    val flat = LocalFlatSectionCards.current
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(
-                start = if (flat) 14.dp else 16.dp,
-                end = if (flat) 14.dp else 16.dp,
-                top = if (flat) 8.dp else 6.dp,
-                bottom = if (flat) 2.dp else 6.dp,
-            ),
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = title,
-            color = if (flat) p.text else p.text2,
-            fontSize = if (flat) PebbleFont.cardTitle else PebbleFont.secondary,
-            fontWeight = if (flat) FontWeight.Bold else FontWeight.SemiBold,
+            color = p.mute,
+            fontSize = PebbleFont.secondary,
+            fontWeight = FontWeight.SemiBold,
             modifier = Modifier.weight(1f),
         )
         trailing?.invoke()
@@ -230,10 +220,10 @@ fun SectionFooter(
     Text(
         text = text,
         color = color ?: p.mute,
-        fontSize = PebbleFont.secondary,
+        fontSize = PebbleFont.caption,
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 4.dp),
     )
 }
 
@@ -243,26 +233,15 @@ fun SectionCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val p = LocalPalette.current
-    if (LocalFlatSectionCards.current) {
-        Column(modifier = modifier.fillMaxWidth()) {
-            content()
-            HorizontalDivider(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-                thickness = 0.5.dp,
-                color = p.s2,
-            )
-        }
-    } else {
-        Surface(
-            modifier = modifier.fillMaxWidth(),
-            color = p.card,
-            shape = PebbleDimens.cardShape,
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                content = content,
-            )
-        }
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = p.card,
+        shape = PebbleDimens.cardShape,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            content = content,
+        )
     }
 }
 

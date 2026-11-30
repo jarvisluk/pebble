@@ -205,6 +205,7 @@
   "forceTakeover": "强制接管",
   "fromPeer": "来自 @{peer}",
   "globalAndBotModels": "全局默认与 Bot 模型",
+  "globalDefaults": "全局默认",
   "globalDefaultModel": "全局默认模型",
   "globalDefaultPh": "留空则用 CLI 当前配置模型",
   "globalMemPh": "输入一条跨项目长期记忆…",

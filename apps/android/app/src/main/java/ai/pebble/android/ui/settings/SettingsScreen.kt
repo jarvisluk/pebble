@@ -28,7 +28,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,7 +48,6 @@ import ai.pebble.android.ui.theme.CardDivider
 import ai.pebble.android.ui.theme.ConfirmAlertDialog
 import ai.pebble.android.ui.theme.ConfirmItem
 import ai.pebble.android.ui.theme.LoadingContent
-import ai.pebble.android.ui.theme.LocalFlatSectionCards
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.PebbleDimens
 import ai.pebble.android.ui.theme.PebbleFont
@@ -358,8 +356,8 @@ fun SettingsDetailScreen(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (error.isNotEmpty()) {
                     Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { StatusTextBanner(error, error = true) }
@@ -368,49 +366,47 @@ fun SettingsDetailScreen(
                     Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { StatusTextBanner(saved, error = false) }
                 }
 
-                CompositionLocalProvider(LocalFlatSectionCards provides true) {
-                    key(tab) {
-                        when (tab) {
-                            SettingsTab.GENERAL -> GeneralSettingsTab(store = store)
-                            SettingsTab.MODELS -> ModelsSettingsTab(
-                                store = store,
-                                router = router,
-                                onOpenCreateBot = onOpenCreateBot,
-                                onError = { error = it },
-                                onSaved = { saved = it },
-                            )
-                            SettingsTab.CONTEXT -> ContextSettingsTab(
-                                store = store,
-                                router = router,
-                                saving = saving,
-                                onSavingChange = { saving = it },
-                                onError = { error = it },
-                                onSaved = { saved = it },
-                                onConfirm = { confirm = it },
-                            )
-                            SettingsTab.MEMORY -> MemorySettingsTab(
-                                store = store,
-                                router = router,
-                                onError = { error = it },
-                                onSaved = { saved = it },
-                                onConfirm = { confirm = it },
-                            )
-                            SettingsTab.DESKTOP -> DesktopSettingsTab(
-                                store = store,
-                                router = router,
-                                onOpenDesktop = onOpenDesktop,
-                                onError = { error = it },
-                                onSaved = { saved = it },
-                            )
-                            SettingsTab.REMOTE -> NetworkSettingsTab(
-                                store = store,
-                                onOpenConnect = onOpenConnect,
-                                onOpenDesktop = onOpenDesktop,
-                                onError = { error = it },
-                                onSaved = { saved = it },
-                                onConfirm = { confirm = it },
-                            )
-                        }
+                key(tab) {
+                    when (tab) {
+                        SettingsTab.GENERAL -> GeneralSettingsTab(store = store)
+                        SettingsTab.MODELS -> ModelsSettingsTab(
+                            store = store,
+                            router = router,
+                            onOpenCreateBot = onOpenCreateBot,
+                            onError = { error = it },
+                            onSaved = { saved = it },
+                        )
+                        SettingsTab.CONTEXT -> ContextSettingsTab(
+                            store = store,
+                            router = router,
+                            saving = saving,
+                            onSavingChange = { saving = it },
+                            onError = { error = it },
+                            onSaved = { saved = it },
+                            onConfirm = { confirm = it },
+                        )
+                        SettingsTab.MEMORY -> MemorySettingsTab(
+                            store = store,
+                            router = router,
+                            onError = { error = it },
+                            onSaved = { saved = it },
+                            onConfirm = { confirm = it },
+                        )
+                        SettingsTab.DESKTOP -> DesktopSettingsTab(
+                            store = store,
+                            router = router,
+                            onOpenDesktop = onOpenDesktop,
+                            onError = { error = it },
+                            onSaved = { saved = it },
+                        )
+                        SettingsTab.REMOTE -> NetworkSettingsTab(
+                            store = store,
+                            onOpenConnect = onOpenConnect,
+                            onOpenDesktop = onOpenDesktop,
+                            onError = { error = it },
+                            onSaved = { saved = it },
+                            onConfirm = { confirm = it },
+                        )
                     }
                 }
 

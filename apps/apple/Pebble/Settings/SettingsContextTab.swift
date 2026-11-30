@@ -172,7 +172,7 @@ struct SettingsContextTab: View {
     private var autoCompactSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 5) {
-                HubFormField(label: hub.t("ctxWindowLabel")) {
+                HubInlineField(label: hub.t("ctxWindowLabel")) {
                     TextField(
                         hub.t("ctxWindowLabel"),
                         text: scBinding($scContextWindowTokens),
@@ -180,7 +180,6 @@ struct SettingsContextTab: View {
                     )
                     .monoInput()
                     .numberPadKeyboard()
-                    .hubInputField()
                 }
                 Text(hub.t("ctxWindowHint"))
                     .font(.system(size: AppFont.caption))
@@ -190,6 +189,7 @@ struct SettingsContextTab: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 Toggle(hub.t("ctxAutoCompactLabel"), isOn: scBinding($scAutoCompact))
+                    .tint(p.sageInk)
                 Text(hub.t("ctxAutoCompactHint"))
                     .font(.system(size: AppFont.caption))
                     .foregroundStyle(p.mute)
@@ -198,7 +198,7 @@ struct SettingsContextTab: View {
 
             if scAutoCompact {
                 VStack(alignment: .leading, spacing: 5) {
-                    HubFormField(label: hub.t("ctxAutoCompactThresholdLabel")) {
+                    HubInlineField(label: hub.t("ctxAutoCompactThresholdLabel")) {
                         TextField(
                             hub.t("ctxAutoCompactThresholdLabel"),
                             text: scBinding($scAutoCompactThresholdPct),
@@ -206,7 +206,6 @@ struct SettingsContextTab: View {
                         )
                         .monoInput()
                         .numberPadKeyboard()
-                        .hubInputField()
                     }
                     Text(hub.t("ctxAutoCompactThresholdHint", [
                         "tokens": formatCompactTokens(previewAutoCompactTriggerTokens),
@@ -294,9 +293,11 @@ struct SettingsContextTab: View {
     private var sessionContextSection: some View {
         Section {
             Toggle(hub.t("sessionContextAutoRotate"), isOn: scBinding($scAutoRotate))
+                .tint(p.sageInk)
             Toggle(hub.t("sessionContextShowStats"), isOn: scBinding($scShowContextStats))
+                .tint(p.sageInk)
 
-            HubFormField(label: hub.t("sessionContextRecentMessages")) {
+            HubInlineField(label: hub.t("sessionContextRecentMessages")) {
                 TextField(
                     hub.t("sessionContextRecentMessages"),
                     text: scBinding($scRecentMessages),
@@ -304,10 +305,9 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
-                .hubInputField()
             }
 
-            HubFormField(label: hub.t("sessionContextMinRotateTokens")) {
+            HubInlineField(label: hub.t("sessionContextMinRotateTokens")) {
                 TextField(
                     hub.t("sessionContextMinRotateTokens"),
                     text: scBinding($scMinRotateTokens),
@@ -315,10 +315,9 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
-                .hubInputField()
             }
 
-            HubFormField(label: hub.t("sessionSeedMaxChars")) {
+            HubInlineField(label: hub.t("sessionSeedMaxChars")) {
                 TextField(
                     hub.t("sessionSeedMaxChars"),
                     text: scBinding($scSeedMaxChars),
@@ -326,10 +325,9 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
-                .hubInputField()
             }
 
-            HubFormField(label: hub.t("sessionContextFallbackTtl")) {
+            HubInlineField(label: hub.t("sessionContextFallbackTtl")) {
                 TextField(
                     hub.t("sessionContextFallbackTtl"),
                     text: scBinding($scFallbackTtlSec),
@@ -337,7 +335,6 @@ struct SettingsContextTab: View {
                 )
                 .monoInput()
                 .numberPadKeyboard()
-                .hubInputField()
             }
         } header: {
             Text(hub.t("sessionContextTitle"))

@@ -150,6 +150,7 @@ export const en: Record<string, string> = {
   engineManualHint: 'Follow the official {name} installation docs',
   engineNoInstalled: 'No installed harnesses found. Expand below to install.',
   globalAndBotModels: 'Defaults & Bot Models',
+  globalDefaults: 'Defaults',
   cancel: 'Cancel',
   defaultModel: 'Default model',
   defaultHarness: 'Default harness',

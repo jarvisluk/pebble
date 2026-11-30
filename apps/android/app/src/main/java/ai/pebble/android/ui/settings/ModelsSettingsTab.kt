@@ -323,8 +323,8 @@ fun ModelsSettingsTab(
 
     val uninstalledHarnesses = harnesses.filter { it.installed != true }
 
-    // Card 3: Defaults & Bot Models
-    SectionHeader(store.t("globalAndBotModels"))
+    // Section 1: Defaults
+    SectionHeader(store.t("globalDefaults"))
     SectionCard {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -341,10 +341,10 @@ fun ModelsSettingsTab(
                             .padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(store.t("defaultHarness"), color = p.text2, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
+                        Text(store.t("defaultHarness"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
                         Text(
                             text = harnessLabelForSelection(defaultHarness, store),
-                            color = if (installedHarnesses.isEmpty()) p.mute else p.text,
+                            color = if (installedHarnesses.isEmpty()) p.mute else p.text2,
                             fontSize = PebbleFont.body,
                             fontWeight = FontWeight.Medium,
                         )
@@ -378,6 +378,8 @@ fun ModelsSettingsTab(
                 }
             }
 
+            CardDivider()
+
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(store.t("defaultModel"), color = p.text2, fontSize = PebbleFont.secondary, fontWeight = FontWeight.Medium)
                 ModelInputWithMenu(
@@ -398,42 +400,50 @@ fun ModelsSettingsTab(
                 )
             }
 
+            CardDivider()
+
             var defPermOpen by remember { mutableStateOf(false) }
             val permChoices = CANONICAL_PERMISSION_MODES
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Box {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(PebbleDimens.rowShape)
-                            .clickable { defPermOpen = true }
-                            .padding(vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(store.t("permDefaultMode"), color = p.text2, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
-                        Text(store.t("permMode_$defaultPermMode"), color = p.text, fontSize = PebbleFont.body, fontWeight = FontWeight.Medium)
-                        Icon(painterResource(PebbleIcons.ArrowDropDown), contentDescription = null, tint = p.mute)
-                    }
-                    DropdownMenu(expanded = defPermOpen, onDismissRequest = { defPermOpen = false }, containerColor = p.card) {
-                        permChoices.forEach { m ->
-                            DropdownMenuItem(
-                                text = { Text(store.t("permMode_$m"), color = p.text, fontSize = PebbleFont.body) },
-                                onClick = {
-                                    if (m != defaultPermMode) {
-                                        defaultPermMode = m
-                                        defaultPermModeTouched = true
-                                        onSaved("")
-                                    }
-                                    defPermOpen = false
-                                },
-                            )
-                        }
+            Box {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(PebbleDimens.rowShape)
+                        .clickable { defPermOpen = true }
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(store.t("permDefaultMode"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
+                    Text(store.t("permMode_$defaultPermMode"), color = p.text2, fontSize = PebbleFont.body, fontWeight = FontWeight.Medium)
+                    Icon(painterResource(PebbleIcons.ArrowDropDown), contentDescription = null, tint = p.mute)
+                }
+                DropdownMenu(expanded = defPermOpen, onDismissRequest = { defPermOpen = false }, containerColor = p.card) {
+                    permChoices.forEach { m ->
+                        DropdownMenuItem(
+                            text = { Text(store.t("permMode_$m"), color = p.text, fontSize = PebbleFont.body) },
+                            onClick = {
+                                if (m != defaultPermMode) {
+                                    defaultPermMode = m
+                                    defaultPermModeTouched = true
+                                    onSaved("")
+                                }
+                                defPermOpen = false
+                            },
+                        )
                     }
                 }
-                Text(store.t("permDefaultModeDesc"), color = p.mute, fontSize = PebbleFont.caption)
             }
+        }
+    }
+    SectionFooter(store.t("permDefaultModeDesc"))
 
-            CardDivider()
+    // Section 2: Bot Overrides
+    SectionHeader(store.t("botModelsSection"))
+    SectionCard {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             if (store.bots.isEmpty()) {
                 Text(store.t("noBotsInSettings"), color = p.mute, fontSize = PebbleFont.body)
             } else {

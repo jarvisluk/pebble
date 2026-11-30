@@ -540,174 +540,180 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
 
   return (
     <div id="sTabModels" className="tab-pane tab-anim">
-      {/* Card 1: Defaults & Bot Models */}
-      <section className="set-card">
-        <div className="set-card-hd">
-          <h2>{t('globalAndBotModels')}</h2>
+      {/* Group 1: Global Defaults */}
+      <div className="set-group">
+        <div className="set-group-hd">
+          <h2>{t('globalDefaults')}</h2>
         </div>
-        <div className="two">
+        <section className="set-card">
+          <div className="two">
+            <div className="fld">
+              <label>
+                {t('defaultHarness')} <em>{t('defaultHarnessDesc')}</em>
+              </label>
+              <select
+                id="sDefaultHarness"
+                value={defaultHarness}
+                disabled={installedHarnesses.length === 0}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  if (nextVal === defaultHarness) return;
+                  setTouchedFields((prev) => ({
+                    ...prev,
+                    defaultHarness: true,
+                    defaultModel: defaultModel.trim() ? true : prev.defaultModel,
+                  }));
+                  setDefaultHarness(nextVal);
+                  if (defaultModel.trim()) setDefaultModel('');
+                  void onLoadModels(nextVal);
+                }}
+              >
+                {installedHarnesses.length === 0 ? (
+                  <option value={defaultHarness}>
+                    {defaultHarness ? harnessSelectionLabel(defaultHarness, settings, t('notInstalled')) : t('notInstalled')}
+                  </option>
+                ) : (
+                  <>
+                    {defaultHarness && !installedHarnesses.some((h) => h.id === defaultHarness) && (
+                      <option value={defaultHarness} disabled>
+                        {harnessSelectionLabel(defaultHarness, settings, t('notInstalled'))}
+                      </option>
+                    )}
+                    {installedHarnesses.map((h) => (
+                      <option key={h.id} value={h.id}>
+                        {h.label}
+                      </option>
+                    ))}
+                  </>
+                )}
+              </select>
+              {installedHarnesses.length === 0 && (
+                <div className="set-card-desc mt-4">{t('engineNoInstalled')}</div>
+              )}
+            </div>
+            <div className="fld">
+              <label>
+                {t('defaultModel')} <em>{t('globalDefaultPh')}</em>
+              </label>
+              <ModelCombo
+                id="sDefaultModel"
+                value={defaultModel}
+                onChange={(nextVal) => {
+                  if (nextVal === defaultModel) return;
+                  setTouchedFields((prev) => ({ ...prev, defaultModel: true }));
+                  setDefaultModel(nextVal);
+                }}
+                options={models[defaultHarness] || []}
+                placeholder={t('globalDefaultPh')}
+                loadingText={t('ubLoadingModels')}
+                emptyText={t('ubNoModelsFound')}
+                onFocus={() => {
+                  if (defaultHarness) void onLoadModels(defaultHarness);
+                }}
+              />
+            </div>
+          </div>
           <div className="fld">
-            <label>
-              {t('defaultHarness')} <em>{t('defaultHarnessDesc')}</em>
-            </label>
+            <label>{t('permDefaultMode')}</label>
             <select
-              id="sDefaultHarness"
-              value={defaultHarness}
-              disabled={installedHarnesses.length === 0}
+              id="sDefaultPermMode"
+              value={defaultPermMode}
               onChange={(e) => {
-                const nextVal = e.target.value;
-                if (nextVal === defaultHarness) return;
-                setTouchedFields((prev) => ({
-                  ...prev,
-                  defaultHarness: true,
-                  defaultModel: defaultModel.trim() ? true : prev.defaultModel,
-                }));
-                setDefaultHarness(nextVal);
-                if (defaultModel.trim()) setDefaultModel('');
-                void onLoadModels(nextVal);
+                const nextVal = e.target.value as PermissionMode;
+                if (nextVal === defaultPermMode) return;
+                setTouchedFields((prev) => ({ ...prev, defaultPermMode: true }));
+                setDefaultPermMode(nextVal);
               }}
             >
-              {installedHarnesses.length === 0 ? (
-                <option value={defaultHarness}>
-                  {defaultHarness ? harnessSelectionLabel(defaultHarness, settings, t('notInstalled')) : t('notInstalled')}
+              {ALL_PERMISSION_MODES.map((m) => (
+                <option key={m} value={m}>
+                  {t(`permMode_${m}`)}
                 </option>
-              ) : (
-                <>
-                  {defaultHarness && !installedHarnesses.some((h) => h.id === defaultHarness) && (
-                    <option value={defaultHarness} disabled>
-                      {harnessSelectionLabel(defaultHarness, settings, t('notInstalled'))}
-                    </option>
-                  )}
-                  {installedHarnesses.map((h) => (
-                    <option key={h.id} value={h.id}>
-                      {h.label}
-                    </option>
-                  ))}
-                </>
-              )}
+              ))}
             </select>
-            {installedHarnesses.length === 0 && (
-              <div className="set-card-desc mt-4">{t('engineNoInstalled')}</div>
+          </div>
+        </section>
+        <p className="set-group-ft">{t('permDefaultModeDesc')}</p>
+      </div>
+
+      {/* Group 2: Bot Overrides */}
+      <div className="set-group">
+        <div className="set-group-hd">
+          <h2>{t('botModels')}</h2>
+        </div>
+        <section className="set-card">
+          <div id="sBots" className="rows">
+            {bots.length === 0 ? (
+              <div className="sub">{t('noBotsSimple')}</div>
+            ) : (
+              bots.map((b) => {
+                const draft = botDrafts[b.id] || {
+                  harness: b.harness || baseline.defaultHarness || '',
+                  model: (b.modelInherited ? '' : b.model || '').trim(),
+                };
+                const dm = settings?.defaultModels?.[draft.harness]?.trim() || '';
+                const def = dm || resolveDefaultModel(defaultModel.trim(), draft.harness);
+                return (
+                  <div key={b.id} className="brow">
+                    <BotAvatar id={b.id} bots={bots} />
+                    <div className="nm" title={b.id}>
+                      {b.name}
+                    </div>
+                    <select
+                      value={draft.harness}
+                      disabled={installedHarnesses.length === 0}
+                      onChange={(e) => {
+                        const h = e.target.value;
+                        if (h === draft.harness) return;
+                        setTouchedBots((prev) => new Set(prev).add(b.id));
+                        setBotDrafts((prev) => ({ ...prev, [b.id]: { harness: h, model: '' } }));
+                        void onLoadModels(h);
+                      }}
+                    >
+                      {installedHarnesses.length === 0 ? (
+                        <option value={draft.harness}>
+                          {draft.harness ? harnessSelectionLabel(draft.harness, settings, t('notInstalled')) : t('notInstalled')}
+                        </option>
+                      ) : (
+                        <>
+                          {draft.harness && !installedHarnesses.some((h) => h.id === draft.harness) && (
+                            <option value={draft.harness} disabled>
+                              {harnessSelectionLabel(draft.harness, settings, t('notInstalled'))}
+                            </option>
+                          )}
+                          {installedHarnesses.map((h) => (
+                            <option key={h.id} value={h.id}>
+                              {h.label}
+                            </option>
+                          ))}
+                        </>
+                      )}
+                    </select>
+                    <input
+                      list={`models-${draft.harness}`}
+                      spellCheck={false}
+                      placeholder={def ? t('defaultModelPh', { model: def }) : t('inheritGlobalPh')}
+                      value={draft.model}
+                      onFocus={() => void onLoadModels(draft.harness)}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        if (nextVal === draft.model) return;
+                        setTouchedBots((prev) => new Set(prev).add(b.id));
+                        setBotDrafts((prev) => ({ ...prev, [b.id]: { ...draft, model: nextVal } }));
+                      }}
+                    />
+                  </div>
+                );
+              })
             )}
           </div>
-          <div className="fld">
-            <label>
-              {t('defaultModel')} <em>{t('globalDefaultPh')}</em>
-            </label>
-            <ModelCombo
-              id="sDefaultModel"
-              value={defaultModel}
-              onChange={(nextVal) => {
-                if (nextVal === defaultModel) return;
-                setTouchedFields((prev) => ({ ...prev, defaultModel: true }));
-                setDefaultModel(nextVal);
-              }}
-              options={models[defaultHarness] || []}
-              placeholder={t('globalDefaultPh')}
-              loadingText={t('ubLoadingModels')}
-              emptyText={t('ubNoModelsFound')}
-              onFocus={() => {
-                if (defaultHarness) void onLoadModels(defaultHarness);
-              }}
-            />
-          </div>
-        </div>
-        <div className="fld">
-          <label>
-            {t('permDefaultMode')} <em>{t('permDefaultModeDesc')}</em>
-          </label>
-          <select
-            id="sDefaultPermMode"
-            value={defaultPermMode}
-            onChange={(e) => {
-              const nextVal = e.target.value as PermissionMode;
-              if (nextVal === defaultPermMode) return;
-              setTouchedFields((prev) => ({ ...prev, defaultPermMode: true }));
-              setDefaultPermMode(nextVal);
-            }}
-          >
-            {ALL_PERMISSION_MODES.map((m) => (
-              <option key={m} value={m}>
-                {t(`permMode_${m}`)}
-              </option>
-            ))}
-          </select>
-        </div>
+        </section>
+        <p className="set-group-ft">{t('botModelsDesc')}</p>
+      </div>
 
-        <div className="set-subsec-hd">
-          <h3>{t('botModels')}</h3>
-          <span className="set-card-desc">{t('botModelsDesc')}</span>
-        </div>
-        <div id="sBots" className="rows">
-          {bots.length === 0 ? (
-            <div className="sub">{t('noBotsSimple')}</div>
-          ) : (
-            bots.map((b) => {
-              const draft = botDrafts[b.id] || {
-                harness: b.harness || baseline.defaultHarness || '',
-                model: (b.modelInherited ? '' : b.model || '').trim(),
-              };
-              const dm = settings?.defaultModels?.[draft.harness]?.trim() || '';
-              const def = dm || resolveDefaultModel(defaultModel.trim(), draft.harness);
-              return (
-                <div key={b.id} className="brow">
-                  <BotAvatar id={b.id} bots={bots} />
-                  <div className="nm" title={b.id}>
-                    {b.name}
-                  </div>
-                  <select
-                    value={draft.harness}
-                    disabled={installedHarnesses.length === 0}
-                    onChange={(e) => {
-                      const h = e.target.value;
-                      if (h === draft.harness) return;
-                      setTouchedBots((prev) => new Set(prev).add(b.id));
-                      setBotDrafts((prev) => ({ ...prev, [b.id]: { harness: h, model: '' } }));
-                      void onLoadModels(h);
-                    }}
-                  >
-                    {installedHarnesses.length === 0 ? (
-                      <option value={draft.harness}>
-                        {draft.harness ? harnessSelectionLabel(draft.harness, settings, t('notInstalled')) : t('notInstalled')}
-                      </option>
-                    ) : (
-                      <>
-                        {draft.harness && !installedHarnesses.some((h) => h.id === draft.harness) && (
-                          <option value={draft.harness} disabled>
-                            {harnessSelectionLabel(draft.harness, settings, t('notInstalled'))}
-                          </option>
-                        )}
-                        {installedHarnesses.map((h) => (
-                          <option key={h.id} value={h.id}>
-                            {h.label}
-                          </option>
-                        ))}
-                      </>
-                    )}
-                  </select>
-                  <input
-                    list={`models-${draft.harness}`}
-                    spellCheck={false}
-                    placeholder={def ? t('defaultModelPh', { model: def }) : t('inheritGlobalPh')}
-                    value={draft.model}
-                    onFocus={() => void onLoadModels(draft.harness)}
-                    onChange={(e) => {
-                      const nextVal = e.target.value;
-                      if (nextVal === draft.model) return;
-                      setTouchedBots((prev) => new Set(prev).add(b.id));
-                      setBotDrafts((prev) => ({ ...prev, [b.id]: { ...draft, model: nextVal } }));
-                    }}
-                  />
-                </div>
-              );
-            })
-          )}
-        </div>
-      </section>
-
-      {/* Card 2: Harnesses (read-only routing status) */}
-      <section id="sEnginesCard" className="set-card">
-        <div className="set-card-hd">
+      {/* Group 3: Harnesses (read-only routing status) */}
+      <div className="set-group">
+        <div className="set-group-hd">
           <h2>{t('enginesTitle')}</h2>
           <button
             type="button"
@@ -719,36 +725,38 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
             {rechecking ? t('loading') : t('enginesRecheck')}
           </button>
         </div>
-        <p className="set-card-desc">{t('enginesIntro')}</p>
-        <div id="sEnginesInstalled">
-          {installedHarnesses.length === 0 ? (
-            <div className="set-card-desc">{t('engineNoInstalled')}</div>
-          ) : (
-            <div className="harness-group-list">
-              {installedHarnesses.map(renderInstalledEngine)}
-            </div>
-          )}
-        </div>
-        {uninstalledHarnesses.length > 0 && (
-          <>
-            <button
-              type="button"
-              id="sEnginesMoreToggle"
-              className="link-btn engine-more-btn"
-              onClick={() => setMoreEnginesOpen((v) => !v)}
-            >
-              {moreEnginesOpen
-                ? t('collapse')
-                : t('enginesMoreAvailable', { n: uninstalledHarnesses.length })}
-            </button>
-            {moreEnginesOpen && (
-              <div id="sEnginesAvailable" className="stack6">
-                {uninstalledHarnesses.map(renderUninstalledEngine)}
+        <section id="sEnginesCard" className="set-card">
+          <div id="sEnginesInstalled">
+            {installedHarnesses.length === 0 ? (
+              <div className="set-card-desc">{t('engineNoInstalled')}</div>
+            ) : (
+              <div className="harness-group-list">
+                {installedHarnesses.map(renderInstalledEngine)}
               </div>
             )}
-          </>
-        )}
-      </section>
+          </div>
+          {uninstalledHarnesses.length > 0 && (
+            <>
+              <button
+                type="button"
+                id="sEnginesMoreToggle"
+                className="link-btn engine-more-btn"
+                onClick={() => setMoreEnginesOpen((v) => !v)}
+              >
+                {moreEnginesOpen
+                  ? t('collapse')
+                  : t('enginesMoreAvailable', { n: uninstalledHarnesses.length })}
+              </button>
+              {moreEnginesOpen && (
+                <div id="sEnginesAvailable" className="stack6">
+                  {uninstalledHarnesses.map(renderUninstalledEngine)}
+                </div>
+              )}
+            </>
+          )}
+        </section>
+        <p className="set-group-ft">{t('enginesIntro')}</p>
+      </div>
 
       {err && (
         <div id="settingsErr" className="msg-err">

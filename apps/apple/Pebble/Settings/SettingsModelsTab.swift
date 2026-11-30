@@ -78,7 +78,8 @@ struct SettingsModelsTab: View {
     private var dirty: Bool { settingsChanged || !botUpdates.isEmpty }
 
     var body: some View {
-        defaultsAndBotsSection
+        defaultsSection
+        botModelsSection
         enginesSection
             .task(id: hub.isConnected) {
                 guard hub.isConnected else { return }
@@ -113,10 +114,10 @@ struct SettingsModelsTab: View {
             .onChange(of: botSnapshotKeys) { _, _ in syncDrafts() }
     }
 
-    // MARK: Card 3 - Defaults & Bot Overrides
+    // MARK: Section 1 - Defaults
 
-    private var defaultsAndBotsSection: some View {
-        Section(hub.t("globalAndBotModels")) {
+    private var defaultsSection: some View {
+        Section {
             VStack(alignment: .leading, spacing: 3) {
                 HubMenuPicker(
                     title: hub.t("defaultHarness"),
@@ -163,25 +164,30 @@ struct SettingsModelsTab: View {
                 )
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                HubMenuPicker(
-                    title: hub.t("permDefaultMode"),
-                    selection: Binding(
-                        get: { defaultPermMode },
-                        set: {
-                            guard $0 != defaultPermMode else { return }
-                            defaultPermMode = $0
-                            defaultPermModeTouched = true
-                            saved = ""
-                        }
-                    ),
-                    options: PermissionModes.canonical.map { ($0, hub.t("permMode_\($0)")) }
-                )
-                Text(hub.t("permDefaultModeDesc"))
-                    .font(.system(size: AppFont.caption))
-                    .foregroundStyle(p.mute)
-            }
+            HubMenuPicker(
+                title: hub.t("permDefaultMode"),
+                selection: Binding(
+                    get: { defaultPermMode },
+                    set: {
+                        guard $0 != defaultPermMode else { return }
+                        defaultPermMode = $0
+                        defaultPermModeTouched = true
+                        saved = ""
+                    }
+                ),
+                options: PermissionModes.canonical.map { ($0, hub.t("permMode_\($0)")) }
+            )
+        } header: {
+            Text(hub.t("globalDefaults"))
+        } footer: {
+            Text(hub.t("permDefaultModeDesc"))
+        }
+    }
 
+    // MARK: Section 2 - Bot Overrides
+
+    private var botModelsSection: some View {
+        Section(hub.t("botModelsSection")) {
             if hub.bots.isEmpty {
                 Text(hub.t("noBotsInSettings")).foregroundStyle(.secondary)
             } else {

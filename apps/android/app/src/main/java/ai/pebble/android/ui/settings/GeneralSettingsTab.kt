@@ -56,6 +56,7 @@ import ai.pebble.android.ui.theme.PebbleDimens
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.PebbleIcons
 import ai.pebble.android.ui.theme.SectionCard
+import ai.pebble.android.ui.theme.SectionFooter
 import ai.pebble.android.ui.theme.SectionHeader
 import ai.pebble.android.ui.theme.TagPill
 import kotlinx.coroutines.launch
@@ -105,6 +106,8 @@ fun GeneralSettingsTab(store: PebbleStore) {
                     )
                 }
             }
+
+            CardDivider()
 
             val langs = listOf(
                 "system" to store.t("followSystem"),
@@ -275,14 +278,6 @@ fun GeneralSettingsTab(store: PebbleStore) {
                     }
                 }
 
-                if (checkedText.isNotEmpty()) {
-                    Text(
-                        text = store.t("updateLastChecked", mapOf("time" to checkedText)),
-                        color = p.mute,
-                        fontSize = PebbleFont.caption,
-                    )
-                }
-
                 if (!isApplying && hasUpdate && canSelfUpdate) {
                     Button(
                         onClick = { scope.launch { store.applyUpdate() } },
@@ -313,13 +308,14 @@ fun GeneralSettingsTab(store: PebbleStore) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(painterResource(PebbleIcons.ArrowOutward), contentDescription = null, tint = p.accent, modifier = Modifier.size(18.dp))
-                        Text(store.t("updateViewRelease"), color = p.accent, fontSize = PebbleFont.body, fontWeight = FontWeight.Medium)
+                        Text(store.t("updateViewRelease"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
+                        Icon(painterResource(PebbleIcons.ArrowOutward), contentDescription = null, tint = p.mute, modifier = Modifier.size(16.dp))
                     }
                 }
 
                 val notes = latest?.notes.orEmpty().trim()
                 if (hasUpdate && notes.isNotEmpty()) {
+                    CardDivider()
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -330,15 +326,14 @@ fun GeneralSettingsTab(store: PebbleStore) {
                     ) {
                         Text(
                             text = store.t("updateReleaseNotes"),
-                            color = p.text2,
-                            fontSize = PebbleFont.secondary,
-                            fontWeight = FontWeight.Medium,
+                            color = p.text,
+                            fontSize = PebbleFont.body,
                             modifier = Modifier.weight(1f),
                         )
                         Icon(
                             painter = painterResource(if (notesExpanded) PebbleIcons.ExpandLess else PebbleIcons.ExpandMore),
                             contentDescription = null,
-                            tint = p.text2,
+                            tint = p.mute,
                             modifier = Modifier.size(18.dp),
                         )
                     }
@@ -356,9 +351,18 @@ fun GeneralSettingsTab(store: PebbleStore) {
                         )
                     }
                 }
+            }
+        }
+        if (checkedText.isNotEmpty()) {
+            SectionFooter(store.t("updateLastChecked", mapOf("time" to checkedText)))
+        }
 
-                if (st != null) {
-                    CardDivider()
+        if (st != null) {
+            SectionCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(store.t("updateAutoCheck"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
                         PebbleSwitch(
@@ -370,6 +374,7 @@ fun GeneralSettingsTab(store: PebbleStore) {
                     }
 
                     if (autoCheck) {
+                        CardDivider()
                         Box(modifier = Modifier.fillMaxWidth()) {
                             Row(
                                 modifier = Modifier
@@ -379,8 +384,8 @@ fun GeneralSettingsTab(store: PebbleStore) {
                                     .padding(vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(store.t("updateInterval"), color = p.text2, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
-                                Text(store.t("updateInterval_$interval"), color = p.text, fontSize = PebbleFont.secondary)
+                                Text(store.t("updateInterval"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
+                                Text(store.t("updateInterval_$interval"), color = p.text2, fontSize = PebbleFont.secondary)
                                 Icon(painterResource(PebbleIcons.ExpandMore), contentDescription = null, tint = p.mute, modifier = Modifier.size(18.dp))
                             }
                             DropdownMenu(
@@ -401,6 +406,7 @@ fun GeneralSettingsTab(store: PebbleStore) {
                         }
                     }
 
+                    CardDivider()
                     val channels = listOf(
                         "stable" to store.t("updateChannel_stable"),
                         "prerelease" to store.t("updateChannel_prerelease"),
@@ -428,16 +434,15 @@ fun GeneralSettingsTab(store: PebbleStore) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(store.t("appVersionLbl"), color = p.text2, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
-                Text(BuildConfig.VERSION_NAME, color = p.text, fontSize = PebbleFont.secondary, fontFamily = MonoFont)
+                Text(store.t("appVersionLbl"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
+                Text(BuildConfig.VERSION_NAME, color = p.text2, fontSize = PebbleFont.secondary, fontFamily = MonoFont)
             }
             CardDivider()
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(store.t("serverVersionLbl"), color = p.text2, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
-                Text(store.serverInfo?.version ?: "—", color = p.text, fontSize = PebbleFont.secondary, fontFamily = MonoFont)
+                Text(store.t("serverVersionLbl"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
+                Text(store.serverInfo?.version ?: "—", color = p.text2, fontSize = PebbleFont.secondary, fontFamily = MonoFont)
             }
             CardDivider()
-            Text(store.t("openSourceDesc"), color = p.text2, fontSize = PebbleFont.secondary)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -451,11 +456,12 @@ fun GeneralSettingsTab(store: PebbleStore) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(painterResource(PebbleIcons.Star), contentDescription = null, tint = p.accent, modifier = Modifier.size(18.dp))
-                Text(store.t("openSourceLinkBtn"), color = p.accent, fontSize = PebbleFont.body, fontWeight = FontWeight.Medium)
+                Text(store.t("openSourceLinkBtn"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
+                Icon(painterResource(PebbleIcons.ArrowOutward), contentDescription = null, tint = p.mute, modifier = Modifier.size(16.dp))
             }
         }
     }
+    SectionFooter(store.t("openSourceDesc"))
 }
 
 private fun updateApplyingText(store: PebbleStore, st: UpdateStatus): String {

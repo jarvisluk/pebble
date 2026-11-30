@@ -252,17 +252,13 @@ struct PlatformNotificationExtrasRows: View {
         #if os(iOS)
         let la = LiveActivityManager.shared
         let pm = PushManager.shared
-        HStack {
-            Text(hub.t("pushLiveActivity"))
-            Spacer()
+        LabeledContent(hub.t("pushLiveActivity")) {
             Text(la.activitiesEnabled ? hub.t("pushEnabled") : hub.t("pushDisabled"))
-                .foregroundStyle(la.activitiesEnabled ? p.sageInk : .secondary)
+                .foregroundStyle(la.activitiesEnabled ? p.sageInk : p.mute)
         }
-        HStack {
-            Text(hub.t("pushServerChannel"))
-            Spacer()
+        LabeledContent(hub.t("pushServerChannel")) {
             Text(pushModeLabel(pm.serverStatus.mode))
-                .foregroundStyle(pm.serverStatus.configured ? p.sageInk : .secondary)
+                .foregroundStyle(pm.serverStatus.configured ? p.sageInk : p.mute)
         }
         #else
         EmptyView()
@@ -310,6 +306,7 @@ struct PlatformDesktopHostModeSection: View {
                     get: { snap.allowNode },
                     set: { next in Task { await host.setLocalNode(enabled: next) } }
                 ))
+                .tint(p.sageInk)
                 if snap.allowNode {
                     LabeledContent(hub.t("macNodeStatus")) {
                         let statusText = snap.nodeConnected ? hub.t("macNodeConnected")

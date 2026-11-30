@@ -150,6 +150,7 @@ export const zhCN: Record<string, string> = {
   engineManualHint: '请参考 {name} 官方文档完成安装',
   engineNoInstalled: '暂未检测到已安装的 Harness，可展开下方安装',
   globalAndBotModels: '全局默认与 Bot 模型',
+  globalDefaults: '全局默认',
   cancel: '取消',
   defaultModel: '默认模型',
   defaultHarness: '默认后端',

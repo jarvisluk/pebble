@@ -17,6 +17,9 @@ final class PushManager {
     static let shared = PushManager()
 
     var authStatus: UNAuthorizationStatus = .notDetermined
+    var isAuthorized: Bool {
+        authStatus == .authorized || authStatus == .provisional || authStatus == .ephemeral
+    }
     var pushToken: String = ""
     var liveActivityStartToken: String = ""
     var serverStatus = PushStatusInfo()
@@ -183,6 +186,9 @@ final class PushManager {
     static let shared = PushManager()
 
     var authStatus: UNAuthorizationStatus = .notDetermined
+    var isAuthorized: Bool {
+        authStatus == .authorized || authStatus == .provisional
+    }
     var serverStatus = PushStatusInfo()
     var lastError = ""
 

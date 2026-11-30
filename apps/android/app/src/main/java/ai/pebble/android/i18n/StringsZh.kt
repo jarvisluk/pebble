@@ -264,6 +264,7 @@ internal val zhStrings: Map<String, String> = mapOf(
     "engineNoInstalled" to "暂未检测到已安装的 Harness，可展开下方安装",
     "globalDefaultPh" to "留空则用 CLI 当前配置模型",
     "globalAndBotModels" to "全局默认与 Bot 模型",
+    "globalDefaults" to "全局默认",
     "aboutSection" to "关于",
     "appVersionLbl" to "客户端版本",
     "clientVersionLbl" to "客户端协议",

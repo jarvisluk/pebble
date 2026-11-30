@@ -264,6 +264,7 @@ internal val enStrings: Map<String, String> = mapOf(
     "engineNoInstalled" to "No installed harnesses found. Expand below to install.",
     "globalDefaultPh" to "Leave blank to use CLI default",
     "globalAndBotModels" to "Defaults & Bot Models",
+    "globalDefaults" to "Defaults",
     "aboutSection" to "About",
     "appVersionLbl" to "App version",
     "clientVersionLbl" to "Client protocol",
