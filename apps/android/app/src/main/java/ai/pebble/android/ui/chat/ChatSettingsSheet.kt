@@ -40,8 +40,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -99,7 +103,7 @@ internal fun buildChatSettingsPatch(
     return payload
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 internal fun ChatSettingsSheet(
     store: PebbleStore,
@@ -257,6 +261,7 @@ internal fun ChatSettingsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 620.dp)
+                .semantics { testTagsAsResourceId = true }
                 .navigationBarsPadding()
                 .imePadding(),
         ) {
@@ -289,6 +294,7 @@ internal fun ChatSettingsSheet(
                     enabled = !saving,
                     shape = CircleShape,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("chatSettings.done"),
                     colors = ButtonDefaults.filledTonalButtonColors(
                         containerColor = if (hasChanges) pal.accent else p.s1,
                         contentColor = if (hasChanges) pal.onAccent else p.text,
@@ -888,7 +894,9 @@ internal fun ChatSettingsSheet(
                     textStyle = TextStyle(color = p.text, fontSize = PebbleFont.secondary),
                     shape = PebbleDimens.composerShape,
                     colors = pebbleFieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("chatSettings.search"),
                 )
             }
         }

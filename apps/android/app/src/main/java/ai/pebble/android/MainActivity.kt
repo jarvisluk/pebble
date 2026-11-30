@@ -112,6 +112,10 @@ class MainActivity : ComponentActivity() {
         val parts = uri.pathSegments.orEmpty()
         when (host) {
             "connect" -> {
+                val botId = uri.getQueryParameter("bot")?.trim().orEmpty()
+                if (botId.isNotEmpty()) {
+                    router.queueOpenBot(botId)
+                }
                 val link = uri.getQueryParameter("link")?.trim().orEmpty()
                 if (link.isNotEmpty()) {
                     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
@@ -122,7 +126,11 @@ class MainActivity : ComponentActivity() {
             "bot" -> {
                 val botId = parts.firstOrNull().orEmpty()
                 if (botId.isNotEmpty()) {
-                    router.openBot(botId)
+                    if (appStore.isConnected && appStore.bots.any { it.id == botId }) {
+                        router.openBot(botId)
+                    } else {
+                        router.queueOpenBot(botId)
+                    }
                 }
             }
             "desktop" -> {

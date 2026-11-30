@@ -1,4 +1,4 @@
-.PHONY: web build desktop app app-fast app-wails serve chat status test check-i18n ios-tunnel android-tunnel android-native android-native-debug version version-check version-sync release-prepare release-cli release-macos release-android release-ios release-checksums
+.PHONY: web build desktop app app-fast app-wails serve chat status test check-i18n e2e-remote ios-tunnel android-tunnel android-native android-native-debug version version-check version-sync release-prepare release-cli release-macos release-android release-ios release-checksums
 
 VERSION ?= $(shell python3 scripts/version.py show --field version)
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -219,6 +219,10 @@ test:
 
 check-i18n:
 	go test -v ./internal/i18ncheck
+
+# On-demand real remote model regression (opt-in; never run by make test).
+e2e-remote:
+	python3 scripts/e2e/remote_regression.py $(E2E_ARGS)
 
 ios-tunnel:
 	./scripts/build-tunnel-ios.sh

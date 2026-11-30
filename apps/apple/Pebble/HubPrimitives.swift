@@ -181,8 +181,10 @@ struct HubSheetScaffold<Content: View>: View {
     var actionDisabled = false
     var loading = false
     var onAction: (() -> Void)? = nil
+    var actionIdentifier: String? = nil
     var searchText: Binding<String>? = nil
     var searchPrompt: String = ""
+    var searchIdentifier: String? = nil
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -210,6 +212,7 @@ struct HubSheetScaffold<Content: View>: View {
                                 HubLoadingLabel(loading: loading) { Text(actionTitle) }
                             }
                             .disabled(actionDisabled || loading)
+                            .accessibilityIdentifier(actionIdentifier ?? "")
                         }
                     }
                 }
@@ -253,6 +256,7 @@ struct HubSheetScaffold<Content: View>: View {
                         .controlSize(.regular)
                         .tint(p.accent)
                         .disabled(actionDisabled || loading)
+                        .accessibilityIdentifier(actionIdentifier ?? "")
                     }
                 }
             }
@@ -261,7 +265,7 @@ struct HubSheetScaffold<Content: View>: View {
             .padding(.bottom, 10)
 
             if let searchText {
-                HubSearchBar(text: searchText, placeholder: searchPrompt)
+                HubSearchBar(text: searchText, placeholder: searchPrompt, identifier: searchIdentifier)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
             }
@@ -279,6 +283,7 @@ struct HubSearchBar: View {
     @Environment(\.palette) private var p
     @Binding var text: String
     var placeholder: String
+    var identifier: String? = nil
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -292,6 +297,7 @@ struct HubSearchBar: View {
                 .autocorrectionDisabled()
                 .noAutocap()
                 .focused($isFocused)
+                .accessibilityIdentifier(identifier ?? "")
             if !text.isEmpty {
                 Button {
                     text = ""
