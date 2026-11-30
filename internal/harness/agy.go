@@ -42,6 +42,7 @@ type agyProc struct {
 	prevInput      int
 	prevOutput     int
 	prevCacheRead  int
+	prevCacheWrite int
 }
 
 type agyEvent struct {
@@ -58,12 +59,14 @@ type agyEvent struct {
 	Result *struct {
 		ConversationID string `json:"conversation_id"`
 		Status         string `json:"status"`
+		Model          string `json:"model"`
 		Response       string `json:"response"`
 		Error          string `json:"error"`
 		Usage          *struct {
-			InputTokens     int `json:"input_tokens"`
-			OutputTokens    int `json:"output_tokens"`
-			CacheReadTokens int `json:"cache_read_tokens"`
+			InputTokens      int `json:"input_tokens"`
+			OutputTokens     int `json:"output_tokens"`
+			CacheReadTokens  int `json:"cache_read_tokens"`
+			CacheWriteTokens int `json:"cache_write_tokens"`
 		} `json:"usage"`
 	} `json:"result"`
 }
@@ -103,6 +106,37 @@ func (h *AgyHarness) resolveBinary() (string, bool) {
 func (h *AgyHarness) Kind() string { return "agy" }
 
 func (h *AgyHarness) Label() string { return "Antigravity CLI" }
+
+// inferAgyProvider maps an Antigravity model ID to its upstream provider using
+// the same prefix rules as cachewindow.NormalizeTarget so live turns and manual
+// probes produce identical canonical profile keys.
+func inferAgyProvider(model string) string {
+	if p, rest := splitProviderModel(model); p != "" {
+		_ = rest
+		return strings.ToLower(p)
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.HasPrefix(m, "claude"):
+		return "anthropic"
+	case strings.HasPrefix(m, "gpt-"),
+		strings.HasPrefix(m, "gpt4"),
+		strings.HasPrefix(m, "gpt5"),
+		strings.HasPrefix(m, "o1"),
+		strings.HasPrefix(m, "o3"),
+		strings.HasPrefix(m, "o4"),
+		strings.HasPrefix(m, "chatgpt"):
+		return "openai"
+	case strings.HasPrefix(m, "deepseek"):
+		return "deepseek"
+	case strings.HasPrefix(m, "grok"):
+		return "xai"
+	case strings.HasPrefix(m, "gemini"):
+		return "google"
+	default:
+		return "google"
+	}
+}
 
 func (h *AgyHarness) PermissionCapabilities() PermissionCapabilities {
 	return PermissionCapabilities{

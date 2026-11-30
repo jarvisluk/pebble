@@ -75,6 +75,68 @@ extension HubStore {
         try await refreshBots()
     }
 
+    func saveSessionContext(_ sessionContext: [String: Any]) async throws {
+        settings = try await callAPI("/api/settings", method: "PUT", body: ["sessionContext": sessionContext])
+    }
+
+    @discardableResult
+    func loadContextStats(botId: String? = nil, days: Int = 30, limit: Int = 20) async throws -> ContextStatsSummary {
+        let stats = try await performAPI {
+            try await $0.loadContextStats(botId: botId, days: days, limit: limit)
+        }
+        contextStats = stats
+        return stats
+    }
+
+    // MARK: Prompt Cache Windows
+
+    @discardableResult
+    func loadCacheWindows() async throws -> CacheWindowsResponse {
+        let resp = try await performAPI { try await $0.loadCacheWindows() }
+        cacheWindowProfiles = resp.profiles ?? []
+        activeCacheProbes = (resp.activeProbes ?? []).filter { !$0.isTerminal }
+        return resp
+    }
+
+    @discardableResult
+    func startCacheWindowProbe(harness: String, provider: String = "", model: String, botId: String? = nil) async throws -> CacheProbeJob {
+        let job = try await performAPI {
+            try await $0.startCacheWindowProbe(harness: harness, provider: provider, model: model, botId: botId)
+        }
+        upsertCacheProbe(job)
+        return job
+    }
+
+    @discardableResult
+    func cancelCacheWindowProbe(profileKey: String) async throws -> Bool {
+        let resp = try await performAPI { try await $0.cancelCacheWindowProbe(profileKey: profileKey) }
+        if resp.cancelled == true {
+            activeCacheProbes.removeAll { $0.profileKey == profileKey }
+        }
+        _ = try? await loadCacheWindows()
+        return resp.cancelled ?? false
+    }
+
+    @discardableResult
+    func deleteCacheWindowProfile(profileKey: String) async throws -> Bool {
+        let resp = try await performAPI { try await $0.deleteCacheWindowProfile(profileKey: profileKey) }
+        if resp.deleted == true {
+            cacheWindowProfiles.removeAll { $0.profileKey == profileKey }
+        }
+        _ = try? await loadCacheWindows()
+        return resp.deleted ?? false
+    }
+
+    func upsertCacheProbe(_ job: CacheProbeJob) {
+        if job.isTerminal {
+            activeCacheProbes.removeAll { $0.profileKey == job.profileKey }
+        } else if let idx = activeCacheProbes.firstIndex(where: { $0.profileKey == job.profileKey }) {
+            activeCacheProbes[idx] = job
+        } else {
+            activeCacheProbes.append(job)
+        }
+    }
+
     func saveSharedUserMd(_ content: String) async throws {
         settings = try await callAPI("/api/settings", method: "PUT", body: ["sharedUserMd": content])
     }

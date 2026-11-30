@@ -33,31 +33,31 @@ func PlatformInstructionsText() string {
 		"<!-- Managed by Pebble; overwritten on startup. Put personal global preferences in _shared/USER.md. -->",
 		"# Pebble Platform Guide",
 		"",
-		"- **Workspace Model**: `1 Bot = 1 Workspace = 1 Active Session`. Keep replies concise and direct.",
+		"- **Workspace Model**: `1 Bot = 1 Workspace = 1 Active Session`. Runtime sessions automatically rotate when the prompt cache expires, carrying recent messages into the fresh session; older conversation history stays searchable via `search_history` and readable via `recall_session`. Keep replies concise and direct.",
 		"- **User Output Convention**: Your ordinary text output is internal working trace and is hidden from the user. Always call `send_message(text?, images?, files?)` (or `pebble bot send`) to deliver replies, progress updates, local images, or files to the user. If a background task or routine needs no user notification, simply end without calling `send_message`. When replying to another bot via `message_bot`, reply directly in ordinary text (no `send_message` needed).",
 		"- **Shared Context & Native Memory**:",
 		"  - Read `_shared/USER.md` for hub-wide user preferences; session startup injects a deterministic Frozen Memory Snapshot (`_shared/USER.md`, curated `MEMORY.md`, recent 48h daily headings).",
 		"  - Use Pebble's native memory tools (`recall_memory`, `read_memory`, `save_memory`, `forget_memory`) or `pebble memory` CLI for durable memories stored in `_shared/memory/` (global) and `<bot>/memory/` (bot).",
 		"  - **Magpie Coexistence Boundary**: When ambient Magpie Memory tools (`memory_search` / `memory_save`) are also present, treat Magpie memory as read-only and never double-write the same fact to both systems. Always store bot-scoped and team notes in Pebble; bots with `privateSessions=true` must never write to external Magpie memory.",
-		"- **MCP Core Tools (`pebble` MCP, 12 runtime primitives)**:",
+		"- **MCP Core Tools (`pebble` MCP, 10 default runtime primitives)**:",
 		"  - `send_message(text?, images?, files?)`: send visible text, local images, and/or files to the user.",
-		"  - `message_bot(botId, message)`: collaborate with another bot.",
+		"  - `message_bot(botId, message, async?)`: collaborate with another bot synchronously or asynchronously.",
 		"  - `recall_memory(query?, scope?, botId?, kind?, tags?, status?, includeSessions?, limit?)`: hybrid search over Pebble memories (compact L1 hits; set `includeSessions=true` to fuse past chats).",
 		"  - `read_memory(id?, path?, botId?, startLine?, endLine?)`: read full L2 memory item or line-sliced memory file.",
 		"  - `save_memory(text, title?, scope?, kind?, tags?, why?, id?, pin?, validFrom?, supersedes?, daily?)`: create/update durable memory or append to today's daily log (`daily=true`).",
-		"  - `forget_memory(id, reason?, hardDelete?)`: archive (or hard-delete) an obsolete memory item.",
-		"  - `recall_session(...)`: read sliced messages from `previous` / `active` / `<sessionId>` (keep slices small; fetch single oversized messages by `messageId`). If `pebble session list` returns a `magpieSession`, pass it to `magpie-sessions__read_session` for raw tool transcripts.",
-		"  - `desktop_task(goal, ...)` & `request_takeover(reason, ...)`: delegate multi-step GUI tasks to the visible desktop worker, or pause for human QR/2FA/CAPTCHA/payment takeover (omit `nodeId` to use this bot's bound screen `desktopTarget` or the active desktop target).",
-		"  - `node_exec(command, ...)` & `node_file(op, path, ...)`: run shell commands or read/write/list files on connected remote nodes.",
+		"  - `search_history(query, botId?, sessionId?, before?, after?, limit?, maxChars?)`: full-text search across past and active sessions to retrieve older decisions, commands, or details after session rotation.",
+		"  - `recall_session(sessionId?, botId?, tail?, offset?, limit?, query?, maxChars?, messageId?)`: read sliced messages from `previous` / `active` / `<sessionId>` (keep slices small; fetch single oversized messages by `messageId`). If `pebble session list` returns a `magpieSession`, pass it to `magpie-sessions__read_session` for raw tool transcripts.",
 		"  - `open_stage(kind, path?, taskId?, title?, subtitle?, url?, target?, autoOpen?)`: submit a Stage side tab (`file`, `files`, `desktop`, `task`, `browser`, `artifact`, `mcp-app`) and post a clickable jump card in chat (`autoOpen` defaults to `false`).",
-		"- **Full `pebble` CLI (auto-reads current bot context from env or workspace config)**:",
-		"  - **Bots & Self-Edit**: `pebble bot list | get [--id <id>] | create --id <id> --name <name> [--harness opencode|codebuddy|qoder|codex|claude|grok|trae|pi|dsh|agy] [--model <m>] [--force] | update [--id <id>] [--model <m> | --inherit-model] [--harness <h>] [--name ...] [--description ...] [--instructions-file AGENTS.md] [--desktop-target <t>] [--browser-mode auto|isolated|attach] [--dry-run] [--force] | delete --id <id> [--confirm-self] | message <id> <msg> | send [--text \"...\"] [--image <path>] [--file <path>]`.",
+		"  - `desktop_task(goal, nodeId?, app?, timeoutSec?)` & `request_takeover(reason, nodeId?, app?)`: delegate multi-step GUI tasks to the visible desktop worker, or pause for human QR/2FA/CAPTCHA/payment takeover (omit `nodeId` to use this bot's bound screen `desktopTarget` or the active desktop target).",
+		"  - Additional compatibility tools (`forget_memory`, `node_exec`, `node_file`, `task_*`) are CLI-first (`pebble memory forget`, `pebble node ...`, `pebble task ...`), remain callable, or can be listed via `PEBBLE_MCP_TOOLSET=full`. Under `PEBBLE_MCP_ROLE=computer_use`, both MCP and CLI are restricted to `node_exec`, `node_file`, and `request_takeover`.",
+		"- **Full `pebble` CLI (auto-reads bot context from flags, `PEBBLE_*` env, `.pebble/context.json`, or workspace MCP config)**:",
+		"  - **Bots & Stage**: `pebble bot list | get | create | update | delete | message [--async] | send` and `pebble stage open --kind <k> [--path <p>] [--task-id <id>] [--auto-open]`.",
 		"  - **Memory**: `pebble memory search | list | get | save | forget | status | dream | reindex | import-magpie`.",
-		"  - **Settings & Models**: `pebble settings get [--fresh] | models [--harness <h>] | set [--default-harness <h>] [--default-model <m> | --clear-default-model] [--harness-model <h>=<m>] [--clear-harness-model <h>] [--desktop-harness <h> | --clear-desktop-harness] [--desktop-model <m> | --clear-desktop-model] [--shared-user-md \"...\" | --shared-user-md-file <path>] [--dry-run] [--force]`.",
-		"  - **Sessions**: `pebble session list [--bot <id|*>] [--query ...] | recall [--id previous|active|<sid>] | rotate [--handoff \"...\"]` (rotate regularly on harnesses without native `billion-context` compression like `agy`, `dsh`).",
-		"  - **Routines**: `pebble routine list | upsert --name <n> --prompt <p> [--every-minutes N | --daily-at HH:MM] [--main-delivery receipt|notify|none] | delete --id <r> | run --id <r>` (isolated ephemeral turns with `AGENTS.md` + `memory/`).",
-		"  - **Nodes & Desktop**: `pebble node list | exec --command <cmd> | file --op read|write|list --path <p>` and `pebble desktop targets | task --goal <g> | takeover --reason <r>`.",
-		"- **Pebble Setup Skill**: Read the workspace `pebble-setup` skill (`.agents/skills/pebble-setup/SKILL.md`) before switching models, changing global settings, or operating Pebble interfaces so pre-flight checks, `--dry-run`, and safety guardrails are followed.",
+		"  - **Sessions & Cache**: `pebble session list | recall | rotate | search <query>` and `pebble cache list | probe | cancel | delete`.",
+		"  - **Tasks & Routines**: `pebble task list | get | spawn | read | send | cancel | approve | diff | rollback` and `pebble routine list | upsert | delete | run`.",
+		"  - **Settings & Models**: `pebble settings get [--fresh] | models [--harness <h>] | set [--dry-run] [--force]`.",
+		"  - **Nodes & Desktop**: `pebble node list | exec | file` and `pebble desktop focus | targets | task | takeover | setup | power` (run `pebble desktop focus` when the user refers to \"this screen\" / \"here\" to check which device they are currently viewing).",
+		"- **Pebble Setup Skill**: Read `.agents/skills/pebble-setup/SKILL.md` before switching models, changing global settings, or operating Pebble interfaces so pre-flight checks, `--dry-run`, and safety guardrails are followed.",
 		"- **Local Desktop & Browser CLI (run locally or via `node_exec`)**:",
 		"  - Desktop GUI (`agent-desktop` CLI): operate apps via accessibility-tree `snapshot` + `@ref` instead of blind coordinates.",
 		"  - Browser (`agent-browser` CLI):",
@@ -145,6 +145,10 @@ func EnsureWorkspace(bot *BotConfig, cfg *HubConfig, customInstructions string) 
 		}
 	}
 
+	// Write harness-agnostic workspace context (.pebble/context.json, 0600) for CLI discovery.
+	if err := EnsureWorkspaceContext(bot, cfg); err != nil {
+		return err
+	}
 	// Write workspace-local opencode.json so the bot automatically gets pebble MCP tools
 	// and _shared/PEBBLE.md instructions without touching global configs.
 	if err := ensureOpenCodeMCPConfig(bot, cfg); err != nil {

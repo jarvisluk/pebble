@@ -29,6 +29,8 @@ struct SettingsView: View {
                 SettingsGeneralTab()
             case .models:
                 SettingsModelsTab(error: $error, saved: $saved, confirm: $confirm)
+            case .context:
+                SettingsContextTab(error: $error, saved: $saved, confirm: $confirm)
             case .memory:
                 SettingsMemoryTab(error: $error, saved: $saved, confirm: $confirm)
             case .desktop:
@@ -54,7 +56,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            if tab == .models && hub.isConnected {
+            if (tab == .models || tab == .context) && hub.isConnected {
                 ToolbarItem(placement: .confirmationAction) {
                     // Keep the same Button while saving so the toolbar item keeps its
                     // size and capsule; the spinner overlays the hidden title.

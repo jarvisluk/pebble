@@ -158,7 +158,7 @@ func ClassifyToolKind(toolName string) string {
 		return "network"
 	case n == "read" || n == "read_file" || n == "view_file" || n == "view_file_outline" || n == "view_code_item" ||
 		n == "glob" || n == "grep" || n == "grep_search" || n == "find_by_name" || n == "list_dir" ||
-		n == "ls" || n == "command_status" || n == "read_terminal" || n == "recall_session" ||
+		n == "ls" || n == "command_status" || n == "read_terminal" || n == "recall_session" || n == "search_history" ||
 		n == "todoread" || n == "todo_read":
 		return "read"
 	case n == "write" || n == "write_file" || n == "write_to_file" || n == "edit" || n == "edit_file" ||

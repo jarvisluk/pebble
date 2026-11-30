@@ -1,10 +1,15 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import type {
   ActiveDesktopTarget,
   BotStatus,
   ResolvedLang,
   TakeoverRequest,
 } from '../../types';
+import {
+  computeCacheThermalState,
+  formatDurationSec,
+  formatTokenCount,
+} from '../../lib/contextStats';
 import { translate } from '../../lib/i18n';
 import { BotAvatar } from '../BotAvatar';
 import { StageBotSwitcher } from '../stage/StageBotSwitcher';
@@ -17,6 +22,8 @@ interface ChatHeaderProps {
   activeDeskTarget?: ActiveDesktopTarget;
   deskOpen: boolean;
   hasUnreadLatestStage?: boolean;
+  showContextStats?: boolean;
+  fallbackCacheTtlSec?: number;
   lang: ResolvedLang;
   onOpenMenu: () => void;
   onToggleDesktop: () => void;
@@ -37,6 +44,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   activeDeskTarget,
   deskOpen,
   hasUnreadLatestStage = false,
+  showContextStats = false,
+  fallbackCacheTtlSec = 300,
   lang,
   onOpenMenu,
   onToggleDesktop,
@@ -52,6 +61,27 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const firstTakeover = takeovers[0] || null;
   const latestTitle = activeBot?.latestStage?.title || activeBot?.latestStage?.path || '';
   const stageLabel = latestTitle ? t('stageLatestTab', { title: latestTitle }) : t('stageOpenWorkspace');
+
+  const hasContext = showContextStats && (activeBot?.session?.lastContextTokens || 0) > 0;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasContext) return;
+    setNowMs(Date.now());
+    const tick = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    const id = window.setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [hasContext, activeBot?.id, activeBot?.session?.lastCacheTouchAt, activeBot?.session?.lastContextTokens]);
+
+  const thermal = hasContext
+    ? computeCacheThermalState(activeBot?.session, fallbackCacheTtlSec, nowMs)
+    : null;
 
   return (
     <>
@@ -90,6 +120,31 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             <h1 id={inDesktopSidebar ? undefined : 'hdName'}>{activeBot ? activeBot.name : 'Pebble'}</h1>
           </div>
         </>
+      )}
+      {thermal && (
+        <span
+          id={inDesktopSidebar ? undefined : 'hdCtxPill'}
+          className={`ctx-pill ${thermal.isHot ? 'hot' : 'cold'}`}
+          title={
+            thermal.isHot
+              ? t('ctxThermalHotTitle', {
+                  tokens: formatTokenCount(thermal.contextTokens),
+                  rem: formatDurationSec(thermal.remainingSec),
+                  ttl: formatDurationSec(thermal.ttlSec),
+                })
+              : t('ctxThermalColdTitle', {
+                  tokens: formatTokenCount(thermal.contextTokens),
+                  ttl: formatDurationSec(thermal.ttlSec),
+                })
+          }
+        >
+          <span className="ctx-pill-dot" aria-hidden="true" />
+          <span>
+            {thermal.isHot
+              ? t('ctxThermalHot', { tokens: formatTokenCount(thermal.contextTokens) })
+              : t('ctxThermalCold', { tokens: formatTokenCount(thermal.contextTokens) })}
+          </span>
+        </span>
       )}
       <div className="hd-acts">
         {inDesktopSidebar ? (

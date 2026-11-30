@@ -1,0 +1,929 @@
+package hub
+
+import (
+	"bot-hub/internal/cachewindow"
+	"bot-hub/internal/config"
+	"bot-hub/internal/harness"
+	"bot-hub/internal/state"
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type cacheTestTurnSpec struct {
+	provider   string
+	model      string
+	text       string
+	usage      harness.Usage
+	sessionID  string
+	err        error
+	onRun      func(opts harness.RunOptions)
+}
+
+type cacheTestHarness struct {
+	kind string
+
+	mu            sync.Mutex
+	calls         []harness.RunOptions
+	nextSpecs     []cacheTestTurnSpec
+	defaultSpec   func(callIdx int, opts harness.RunOptions) cacheTestTurnSpec
+	cleanedIDs    []string
+	sessionSeq    atomic.Int64
+}
+
+func (c *cacheTestHarness) Kind() string                                { return c.kind }
+func (c *cacheTestHarness) Label() string                               { return c.kind }
+func (c *cacheTestHarness) Models(context.Context) ([]string, error)    { return nil, nil }
+func (c *cacheTestHarness) Close()                                      {}
+func (c *cacheTestHarness) CleanupSession(_ context.Context, id string) error {
+	c.mu.Lock()
+	c.cleanedIDs = append(c.cleanedIDs, id)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *cacheTestHarness) RunTurn(ctx context.Context, opts harness.RunOptions) (*harness.TurnResult, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	c.mu.Lock()
+	idx := len(c.calls)
+	c.calls = append(c.calls, opts)
+	var spec cacheTestTurnSpec
+	if len(c.nextSpecs) > 0 {
+		spec = c.nextSpecs[0]
+		c.nextSpecs = c.nextSpecs[1:]
+	} else if c.defaultSpec != nil {
+		spec = c.defaultSpec(idx, opts)
+	}
+	c.mu.Unlock()
+
+	if spec.onRun != nil {
+		spec.onRun(opts)
+	}
+	if spec.err != nil {
+		return nil, spec.err
+	}
+	sid := spec.sessionID
+	if sid == "" {
+		sid = opts.SessionID
+	}
+	if sid == "" {
+		sid = fmt.Sprintf("rt_%d", c.sessionSeq.Add(1))
+	}
+	txt := spec.text
+	if txt == "" {
+		txt = "ok"
+	}
+	return &harness.TurnResult{
+		BotID:     opts.Bot.ID,
+		SessionID: sid,
+		Provider:  spec.provider,
+		Model:     spec.model,
+		Text:      txt,
+		Usage:     spec.usage,
+	}, nil
+}
+
+func (c *cacheTestHarness) getCalls() []harness.RunOptions {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]harness.RunOptions(nil), c.calls...)
+}
+
+func (c *cacheTestHarness) getCleaned() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.cleanedIDs...)
+}
+
+func newCacheTestHub(t *testing.T, harnessImpl harness.Harness, bots []config.BotConfig, sc *config.SessionContextConfig) (*Hub, *time.Time, *sync.Mutex) {
+	t.Helper()
+	tmp := t.TempDir()
+	store, err := state.NewStore(filepath.Join(tmp, "pebble.db"))
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	msgStore, err := state.NewMessageStore(filepath.Join(tmp, "messages"))
+	if err != nil {
+		t.Fatalf("new message store: %v", err)
+	}
+	reg := harness.NewRegistry()
+	reg.Register(harnessImpl)
+
+	for i := range bots {
+		if bots[i].Workspace == "" {
+			bots[i].Workspace = filepath.Join(tmp, "workspaces", bots[i].ID)
+		}
+		if bots[i].Harness == "" {
+			bots[i].Harness = harnessImpl.Kind()
+		}
+	}
+
+	cfg := &config.HubConfig{
+		ProjectRoot:    tmp,
+		SharedDir:      filepath.Join(tmp, "workspaces", "_shared"),
+		StateFile:      filepath.Join(tmp, "pebble.db"),
+		MessagesDir:    filepath.Join(tmp, "messages"),
+		SessionContext: sc,
+		Bots:           bots,
+	}
+	h := New(cfg, store, msgStore, reg)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	h.nowFunc = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	t.Cleanup(func() { h.Close() })
+	return h, &now, &clockMu
+}
+
+func TestCacheAwareAutoRotationAndRollingSeed(t *testing.T) {
+	mock := &cacheTestHarness{
+		kind: "claude",
+		nextSpecs: []cacheTestTurnSpec{
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "First reply with architectural plan.",
+				usage:    harness.Usage{InputTokens: 30000, OutputTokens: 200, CacheWriteTokens: 28000},
+			},
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "Second reply while cache is hot.",
+				usage:    harness.Usage{InputTokens: 500, OutputTokens: 150, CacheReadTokens: 30000},
+			},
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "Third reply in freshly rotated session.",
+				usage:    harness.Usage{InputTokens: 2500, OutputTokens: 100, CacheWriteTokens: 2000},
+			},
+		},
+	}
+
+	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
+		{ID: "coder", Name: "Coder", Harness: "claude", Model: "claude-sonnet-4-5"},
+	}, &config.SessionContextConfig{
+		MinRotateTokens: 24000,
+		FallbackTTLSec:  300,
+	})
+
+	// Seed a known profile with TTL ~300s (lower=240s, upper=360s).
+	target := cachewindow.NormalizeTarget("claude", "anthropic", "claude-sonnet-4-5", "claude-sonnet-4-5")
+	if err := h.store.UpsertCacheWindowProfile(state.CacheWindowProfile{
+		ProfileKey:      target.Key(),
+		Harness:         target.Harness,
+		Provider:        target.Provider,
+		Model:           target.Model,
+		Status:          cachewindow.StatusProbed,
+		LowerBoundSec:   240,
+		UpperBoundSec:   360,
+		EstimatedTTLSec: 300,
+		Confidence:      0.9,
+		SampleCount:     6,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: establishes session with 58,000 total context tokens.
+	if _, err := h.Send(context.Background(), "coder", "Draft the caching design", SendOptions{Source: "web"}); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	sess1, ok := h.store.Get("coder")
+	if !ok {
+		t.Fatal("expected active session after turn 1")
+	}
+	if sess1.LastContextTokens != 58000 || sess1.Provider != "anthropic" {
+		t.Fatalf("unexpected session1 telemetry: ctx=%d provider=%q", sess1.LastContextTokens, sess1.Provider)
+	}
+
+	// Adjust last_cache_touch_at to align with mock clock, then advance 60s (< 240s lower bound -> hot).
+	clockMu.Lock()
+	baseTime := *clock
+	*clock = baseTime.Add(60 * time.Second)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, sess1.ID, baseTime)
+
+	// Turn 2: cache is HOT, must NOT rotate.
+	if _, err := h.Send(context.Background(), "coder", "Add unit test plan", SendOptions{Source: "web"}); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	sess2, ok := h.store.Get("coder")
+	if !ok || sess2.ID != sess1.ID {
+		t.Fatalf("expected hot cache to keep session %s, got %s", sess1.ID, sess2.ID)
+	}
+
+	// Record a pending routine receipt to verify cache rotation does NOT dismiss it.
+	if _, err := h.store.RecordRoutineRun(state.RoutineRun{
+		ID:          "run_keep_me",
+		BotID:       "coder",
+		RoutineID:   "ci-watch",
+		RoutineName: "CI Watch",
+		Status:      "ok",
+		Delivery:    "receipt",
+		Output:      "All checks green.",
+		FinishedAt:  baseTime.Add(90 * time.Second).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance 420s (> 360s upper bound -> expired).
+	clockMu.Lock()
+	touch2 := *clock
+	*clock = touch2.Add(420 * time.Second)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, sess2.ID, touch2)
+
+	// Turn 3: cache is EXPIRED and context >= minRotateTokens -> MUST silently rotate.
+	if _, err := h.Send(context.Background(), "coder", "Proceed with implementation", SendOptions{Source: "web"}); err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+
+	sess3, ok := h.store.Get("coder")
+	if !ok {
+		t.Fatal("expected active session after turn 3")
+	}
+	if sess3.ID == sess1.ID {
+		t.Fatalf("expected cache expiration to rotate to a new session, stayed on %s", sess1.ID)
+	}
+	archived, ok := h.store.GetSessionByID(sess1.ID)
+	if !ok || archived.Status != "cache_rotated" {
+		t.Fatalf("expected archived session status=cache_rotated, got %+v", archived)
+	}
+
+	// Verify NO noisy "Session reset" system bubble was added to the user's timeline.
+	msgs, err := h.store.ListMessages("coder", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.Role == "system" && strings.Contains(strings.ToLower(m.Text), "session reset") {
+			t.Fatalf("unexpected noisy system reset message: %+v", m)
+		}
+	}
+
+	calls := mock.getCalls()
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 harness calls, got %d", len(calls))
+	}
+	// Call 2 resumed runtime session; Call 3 started fresh runtime session.
+	if calls[1].SessionID == "" {
+		t.Fatalf("expected turn 2 to resume runtime session")
+	}
+	if calls[2].SessionID != "" {
+		t.Fatalf("expected turn 3 to start fresh runtime session, got %q", calls[2].SessionID)
+	}
+
+	// Verify rolling seed window in turn 3 includes prior messages + pending receipt + search_history hint,
+	// and does NOT duplicate the current incoming user prompt inside the rolling seed block.
+	p3 := calls[2].Prompt
+	for _, want := range []string{
+		"Draft the caching design",
+		"First reply with architectural plan.",
+		"Add unit test plan",
+		"Second reply while cache is hot.",
+		"search_history",
+		"recall_session",
+		"All checks green.",
+		"Proceed with implementation",
+	} {
+		if !strings.Contains(p3, want) {
+			t.Fatalf("expected turn 3 prompt to contain %q, got:\n%s", want, p3)
+		}
+	}
+	if strings.Count(p3, "Proceed with implementation") != 1 {
+		t.Fatalf("expected current prompt to appear exactly once (not duplicated in seed window), got:\n%s", p3)
+	}
+}
+
+func TestCacheRotationSkippedWhenSmallContextOrDisabled(t *testing.T) {
+	autoOff := false
+	mock := &cacheTestHarness{
+		kind: "claude",
+		defaultSpec: func(_ int, _ harness.RunOptions) cacheTestTurnSpec {
+			return cacheTestTurnSpec{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "ok",
+				usage:    harness.Usage{InputTokens: 4000, OutputTokens: 50},
+			}
+		},
+	}
+
+	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
+		{ID: "small", Name: "Small", Harness: "claude", Model: "claude-sonnet-4-5"},
+		{ID: "disabled", Name: "Disabled", Harness: "claude", Model: "claude-sonnet-4-5", SessionContext: &config.SessionContextConfig{AutoRotate: &autoOff}},
+	}, &config.SessionContextConfig{
+		MinRotateTokens: 24000,
+		FallbackTTLSec:  300,
+	})
+
+	// Bot "small": context 4000 < 24000 -> never rotates even after 1 hour.
+	if _, err := h.Send(context.Background(), "small", "hi", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	s1, _ := h.store.Get("small")
+	clockMu.Lock()
+	base := *clock
+	*clock = base.Add(1 * time.Hour)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, s1.ID, base)
+
+	if _, err := h.Send(context.Background(), "small", "still small", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := h.store.Get("small")
+	if s2.ID != s1.ID {
+		t.Fatalf("expected small context not to rotate, got %s -> %s", s1.ID, s2.ID)
+	}
+
+	// Bot "disabled": autoRotate=false with huge context -> never rotates.
+	mock.mu.Lock()
+	mock.nextSpecs = []cacheTestTurnSpec{
+		{provider: "anthropic", model: "claude-sonnet-4-5", usage: harness.Usage{InputTokens: 50000}},
+		{provider: "anthropic", model: "claude-sonnet-4-5", usage: harness.Usage{InputTokens: 50000}},
+	}
+	mock.mu.Unlock()
+	if _, err := h.Send(context.Background(), "disabled", "big 1", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	d1, _ := h.store.Get("disabled")
+	clockMu.Lock()
+	t1 := *clock
+	*clock = t1.Add(2 * time.Hour)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, d1.ID, t1)
+
+	if _, err := h.Send(context.Background(), "disabled", "big 2", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	d2, _ := h.store.Get("disabled")
+	if d2.ID != d1.ID {
+		t.Fatalf("expected autoRotate=false not to rotate, got %s -> %s", d1.ID, d2.ID)
+	}
+}
+
+func TestPassiveCacheLearningUpdatesProfile(t *testing.T) {
+	mock := &cacheTestHarness{
+		kind: "pi",
+		nextSpecs: []cacheTestTurnSpec{
+			{
+				provider: "openrouter",
+				model:    "anthropic/claude-sonnet-4-5",
+				text:     "warm",
+				usage:    harness.Usage{InputTokens: 8000, CacheWriteTokens: 8000},
+			},
+			{
+				provider: "openrouter",
+				model:    "anthropic/claude-sonnet-4-5",
+				text:     "hit at 120s",
+				usage:    harness.Usage{InputTokens: 500, CacheReadTokens: 14000},
+			},
+			{
+				provider: "openrouter",
+				model:    "anthropic/claude-sonnet-4-5",
+				text:     "miss at 400s",
+				usage:    harness.Usage{InputTokens: 15000, CacheReadTokens: 0, CacheWriteTokens: 15000},
+			},
+		},
+	}
+
+	autoOff := false
+	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
+		{ID: "pi-bot", Name: "Pi Bot", Harness: "pi", Model: "openrouter/anthropic/claude-sonnet-4-5"},
+	}, &config.SessionContextConfig{
+		AutoRotate: &autoOff,
+	})
+
+	if _, err := h.Send(context.Background(), "pi-bot", "turn 1", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := h.store.Get("pi-bot")
+
+	// Turn 2 after 120s -> HIT.
+	clockMu.Lock()
+	t0 := *clock
+	*clock = t0.Add(120 * time.Second)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, sess.ID, t0)
+	if _, err := h.Send(context.Background(), "pi-bot", "turn 2", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 3 after 400s -> MISS.
+	clockMu.Lock()
+	t1 := *clock
+	*clock = t1.Add(400 * time.Second)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, sess.ID, t1)
+	if _, err := h.Send(context.Background(), "pi-bot", "turn 3", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+
+	target := cachewindow.NormalizeTarget("pi", "openrouter", "anthropic/claude-sonnet-4-5", "openrouter/anthropic/claude-sonnet-4-5")
+	prof, found, err := h.store.GetCacheWindowProfile(target.Key())
+	if err != nil || !found {
+		t.Fatalf("expected learned profile for %s, found=%v err=%v", target.Key(), found, err)
+	}
+	if prof.Status != cachewindow.StatusLearning {
+		t.Fatalf("expected status=learning, got %q", prof.Status)
+	}
+	if prof.LowerBoundSec != 120 || prof.UpperBoundSec != 400 || prof.SampleCount != 2 {
+		t.Fatalf("unexpected learned bounds: %+v", prof)
+	}
+}
+
+func TestManualCacheProbeLifecycleCancelAndUnsupported(t *testing.T) {
+	// 1. Verify zero auto-probe on startup.
+	var probeTurnCount atomic.Int32
+	mock := &cacheTestHarness{
+		kind: "opencode",
+		defaultSpec: func(_ int, opts harness.RunOptions) cacheTestTurnSpec {
+			probeTurnCount.Add(1)
+			if !opts.NoPool {
+				t.Errorf("expected probe turn to set NoPool=true")
+			}
+			if opts.PermissionMode != config.PermissionModePlan {
+				t.Errorf("expected probe turn permissionMode=plan, got %q", opts.PermissionMode)
+			}
+			if opts.SessionID == "" {
+				// Warm turn
+				return cacheTestTurnSpec{
+					provider: "anthropic",
+					model:    "claude-sonnet-4-5",
+					usage:    harness.Usage{InputTokens: 3200, CacheWriteTokens: 3000},
+				}
+			}
+			// Follow-up turn: simulate TTL = 240s based on virtual clock tracked per session
+			return cacheTestTurnSpec{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				usage:    harness.Usage{InputTokens: 400, CacheReadTokens: 3000},
+			}
+		},
+	}
+
+	h, _, _ := newCacheTestHub(t, mock, []config.BotConfig{
+		{ID: "assistant", Name: "Assistant", Harness: "opencode", Model: "anthropic/claude-sonnet-4-5", Env: map[string]string{"CUSTOM_TOKEN": "secret"}},
+	}, nil)
+
+	time.Sleep(20 * time.Millisecond)
+	if probeTurnCount.Load() != 0 {
+		t.Fatalf("expected zero auto-probe turns on hub startup, got %d", probeTurnCount.Load())
+	}
+	cw, err := h.ListCacheWindows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cw.ActiveProbes) != 0 {
+		t.Fatalf("expected 0 active probes on startup, got %d", len(cw.ActiveProbes))
+	}
+
+	// Simulate exact TTL=240s using per-session sleep delay tracking.
+	var delayMu sync.Mutex
+	var lastDelaySec int
+	h.cacheProber.SleepFunc = func(ctx context.Context, d time.Duration) error {
+		delayMu.Lock()
+		lastDelaySec = int(d.Seconds())
+		delayMu.Unlock()
+		return ctx.Err()
+	}
+	h.probeOptsOverride = func() cachewindow.ProbeOptions {
+		flake := false
+		return cachewindow.ProbeOptions{
+			SmokeDelaySec:    15,
+			AnchorsSec:       []int{120, 360},
+			MaxBinarySteps:   3,
+			StepAlignSec:     15,
+			MinBracketSec:    30,
+			EnableFlakeGuard: &flake,
+		}
+	}
+	// Track each warm session's assigned delay by intercepting run order.
+	sessionDelays := map[string]int{}
+	var sdMu sync.Mutex
+	mock.mu.Lock()
+	mock.defaultSpec = func(_ int, opts harness.RunOptions) cacheTestTurnSpec {
+		if opts.Bot.Model == "anthropic/claude-sonnet-4-5" && opts.Bot.Env["CUSTOM_TOKEN"] != "secret" {
+			t.Errorf("expected bot env to be copied into probe runner")
+		}
+		if opts.SessionID == "" {
+			sid := fmt.Sprintf("probe_s_%d", mock.sessionSeq.Add(1))
+			return cacheTestTurnSpec{
+				sessionID: sid,
+				provider:  "anthropic",
+				model:     "claude-sonnet-4-5",
+				usage:     harness.Usage{InputTokens: 3200, CacheWriteTokens: 3000},
+			}
+		}
+		sdMu.Lock()
+		d := sessionDelays[opts.SessionID]
+		sdMu.Unlock()
+		if d == 0 {
+			delayMu.Lock()
+			d = lastDelaySec
+			delayMu.Unlock()
+		}
+		if d <= 240 {
+			return cacheTestTurnSpec{
+				sessionID: opts.SessionID,
+				provider:  "anthropic",
+				model:     "claude-sonnet-4-5",
+				usage:     harness.Usage{InputTokens: 300, CacheReadTokens: 3000},
+			}
+		}
+		return cacheTestTurnSpec{
+			sessionID: opts.SessionID,
+			provider:  "anthropic",
+			model:     "claude-sonnet-4-5",
+			usage:     harness.Usage{InputTokens: 3300, CacheReadTokens: 0, CacheWriteTokens: 3000},
+		}
+	}
+	mock.mu.Unlock()
+
+	subID, evCh := h.Subscribe()
+	defer h.Unsubscribe(subID)
+
+	job, err := h.StartCacheWindowProbe(StartCacheProbeRequest{
+		BotID: "assistant",
+	})
+	if err != nil {
+		t.Fatalf("StartCacheWindowProbe: %v", err)
+	}
+	if job.ProfileKey != "opencode::anthropic::claude-sonnet-4-5" {
+		t.Fatalf("unexpected profileKey %q", job.ProfileKey)
+	}
+
+	// Wait for terminal SSE event.
+	deadline := time.After(5 * time.Second)
+	var terminalJob *CacheProbeJob
+	for terminalJob == nil {
+		select {
+		case ev := <-evCh:
+			if ev.Type == "cache_probe_updated" {
+				if j, ok := ev.Payload.(CacheProbeJob); ok && isTerminalProbePhase(j.Phase) {
+					cp := j
+					terminalJob = &cp
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for probe completion SSE event")
+		}
+	}
+	if terminalJob.Phase != "done" {
+		t.Fatalf("expected terminal phase=done, got %+v", terminalJob)
+	}
+	if len(mock.getCleaned()) == 0 {
+		t.Fatalf("expected SessionCleaner.CleanupSession to be called for probe sessions")
+	}
+
+	cw, err = h.ListCacheWindows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cw.ActiveProbes) != 0 {
+		t.Fatalf("expected 0 active probes after completion, got %d", len(cw.ActiveProbes))
+	}
+	if len(cw.Profiles) != 1 || cw.Profiles[0].Status != cachewindow.StatusProbed {
+		t.Fatalf("expected 1 probed profile, got %+v", cw.Profiles)
+	}
+
+	// 2. Test unsupported harness/model detection in Step 0.
+	unsup := &cacheTestHarness{
+		kind: "customcli",
+		defaultSpec: func(_ int, _ harness.RunOptions) cacheTestTurnSpec {
+			return cacheTestTurnSpec{
+				usage: harness.Usage{InputTokens: 3000, CacheReadTokens: 0, CacheWriteTokens: 0},
+			}
+		},
+	}
+	h.registry.Register(unsup)
+	job2, err := h.StartCacheWindowProbe(StartCacheProbeRequest{
+		Harness: "customcli",
+		Model:   "no-cache-model",
+	})
+	if err != nil {
+		t.Fatalf("start unsupported probe: %v", err)
+	}
+	deadline = time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Type == "cache_probe_updated" {
+				if j, ok := ev.Payload.(CacheProbeJob); ok && j.ProfileKey == job2.ProfileKey && isTerminalProbePhase(j.Phase) {
+					goto unsupDone
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for unsupported probe completion")
+		}
+	}
+unsupDone:
+	prof2, ok, err := h.store.GetCacheWindowProfile(job2.ProfileKey)
+	if err != nil || !ok || prof2.Status != cachewindow.StatusUnsupported {
+		t.Fatalf("expected unsupported profile persisted, ok=%v err=%v prof=%+v", ok, err, prof2)
+	}
+
+	// 3. Test probe cancellation.
+	blockStarted := make(chan struct{}, 1)
+	h.cacheProber.SleepFunc = func(ctx context.Context, _ time.Duration) error {
+		select {
+		case blockStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	job3, err := h.StartCacheWindowProbe(StartCacheProbeRequest{
+		Harness: "opencode",
+		Model:   "openai/gpt-5",
+	})
+	if err != nil {
+		t.Fatalf("start cancellable probe: %v", err)
+	}
+	select {
+	case <-blockStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("probe never entered sleep")
+	}
+	if !h.CancelCacheWindowProbe(job3.ProfileKey) {
+		t.Fatal("expected CancelCacheWindowProbe to return true")
+	}
+	deadline = time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Type == "cache_probe_updated" {
+				if j, ok := ev.Payload.(CacheProbeJob); ok && j.ProfileKey == job3.ProfileKey && j.Phase == "cancelled" {
+					goto cancelDone
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for cancelled probe event")
+		}
+	}
+cancelDone:
+	if err := h.DeleteCacheWindowProfile(job.ProfileKey); err != nil {
+		t.Fatalf("DeleteCacheWindowProfile: %v", err)
+	}
+	if _, found, _ := h.store.GetCacheWindowProfile(job.ProfileKey); found {
+		t.Fatal("expected deleted profile to be removed from store")
+	}
+}
+
+func setSessionTouchAt(t *testing.T, store *state.Store, sessionID string, ts time.Time) {
+	t.Helper()
+	if err := store.DB().QueryRow(`SELECT 1`).Scan(new(int)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`UPDATE sessions SET last_cache_touch_at = ? WHERE id = ?`, ts.UTC().Format(time.RFC3339), sessionID); err != nil {
+		t.Fatalf("update last_cache_touch_at: %v", err)
+	}
+}
+
+func TestMultiStepToolCallPreventsFalseHitAndTracksTrueContext(t *testing.T) {
+	// Turn 1: establishes 20,000 context tokens.
+	// Turn 2 (after 400s idle): 5-step tool call where Step 1 is a cache MISS
+	// (0 read, 20,500 write), and Steps 2..5 are intra-turn cache HITs!
+	// Cumulative cacheRead = 88,000 (looks like a massive HIT if summed!),
+	// cumulative totalInput = 115,000, while final Step 5 prompt size is 25,000.
+	var turn2Usage harness.Usage
+	turn2Usage.RecordStep(500, 100, 0, 20000)     // Step 1: MISS (total 20,500)
+	turn2Usage.RecordStep(200, 100, 20600, 1000)  // Step 2: intra-turn HIT
+	turn2Usage.RecordStep(200, 100, 21800, 1000)  // Step 3: intra-turn HIT
+	turn2Usage.RecordStep(200, 100, 23000, 1000)  // Step 4: intra-turn HIT
+	turn2Usage.RecordStep(200, 150, 24200, 600)   // Step 5: final prompt = 25,000
+
+	// Turn 3 (after 100s idle): AggregatedOnly tool-call turn -> must be skipped by passive learning.
+	turn3Usage := harness.Usage{
+		InputTokens:     4000,
+		CacheReadTokens: 80000,
+		AggregatedOnly:  true,
+	}
+
+	mock := &cacheTestHarness{
+		kind: "claude",
+		nextSpecs: []cacheTestTurnSpec{
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "turn 1 reply",
+				usage:    harness.Usage{InputTokens: 500, OutputTokens: 100, CacheWriteTokens: 19500},
+			},
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "turn 2 multi-step reply",
+				usage:    turn2Usage,
+			},
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "turn 3 aggregated reply",
+				usage:    turn3Usage,
+			},
+		},
+	}
+
+	autoOff := false
+	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
+		{ID: "coder", Name: "Coder", Harness: "claude", Model: "claude-sonnet-4-5"},
+	}, &config.SessionContextConfig{AutoRotate: &autoOff})
+
+	if _, err := h.Send(context.Background(), "coder", "step 1 prompt", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	sess1, _ := h.store.Get("coder")
+
+	// Turn 2 after 400s idle -> MUST classify as MISS from Step 1, NOT false HIT!
+	clockMu.Lock()
+	t0 := *clock
+	*clock = t0.Add(400 * time.Second)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, sess1.ID, t0)
+
+	if _, err := h.Send(context.Background(), "coder", "run 5 tool calls", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	sess2, _ := h.store.Get("coder")
+	if sess2.LastContextTokens != 25000 {
+		t.Fatalf("expected LastContextTokens = 25000 (Step 5 single-step size), got %d (cumulative would be %d)", sess2.LastContextTokens, turn2Usage.TotalInputTokens())
+	}
+
+	target := cachewindow.NormalizeTarget("claude", "anthropic", "claude-sonnet-4-5", "claude-sonnet-4-5")
+	obs, err := h.store.ListCacheWindowObservations(target.Key(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obs) != 1 || obs[0].Hit {
+		t.Fatalf("expected exactly 1 MISS passive observation (no false HIT contamination!), got %+v", obs)
+	}
+
+	msgs, err := h.store.ListMessages("coder", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turn2Msg *state.ChatMessage
+	for i := range msgs {
+		if msgs[i].Text == "turn 2 multi-step reply" {
+			turn2Msg = &msgs[i]
+		}
+	}
+	if turn2Msg == nil || turn2Msg.ContextTokens != 25000 || turn2Msg.CacheHitRate == nil || *turn2Msg.CacheHitRate != 0.0 {
+		t.Fatalf("expected turn 2 assistant message contextTokens=25000 cacheHitRate=0.0, got %+v", turn2Msg)
+	}
+
+	// Turn 3: AggregatedOnly -> passive learning must skip (still only 1 obs), cacheHitRate must be nil!
+	clockMu.Lock()
+	t1 := *clock
+	*clock = t1.Add(100 * time.Second)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, sess2.ID, t1)
+
+	if _, err := h.Send(context.Background(), "coder", "aggregated tool turn", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	obsAfter, err := h.store.ListCacheWindowObservations(target.Key(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obsAfter) != 1 {
+		t.Fatalf("expected AggregatedOnly turn to skip passive learning (still 1 obs), got %d: %+v", len(obsAfter), obsAfter)
+	}
+	msgs, _ = h.store.ListMessages("coder", 20)
+	var turn3Msg *state.ChatMessage
+	for i := range msgs {
+		if msgs[i].Text == "turn 3 aggregated reply" {
+			turn3Msg = &msgs[i]
+		}
+	}
+	if turn3Msg == nil || turn3Msg.CacheHitRate != nil {
+		t.Fatalf("expected AggregatedOnly turn message to have nil CacheHitRate, got %+v", turn3Msg)
+	}
+}
+
+func TestEstimateSeedTokensColdStartOverheadAndRotationDividerBackfill(t *testing.T) {
+	mock := &cacheTestHarness{
+		kind: "claude",
+		nextSpecs: []cacheTestTurnSpec{
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "initial big analysis",
+				usage:    harness.Usage{InputTokens: 4000, OutputTokens: 200, CacheWriteTokens: 46000},
+			},
+			{
+				provider: "anthropic",
+				model:    "claude-sonnet-4-5",
+				text:     "fresh rotated turn 1",
+				usage:    harness.Usage{InputTokens: 1500, OutputTokens: 100, CacheWriteTokens: 12000},
+			},
+		},
+	}
+
+	h, clock, clockMu := newCacheTestHub(t, mock, []config.BotConfig{
+		{ID: "coder", Name: "Coder", Harness: "claude", Model: "claude-sonnet-4-5"},
+	}, &config.SessionContextConfig{
+		MinRotateTokens: 24000,
+		FallbackTTLSec:  300,
+	})
+
+	// Verify cold-start overhead by harness + memorySnapshot + recent messages.
+	sc := &config.SessionContextConfig{}
+	estPi, _, _, memPi := h.estimateSeedTokens(config.BotConfig{ID: "coder", Harness: "pi"}, sc, strings.Repeat("m", 900), "")
+	if memPi != 900 || estPi != 4500+300 {
+		t.Fatalf("pi estimateSeedTokens = (%d, mem=%d), want (4800, 900)", estPi, memPi)
+	}
+	estClaude, _, _, _ := h.estimateSeedTokens(config.BotConfig{ID: "coder", Harness: "claude"}, sc, strings.Repeat("m", 900), "")
+	if estClaude != 10000+300 {
+		t.Fatalf("claude estimateSeedTokens = %d, want 10300", estClaude)
+	}
+	estOther, _, _, _ := h.estimateSeedTokens(config.BotConfig{ID: "coder", Harness: "custom"}, sc, "", "")
+	if estOther != 6000 {
+		t.Fatalf("default estimateSeedTokens = %d, want 6000", estOther)
+	}
+
+	// Seed a probed profile so BotStatus.Session.EffectiveTTLSec reflects it.
+	target := cachewindow.NormalizeTarget("claude", "anthropic", "claude-sonnet-4-5", "claude-sonnet-4-5")
+	if err := h.store.UpsertCacheWindowProfile(state.CacheWindowProfile{
+		ProfileKey:      target.Key(),
+		Harness:         target.Harness,
+		Provider:        target.Provider,
+		Model:           target.Model,
+		Status:          cachewindow.StatusProbed,
+		LowerBoundSec:   270,
+		UpperBoundSec:   330,
+		EstimatedTTLSec: 300,
+		Confidence:      0.95,
+		SampleCount:     6,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: establishes 50,000 context tokens.
+	if _, err := h.Send(context.Background(), "coder", "analyze system", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	sts, err := h.Status("coder")
+	if err != nil || len(sts) != 1 || sts[0].Session == nil || sts[0].Session.EffectiveTTLSec != 300 {
+		t.Fatalf("expected Session.EffectiveTTLSec=300 in Status, got %+v err=%v", sts, err)
+	}
+	sess1 := sts[0].Session
+
+	// Subscribe to SSE before Turn 2 so we observe both divider creation and message_updated backfill.
+	subID, evCh := h.Subscribe()
+	defer h.Unsubscribe(subID)
+
+	clockMu.Lock()
+	t0 := *clock
+	*clock = t0.Add(500 * time.Second)
+	clockMu.Unlock()
+	setSessionTouchAt(t, h.store, sess1.ID, t0)
+
+	// Turn 2: triggers rotation -> inserts context_rotations + divider message -> Turn 1 completes -> backfills & broadcasts message_updated!
+	if _, err := h.Send(context.Background(), "coder", "continue after break", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotDividerUpdated *state.ChatMessage
+	drain := true
+	for drain {
+		select {
+		case ev := <-evCh:
+			if ev.Type == "message_updated" {
+				if msg, ok := ev.Payload.(state.ChatMessage); ok && msg.Role == "context_rotation" {
+					cp := msg
+					gotDividerUpdated = &cp
+				}
+			}
+		default:
+			drain = false
+		}
+	}
+	if gotDividerUpdated == nil || gotDividerUpdated.Rotation == nil {
+		t.Fatalf("expected message_updated SSE event for context_rotation divider backfill")
+	}
+	if gotDividerUpdated.Rotation.PrevContextTokens != 50000 ||
+		gotDividerUpdated.Rotation.ActualFirstTurnContextTokens != 13500 ||
+		gotDividerUpdated.Rotation.SavedTokens != 36500 {
+		t.Fatalf("unexpected backfilled divider rotation: %+v", gotDividerUpdated.Rotation)
+	}
+
+	stats, err := h.ContextStats("coder", 30, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.RotationCount != 1 || stats.CompletedRotationCount != 1 || stats.TotalSavedTokens != 36500 || stats.AvgFirstTurnContextTokens != 13500 {
+		t.Fatalf("unexpected Hub.ContextStats: %+v", stats)
+	}
+}

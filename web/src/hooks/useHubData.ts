@@ -90,8 +90,9 @@ export function useHubData(opts: UseHubDataOpts) {
         if (msgLoadSeqRef.current[id] !== seq) return;
         const list = data.messages || [];
         setMsgsMap((prev) => ({ ...prev, [id]: list }));
-        if (list.length > 0) {
-          setLastMap((prev) => ({ ...prev, [id]: list[list.length - 1] }));
+        const lastVisible = [...list].reverse().find((m) => m.role !== 'context_rotation');
+        if (lastVisible) {
+          setLastMap((prev) => ({ ...prev, [id]: lastVisible }));
         }
         if (initial) {
           list.forEach((m) => seenIdsRef.current.add(m.id));
@@ -148,7 +149,7 @@ export function useHubData(opts: UseHubDataOpts) {
               `/api/bots/${encodeURIComponent(b.id)}/messages?limit=1`
             );
             const m = d.messages?.[d.messages.length - 1];
-            if (m) setLastMap((prev) => ({ ...prev, [b.id]: m }));
+            if (m && m.role !== 'context_rotation') setLastMap((prev) => ({ ...prev, [b.id]: m }));
           } catch {}
         })
     );

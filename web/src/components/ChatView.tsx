@@ -47,6 +47,8 @@ interface ChatViewProps {
   approvals: PendingApproval[];
   questions: PendingQuestion[];
   harnesses?: HarnessInfo[];
+  showContextStats?: boolean;
+  fallbackCacheTtlSec?: number;
   deskOpen: boolean;
   hasUnreadLatestStage?: boolean;
   inDesktopSidebar?: boolean;
@@ -97,6 +99,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   approvals,
   questions,
   harnesses,
+  showContextStats = false,
+  fallbackCacheTtlSec = 300,
   deskOpen,
   hasUnreadLatestStage = false,
   inDesktopSidebar = false,
@@ -414,6 +418,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         activeDeskTarget={activeDeskTarget}
         deskOpen={deskOpen}
         hasUnreadLatestStage={hasUnreadLatestStage}
+        showContextStats={showContextStats}
+        fallbackCacheTtlSec={fallbackCacheTtlSec}
         lang={lang}
         onOpenMenu={onOpenMenu}
         onToggleDesktop={onToggleDesktop}
@@ -438,6 +444,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             seenIds={seenIds}
             approvals={approvals}
             questions={questions}
+            showContextStats={showContextStats}
             lang={lang}
             onOpenCreate={onOpenCreate}
             onOpenCollab={onOpenCollab}

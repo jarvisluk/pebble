@@ -12,23 +12,29 @@ import (
 )
 
 type SessionRecord struct {
-	ID               string  `json:"id,omitempty"`
-	BotID            string  `json:"botId,omitempty"`
-	SessionID        string  `json:"sessionId"`
-	RuntimeSessionID string  `json:"runtimeSessionId,omitempty"`
-	Harness          string  `json:"harness,omitempty"`
-	Model            string  `json:"model,omitempty"`
-	Status           string  `json:"status,omitempty"`
-	Title            string  `json:"title,omitempty"`
-	LastError        string  `json:"lastError,omitempty"`
-	HandoffNote      string  `json:"handoffNote,omitempty"`
-	CreatedAt        string  `json:"createdAt"`
-	LastActiveAt     string  `json:"lastActiveAt"`
-	EndedAt          string  `json:"endedAt,omitempty"`
-	TurnCount        int     `json:"turnCount"`
-	TotalCostUSD     float64 `json:"totalCostUsd"`
-	LastInputTokens  int     `json:"lastInputTokens,omitempty"`
-	MagpieSession    string  `json:"magpieSession,omitempty"`
+	ID                   string  `json:"id,omitempty"`
+	BotID                string  `json:"botId,omitempty"`
+	SessionID            string  `json:"sessionId"`
+	RuntimeSessionID     string  `json:"runtimeSessionId,omitempty"`
+	Harness              string  `json:"harness,omitempty"`
+	Provider             string  `json:"provider,omitempty"`
+	Model                string  `json:"model,omitempty"`
+	Status               string  `json:"status,omitempty"`
+	Title                string  `json:"title,omitempty"`
+	LastError            string  `json:"lastError,omitempty"`
+	HandoffNote          string  `json:"handoffNote,omitempty"`
+	CreatedAt            string  `json:"createdAt"`
+	LastActiveAt         string  `json:"lastActiveAt"`
+	EndedAt              string  `json:"endedAt,omitempty"`
+	TurnCount            int     `json:"turnCount"`
+	TotalCostUSD         float64 `json:"totalCostUsd"`
+	LastInputTokens      int     `json:"lastInputTokens,omitempty"`
+	LastCacheReadTokens  int     `json:"lastCacheReadTokens,omitempty"`
+	LastCacheWriteTokens int     `json:"lastCacheWriteTokens,omitempty"`
+	LastContextTokens    int     `json:"lastContextTokens,omitempty"`
+	LastCacheTouchAt     string  `json:"lastCacheTouchAt,omitempty"`
+	EffectiveTTLSec      int     `json:"effectiveTtlSec,omitempty"`
+	MagpieSession        string  `json:"magpieSession,omitempty"`
 }
 
 type SearchSnippet struct {
@@ -40,23 +46,28 @@ type SearchSnippet struct {
 }
 
 type SessionSummary struct {
-	SessionID        string          `json:"sessionId"`
-	RuntimeSessionID string          `json:"runtimeSessionId,omitempty"`
-	BotID            string          `json:"botId"`
-	Harness          string          `json:"harness,omitempty"`
-	Model            string          `json:"model,omitempty"`
-	Status           string          `json:"status"`
-	Title            string          `json:"title,omitempty"`
-	LastError        string          `json:"lastError,omitempty"`
-	HandoffNote      string          `json:"handoffNote,omitempty"`
-	TurnCount        int             `json:"turnCount"`
-	TotalCostUSD     float64         `json:"totalCostUsd"`
-	LastInputTokens  int             `json:"lastInputTokens,omitempty"`
-	CreatedAt        string          `json:"createdAt"`
-	LastActiveAt     string          `json:"lastActiveAt"`
-	EndedAt          string          `json:"endedAt,omitempty"`
-	MagpieSession    string          `json:"magpieSession,omitempty"`
-	Snippets         []SearchSnippet `json:"snippets,omitempty"`
+	SessionID            string          `json:"sessionId"`
+	RuntimeSessionID     string          `json:"runtimeSessionId,omitempty"`
+	BotID                string          `json:"botId"`
+	Harness              string          `json:"harness,omitempty"`
+	Provider             string          `json:"provider,omitempty"`
+	Model                string          `json:"model,omitempty"`
+	Status               string          `json:"status"`
+	Title                string          `json:"title,omitempty"`
+	LastError            string          `json:"lastError,omitempty"`
+	HandoffNote          string          `json:"handoffNote,omitempty"`
+	TurnCount            int             `json:"turnCount"`
+	TotalCostUSD         float64         `json:"totalCostUsd"`
+	LastInputTokens      int             `json:"lastInputTokens,omitempty"`
+	LastCacheReadTokens  int             `json:"lastCacheReadTokens,omitempty"`
+	LastCacheWriteTokens int             `json:"lastCacheWriteTokens,omitempty"`
+	LastContextTokens    int             `json:"lastContextTokens,omitempty"`
+	LastCacheTouchAt     string          `json:"lastCacheTouchAt,omitempty"`
+	CreatedAt            string          `json:"createdAt"`
+	LastActiveAt         string          `json:"lastActiveAt"`
+	EndedAt              string          `json:"endedAt,omitempty"`
+	MagpieSession        string          `json:"magpieSession,omitempty"`
+	Snippets             []SearchSnippet `json:"snippets,omitempty"`
 }
 
 type SessionListOptions struct {
@@ -90,10 +101,14 @@ type RecallResult struct {
 type TurnRecordUpdate struct {
 	RuntimeSessionID string
 	Harness          string
+	Provider         string
 	Model            string
 	PromptTitle      string
 	CostUSD          float64
 	InputTokens      int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	ContextTokens    int
 	IncrementTurn    bool
 }
 

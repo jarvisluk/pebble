@@ -50,6 +50,9 @@ final class HubStore {
     var unread: [String: Int] = [:]
     var tools: [String: String] = [:]
     var settings: SettingsData?
+    var cacheWindowProfiles: [CacheWindowProfile] = []
+    var activeCacheProbes: [CacheProbeJob] = []
+    var contextStats: ContextStatsSummary?
     var models: [String: [String]] = [:]
     var modelsGeneration = 0
     var nodes: [NodeInfo] = []
@@ -185,6 +188,7 @@ final class HubStore {
     var activeServer: ServerProfile? { servers.first { $0.id == activeServerId } }
     var api: APIClient { APIClient(base: baseURL, token: authToken) }
     var isConnected: Bool { connState == .connected }
+    var showContextStatsInChat: Bool { settings?.sessionContext?.showContextStats == true }
 
     func normalizeEndpointURL(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)

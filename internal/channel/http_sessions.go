@@ -119,3 +119,42 @@ func (s *HTTPServer) serveSessionRecall(w http.ResponseWriter, r *http.Request, 
 	}
 	writeJSON(w, http.StatusOK, res)
 }
+
+func (s *HTTPServer) handleSearchHistory(w http.ResponseWriter, r *http.Request) {
+	s.serveHistorySearch(w, r, r.URL.Query().Get("botId"))
+}
+
+func (s *HTTPServer) handleSearchBotHistory(w http.ResponseWriter, r *http.Request) {
+	s.serveHistorySearch(w, r, r.PathValue("id"))
+}
+
+func (s *HTTPServer) serveHistorySearch(w http.ResponseWriter, r *http.Request, botID string) {
+	q := r.URL.Query()
+	parseInt := func(name string) int {
+		if v := q.Get(name); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				return n
+			}
+		}
+		return 0
+	}
+	callerBotID := strings.TrimSpace(q.Get("callerBotId"))
+	res, err := s.hub.SearchHistory(callerBotID, state.HistorySearchOptions{
+		Query:     q.Get("query"),
+		BotID:     botID,
+		SessionID: q.Get("sessionId"),
+		Before:    q.Get("before"),
+		After:     q.Get("after"),
+		Limit:     parseInt("limit"),
+		MaxChars:  parseInt("maxChars"),
+	})
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, hub.ErrForbidden) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}

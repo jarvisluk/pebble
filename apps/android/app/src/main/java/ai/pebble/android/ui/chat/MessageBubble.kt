@@ -1,6 +1,7 @@
 package ai.pebble.android.ui.chat
 
 import android.content.Intent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -8,6 +9,8 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,10 +19,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
@@ -58,12 +63,20 @@ import ai.pebble.android.data.ChatMessage
 import ai.pebble.android.data.MessageMedia
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.countToolCalls
+import ai.pebble.android.data.effectiveNewContextTokens
+import ai.pebble.android.data.effectiveSavedTokens
+import ai.pebble.android.data.formatCacheDurationSec
+import ai.pebble.android.data.formatCacheTargetLabel
 import ai.pebble.android.data.formatClockTime
+import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatDurationMs
+import ai.pebble.android.data.formatPercent
+import ai.pebble.android.data.localizedRotationReason
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.MonoFont
 import ai.pebble.android.ui.theme.PebbleDimens
+import ai.pebble.android.ui.theme.TagPill
 import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -132,6 +145,9 @@ fun MessageBubble(
                 if (clock.isNotEmpty()) add(clock)
                 if (toolCalls > 0) add(store.t("msgToolCalls", mapOf("count" to toolCalls)))
                 if (dur.isNotEmpty()) add(store.t("msgDuration", mapOf("dur" to dur)))
+                if (store.showContextStatsInChat) {
+                    addAll(formatReplyContextMeta(store, msg))
+                }
                 val cost = msg.costUsd ?: 0.0
                 if (cost > 0.0) add(String.format(Locale.US, "$%.4f", cost))
             }
@@ -228,6 +244,14 @@ fun MessageBubble(
                 }
             }
         }
+        "context_rotation" -> {
+            if (!store.showContextStatsInChat) return
+            ContextRotationDivider(
+                store = store,
+                msg = msg,
+                modifier = modifier,
+            )
+        }
         else -> {
             if (msg.from == "command") {
                 Surface(
@@ -247,15 +271,251 @@ fun MessageBubble(
                         )
                     }
                 }
+            } else if (msg.from == "error") {
+                ChatErrorCard(
+                    store = store,
+                    text = msg.body,
+                    modifier = modifier,
+                    inSidebar = inSidebar,
+                )
             } else {
                 SelectionContainer {
                     Text(
                         text = msg.body,
-                        color = if (msg.from == "error") p.danger else p.mute,
+                        color = p.mute,
                         fontSize = PebbleFont.secondary,
                         textAlign = TextAlign.Center,
                         modifier = modifier.fillMaxWidth(),
                     )
+                }
+            }
+        }
+    }
+}
+
+internal fun formatReplyContextMeta(
+    store: PebbleStore,
+    msg: ChatMessage,
+): List<String> = formatReplyContextMeta(store::t, msg)
+
+internal fun formatReplyContextMeta(
+    t: (String, Map<String, Any>) -> String,
+    msg: ChatMessage,
+): List<String> = buildList {
+    val ctxTokens = msg.contextTokens ?: 0
+    if (ctxTokens > 0) {
+        add(t("msgCtxTokens", mapOf("tokens" to formatCompactTokens(ctxTokens))))
+    }
+    val hitRate = msg.cacheHitRate
+    when {
+        hitRate != null -> {
+            if (hitRate > 0.0) {
+                add(t("msgCacheHit", mapOf("pct" to formatPercent(hitRate))))
+            } else {
+                add(t("msgCacheCold", emptyMap()))
+            }
+        }
+        (msg.cacheReadTokens ?: 0) > 0 && ctxTokens > 0 -> {
+            val computed = (msg.cacheReadTokens ?: 0).toDouble() / ctxTokens.toDouble()
+            add(t("msgCacheHit", mapOf("pct" to formatPercent(computed))))
+        }
+        (msg.cacheWriteTokens ?: 0) > 0 -> {
+            add(t("msgCacheCold", emptyMap()))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ContextRotationDivider(
+    store: PebbleStore,
+    msg: ChatMessage,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalPalette.current
+    var expanded by remember(msg.id) { mutableStateOf(false) }
+    val rec = msg.rotation
+    val nextTok = rec?.effectiveNewContextTokens() ?: 0
+    val saved = rec?.effectiveSavedTokens() ?: 0
+    val isEstimated = rec != null && rec.actualFirstTurnContextTokens <= 0 && rec.estSeedTokens > 0
+
+    val summaryLabel = remember(rec, msg.body, store.langRevision) {
+        if (rec == null) {
+            msg.body.ifBlank { store.t("ctxRotCleanStart") }
+        } else {
+            val prefix = store.t("ctxRotCleanStart")
+            val nextStr = if (nextTok > 0) {
+                (if (isEstimated) "~" else "") + formatCompactTokens(nextTok)
+            } else {
+                ""
+            }
+            val delta = when {
+                rec.prevContextTokens > 0 && nextStr.isNotEmpty() ->
+                    "${formatCompactTokens(rec.prevContextTokens)} \u2192 $nextStr"
+                rec.prevContextTokens > 0 -> formatCompactTokens(rec.prevContextTokens)
+                nextStr.isNotEmpty() -> nextStr
+                else -> ""
+            }
+            val savedSuffix = if (saved > 0) " (-${formatCompactTokens(saved)})" else ""
+            if (delta.isNotEmpty()) "$prefix \u00b7 $delta$savedSuffix" else prefix
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            HorizontalDivider(
+                modifier = Modifier.weight(1f),
+                thickness = 0.5.dp,
+                color = p.s2,
+            )
+            Surface(
+                color = p.s1,
+                shape = CircleShape,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(enabled = rec != null || msg.body.isNotBlank()) { expanded = !expanded },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = summaryLabel,
+                        color = p.text2,
+                        fontSize = PebbleFont.caption,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 260.dp),
+                    )
+                    if (rec != null || msg.body.isNotBlank()) {
+                        Icon(
+                            painter = painterResource(if (expanded) PebbleIcons.ExpandLess else PebbleIcons.ExpandMore),
+                            contentDescription = null,
+                            tint = p.mute,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(
+                modifier = Modifier.weight(1f),
+                thickness = 0.5.dp,
+                color = p.s2,
+            )
+        }
+
+        AnimatedVisibility(visible = expanded && (rec != null || msg.body.isNotBlank())) {
+            Surface(
+                color = p.card,
+                shape = PebbleDimens.rowShape,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 560.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (rec != null) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TagPill(
+                                text = localizedRotationReason(store::t, rec.reason),
+                                bg = p.s1,
+                                fg = p.text2,
+                            )
+                            if (saved > 0) {
+                                TagPill(
+                                    text = "-${formatCompactTokens(saved)}",
+                                    bg = p.sage,
+                                    fg = p.sageInk,
+                                )
+                            }
+                            val target = formatCacheTargetLabel(rec.provider, rec.model)
+                            if (target != "\u2014") {
+                                Text(
+                                    text = target,
+                                    color = p.mute,
+                                    fontSize = PebbleFont.caption,
+                                    fontFamily = MonoFont,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        val detailItems = buildList {
+                            val idle = formatCacheDurationSec(rec.idleSec)
+                            val ttl = formatCacheDurationSec(rec.effectiveTtlSec)
+                            if (idle.isNotEmpty() || ttl.isNotEmpty()) {
+                                add(
+                                    store.t(
+                                        "ctxRotIdleVsTtl",
+                                        mapOf(
+                                            "idle" to idle.ifEmpty { "0s" },
+                                            "ttl" to ttl.ifEmpty { "\u2014" },
+                                        ),
+                                    ),
+                                )
+                            }
+                            if (rec.hitProb > 0.0 || rec.idleSec > 0) {
+                                add(
+                                    store.t(
+                                        "ctxRotHitProb",
+                                        mapOf("pct" to formatPercent(rec.hitProb)),
+                                    ),
+                                )
+                            }
+                            if (rec.seedMessages > 0 || rec.seedChars > 0) {
+                                add(
+                                    store.t(
+                                        "ctxRotSeedSummary",
+                                        mapOf(
+                                            "msgs" to rec.seedMessages,
+                                            "chars" to formatCompactTokens(rec.seedChars),
+                                        ),
+                                    ),
+                                )
+                            }
+                            if (rec.memorySnapshotChars > 0) {
+                                add(
+                                    store.t(
+                                        "ctxRotMemoryChars",
+                                        mapOf("chars" to formatCompactTokens(rec.memorySnapshotChars)),
+                                    ),
+                                )
+                            }
+                        }
+
+                        if (detailItems.isNotEmpty()) {
+                            Text(
+                                text = detailItems.joinToString(" \u00b7 "),
+                                color = p.mute,
+                                fontSize = PebbleFont.caption,
+                            )
+                        }
+                    } else if (msg.body.isNotBlank()) {
+                        Text(
+                            text = msg.body,
+                            color = p.text2,
+                            fontSize = PebbleFont.caption,
+                        )
+                    }
                 }
             }
         }

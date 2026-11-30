@@ -5,6 +5,14 @@ import ai.pebble.android.data.BotTask
 import ai.pebble.android.data.BotTaskEvent
 import ai.pebble.android.data.BotsResp
 import ai.pebble.android.data.CLIENT_PROTOCOL
+import ai.pebble.android.data.CacheProbeCancelResp
+import ai.pebble.android.data.CacheProbeJob
+import ai.pebble.android.data.CacheProfileDeleteResp
+import ai.pebble.android.data.CacheWindowProfile
+import ai.pebble.android.data.CacheWindowsResponse
+import ai.pebble.android.data.ChatMessage
+import ai.pebble.android.data.ContextRotationRecord
+import ai.pebble.android.data.ContextStatsSummary
 import ai.pebble.android.data.HarnessInfo
 import ai.pebble.android.data.HubJson
 import ai.pebble.android.data.NodeInfo
@@ -13,18 +21,33 @@ import ai.pebble.android.data.PendingApproval
 import ai.pebble.android.data.PendingChatInsert
 import ai.pebble.android.data.PendingQuestion
 import ai.pebble.android.data.ServerInfo
+import ai.pebble.android.data.SessionContextConfig
+import ai.pebble.android.data.SessionRecord
+import ai.pebble.android.data.SettingsData
 import ai.pebble.android.data.StageKind
 import ai.pebble.android.data.StageOpenEvent
 import ai.pebble.android.data.StageRef
 import ai.pebble.android.data.TakeoverRequest
 import ai.pebble.android.data.TaskDiffResult
+import ai.pebble.android.data.applyBotSessionContextPatch
 import ai.pebble.android.data.buildPairingLink
+import ai.pebble.android.data.computeContextThermal
 import ai.pebble.android.data.countToolCalls
+import ai.pebble.android.data.effectiveNewContextTokens
+import ai.pebble.android.data.effectiveSavedTokens
+import ai.pebble.android.data.formatCacheBounds
+import ai.pebble.android.data.formatCacheDurationSec
+import ai.pebble.android.data.formatCacheTargetLabel
+import ai.pebble.android.data.formatCacheWindowTtl
+import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatDurationMs
+import ai.pebble.android.data.formatPercent
 import ai.pebble.android.data.maskedPairingLink
 import ai.pebble.android.data.normalizeAddress
 import ai.pebble.android.data.resolveDefaultModel
 import ai.pebble.android.data.stripLinkFragment
+import ai.pebble.android.ui.chat.formatReplyContextMeta
+import java.time.Instant
 import ai.pebble.android.ui.desktop.BotStageState
 import ai.pebble.android.ui.desktop.StageStateOps
 import ai.pebble.android.ui.nav.PebbleRouter
@@ -32,6 +55,7 @@ import ai.pebble.android.ui.chat.MarkdownBlock
 import ai.pebble.android.ui.chat.MarkdownParser
 import ai.pebble.android.ui.chat.TableAlign
 import ai.pebble.android.ui.chat.buildInlineMarkdown
+import ai.pebble.android.ui.chat.parseChatError
 import ai.pebble.android.ui.chat.renderMathAnnotated
 import ai.pebble.android.ui.theme.PebblePalette
 import ai.pebble.android.ui.theme.botColorHex
@@ -434,5 +458,306 @@ class PebbleCoreTest {
         val scopedInsert = PendingChatInsert(seq = 1, text = "@docs/bot-1.md ", botId = "bot-1")
         assertEquals("bot-1", scopedInsert.botId)
         assertEquals("@docs/bot-1.md ", scopedInsert.text)
+    }
+
+    @Test
+    fun sessionContextAndCacheWindowModelsAndHelpersWork() {
+        val settings = HubJson.decodeFromString<SettingsData>(
+            """
+            {
+              "defaultHarness": "claude",
+              "sessionContext": {
+                "autoRotate": true,
+                "recentMessages": 16,
+                "minRotateTokens": 24000,
+                "seedMaxChars": 28000,
+                "fallbackTtlSec": 300
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(true, settings.sessionContext?.autoRotate)
+        assertEquals(16, settings.sessionContext?.recentMessages)
+        assertEquals(24000, settings.sessionContext?.minRotateTokens)
+        assertEquals(28000, settings.sessionContext?.seedMaxChars)
+        assertEquals(300, settings.sessionContext?.fallbackTtlSec)
+
+        val bot = HubJson.decodeFromString<BotStatus>(
+            """
+            {
+              "id": "b1",
+              "sessionContext": {"recentMessages": 8},
+              "session": {
+                "sessionId": "s1",
+                "turnCount": 4,
+                "lastCacheReadTokens": 12000,
+                "lastCacheWriteTokens": 4000,
+                "lastContextTokens": 18000,
+                "lastCacheTouchAt": "2026-11-28T20:00:00Z",
+                "provider": "anthropic"
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(8, bot.sessionContext?.recentMessages)
+        assertEquals(12000, bot.session?.lastCacheReadTokens)
+        assertEquals(4000, bot.session?.lastCacheWriteTokens)
+        assertEquals(18000, bot.session?.lastContextTokens)
+        assertEquals("anthropic", bot.session?.provider)
+
+        val resp = HubJson.decodeFromString<CacheWindowsResponse>(
+            """
+            {
+              "profiles": [
+                {
+                  "profileKey": "pi::openrouter::anthropic/claude-sonnet-4-5",
+                  "harness": "pi",
+                  "provider": "openrouter",
+                  "model": "anthropic/claude-sonnet-4-5",
+                  "status": "probed",
+                  "lowerBoundSec": 270,
+                  "upperBoundSec": 315,
+                  "estimatedTtlSec": 300,
+                  "confidence": 0.92,
+                  "sampleCount": 7
+                }
+              ],
+              "activeProbes": [
+                {
+                  "profileKey": "claude::anthropic::claude-sonnet-4-5",
+                  "harness": "claude",
+                  "provider": "anthropic",
+                  "model": "claude-sonnet-4-5",
+                  "phase": "bracketing",
+                  "step": 2,
+                  "lowerBoundSec": 120,
+                  "upperBoundSec": 360,
+                  "startedAt": "2026-11-28T20:05:00Z",
+                  "message": "Waiting 360s anchor"
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(1, resp.profiles.size)
+        val prof = resp.profiles.single()
+        assertEquals("~5m (270\u2013315s)", formatCacheWindowTtl(prof))
+        assertEquals("openrouter / anthropic/claude-sonnet-4-5", formatCacheTargetLabel(prof.provider, prof.model))
+        assertEquals("5m", formatCacheDurationSec(300))
+        assertEquals("4m 30s", formatCacheDurationSec(270))
+        assertEquals("120\u2013360s", formatCacheBounds(120, 360))
+        assertEquals("\u22653960s", formatCacheBounds(3960, 0))
+        assertEquals("\u2014", formatCacheWindowTtl(CacheWindowProfile(profileKey = "k", status = "unsupported", estimatedTtlSec = 300)))
+
+        val job = resp.activeProbes.single()
+        assertFalse(job.isTerminal)
+        assertTrue(job.copy(phase = "done").isTerminal)
+        assertTrue(job.copy(phase = "error").isTerminal)
+        assertTrue(job.copy(phase = "cancelled").isTerminal)
+
+        assertTrue(HubJson.decodeFromString<CacheProbeCancelResp>("""{"cancelled":true}""").cancelled)
+        assertTrue(HubJson.decodeFromString<CacheProfileDeleteResp>("""{"deleted":true}""").deleted)
+
+        val setPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(setPayload, existing = null, recentMessagesInput = "24")
+        assertEquals(mapOf("recentMessages" to 24), setPayload["sessionContext"])
+        assertFalse(setPayload.containsKey("clearSessionContext"))
+
+        val zeroPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(zeroPayload, existing = null, recentMessagesInput = "0")
+        assertEquals(mapOf("recentMessages" to 0), zeroPayload["sessionContext"])
+
+        val clampedPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(clampedPayload, existing = null, recentMessagesInput = "250")
+        assertEquals(mapOf("recentMessages" to 100), clampedPayload["sessionContext"])
+
+        val clearPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(clearPayload, existing = SessionContextConfig(recentMessages = 8), recentMessagesInput = "")
+        assertEquals(true, clearPayload["clearSessionContext"])
+        assertFalse(clearPayload.containsKey("sessionContext"))
+
+        val noopPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(noopPayload, existing = null, recentMessagesInput = "  ")
+        assertTrue(noopPayload.isEmpty())
+    }
+
+    @Test
+    fun contextStatsRotationAndThermalHelpersWork() {
+        val settings = HubJson.decodeFromString<SettingsData>(
+            """
+            {
+              "sessionContext": {
+                "autoRotate": true,
+                "fallbackTtlSec": 300,
+                "showContextStats": true
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(true, settings.sessionContext?.showContextStats)
+
+        val summary = HubJson.decodeFromString<ContextStatsSummary>(
+            """
+            {
+              "days": 30,
+              "totalCacheHitRate": 0.87,
+              "cacheHitCount": 87,
+              "cacheEvalCount": 100,
+              "rotationCount": 4,
+              "completedRotationCount": 3,
+              "avgFirstTurnContextTokens": 10600,
+              "totalSavedTokens": 312000,
+              "recentRotations": [
+                {
+                  "id": "rot_1",
+                  "botId": "assistant",
+                  "oldSessionId": "s1",
+                  "newSessionId": "s2",
+                  "harness": "claude",
+                  "provider": "anthropic",
+                  "model": "claude-sonnet-4-5",
+                  "reason": "cache_expired",
+                  "idleSec": 420,
+                  "effectiveTtlSec": 300,
+                  "hitProb": 0.12,
+                  "prevContextTokens": 142000,
+                  "seedMessages": 16,
+                  "seedChars": 12400,
+                  "memorySnapshotChars": 3200,
+                  "estSeedTokens": 9800,
+                  "actualFirstTurnContextTokens": 10600,
+                  "savedTokens": 131400,
+                  "createdAt": "2026-11-29T20:00:00Z",
+                  "completedAt": "2026-11-29T20:00:12Z"
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(30, summary.days)
+        assertEquals(87, summary.cacheHitCount)
+        assertEquals(4, summary.rotationCount)
+        assertEquals(1, summary.recentRotations.size)
+        val rot = summary.recentRotations.single()
+        assertEquals(10600, rot.effectiveNewContextTokens())
+        assertEquals(131400, rot.effectiveSavedTokens())
+        val pendingRot = rot.copy(actualFirstTurnContextTokens = 0, savedTokens = 0)
+        assertEquals(9800, pendingRot.effectiveNewContextTokens())
+        assertEquals(132200, pendingRot.effectiveSavedTokens())
+
+        val rotMsg = HubJson.decodeFromString<ChatMessage>(
+            """
+            {
+              "id": "m_rot",
+              "botId": "assistant",
+              "role": "context_rotation",
+              "rotation": {
+                "id": "rot_1",
+                "prevContextTokens": 142000,
+                "actualFirstTurnContextTokens": 10600,
+                "savedTokens": 131400
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals("context_rotation", rotMsg.role)
+        assertEquals(131400, rotMsg.rotation?.savedTokens)
+
+        val replyMsg = HubJson.decodeFromString<ChatMessage>(
+            """
+            {
+              "id": "m_1",
+              "role": "assistant",
+              "text": "Done",
+              "contextTokens": 18400,
+              "cacheReadTokens": 16744,
+              "cacheWriteTokens": 1656,
+              "cacheHitRate": 0.91
+            }
+            """.trimIndent(),
+        )
+        val fakeT: (String, Map<String, Any>) -> String = { k, vars ->
+            when (k) {
+                "msgCtxTokens" -> "${vars["tokens"]} ctx"
+                "msgCacheHit" -> "${vars["pct"]} cached"
+                "msgCacheCold" -> "cold"
+                else -> k
+            }
+        }
+        assertEquals(listOf("18.4K ctx", "91% cached"), formatReplyContextMeta(fakeT, replyMsg))
+        assertEquals(listOf("18.4K ctx", "cold"), formatReplyContextMeta(fakeT, replyMsg.copy(cacheHitRate = 0.0)))
+
+        assertEquals("0", formatCompactTokens(0))
+        assertEquals("950", formatCompactTokens(950))
+        assertEquals("10.6K", formatCompactTokens(10600))
+        assertEquals("18.4K", formatCompactTokens(18400))
+        assertEquals("24K", formatCompactTokens(24000))
+        assertEquals("142K", formatCompactTokens(142000))
+        assertEquals("131K", formatCompactTokens(131400))
+        assertEquals("1.2M", formatCompactTokens(1_200_000))
+        assertEquals("91%", formatPercent(0.91))
+
+        val now = Instant.parse("2026-11-29T20:03:00Z")
+        val hotSession = HubJson.decodeFromString<SessionRecord>(
+            """
+            {
+              "lastContextTokens": 24000,
+              "lastCacheTouchAt": "2026-11-29T20:00:00Z",
+              "effectiveTtlSec": 300
+            }
+            """.trimIndent(),
+        )
+        val hotInfo = computeContextThermal(hotSession, fallbackTtlSec = 120, now = now)
+        assertTrue(hotInfo != null && hotInfo.isHot)
+        assertEquals(300, hotInfo?.ttlSec)
+        assertEquals(180L, hotInfo?.idleSec)
+
+        val coldInfo = computeContextThermal(hotSession.copy(effectiveTtlSec = 120), fallbackTtlSec = 300, now = now)
+        assertTrue(coldInfo != null && !coldInfo.isHot)
+
+        val fallbackHot = computeContextThermal(hotSession.copy(effectiveTtlSec = null), fallbackTtlSec = 300, now = now)
+        assertTrue(fallbackHot != null && fallbackHot.isHot)
+        assertEquals(300, fallbackHot?.ttlSec)
+
+        assertEquals(null, computeContextThermal(SessionRecord(lastContextTokens = 0), now = now))
+    }
+
+    @Test
+    fun parseChatErrorExtractsSummarySourceCodeAndDetails() {
+        val verbose =
+            "执行失败: opencode failed for bot \"assistant\": Acer: magpie knows no model \"antigravity-work/auto\"; did you mean trae-cn/doubao-for-auto, auto/glm-5.3-flash, auto/hy4free? Name a model as provider/model (as /v1/models lists it), a routing group's id or name; it has agy-cli/claude-opus-5-5, agy-cli/claude-sonnet-5-5 (HTTP 404, not_found_error)"
+        val p1 = parseChatError(verbose)
+        assertEquals("opencode", p1.source)
+        assertEquals("HTTP 404", p1.code)
+        assertEquals(
+            "Acer: magpie knows no model \"antigravity-work/auto\"; did you mean trae-cn/doubao-for-auto, auto/glm-5.3-flash, auto/hy4free?",
+            p1.summary,
+        )
+        assertTrue(p1.hasDetails)
+
+        val shortErr = parseChatError("Execution failed: context deadline exceeded")
+        assertEquals(null, shortErr.source)
+        assertEquals(null, shortErr.code)
+        assertEquals("context deadline exceeded", shortErr.summary)
+        assertFalse(shortErr.hasDetails)
+
+        val shortHarness = parseChatError("Execution failed: claude failed for bot \"coder\": Invalid API key (HTTP 401)")
+        assertEquals("claude", shortHarness.source)
+        assertEquals("HTTP 401", shortHarness.code)
+        assertEquals("Invalid API key", shortHarness.summary)
+        assertFalse(shortHarness.hasDetails)
+
+        val jsonErr = parseChatError(
+            "Execution failed: codex failed for bot \"dev\": HTTP 429: {\"error\":{\"message\":\"You exceeded your current quota.\",\"type\":\"insufficient_quota\"}}",
+        )
+        assertEquals("codex", jsonErr.source)
+        assertEquals("HTTP 429", jsonErr.code)
+        assertEquals("You exceeded your current quota.", jsonErr.summary)
+        assertTrue(jsonErr.hasDetails)
+
+        val multi = parseChatError("Execution failed: pi failed for bot \"a\": exit status 1\nError: ENOENT\n    at fs.js:1")
+        assertEquals("pi", multi.source)
+        assertEquals("Error: ENOENT", multi.summary)
+        assertTrue(multi.hasDetails)
     }
 }

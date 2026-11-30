@@ -78,6 +78,14 @@ class PebbleStore(context: Context) {
     val tools = mutableStateMapOf<String, String>()
     var settings by mutableStateOf<SettingsData?>(null)
         internal set
+    var cacheWindowProfiles by mutableStateOf<List<CacheWindowProfile>>(emptyList())
+        internal set
+    var activeCacheProbes by mutableStateOf<List<CacheProbeJob>>(emptyList())
+        internal set
+    var lastCacheProbeEvent by mutableStateOf<CacheProbeJob?>(null)
+        internal set
+    var contextStats by mutableStateOf<ContextStatsSummary?>(null)
+        internal set
     val models = mutableStateMapOf<String, List<String>>()
     var modelsGeneration by mutableIntStateOf(0)
         internal set
@@ -98,6 +106,10 @@ class PebbleStore(context: Context) {
     var approvals by mutableStateOf<List<PendingApproval>>(emptyList())
         internal set
     var desktopTargets by mutableStateOf<List<DesktopTarget>>(emptyList())
+        internal set
+    var clusterStatus by mutableStateOf<ClusterStatus?>(null)
+        internal set
+    var syncConflicts by mutableStateOf<List<SyncConflictDetail>>(emptyList())
         internal set
     var activeDesktopTarget by mutableStateOf(ActiveDesktopTarget(target = "local"))
         internal set
@@ -235,6 +247,9 @@ class PebbleStore(context: Context) {
     val isConnected: Boolean
         get() = connState == ConnState.CONNECTED
 
+    val showContextStatsInChat: Boolean
+        get() = settings?.sessionContext?.showContextStats == true
+
     fun updateThemePref(value: String) {
         themePref = value
         prefs.edit().putString("pebble.theme", value).apply()
@@ -333,7 +348,7 @@ class PebbleStore(context: Context) {
         val list = msgs[botId].orEmpty()
         if (list.any { it.id == msg.id }) return
         msgs[botId] = list + msg
-        if (msg.role != "system") {
+        if (msg.role != "system" && msg.role != "context_rotation") {
             last[botId] = msg
             if (activeChat != botId) {
                 unread[botId] = (unread[botId] ?: 0) + 1
@@ -458,8 +473,31 @@ class PebbleStore(context: Context) {
         defaultPermissionMode: String? = null,
         defaultModel: String,
         defaultModelsPatch: Map<String, String>? = null,
+        sessionContext: Map<String, Any?>? = null,
         botUpdates: List<Triple<String, String, String>>,
-    ) = saveModelsSettingsImpl(changed, defaultHarness, defaultPermissionMode, defaultModel, defaultModelsPatch, botUpdates)
+    ) = saveModelsSettingsImpl(changed, defaultHarness, defaultPermissionMode, defaultModel, defaultModelsPatch, sessionContext, botUpdates)
+    suspend fun saveSessionContext(
+        autoRotate: Boolean,
+        recentMessages: Int,
+        minRotateTokens: Int,
+        seedMaxChars: Int,
+        fallbackTtlSec: Int,
+        showContextStats: Boolean = false,
+    ) = saveSessionContextImpl(autoRotate, recentMessages, minRotateTokens, seedMaxChars, fallbackTtlSec, showContextStats)
+    suspend fun loadContextStats(
+        botId: String? = null,
+        days: Int = 30,
+        limit: Int = 20,
+    ): ContextStatsSummary = loadContextStatsImpl(botId, days, limit)
+    suspend fun loadCacheWindows(): CacheWindowsResponse = loadCacheWindowsImpl()
+    suspend fun startCacheProbe(
+        harness: String,
+        model: String,
+        provider: String? = null,
+        botId: String? = null,
+    ): CacheProbeJob = startCacheProbeImpl(harness, model, provider, botId)
+    suspend fun cancelCacheProbe(profileKey: String): Boolean = cancelCacheProbeImpl(profileKey)
+    suspend fun deleteCacheProfile(profileKey: String): Boolean = deleteCacheProfileImpl(profileKey)
     suspend fun saveSharedUserMd(content: String) = saveSharedUserMdImpl(content)
     suspend fun startHarnessInstall(harness: String) : SetupTaskStatus = startHarnessInstallImpl(harness)
     suspend fun getHarnessInstallStatus(harness: String) : SetupTaskStatus = getHarnessInstallStatusImpl(harness)
@@ -481,6 +519,26 @@ class PebbleStore(context: Context) {
     suspend fun bindTailscale(authKey: String = "", controlUrl: String = "") = bindTailscaleImpl(authKey, controlUrl)
     suspend fun logoutTailscale() = logoutTailscaleImpl()
     suspend fun refreshDesktopTargets() : List<DesktopTarget> = refreshDesktopTargetsImpl()
+    suspend fun fetchDesktopDirectory(): TargetsResp = fetchDesktopDirectoryImpl()
+    suspend fun wakeDesktopTarget(target: String) = wakeDesktopTargetImpl(target)
+    suspend fun reportViewerFocus(
+        clientId: String,
+        botId: String? = null,
+        mode: String = "single",
+        target: String? = null,
+        targets: List<String>? = null,
+        name: String? = null,
+        clear: Boolean = false,
+    ) = reportViewerFocusImpl(clientId, botId, mode, target, targets, name, clear)
+    fun makeDesktopGridWsUrl(): String? = makeDesktopGridWsUrlImpl()
+    suspend fun fetchClusterStatus(): ClusterStatus = fetchClusterStatusImpl()
+    suspend fun refreshClusterStatus(): ClusterStatus = fetchClusterStatusImpl()
+    suspend fun reorderClusterHosts(hostIds: List<String>) = reorderClusterHostsImpl(hostIds)
+    suspend fun removeClusterHost(hostId: String, confirmLocalAuth: Boolean) = removeClusterHostImpl(hostId, confirmLocalAuth)
+    suspend fun syncClusterNow() = syncClusterNowImpl()
+    suspend fun fetchSyncConflicts(diff: Boolean = true): List<SyncConflictDetail> = fetchSyncConflictsImpl(diff)
+    suspend fun refreshSyncConflicts(diff: Boolean = true): List<SyncConflictDetail> = fetchSyncConflictsImpl(diff)
+    suspend fun resolveSyncConflict(id: String, action: String) = resolveSyncConflictImpl(id, action)
     suspend fun setActiveDesktopTarget(target: String) = setActiveDesktopTargetImpl(target)
     suspend fun fetchDesktopState(target: String) : DesktopState = fetchDesktopStateImpl(target)
     suspend fun fetchDesktopPermissions(target: String) : DesktopPermissionsResp = fetchDesktopPermissionsImpl(target)

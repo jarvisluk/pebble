@@ -28,6 +28,7 @@ struct DesktopView: View {
     @State private var draft = ""
     @State private var showHiddenFiles = false
     @State private var filesRefreshSeq = 0
+    @State private var viewerClientId = "apple-stage-\(UUID().uuidString.prefix(8))"
     @FocusState private var draftFocused: Bool
 
     private var streamCtrl: H264StreamController {
@@ -175,6 +176,37 @@ struct DesktopView: View {
                 router.stripFileTabs(newTabTitle: hub.t("stageNewTab"))
             }
         }
+        .task(id: "\(hub.isConnected)-\(activeTab.kind.rawValue)-\(target)-\(resolvedBotId)") {
+            guard hub.isConnected else { return }
+            guard activeTab.kind == .desktop || activeTab.kind == .desktopGrid else {
+                await hub.reportViewerFocus(clientId: viewerClientId, clear: true)
+                return
+            }
+            while !Task.isCancelled {
+                if activeTab.kind == .desktopGrid {
+                    await hub.reportViewerFocus(
+                        clientId: viewerClientId,
+                        botId: resolvedBotId,
+                        mode: "grid",
+                        targets: hub.desktopTargets.map(\.id)
+                    )
+                } else {
+                    let label = hub.desktopTargets.first(where: { $0.id == target })?.name ?? target
+                    await hub.reportViewerFocus(
+                        clientId: viewerClientId,
+                        botId: resolvedBotId,
+                        mode: "single",
+                        target: target,
+                        name: label
+                    )
+                }
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+            }
+        }
+        .onDisappear {
+            let cid = viewerClientId
+            Task { await hub.reportViewerFocus(clientId: cid, clear: true) }
+        }
     }
 
     @ViewBuilder
@@ -200,7 +232,17 @@ struct DesktopView: View {
                 .allowsHitTesting(activeTab.kind == .desktop)
             }
 
-            if activeTab.kind == .new {
+            if activeTab.kind == .desktopGrid {
+                StageDesktopGridView(
+                    isActive: activeTab.kind == .desktopGrid,
+                    inWideStage: isWide,
+                    onOpenScreen: { dest, label in
+                        target = dest
+                        let tab = StageStateOps.desktopTab(target: dest, title: label)
+                        router.openStage(botId: resolvedBotId, tab: tab, replaceNew: false)
+                    }
+                )
+            } else if activeTab.kind == .new {
                 StageNewTabView(
                     botId: resolvedBotId,
                     canUseFiles: hub.supports("stage.files"),
@@ -209,12 +251,17 @@ struct DesktopView: View {
                         let tab = StageStateOps.filesTab(title: hub.t("stageFilesTab"))
                         router.openStage(botId: resolvedBotId, tab: tab, replaceNew: true)
                     },
-                    onOpenDesktop: {
+                    onOpenAllScreens: {
+                        let tab = StageStateOps.desktopGridTab(title: hub.t("stageAllScreens"))
+                        router.openStage(botId: resolvedBotId, tab: tab, replaceNew: true)
+                    },
+                    onOpenDesktop: { explicitTarget, label in
                         let botTarget = hub.bots.first(where: { $0.id == resolvedBotId })?.desktopTarget
-                        let dest = (botTarget?.isEmpty == false ? botTarget! : nil)
+                        let dest = explicitTarget
+                            ?? (botTarget?.isEmpty == false ? botTarget! : nil)
                             ?? (hub.activeDesktopTarget.target.isEmpty ? "local" : hub.activeDesktopTarget.target)
                         target = dest
-                        let tab = StageStateOps.desktopTab(target: dest, title: hub.t("stageDesktopTab"))
+                        let tab = StageStateOps.desktopTab(target: dest, title: label ?? hub.t("stageDesktopTab"))
                         router.openStage(botId: resolvedBotId, tab: tab, replaceNew: true)
                     },
                     onOpenTask: { task in

@@ -59,12 +59,13 @@ import kotlinx.coroutines.launch
 
 enum class SettingsGroup(val titleKey: String, val tabs: List<SettingsTab>) {
     APP("settingsGroupApp", listOf(SettingsTab.GENERAL)),
-    HOST("settingsGroupHost", listOf(SettingsTab.MODELS, SettingsTab.MEMORY, SettingsTab.DESKTOP, SettingsTab.REMOTE)),
+    HOST("settingsGroupHost", listOf(SettingsTab.MODELS, SettingsTab.CONTEXT, SettingsTab.MEMORY, SettingsTab.DESKTOP, SettingsTab.REMOTE)),
 }
 
 enum class SettingsTab(val titleKey: String, @DrawableRes val icon: Int) {
     GENERAL("tabGeneral", PebbleIcons.Settings),
     MODELS("tabModels", PebbleIcons.Memory),
+    CONTEXT("tabContext", PebbleIcons.Tune),
     MEMORY("tabMemory", PebbleIcons.Psychology),
     DESKTOP("tabDesktop", PebbleIcons.DesktopWindows),
     REMOTE("tabRemote", PebbleIcons.Devices),
@@ -294,7 +295,7 @@ fun SettingsDetailScreen(
                     Text(store.t(tab.titleKey), fontSize = PebbleFont.title, fontWeight = FontWeight.Bold)
                 },
                 actions = {
-                    if (tab == SettingsTab.MODELS && store.isConnected) {
+                    if ((tab == SettingsTab.MODELS || tab == SettingsTab.CONTEXT) && store.isConnected) {
                         TextButton(
                             onClick = {
                                 scope.launch {
@@ -353,6 +354,14 @@ fun SettingsDetailScreen(
                             store = store,
                             router = router,
                             onOpenCreateBot = onOpenCreateBot,
+                            onError = { error = it },
+                            onSaved = { saved = it },
+                        )
+                        SettingsTab.CONTEXT -> ContextSettingsTab(
+                            store = store,
+                            router = router,
+                            saving = saving,
+                            onSavingChange = { saving = it },
                             onError = { error = it },
                             onSaved = { saved = it },
                             onConfirm = { confirm = it },

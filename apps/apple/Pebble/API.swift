@@ -232,6 +232,47 @@ struct APIClient {
         try FileManager.default.moveItem(at: tmpURL, to: dest)
         return dest
     }
+
+    func loadCacheWindows() async throws -> CacheWindowsResponse {
+        try await call("/api/cache-windows")
+    }
+
+    func startCacheWindowProbe(harness: String, provider: String = "", model: String, botId: String? = nil) async throws -> CacheProbeJob {
+        var body: [String: Any] = [
+            "harness": harness.trimmingCharacters(in: .whitespacesAndNewlines),
+            "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        let prov = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prov.isEmpty {
+            body["provider"] = prov
+        }
+        if let botId = botId?.trimmingCharacters(in: .whitespacesAndNewlines), !botId.isEmpty {
+            body["botId"] = botId
+        }
+        return try await call("/api/cache-windows/probe", method: "POST", body: body)
+    }
+
+    func cancelCacheWindowProbe(profileKey: String) async throws -> CacheProbeCancelResp {
+        try await call("/api/cache-windows/probe/cancel", method: "POST", body: ["profileKey": profileKey])
+    }
+
+    func deleteCacheWindowProfile(profileKey: String) async throws -> CacheProfileDeleteResp {
+        try await call("/api/cache-windows/profile/delete", method: "POST", body: ["profileKey": profileKey])
+    }
+
+    func loadContextStats(botId: String? = nil, days: Int = 30, limit: Int = 20) async throws -> ContextStatsSummary {
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "days", value: "\(days)"),
+            URLQueryItem(name: "limit", value: "\(limit)"),
+        ]
+        if let botId = botId?.trimmingCharacters(in: .whitespacesAndNewlines), !botId.isEmpty {
+            items.insert(URLQueryItem(name: "botId", value: botId), at: 0)
+        }
+        var comps = URLComponents()
+        comps.queryItems = items
+        let qs = comps.percentEncodedQuery.map { "?\($0)" } ?? ""
+        return try await call("/api/context-stats\(qs)")
+    }
 }
 
 /// `/api/events` SSE：ready 事件表示在线，断开后按 1s 起、×1.8、上限 12s 重连，401 停止；支持 `?since=<seq>` 断点续传。

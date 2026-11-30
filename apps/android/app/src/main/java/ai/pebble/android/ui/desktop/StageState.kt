@@ -28,6 +28,7 @@ object StageStateOps {
         StageKind.FILES -> PebbleIcons.Folder
         StageKind.FILE -> PebbleIcons.Description
         StageKind.DESKTOP -> PebbleIcons.DesktopWindows
+        StageKind.DESKTOP_GRID -> PebbleIcons.Devices
         StageKind.TASK -> PebbleIcons.List
         StageKind.BROWSER -> PebbleIcons.Public
         StageKind.ARTIFACT -> PebbleIcons.Code
@@ -65,6 +66,14 @@ object StageStateOps {
             closable = true,
         )
     }
+
+    fun desktopGridTab(title: String): StageTab = StageTab(
+        id = "desktop_grid",
+        kind = StageKind.DESKTOP_GRID,
+        rawKind = StageKind.DESKTOP_GRID.raw,
+        title = title,
+        closable = true,
+    )
 
     fun desktopTab(target: String = "local", title: String): StageTab {
         val dest = target.trim().ifEmpty { "local" }
@@ -142,6 +151,9 @@ object StageStateOps {
                 subtitle = rawSub.ifEmpty { null },
                 botId = botId,
                 closable = ref.closable ?: true,
+            )
+            StageKind.DESKTOP_GRID -> desktopGridTab(
+                title = rawTitle.ifEmpty { desktopTitle },
             )
             StageKind.DESKTOP -> {
                 val dest = ref.target?.trim().orEmpty().ifEmpty { "local" }

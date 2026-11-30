@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BotStatus,
-  ConfirmOptions,
   HarnessInfo,
   PermissionMode,
   ResolvedLang,
@@ -22,7 +21,6 @@ interface ModelsTabProps {
   models: Record<string, string[]>;
   lang: ResolvedLang;
   onToast: (msg: string) => void;
-  onConfirm: (opts: ConfirmOptions) => void;
   onSettingsUpdated: (s: SettingsData) => void;
   onReloadBots: () => Promise<void>;
   onLoadModels: (harness: string, force?: boolean) => Promise<string[]>;
@@ -211,11 +209,12 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     setErr('');
     try {
       const general = defaultModel.trim();
-      if (
+      const defaultsChanged =
         defaultHarness !== baseline.defaultHarness ||
         defaultPermMode !== baseline.defaultPermMode ||
-        general !== baseline.defaultModel
-      ) {
+        general !== baseline.defaultModel;
+
+      if (defaultsChanged) {
         const body: Record<string, unknown> = {
           defaultPermissionMode: defaultPermMode,
           defaultModel: general,

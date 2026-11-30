@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bot-hub/internal/cachewindow"
 	"bot-hub/internal/config"
 	"bot-hub/internal/harness"
 	"bot-hub/internal/state"
@@ -26,9 +27,10 @@ type BotStatus struct {
 	PrivateSessions       bool                 `json:"privateSessions,omitempty"`
 	DesktopTarget         string               `json:"desktopTarget,omitempty"`
 	BrowserMode           string               `json:"browserMode,omitempty"`
-	PermissionMode        string               `json:"permissionMode,omitempty"`
-	CoordinatorCanApprove *bool                `json:"coordinatorCanApprove,omitempty"`
-	ArchivedSessions      int                  `json:"archivedSessions,omitempty"`
+	PermissionMode        string                       `json:"permissionMode,omitempty"`
+	CoordinatorCanApprove *bool                        `json:"coordinatorCanApprove,omitempty"`
+	SessionContext        *config.SessionContextConfig `json:"sessionContext,omitempty"`
+	ArchivedSessions      int                          `json:"archivedSessions,omitempty"`
 	Busy             bool                 `json:"busy"`
 	Queued           int64                `json:"queued"`
 	Session          *state.SessionRecord `json:"session,omitempty"`
@@ -69,8 +71,10 @@ type BotUpdate struct {
 	PrivateSessions       *bool   `json:"privateSessions,omitempty"`
 	DesktopTarget         *string `json:"desktopTarget,omitempty"`
 	BrowserMode           *string `json:"browserMode,omitempty"`
-	PermissionMode        *string `json:"permissionMode,omitempty"`
-	CoordinatorCanApprove *bool   `json:"coordinatorCanApprove,omitempty"`
+	PermissionMode        *string                      `json:"permissionMode,omitempty"`
+	CoordinatorCanApprove *bool                        `json:"coordinatorCanApprove,omitempty"`
+	SessionContext        *config.SessionContextConfig `json:"sessionContext,omitempty"`
+	ClearSessionContext   bool                         `json:"clearSessionContext,omitempty"`
 }
 
 func (h *Hub) BotName(botID string) string {
@@ -134,6 +138,14 @@ func (h *Hub) statusOfLocked(lane *botLane) BotStatus {
 	if h.store != nil {
 		if rec, ok := h.store.Get(lane.bot.ID); ok {
 			recCopy := rec
+			sc := lane.bot.EffectiveSessionContext(h.cfg)
+			fallbackTTL := sc.EffectiveFallbackTTLSec()
+			target := cachewindow.NormalizeTarget(lane.bot.Harness, recCopy.Provider, recCopy.Model, lane.bot.Model)
+			var prof cachewindow.Profile
+			if sp, found, err := h.store.GetCacheWindowProfile(target.Key()); err == nil && found {
+				prof = stateProfileToCacheWindow(sp)
+			}
+			recCopy.EffectiveTTLSec = cachewindow.EffectiveTTL(prof, fallbackTTL)
 			sessPtr = &recCopy
 		}
 		archivedCount = h.store.ArchivedCount(lane.bot.ID)
@@ -153,6 +165,7 @@ func (h *Hub) statusOfLocked(lane *botLane) BotStatus {
 		BrowserMode:           lane.bot.BrowserMode,
 		PermissionMode:        lane.bot.EffectivePermissionMode(),
 		CoordinatorCanApprove: lane.bot.CoordinatorCanApprove,
+		SessionContext:        cloneSessionContextConfig(lane.bot.SessionContext),
 		ArchivedSessions:      archivedCount,
 		Busy:             lane.busy.Load(),
 		Queued:           lane.queued.Load(),
@@ -342,6 +355,11 @@ func (h *Hub) normalizeBotUpdate(upd *BotUpdate) error {
 			return err
 		}
 	}
+	if upd.SessionContext != nil {
+		if err := config.ValidateSessionContextConfig(upd.SessionContext); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -482,6 +500,11 @@ func (h *Hub) UpdateBot(botID string, upd BotUpdate) (*BotStatus, error) {
 		v := *upd.CoordinatorCanApprove
 		bot.CoordinatorCanApprove = &v
 	}
+	if upd.ClearSessionContext {
+		bot.SessionContext = nil
+	} else if upd.SessionContext != nil {
+		bot.SessionContext = cloneSessionContextConfig(upd.SessionContext)
+	}
 	if upd.PermissionMode != nil {
 		pm := *upd.PermissionMode
 		if pm == "" {
@@ -521,6 +544,9 @@ func (h *Hub) UpdateBot(botID string, upd BotUpdate) (*BotStatus, error) {
 				rb.BrowserMode = bot.BrowserMode
 				if upd.CoordinatorCanApprove != nil {
 					rb.CoordinatorCanApprove = bot.CoordinatorCanApprove
+				}
+				if upd.ClearSessionContext || upd.SessionContext != nil {
+					rb.SessionContext = cloneSessionContextConfig(bot.SessionContext)
 				}
 				if upd.PermissionMode != nil || harnessChanged {
 					rb.PermissionMode = bot.PermissionMode
@@ -678,4 +704,28 @@ func (h *Hub) statusOne(botID string) (BotStatus, error) {
 		return BotStatus{}, err
 	}
 	return sts[0], nil
+}
+
+func cloneSessionContextConfig(sc *config.SessionContextConfig) *config.SessionContextConfig {
+	if sc == nil {
+		return nil
+	}
+	if sc.AutoRotate == nil && sc.RecentMessages == nil && sc.ShowContextStats == nil &&
+		sc.MinRotateTokens == 0 && sc.SeedMaxChars == 0 && sc.FallbackTTLSec == 0 {
+		return nil
+	}
+	cp := *sc
+	if sc.AutoRotate != nil {
+		v := *sc.AutoRotate
+		cp.AutoRotate = &v
+	}
+	if sc.RecentMessages != nil {
+		v := *sc.RecentMessages
+		cp.RecentMessages = &v
+	}
+	if sc.ShowContextStats != nil {
+		v := *sc.ShowContextStats
+		cp.ShowContextStats = &v
+	}
+	return &cp
 }

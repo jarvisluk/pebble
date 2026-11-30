@@ -1,0 +1,613 @@
+package cachewindow
+
+import (
+	"math"
+	"sort"
+	"time"
+)
+
+const (
+	SourcePassive = "passive"
+	SourceProbe   = "probe"
+
+	StatusUnknown     = "unknown"
+	StatusLearning    = "learning"
+	StatusProbed      = "probed"
+	StatusUnsupported = "unsupported"
+
+	MinClassifyContextTokens = 2048
+	MinClassifyCacheRead     = 512
+	MinClassifyHitRatio      = 0.35
+
+	DefaultFallbackTTLSec = 300
+
+	passiveWeight   = 1.0
+	probeWeight     = 2.0
+	passiveHalfLife = 14 * 24 * time.Hour
+	probeHalfLife   = 30 * 24 * time.Hour
+
+	// hitAsymmetry reflects that false HITs are virtually impossible while
+	// occasional false MISSes (LRU eviction under peak load) can occur.
+	hitAsymmetry = 2.5
+
+	minSupportWeight = 0.15
+
+	keepCachedCostFactor = 0.10
+	missWriteCostFactor  = 1.25
+	uncertainRotateProb  = 0.55
+)
+
+// Observation records a single passive or active-probe cache survival measurement.
+type Observation struct {
+	Source           string    `json:"source"` // "passive" | "probe"
+	IdleSec          int       `json:"idleSec"`
+	Hit              bool      `json:"hit"`
+	ContextTokens    int       `json:"contextTokens"`
+	CacheReadTokens  int       `json:"cacheReadTokens"`
+	CacheWriteTokens int       `json:"cacheWriteTokens"`
+	ObservedAt       time.Time `json:"observedAt"`
+}
+
+// Profile summarizes the estimated prompt cache TTL window for a Target.
+type Profile struct {
+	Key             string    `json:"key"`
+	Harness         string    `json:"harness"`
+	Provider        string    `json:"provider"`
+	Model           string    `json:"model"`
+	Status          string    `json:"status"` // "unknown" | "learning" | "probed" | "unsupported"
+	LowerBoundSec   int       `json:"lowerBoundSec"`
+	UpperBoundSec   int       `json:"upperBoundSec"`
+	EstimatedTTLSec int       `json:"estimatedTtlSec"`
+	Confidence      float64   `json:"confidence"`
+	SampleCount     int       `json:"sampleCount"`
+	LastProbedAt    time.Time `json:"lastProbedAt,omitempty"`
+	LastObservedAt  time.Time `json:"lastObservedAt,omitempty"`
+}
+
+// RotationInput contains the signals used to decide whether to rotate a session before a turn.
+type RotationInput struct {
+	Profile              Profile
+	IdleSec              int
+	CurrentContextTokens int
+	EstSeedTokens        int
+	MinRotateTokens      int
+	FallbackTTLSec       int
+	AutoRotateEnabled    bool
+}
+
+// RotationDecision explains whether a session should rotate and why.
+type RotationDecision struct {
+	ShouldRotate    bool    `json:"shouldRotate"`
+	Reason          string  `json:"reason"`
+	IdleSec         int     `json:"idleSec"`
+	EffectiveTTLSec int     `json:"effectiveTtlSec"`
+	HitProb         float64 `json:"hitProb"`
+}
+
+// Estimator wraps the two-loop cache window estimation and rotation decision helpers.
+type Estimator struct{}
+
+// NewEstimator creates a stateless Estimator instance.
+func NewEstimator() *Estimator {
+	return &Estimator{}
+}
+
+// ClassifyHit determines whether a turn provides a usable cache hit/miss signal.
+func (e *Estimator) ClassifyHit(prevContextTokens, totalInputTokens, cacheReadTokens, cacheWriteTokens int, telemetrySupported bool) (usable bool, hit bool, hitRatio float64) {
+	return ClassifyHit(prevContextTokens, totalInputTokens, cacheReadTokens, cacheWriteTokens, telemetrySupported)
+}
+
+// RecomputeProfile recomputes a Profile from historical passive and probe observations.
+func (e *Estimator) RecomputeProfile(obs []Observation, now time.Time) Profile {
+	return RecomputeProfile(obs, now)
+}
+
+// RecomputeProfileForTarget recomputes a Profile and stamps Target metadata onto it.
+func (e *Estimator) RecomputeProfileForTarget(target Target, obs []Observation, now time.Time) Profile {
+	return RecomputeProfileForTarget(target, obs, now)
+}
+
+// HitProbability returns the estimated probability that the cache is still warm after idleSec.
+func (e *Estimator) HitProbability(p Profile, idleSec int, fallbackTTLSec int) float64 {
+	return HitProbability(p, idleSec, fallbackTTLSec)
+}
+
+// DecideRotation evaluates whether rotating the session is expected to save cost.
+func (e *Estimator) DecideRotation(in RotationInput) RotationDecision {
+	return DecideRotation(in)
+}
+
+// ClassifyHit classifies a turn's prompt-cache telemetry into a usable hit or miss observation.
+func ClassifyHit(prevContextTokens, totalInputTokens, cacheReadTokens, cacheWriteTokens int, telemetrySupported bool) (usable bool, hit bool, hitRatio float64) {
+	_ = cacheWriteTokens
+	if !telemetrySupported || prevContextTokens < MinClassifyContextTokens || totalInputTokens < MinClassifyContextTokens {
+		return false, false, 0
+	}
+	if cacheReadTokens < 0 {
+		cacheReadTokens = 0
+	}
+	denom := totalInputTokens
+	if prevContextTokens < denom {
+		denom = prevContextTokens
+	}
+	hitRatio = float64(cacheReadTokens) / float64(denom)
+	if hitRatio > 1.0 {
+		hitRatio = 1.0
+	}
+	if cacheReadTokens == 0 {
+		return true, false, 0
+	}
+	hit = cacheReadTokens >= MinClassifyCacheRead && hitRatio >= MinClassifyHitRatio
+	return true, hit, hitRatio
+}
+
+type weightedObs struct {
+	obs    Observation
+	weight float64
+}
+
+// RecomputeProfileForTarget runs RecomputeProfile and attaches canonical Target fields.
+func RecomputeProfileForTarget(target Target, obs []Observation, now time.Time) Profile {
+	p := RecomputeProfile(obs, now)
+	p.Key = target.Key()
+	p.Harness = target.Harness
+	p.Provider = target.Provider
+	p.Model = target.Model
+	return p
+}
+
+// RecomputeProfile fuses passive and active probe observations using exponential time decay,
+// asymmetric noise resilience against false LRU misses, and monotone logistic boundary fitting.
+func RecomputeProfile(obs []Observation, now time.Time) Profile {
+	if len(obs) == 0 {
+		return Profile{Status: StatusUnknown}
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	items := make([]weightedObs, 0, len(obs))
+	var (
+		totalWeight    float64
+		hasProbe       bool
+		lastProbedAt   time.Time
+		lastObservedAt time.Time
+	)
+
+	for _, o := range obs {
+		if o.IdleSec < 0 {
+			continue
+		}
+		w := observationWeight(o, now)
+		items = append(items, weightedObs{obs: o, weight: w})
+		totalWeight += w
+		if o.Source == SourceProbe {
+			hasProbe = true
+			if o.ObservedAt.After(lastProbedAt) {
+				lastProbedAt = o.ObservedAt
+			}
+		}
+		if o.ObservedAt.After(lastObservedAt) {
+			lastObservedAt = o.ObservedAt
+		}
+	}
+
+	if len(items) == 0 {
+		return Profile{Status: StatusUnknown}
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].obs.IdleSec != items[j].obs.IdleSec {
+			return items[i].obs.IdleSec < items[j].obs.IdleSec
+		}
+		return items[i].obs.ObservedAt.Before(items[j].obs.ObservedAt)
+	})
+
+	lowerBound := computeLowerBound(items)
+	upperBound := computeUpperBound(items, lowerBound)
+	estimatedTTL := computeEstimatedTTL(items, lowerBound, upperBound)
+	confidence := computeConfidence(items, totalWeight, lowerBound, upperBound, estimatedTTL, hasProbe)
+
+	status := StatusLearning
+	if hasProbe && (lowerBound > 0 || upperBound > 0) {
+		status = StatusProbed
+	}
+
+	return Profile{
+		Status:          status,
+		LowerBoundSec:   lowerBound,
+		UpperBoundSec:   upperBound,
+		EstimatedTTLSec: estimatedTTL,
+		Confidence:      confidence,
+		SampleCount:     len(items),
+		LastProbedAt:    lastProbedAt,
+		LastObservedAt:  lastObservedAt,
+	}
+}
+
+func observationWeight(o Observation, now time.Time) float64 {
+	base := passiveWeight
+	halfLife := passiveHalfLife
+	if o.Source == SourceProbe {
+		base = probeWeight
+		halfLife = probeHalfLife
+	}
+	if o.ObservedAt.IsZero() {
+		return base
+	}
+	age := now.Sub(o.ObservedAt)
+	if age <= 0 {
+		return base
+	}
+	return base * math.Pow(0.5, age.Hours()/halfLife.Hours())
+}
+
+// computeLowerBound returns the highest well-supported HIT idle time.
+// Because false HITs are virtually impossible, HITs receive asymmetric trust over
+// occasional LRU eviction misses while still allowing old decayed HITs to be
+// superseded if a provider shortens its TTL.
+func computeLowerBound(items []weightedObs) int {
+	var hitTimes []int
+	var maxHitWeight float64
+	for _, it := range items {
+		if it.obs.Hit && it.obs.IdleSec > 0 {
+			hitTimes = append(hitTimes, it.obs.IdleSec)
+			if it.weight > maxHitWeight {
+				maxHitWeight = it.weight
+			}
+		}
+	}
+	if len(hitTimes) == 0 {
+		return 0
+	}
+
+	minReq := minSupportWeight
+	if maxHitWeight < minReq {
+		minReq = maxHitWeight * 0.5
+	}
+
+	best := 0
+	seen := -1
+	for i := len(hitTimes) - 1; i >= 0; i-- {
+		t := hitTimes[i]
+		if t == seen {
+			continue
+		}
+		seen = t
+
+		var hitAtOrAbove, missAtOrBelow float64
+		for _, it := range items {
+			if it.obs.Hit && it.obs.IdleSec >= t {
+				hitAtOrAbove += it.weight
+			} else if !it.obs.Hit && it.obs.IdleSec <= t {
+				missAtOrBelow += it.weight
+			}
+		}
+
+		if hitAtOrAbove >= minReq && hitAtOrAbove*hitAsymmetry >= missAtOrBelow {
+			best = t
+			break
+		}
+	}
+	return best
+}
+
+// computeUpperBound returns the lowest consistent MISS strictly above lowerBound.
+// Any MISS at or below lowerBound is treated as an early LRU eviction outlier.
+func computeUpperBound(items []weightedObs, lowerBound int) int {
+	var missTimes []int
+	var totalMissAbove float64
+	for _, it := range items {
+		if !it.obs.Hit && it.obs.IdleSec > lowerBound {
+			missTimes = append(missTimes, it.obs.IdleSec)
+			totalMissAbove += it.weight
+		}
+	}
+	if len(missTimes) == 0 {
+		return 0
+	}
+
+	minReq := minSupportWeight
+	if totalMissAbove < minReq {
+		minReq = totalMissAbove * 0.5
+	}
+
+	seen := -1
+	var cumWeight float64
+	for _, it := range items {
+		if it.obs.Hit || it.obs.IdleSec <= lowerBound {
+			continue
+		}
+		cumWeight += it.weight
+		if it.obs.IdleSec == seen {
+			continue
+		}
+		seen = it.obs.IdleSec
+		if cumWeight >= minReq {
+			return it.obs.IdleSec
+		}
+	}
+	return missTimes[0]
+}
+
+// computeEstimatedTTL fits the weighted monotone logistic survival midpoint T_50
+// where P(hit | idle = T_50) = 0.5.
+func computeEstimatedTTL(items []weightedObs, lowerBound, upperBound int) int {
+	switch {
+	case lowerBound > 0 && upperBound > lowerBound:
+		return fitLogisticMidpoint(items, lowerBound, upperBound)
+	case lowerBound > 0 && upperBound == 0:
+		return lowerBound
+	case lowerBound == 0 && upperBound > 0:
+		est := upperBound / 2
+		if est < 1 {
+			est = 1
+		}
+		return est
+	default:
+		return 0
+	}
+}
+
+// fitLogisticMidpoint solves for T in [L, R] minimizing the strictly convex
+// regularized negative log-likelihood of P(hit | t) = sigmoid(-k * (t - T)).
+func fitLogisticMidpoint(items []weightedObs, lowerBound, upperBound int) int {
+	lo := float64(lowerBound)
+	hi := float64(upperBound)
+	span := hi - lo
+	mid := (lo + hi) / 2.0
+	k := 4.0 / math.Max(span, 30.0)
+	reg := 0.05 * k / math.Max(span, 30.0)
+
+	grad := func(T float64) float64 {
+		g := reg * (T - mid)
+		for _, it := range items {
+			if !it.obs.Hit && it.obs.IdleSec <= lowerBound {
+				// Early MISSes at or below a verified HIT lower bound are LRU eviction outliers.
+				continue
+			}
+			w := it.weight
+			t := float64(it.obs.IdleSec)
+			p := sigmoid(-k * (t - T))
+			if it.obs.Hit {
+				g -= w * k * (1.0 - p)
+			} else {
+				g += w * k * p
+			}
+		}
+		return g
+	}
+
+	if grad(lo) >= 0 {
+		return lowerBound
+	}
+	if grad(hi) <= 0 {
+		return upperBound
+	}
+
+	// Binary search on monotone increasing derivative grad(T) = 0.
+	a, b := lo, hi
+	for i := 0; i < 40; i++ {
+		m := (a + b) / 2.0
+		if grad(m) < 0 {
+			a = m
+		} else {
+			b = m
+		}
+	}
+	t50 := int(math.Round((a + b) / 2.0))
+	if t50 < lowerBound {
+		return lowerBound
+	}
+	if t50 > upperBound {
+		return upperBound
+	}
+	return t50
+}
+
+func computeConfidence(items []weightedObs, totalWeight float64, lowerBound, upperBound, estimatedTTL int, hasProbe bool) float64 {
+	if len(items) == 0 || totalWeight <= 0 {
+		return 0
+	}
+	sampleScore := 1.0 - math.Exp(-totalWeight/6.0)
+
+	var conf float64
+	if lowerBound > 0 && upperBound > lowerBound {
+		denom := float64(estimatedTTL)
+		if denom < 1 {
+			denom = float64(lowerBound+upperBound) / 2.0
+		}
+		relGap := float64(upperBound-lowerBound) / denom
+		tightness := 1.0 / (1.0 + 2.0*relGap)
+		conf = 0.35*sampleScore + 0.65*tightness
+		// Scale down when sample weight is still very small.
+		if totalWeight < 2.0 {
+			conf *= 0.5 + 0.25*totalWeight
+		}
+	} else if lowerBound > 0 || upperBound > 0 {
+		capVal := 0.55
+		if hasProbe && lowerBound >= 3600 {
+			capVal = 0.65
+		}
+		conf = capVal * sampleScore
+	}
+
+	if conf < 0 {
+		return 0
+	}
+	if conf > 1.0 {
+		return 1.0
+	}
+	return math.Round(conf*1000) / 1000
+}
+
+// HitProbability computes a smooth cache survival probability P(hit | idleSec) in [0, 1].
+func HitProbability(p Profile, idleSec int, fallbackTTLSec int) float64 {
+	if idleSec <= 0 {
+		return 1.0
+	}
+	if p.Status == StatusUnsupported {
+		return 0.0
+	}
+	fallback := fallbackTTLSec
+	if fallback <= 0 {
+		fallback = DefaultFallbackTTLSec
+	}
+
+	var t50, k float64
+	switch {
+	case p.LowerBoundSec > 0 && p.UpperBoundSec > p.LowerBoundSec:
+		if p.EstimatedTTLSec > 0 {
+			t50 = float64(p.EstimatedTTLSec)
+		} else {
+			t50 = float64(p.LowerBoundSec+p.UpperBoundSec) / 2.0
+		}
+		span := float64(p.UpperBoundSec - p.LowerBoundSec)
+		k = 4.0 / math.Max(span, 30.0)
+
+	case p.LowerBoundSec > 0 && p.UpperBoundSec == 0:
+		eff := p.EstimatedTTLSec
+		if eff < p.LowerBoundSec {
+			eff = p.LowerBoundSec
+		}
+		if fallback > eff {
+			eff = fallback
+		}
+		t50 = float64(eff)
+		if t50 <= float64(p.LowerBoundSec) {
+			t50 = float64(p.LowerBoundSec) * 1.25
+		}
+		k = 4.0 / math.Max(t50*0.5, 60.0)
+
+	case p.LowerBoundSec == 0 && p.UpperBoundSec > 0:
+		eff := p.EstimatedTTLSec
+		if eff <= 0 {
+			eff = p.UpperBoundSec / 2
+			if eff < 1 {
+				eff = 1
+			}
+		}
+		if fallback < eff {
+			eff = fallback
+		}
+		t50 = float64(eff)
+		k = 4.0 / math.Max(float64(p.UpperBoundSec), 60.0)
+
+	default:
+		t50 = float64(fallback)
+		k = 4.0 / math.Max(t50*0.5, 60.0)
+	}
+
+	return sigmoid(-k * (float64(idleSec) - t50))
+}
+
+// EffectiveTTL returns the effective cache TTL in seconds for p, falling back
+// to fallbackTTLSec when the profile does not constrain the window.
+func EffectiveTTL(p Profile, fallbackTTLSec int) int {
+	return effectiveTTLForProfile(p, fallbackTTLSec)
+}
+
+func effectiveTTLForProfile(p Profile, fallbackTTLSec int) int {
+	fallback := fallbackTTLSec
+	if fallback <= 0 {
+		fallback = DefaultFallbackTTLSec
+	}
+	if p.Status == StatusUnsupported {
+		return fallback
+	}
+	switch {
+	case p.LowerBoundSec > 0 && p.UpperBoundSec > p.LowerBoundSec:
+		if p.EstimatedTTLSec > 0 {
+			return p.EstimatedTTLSec
+		}
+		return (p.LowerBoundSec + p.UpperBoundSec) / 2
+	case p.LowerBoundSec > 0 && p.UpperBoundSec == 0:
+		eff := p.EstimatedTTLSec
+		if eff < p.LowerBoundSec {
+			eff = p.LowerBoundSec
+		}
+		if fallback > eff {
+			return fallback
+		}
+		return eff
+	case p.LowerBoundSec == 0 && p.UpperBoundSec > 0:
+		eff := p.EstimatedTTLSec
+		if eff <= 0 {
+			eff = p.UpperBoundSec / 2
+			if eff < 1 {
+				eff = 1
+			}
+		}
+		if fallback < eff {
+			return fallback
+		}
+		return eff
+	default:
+		return fallback
+	}
+}
+
+// DecideRotation determines whether rotating a session is cost-optimal given
+// the profile's learned cache window, idle time, and context size.
+func DecideRotation(in RotationInput) RotationDecision {
+	effTTL := effectiveTTLForProfile(in.Profile, in.FallbackTTLSec)
+	hitProb := HitProbability(in.Profile, in.IdleSec, in.FallbackTTLSec)
+
+	decision := func(rotate bool, reason string) RotationDecision {
+		return RotationDecision{
+			ShouldRotate:    rotate,
+			Reason:          reason,
+			IdleSec:         in.IdleSec,
+			EffectiveTTLSec: effTTL,
+			HitProb:         hitProb,
+		}
+	}
+
+	if !in.AutoRotateEnabled {
+		return decision(false, "auto_rotate_disabled")
+	}
+	if in.IdleSec <= 0 {
+		return decision(false, "active_session")
+	}
+	if in.CurrentContextTokens < in.MinRotateTokens {
+		return decision(false, "below_min_rotate_tokens")
+	}
+	if in.EstSeedTokens > 0 && in.CurrentContextTokens < int(float64(in.EstSeedTokens)*1.5) {
+		return decision(false, "insufficient_token_savings")
+	}
+
+	// Never rotate while firmly inside known hot lower bound.
+	if in.Profile.LowerBoundSec > 0 && in.IdleSec < in.Profile.LowerBoundSec {
+		return decision(false, "cache_hot_lower_bound")
+	}
+
+	// Clearly expired relative to effective TTL.
+	if in.IdleSec >= effTTL {
+		return decision(true, "cache_expired")
+	}
+
+	// Uncertain zone: compare expected token cost of keeping vs rotating.
+	inUncertainZone := in.Profile.UpperBoundSec > 0 &&
+		in.IdleSec >= in.Profile.LowerBoundSec &&
+		in.IdleSec < in.Profile.UpperBoundSec
+	if inUncertainZone && hitProb < uncertainRotateProb {
+		cCur := float64(in.CurrentContextTokens)
+		cSeed := float64(in.EstSeedTokens)
+		expectedKeep := hitProb*(keepCachedCostFactor*cCur) + (1.0-hitProb)*(missWriteCostFactor*cCur)
+		expectedRotate := missWriteCostFactor * cSeed
+		if expectedRotate < expectedKeep {
+			return decision(true, "cost_optimal_uncertain_zone")
+		}
+	}
+
+	return decision(false, "cache_likely_warm")
+}
+
+func sigmoid(x float64) float64 {
+	if x >= 0 {
+		z := math.Exp(-x)
+		return 1.0 / (1.0 + z)
+	}
+	z := math.Exp(x)
+	return z / (1.0 + z)
+}

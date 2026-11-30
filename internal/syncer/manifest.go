@@ -18,7 +18,7 @@ import (
 	"bot-hub/internal/state"
 )
 
-const MaxSyncFileSize = 25 * 1024 * 1024 // 25 MiB
+const MaxSyncFileSize = 50 * 1024 * 1024 // 50 MiB
 
 // FileEntry describes a single syncable file or deletion tombstone inside workspaces/ or media/.
 type FileEntry struct {
@@ -62,7 +62,7 @@ func ShouldSyncPath(relPath string) bool {
 		if seg == "" || seg == "." || seg == ".." {
 			return false
 		}
-		if seg == ".git" || seg == "node_modules" {
+		if seg == ".git" || seg == "node_modules" || strings.EqualFold(seg, ".pebble") {
 			return false
 		}
 		if seg == ".env" || strings.HasPrefix(seg, ".env.") {
@@ -122,7 +122,7 @@ func BuildManifest(projectRoot, hostID string, includeMedia bool) (*Manifest, er
 			}
 			rel := filepath.ToSlash(relOS)
 			if d.IsDir() {
-				if rel != r && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == ".DS_Store") {
+				if rel != r && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == ".DS_Store" || strings.EqualFold(d.Name(), ".pebble")) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -409,6 +409,16 @@ func ApplyRemoteFileEntry(
 				UpdatedBy: remote.UpdatedBy,
 				UpdatedAt: remote.UpdatedAt,
 			})
+			if conflictPath != "" {
+				_, _ = store.RecordSyncConflict(state.SyncConflict{
+					Path:         remote.Path,
+					LocalHost:    localHostID,
+					RemoteHost:   remote.UpdatedBy,
+					WinnerSHA:    remote.SHA256,
+					ConflictSHA:  rec.SHA256,
+					ConflictPath: conflictPath,
+				})
+			}
 			return true, conflictPath, nil
 		}
 
@@ -422,6 +432,16 @@ func ApplyRemoteFileEntry(
 		}
 		rec.VCJSON = mergedVC.MarshalJSONString()
 		_ = store.UpsertSyncFile(rec)
+		if conflictPath != "" {
+			_, _ = store.RecordSyncConflict(state.SyncConflict{
+				Path:         remote.Path,
+				LocalHost:    localHostID,
+				RemoteHost:   remote.UpdatedBy,
+				WinnerSHA:    rec.SHA256,
+				ConflictSHA:  remote.SHA256,
+				ConflictPath: conflictPath,
+			})
+		}
 		return false, conflictPath, nil
 	}
 }

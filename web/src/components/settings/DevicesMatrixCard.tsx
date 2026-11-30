@@ -1,0 +1,564 @@
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type {
+  ClusterHostView,
+  ClusterNodeView,
+  ClusterStatus,
+  ConfirmOptions,
+  ResolvedLang,
+  SyncConflictDetail,
+} from '../../types';
+import { api } from '../../lib/api';
+import { translate } from '../../lib/i18n';
+
+interface DevicesMatrixCardProps {
+  active: boolean;
+  lang: ResolvedLang;
+  onToast: (msg: string) => void;
+  onConfirm: (opts: ConfirmOptions) => void;
+  onOpenDesktopTarget: (target: string) => void;
+}
+
+interface CurveSpec {
+  id: string;
+  d: string;
+  active: boolean;
+  offline: boolean;
+  color?: string;
+}
+
+type SelectedDevice =
+  | { kind: 'host'; host: ClusterHostView }
+  | { kind: 'node'; node: ClusterNodeView };
+
+export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
+  active,
+  lang,
+  onToast,
+  onConfirm,
+  onOpenDesktopTarget,
+}) => {
+  const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+
+  const [status, setStatus] = useState<ClusterStatus | null>(null);
+  const [conflicts, setConflicts] = useState<SyncConflictDetail[]>([]);
+  const [selected, setSelected] = useState<SelectedDevice | null>(null);
+  const [conflictOpen, setConflictOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [curves, setCurves] = useState<CurveSpec[]>([]);
+  const [svgSize, setSvgSize] = useState({ w: 0, h: 0 });
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const hostRefs = useRef<Record<string, HTMLElement | null>>({});
+  const nodeRefs = useRef<Record<string, HTMLElement | null>>({});
+
+  const refresh = useCallback(async () => {
+    try {
+      const [cl, cf] = await Promise.all([
+        api<ClusterStatus>('/api/cluster/status'),
+        api<{ items?: SyncConflictDetail[] }>('/api/sync/conflicts?diff=1').catch(() => ({ items: [] })),
+      ]);
+      setStatus(cl);
+      setConflicts(cf.items || cl.conflicts || []);
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 10000);
+    return () => window.clearInterval(timer);
+  }, [active, refresh]);
+
+  const recomputeCurves = useCallback(() => {
+    const wrap = stageRef.current;
+    if (!wrap || !status) {
+      setCurves([]);
+      return;
+    }
+    const wr = wrap.getBoundingClientRect();
+    if (wr.width < 10 || wr.height < 10) return;
+    setSvgSize({ w: wr.width, h: wr.height });
+
+    const activeHost =
+      status.hosts.find((h) => h.hostId === status.activeHostId) || status.hosts[0];
+    if (!activeHost) {
+      setCurves([]);
+      return;
+    }
+    const srcEl = hostRefs.current[activeHost.hostId];
+    if (!srcEl) {
+      setCurves([]);
+      return;
+    }
+    const sr = srcEl.getBoundingClientRect();
+    const x0 = sr.right - wr.left;
+    const y0 = sr.top - wr.top + sr.height / 2;
+
+    const next: CurveSpec[] = [];
+    for (const node of status.nodes || []) {
+      const dstEl = nodeRefs.current[node.id];
+      if (!dstEl) continue;
+      const dr = dstEl.getBoundingClientRect();
+      const x1 = dr.left - wr.left;
+      const y1 = dr.top - wr.top + dr.height / 2;
+      if (x1 <= x0 + 8) continue;
+      const k = Math.max(24, (x1 - x0) * 0.45);
+      // Pure horizontal-tangent cubic Bézier curve per DESIGN.md & spec-ux-prototype.md.
+      const d = `M ${x0.toFixed(1)} ${y0.toFixed(1)} C ${(x0 + k).toFixed(1)} ${y0.toFixed(1)}, ${(x1 - k).toFixed(1)} ${y1.toFixed(1)}, ${x1.toFixed(1)} ${y1.toFixed(1)}`;
+      const activeBot = node.activeBots?.[0];
+      next.push({
+        id: node.id,
+        d,
+        active: Boolean(activeBot),
+        offline: !node.online,
+        color: activeBot?.color,
+      });
+    }
+    setCurves(next);
+  }, [status]);
+
+  useLayoutEffect(() => {
+    recomputeCurves();
+  }, [recomputeCurves]);
+
+  useEffect(() => {
+    const wrap = stageRef.current;
+    if (!wrap || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => recomputeCurves());
+    ro.observe(wrap);
+    return () => ro.disconnect();
+  }, [recomputeCurves]);
+
+  const moveHost = async (hostId: string, dir: -1 | 1) => {
+    if (!status) return;
+    const ids = status.hosts.map((h) => h.hostId);
+    const idx = ids.indexOf(hostId);
+    const nextIdx = idx + dir;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
+    [ids[idx], ids[nextIdx]] = [ids[nextIdx], ids[idx]];
+    setBusy(true);
+    try {
+      await api('/api/cluster/hosts/reorder', {
+        method: 'POST',
+        body: JSON.stringify({ hostIds: ids }),
+      });
+      await refresh();
+      onToast(t('devicesReordered'));
+    } catch {} finally {
+      setBusy(false);
+    }
+  };
+
+  const removeHost = (host: ClusterHostView) => {
+    onConfirm({
+      title: t('devicesRemoveHostConfirmTitle', { name: host.name }),
+      text: t('devicesRemoveHostConfirmDesc'),
+      okText: t('devicesRemoveHost'),
+      okClass: 'bad',
+      onOk: async () => {
+        setBusy(true);
+        try {
+          await api('/api/cluster/hosts/remove', {
+            method: 'POST',
+            body: JSON.stringify({ hostId: host.hostId, confirmLocalAuth: true }),
+          });
+          setSelected(null);
+          await refresh();
+          onToast(t('devicesRemoved'));
+        } catch {} finally {
+          setBusy(false);
+        }
+      },
+    });
+  };
+
+  const resolveConflict = async (
+    conflictId: string,
+    action: 'keep_local' | 'keep_conflict' | 'keep_both'
+  ) => {
+    setBusy(true);
+    try {
+      await api(`/api/sync/conflicts/${encodeURIComponent(conflictId)}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      });
+      await refresh();
+      onToast(t('devicesConflictResolved'));
+    } catch {} finally {
+      setBusy(false);
+    }
+  };
+
+  const syncNow = async () => {
+    setBusy(true);
+    try {
+      await api('/api/sync/now', { method: 'POST' });
+      await refresh();
+      onToast(t('devicesSyncDone'));
+    } catch {} finally {
+      setBusy(false);
+    }
+  };
+
+  if (!status) return null;
+
+  const activeHostObj =
+    status.hosts.find((h) => h.hostId === status.activeHostId) || status.hosts[0];
+  const hasPeers = status.hosts.length > 1;
+  const unresolvedCount = conflicts.filter((c) => c.status !== 'resolved').length;
+  const showStateBanner = Boolean(status.offline || unresolvedCount > 0);
+
+  return (
+    <>
+      <section className="set-card dev-matrix-card" id="devicesMatrixCard">
+        <div className="set-card-hd">
+          <h2>{t('devicesCardTitle')}</h2>
+          {hasPeers && (
+            <button
+              type="button"
+              className="mp"
+              disabled={busy}
+              onClick={() => void syncNow()}
+            >
+              {t('devicesSyncNow')}
+            </button>
+          )}
+        </div>
+
+        {showStateBanner && (
+          <div className="dev-state-note">
+            {status.offline && (
+              <div className="dev-state-row">
+                <span className="dev-state-dot busy" />
+                <span>{t('devicesRunningOffline')}</span>
+              </div>
+            )}
+            {unresolvedCount > 0 && (
+              <div className="dev-state-row">
+                <span className="dev-state-dot busy" />
+                <span>{t('devicesConflictBanner', { n: unresolvedCount })}</span>
+                <button
+                  type="button"
+                  className="mp"
+                  onClick={() => setConflictOpen(true)}
+                >
+                  {t('devicesViewConflict')}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="dev-matrix-stage" ref={stageRef}>
+          {svgSize.w > 0 && curves.length > 0 && (
+            <svg
+              className="dev-matrix-svg"
+              width={svgSize.w}
+              height={svgSize.h}
+              viewBox={`0 0 ${svgSize.w} ${svgSize.h}`}
+              aria-hidden="true"
+            >
+              {curves.map((c) => (
+                <path
+                  key={c.id}
+                  d={c.d}
+                  className={`dev-matrix-curve${c.active ? ' active' : ''}${c.offline ? ' offline' : ''}`}
+                  stroke={c.active && c.color ? c.color : undefined}
+                />
+              ))}
+            </svg>
+          )}
+
+          <div className="dev-matrix-col">
+            <div className="dev-matrix-col-hd">{t('devicesBotHosts')}</div>
+            <div className="dev-matrix-list">
+              {status.hosts.map((host, idx) => {
+                const isActive = host.hostId === status.activeHostId;
+                const isSel = selected?.kind === 'host' && selected.host.hostId === host.hostId;
+                const subText = !host.online
+                  ? t('devicesOfflineHost')
+                  : isActive
+                    ? t('devicesActiveHost')
+                    : t('devicesStandbyHost');
+                return (
+                  <div
+                    key={host.hostId}
+                    ref={(el) => {
+                      hostRefs.current[host.hostId] = el;
+                    }}
+                    className={`dev-chip${isActive ? ' active' : ''}${!host.online ? ' offline' : ''}${isSel ? ' selected' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="dev-chip-main"
+                      onClick={() => setSelected({ kind: 'host', host })}
+                    >
+                      <span className="dev-chip-rank">#{host.rank}</span>
+                      <span className="dev-chip-txt">
+                        <span className="dev-chip-name">{host.name}</span>
+                        <span className="dev-chip-sub">{subText}</span>
+                      </span>
+                      {isActive && <span className="dev-chip-port" aria-hidden="true" />}
+                    </button>
+                    {status.hosts.length > 1 && (
+                      <span className="dev-chip-reorder">
+                        <button
+                          type="button"
+                          className="dev-reorder-btn"
+                          disabled={busy || idx === 0}
+                          title={t('devicesMoveUp')}
+                          aria-label={t('devicesMoveUp')}
+                          onClick={() => void moveHost(host.hostId, -1)}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="dev-reorder-btn"
+                          disabled={busy || idx === status.hosts.length - 1}
+                          title={t('devicesMoveDown')}
+                          aria-label={t('devicesMoveDown')}
+                          onClick={() => void moveHost(host.hostId, 1)}
+                        >
+                          ↓
+                        </button>
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="dev-matrix-col">
+            <div className="dev-matrix-col-hd">{t('devicesOtherNodes')}</div>
+            <div className="dev-matrix-list">
+              {status.nodes.length === 0 ? (
+                <div className="dev-matrix-empty">{t('devicesNoOtherNodes')}</div>
+              ) : (
+                status.nodes.map((node) => {
+                  const isSel = selected?.kind === 'node' && selected.node.id === node.id;
+                  return (
+                    <div
+                      key={node.id}
+                      ref={(el) => {
+                        nodeRefs.current[node.id] = el;
+                      }}
+                      className={`dev-chip${!node.online ? ' offline' : ''}${isSel ? ' selected' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className="dev-chip-main"
+                        onClick={() => setSelected({ kind: 'node', node })}
+                      >
+                        <span className="dev-chip-txt">
+                          <span className="dev-chip-name">{node.name || node.id}</span>
+                          <span className="dev-chip-sub">
+                            {node.online
+                              ? [node.os, node.arch].filter(Boolean).join(' · ') || t('nodeConnected')
+                              : t('devicesOfflineHost')}
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+
+        {status.mobileClients.length > 0 && (
+          <div className="dev-mobile-bar">
+            <span className="dev-mobile-lbl">{t('devicesMobileEntries')}</span>
+            <div className="dev-mobile-pills">
+              {status.mobileClients.map((m) => (
+                <span key={m.deviceId} className="mp">
+                  {m.name}
+                </span>
+              ))}
+            </div>
+            {activeHostObj && (
+              <span className="dev-mobile-route">
+                {t('devicesConnectedTo', { host: activeHostObj.name })}
+              </span>
+            )}
+          </div>
+        )}
+      </section>
+
+      {(selected || conflictOpen) && (
+        <div
+          className="shade"
+          onClick={() => {
+            setSelected(null);
+            setConflictOpen(false);
+          }}
+        />
+      )}
+
+      {selected && (
+        <aside className="panel dev-drawer" role="dialog" aria-label={t('devicesDetailTitle')}>
+          <div className="panel-hd">
+            <h3>{selected.kind === 'host' ? selected.host.name : selected.node.name || selected.node.id}</h3>
+            <button
+              type="button"
+              className="ib"
+              aria-label={t('close')}
+              onClick={() => setSelected(null)}
+            >
+              ×
+            </button>
+          </div>
+          <div className="panel-body dev-drawer-body">
+            {selected.kind === 'host' ? (
+              <>
+                <div className="dev-drawer-sec">
+                  <div className="dev-drawer-lbl">{t('devicesRoleAndPriority')}</div>
+                  <div className="dev-drawer-val">
+                    {t('devicesPriorityRank', { rank: selected.host.rank })} ·{' '}
+                    {selected.host.hostId === status.activeHostId
+                      ? t('devicesActiveHost')
+                      : t('devicesStandbyHost')}
+                  </div>
+                </div>
+                <div className="dev-drawer-sec">
+                  <div className="dev-drawer-lbl">{t('devicesPeerControl')}</div>
+                  <div className="dev-drawer-val">
+                    {selected.host.allowPeerControl ? t('enabled') : t('disabled')}
+                  </div>
+                </div>
+                <div className="dev-drawer-acts">
+                  <button
+                    type="button"
+                    className="btn go"
+                    onClick={() => {
+                      const target = selected.host.isSelf ? 'local' : `host:${selected.host.hostId}`;
+                      setSelected(null);
+                      onOpenDesktopTarget(target);
+                    }}
+                  >
+                    {t('devicesOpenDesktop')}
+                  </button>
+                  {!selected.host.isSelf && (
+                    <button
+                      type="button"
+                      className="btn danger"
+                      disabled={busy}
+                      onClick={() => removeHost(selected.host)}
+                    >
+                      {t('devicesRemoveHost')}
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="dev-drawer-sec">
+                  <div className="dev-drawer-lbl">{t('devicesPermissions')}</div>
+                  <div className="dev-drawer-pills">
+                    {(selected.node.permissions || []).map((p) => (
+                      <span key={p} className="mp">
+                        {p}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                {selected.node.workspaces && selected.node.workspaces.length > 0 && (
+                  <div className="dev-drawer-sec">
+                    <div className="dev-drawer-lbl">{t('devicesWorkspaces')}</div>
+                    {selected.node.workspaces.map((ws) => (
+                      <div key={ws.id} className="dev-drawer-val">
+                        {ws.name} ({ws.path})
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {selected.node.online && (selected.node.permissions || []).includes('desktop') && (
+                  <div className="dev-drawer-acts">
+                    <button
+                      type="button"
+                      className="btn go"
+                      onClick={() => {
+                        const target = selected.node.id;
+                        setSelected(null);
+                        onOpenDesktopTarget(target);
+                      }}
+                    >
+                      {t('devicesOpenDesktop')}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </aside>
+      )}
+
+      {conflictOpen && (
+        <aside className="panel dev-drawer" role="dialog" aria-label={t('devicesConflictTitle')}>
+          <div className="panel-hd">
+            <h3>{t('devicesConflictTitle')}</h3>
+            <button
+              type="button"
+              className="ib"
+              aria-label={t('close')}
+              onClick={() => setConflictOpen(false)}
+            >
+              ×
+            </button>
+          </div>
+          <div className="panel-body dev-drawer-body">
+            {conflicts
+              .filter((c) => c.status !== 'resolved')
+              .map((c) => (
+                <div key={c.conflictId} className="dev-conflict-item">
+                  <div className="dev-conflict-path">{c.path}</div>
+                  <div className="dev-conflict-cards">
+                    <div className="dev-conflict-ver">
+                      <div className="dev-conflict-ver-hd">
+                        <span>{t('devicesConflictLocal')}</span>
+                        <button
+                          type="button"
+                          className="mp"
+                          disabled={busy}
+                          onClick={() => void resolveConflict(c.conflictId, 'keep_local')}
+                        >
+                          {t('devicesKeepLocal')}
+                        </button>
+                      </div>
+                      <pre className="dev-conflict-pre">{c.localPreview || '—'}</pre>
+                    </div>
+                    <div className="dev-conflict-ver">
+                      <div className="dev-conflict-ver-hd">
+                        <span>
+                          {t('devicesConflictRemote', { host: c.remoteHost || 'peer' })}
+                        </span>
+                        <button
+                          type="button"
+                          className="mp"
+                          disabled={busy}
+                          onClick={() => void resolveConflict(c.conflictId, 'keep_conflict')}
+                        >
+                          {t('devicesKeepConflict')}
+                        </button>
+                      </div>
+                      <pre className="dev-conflict-pre">{c.conflictPreview || '—'}</pre>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={() => void resolveConflict(c.conflictId, 'keep_both')}
+                  >
+                    {t('devicesKeepBoth')}
+                  </button>
+                </div>
+              ))}
+          </div>
+        </aside>
+      )}
+    </>
+  );
+};

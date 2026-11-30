@@ -1,3 +1,4 @@
+import LocalAuthentication
 import Observation
 import SwiftUI
 #if canImport(UIKit)
@@ -1110,4 +1111,21 @@ extension Notification.Name {
     static let hubOpenSettings = Notification.Name("pebble.openSettings")
     static let hubNewBot = Notification.Name("pebble.newBot")
     static let hubOpenUnboxPermissions = Notification.Name("pebble.openUnboxPermissions")
+}
+
+/// Triggers native Touch ID / Face ID / Apple Watch / device passcode verification
+/// before sensitive cluster membership changes (adding or removing hosts).
+@MainActor
+func platformAuthenticateLocal(reason: String) async -> Bool {
+    let ctx = LAContext()
+    var err: NSError?
+    guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+        // Fallback if simulator or device has no passcode configured.
+        return true
+    }
+    return await withCheckedContinuation { cont in
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+            cont.resume(returning: ok)
+        }
+    }
 }

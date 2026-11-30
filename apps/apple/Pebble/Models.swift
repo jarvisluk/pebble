@@ -14,10 +14,202 @@ struct ServerInfo: Codable, Equatable {
     var capabilities: [String]?
 }
 
+struct SessionContextConfig: Codable, Equatable, Hashable {
+    var autoRotate: Bool?
+    var recentMessages: Int?
+    var minRotateTokens: Int?
+    var seedMaxChars: Int?
+    var fallbackTtlSec: Int?
+    var showContextStats: Bool?
+}
+
 struct SessionRecord: Codable, Hashable {
     var sessionId: String?
     var turnCount: Int?
     var totalCostUsd: Double?
+    var lastCacheReadTokens: Int?
+    var lastCacheWriteTokens: Int?
+    var lastContextTokens: Int?
+    var lastCacheTouchAt: String?
+    var effectiveTtlSec: Int?
+    var provider: String?
+}
+
+struct ContextRotationRecord: Codable, Equatable, Hashable, Identifiable {
+    var id: String
+    var botId: String
+    var oldSessionId: String?
+    var newSessionId: String?
+    var harness: String?
+    var provider: String?
+    var model: String?
+    var reason: String
+    var idleSec: Int
+    var effectiveTtlSec: Int
+    var hitProb: Double
+    var prevContextTokens: Int
+    var seedMessages: Int
+    var seedChars: Int
+    var memorySnapshotChars: Int
+    var estSeedTokens: Int
+    var actualFirstTurnContextTokens: Int
+    var savedTokens: Int
+    var createdAt: String
+    var completedAt: String?
+
+    init(
+        id: String,
+        botId: String = "",
+        oldSessionId: String? = nil,
+        newSessionId: String? = nil,
+        harness: String? = nil,
+        provider: String? = nil,
+        model: String? = nil,
+        reason: String = "",
+        idleSec: Int = 0,
+        effectiveTtlSec: Int = 0,
+        hitProb: Double = 0,
+        prevContextTokens: Int = 0,
+        seedMessages: Int = 0,
+        seedChars: Int = 0,
+        memorySnapshotChars: Int = 0,
+        estSeedTokens: Int = 0,
+        actualFirstTurnContextTokens: Int = 0,
+        savedTokens: Int = 0,
+        createdAt: String = "",
+        completedAt: String? = nil
+    ) {
+        self.id = id
+        self.botId = botId
+        self.oldSessionId = oldSessionId
+        self.newSessionId = newSessionId
+        self.harness = harness
+        self.provider = provider
+        self.model = model
+        self.reason = reason
+        self.idleSec = idleSec
+        self.effectiveTtlSec = effectiveTtlSec
+        self.hitProb = hitProb
+        self.prevContextTokens = prevContextTokens
+        self.seedMessages = seedMessages
+        self.seedChars = seedChars
+        self.memorySnapshotChars = memorySnapshotChars
+        self.estSeedTokens = estSeedTokens
+        self.actualFirstTurnContextTokens = actualFirstTurnContextTokens
+        self.savedTokens = savedTokens
+        self.createdAt = createdAt
+        self.completedAt = completedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, botId, oldSessionId, newSessionId, harness, provider, model, reason
+        case idleSec, effectiveTtlSec, hitProb, prevContextTokens
+        case seedMessages, seedChars, memorySnapshotChars, estSeedTokens
+        case actualFirstTurnContextTokens, savedTokens, createdAt, completedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let strId = try? c.decode(String.self, forKey: .id) {
+            id = strId
+        } else if let intId = try? c.decode(Int64.self, forKey: .id) {
+            id = String(intId)
+        } else {
+            id = UUID().uuidString
+        }
+        botId = (try? c.decodeIfPresent(String.self, forKey: .botId)) ?? ""
+        oldSessionId = try? c.decodeIfPresent(String.self, forKey: .oldSessionId)
+        newSessionId = try? c.decodeIfPresent(String.self, forKey: .newSessionId)
+        harness = try? c.decodeIfPresent(String.self, forKey: .harness)
+        provider = try? c.decodeIfPresent(String.self, forKey: .provider)
+        model = try? c.decodeIfPresent(String.self, forKey: .model)
+        reason = (try? c.decodeIfPresent(String.self, forKey: .reason)) ?? ""
+        idleSec = (try? c.decodeIfPresent(Int.self, forKey: .idleSec)) ?? 0
+        effectiveTtlSec = (try? c.decodeIfPresent(Int.self, forKey: .effectiveTtlSec)) ?? 0
+        hitProb = (try? c.decodeIfPresent(Double.self, forKey: .hitProb)) ?? 0
+        prevContextTokens = (try? c.decodeIfPresent(Int.self, forKey: .prevContextTokens)) ?? 0
+        seedMessages = (try? c.decodeIfPresent(Int.self, forKey: .seedMessages)) ?? 0
+        seedChars = (try? c.decodeIfPresent(Int.self, forKey: .seedChars)) ?? 0
+        memorySnapshotChars = (try? c.decodeIfPresent(Int.self, forKey: .memorySnapshotChars)) ?? 0
+        estSeedTokens = (try? c.decodeIfPresent(Int.self, forKey: .estSeedTokens)) ?? 0
+        actualFirstTurnContextTokens = (try? c.decodeIfPresent(Int.self, forKey: .actualFirstTurnContextTokens)) ?? 0
+        savedTokens = (try? c.decodeIfPresent(Int.self, forKey: .savedTokens)) ?? 0
+        createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
+        completedAt = try? c.decodeIfPresent(String.self, forKey: .completedAt)
+    }
+
+    var effectiveNewTokens: Int {
+        actualFirstTurnContextTokens > 0 ? actualFirstTurnContextTokens : estSeedTokens
+    }
+
+    var isEstimatedNewTokens: Bool {
+        actualFirstTurnContextTokens <= 0 && estSeedTokens > 0
+    }
+
+    var effectiveSavedTokens: Int {
+        if savedTokens > 0 { return savedTokens }
+        if prevContextTokens > 0 && effectiveNewTokens > 0 {
+            return max(0, prevContextTokens - effectiveNewTokens)
+        }
+        return 0
+    }
+}
+
+struct ContextStatsSummary: Codable, Equatable {
+    var days: Int
+    var botId: String?
+    var totalCacheHitRate: Double
+    var cacheHitCount: Int
+    var cacheEvalCount: Int
+    var rotationCount: Int
+    var completedRotationCount: Int
+    var avgFirstTurnContextTokens: Int
+    var totalSavedTokens: Int
+    var recentRotations: [ContextRotationRecord]
+
+    init(
+        days: Int = 30,
+        botId: String? = nil,
+        totalCacheHitRate: Double = 0,
+        cacheHitCount: Int = 0,
+        cacheEvalCount: Int = 0,
+        rotationCount: Int = 0,
+        completedRotationCount: Int = 0,
+        avgFirstTurnContextTokens: Int = 0,
+        totalSavedTokens: Int = 0,
+        recentRotations: [ContextRotationRecord] = []
+    ) {
+        self.days = days
+        self.botId = botId
+        self.totalCacheHitRate = totalCacheHitRate
+        self.cacheHitCount = cacheHitCount
+        self.cacheEvalCount = cacheEvalCount
+        self.rotationCount = rotationCount
+        self.completedRotationCount = completedRotationCount
+        self.avgFirstTurnContextTokens = avgFirstTurnContextTokens
+        self.totalSavedTokens = totalSavedTokens
+        self.recentRotations = recentRotations
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case days, botId, totalCacheHitRate, cacheHitCount, cacheEvalCount
+        case rotationCount, completedRotationCount, avgFirstTurnContextTokens
+        case totalSavedTokens, recentRotations
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        days = (try? c.decodeIfPresent(Int.self, forKey: .days)) ?? 30
+        botId = try? c.decodeIfPresent(String.self, forKey: .botId)
+        totalCacheHitRate = (try? c.decodeIfPresent(Double.self, forKey: .totalCacheHitRate)) ?? 0
+        cacheHitCount = (try? c.decodeIfPresent(Int.self, forKey: .cacheHitCount)) ?? 0
+        cacheEvalCount = (try? c.decodeIfPresent(Int.self, forKey: .cacheEvalCount)) ?? 0
+        rotationCount = (try? c.decodeIfPresent(Int.self, forKey: .rotationCount)) ?? 0
+        completedRotationCount = (try? c.decodeIfPresent(Int.self, forKey: .completedRotationCount)) ?? 0
+        avgFirstTurnContextTokens = (try? c.decodeIfPresent(Int.self, forKey: .avgFirstTurnContextTokens)) ?? 0
+        totalSavedTokens = (try? c.decodeIfPresent(Int.self, forKey: .totalSavedTokens)) ?? 0
+        recentRotations = (try? c.decodeIfPresent([ContextRotationRecord].self, forKey: .recentRotations)) ?? []
+    }
 }
 
 struct BotStatus: Codable, Identifiable, Hashable {
@@ -38,6 +230,7 @@ struct BotStatus: Codable, Identifiable, Hashable {
     var busy: Bool?
     var queued: Int?
     var session: SessionRecord?
+    var sessionContext: SessionContextConfig?
     var instructions: String?
     var latestStage: StageRef?
 
@@ -74,6 +267,11 @@ struct ChatMessage: Codable, Identifiable, Hashable {
     var tools: [String]?
     var durationMs: Double?
     var costUsd: Double?
+    var contextTokens: Int?
+    var cacheReadTokens: Int?
+    var cacheWriteTokens: Int?
+    var cacheHitRate: Double?
+    var rotation: ContextRotationRecord?
 
     var body: String { text ?? "" }
 }
@@ -298,6 +496,7 @@ struct SettingsData: Codable {
     var sharedUserMd: String?
     var harnesses: [HarnessInfo]?
     var memory: MemoryConfig?
+    var sessionContext: SessionContextConfig?
 }
 
 struct TailcatStatus: Codable {
@@ -736,10 +935,126 @@ struct ActiveDesktopTarget: Codable, Equatable {
     var expiresAt: String?
 }
 
+struct DesktopMachineVirtualScreen: Decodable, Identifiable, Hashable {
+    var id: String
+    var canonicalId: String?
+    var slot: String?
+    var name: String?
+    var powerState: String?
+    var boundBotIds: [String]?
+    var screen: ScreenState?
+}
+
+struct DesktopMachine: Decodable, Identifiable, Hashable {
+    var machineId: String
+    var kind: String?
+    var hostId: String?
+    var nodeId: String?
+    var priority: Int?
+    var roleState: String?
+    var name: String?
+    var os: String?
+    var arch: String?
+    var online: Bool?
+    var powerState: String?
+    var capabilities: [String]?
+    var primaryTargetId: String?
+    var canonicalId: String?
+    var boundBotIds: [String]?
+    var screen: ScreenState?
+    var virtualScreens: [DesktopMachineVirtualScreen]?
+
+    var id: String { primaryTargetId ?? machineId }
+    var displayName: String { (name ?? "").isEmpty ? id : name! }
+}
+
 struct TargetsResp: Decodable {
+    var clusterActiveHostId: String?
+    var machines: [DesktopMachine]?
     var targets: [DesktopTarget]?
     var activeTarget: ActiveDesktopTarget?
     var takeovers: [TakeoverRequest]?
+}
+
+struct ClusterBotBadge: Decodable, Identifiable, Hashable {
+    var id: String
+    var name: String?
+    var avatar: String?
+    var color: String?
+}
+
+struct ClusterHostView: Decodable, Identifiable, Hashable {
+    var hostId: String
+    var name: String
+    var os: String?
+    var arch: String?
+    var priority: Int
+    var rank: Int
+    var isSelf: Bool
+    var roleState: String
+    var online: Bool
+    var lastSyncAt: String?
+    var allowPeerView: Bool?
+    var allowPeerControl: Bool?
+    var activeBots: [ClusterBotBadge]?
+
+    var id: String { hostId }
+}
+
+struct ClusterNodeView: Decodable, Identifiable, Hashable {
+    var id: String
+    var name: String?
+    var os: String?
+    var arch: String?
+    var online: Bool
+    var permissions: [String]?
+    var workspaces: [NodeWorkspace]?
+    var maxPermissionMode: String?
+    var activeBots: [ClusterBotBadge]?
+
+    var displayName: String { (name ?? "").isEmpty ? id : name! }
+}
+
+struct ClusterMobileView: Decodable, Identifiable, Hashable {
+    var deviceId: String
+    var name: String
+    var platform: String
+    var connectedHost: String?
+    var lastSeenAt: String?
+
+    var id: String { deviceId }
+}
+
+struct SyncConflictDetail: Decodable, Identifiable, Hashable {
+    var conflictId: String
+    var path: String
+    var localHost: String?
+    var remoteHost: String?
+    var conflictPath: String
+    var status: String
+    var resolution: String?
+    var createdAt: String
+    var localPreview: String?
+    var conflictPreview: String?
+
+    var id: String { conflictId }
+}
+
+struct SyncConflictsResp: Decodable {
+    var items: [SyncConflictDetail]?
+}
+
+struct ClusterStatus: Decodable, Equatable {
+    var selfHostId: String
+    var activeHostId: String
+    var roleState: String
+    var offline: Bool?
+    var hosts: [ClusterHostView]
+    var nodes: [ClusterNodeView]
+    var mobileClients: [ClusterMobileView]
+    var conflicts: [SyncConflictDetail]?
+    var lastMergeSummary: String?
+    var lastMergedAt: String?
 }
 
 struct ActiveTargetResp: Decodable {
@@ -853,6 +1168,7 @@ enum StageKind: String, Codable, Hashable {
     case files
     case file
     case desktop
+    case desktopGrid = "desktop_grid"
     case task
     case browser
     case artifact
@@ -954,4 +1270,76 @@ struct UpdateStatus: Codable, Equatable {
     var error: String?
     var errorCode: String?
     var config: UpdateConfig
+}
+
+struct CacheWindowProfile: Codable, Identifiable, Hashable {
+    var profileKey: String
+    var harness: String
+    var provider: String?
+    var model: String
+    var status: String?
+    var lowerBoundSec: Int?
+    var upperBoundSec: Int?
+    var estimatedTtlSec: Int?
+    var confidence: Double?
+    var sampleCount: Int?
+    var lastProbedAt: String?
+    var lastObservedAt: String?
+    var updatedAt: String?
+
+    var id: String { profileKey }
+
+    var effectiveStatus: String {
+        let s = (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? "unknown" : s
+    }
+
+    var displayTarget: String {
+        let prov = (provider ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return prov.isEmpty ? model : "\(prov) / \(model)"
+    }
+}
+
+struct CacheProbeJob: Codable, Identifiable, Hashable {
+    var profileKey: String
+    var harness: String
+    var provider: String?
+    var model: String
+    var phase: String?
+    var step: Int?
+    var lowerBoundSec: Int?
+    var upperBoundSec: Int?
+    var startedAt: String?
+    var message: String?
+    var error: String?
+
+    var id: String { profileKey }
+
+    var effectivePhase: String {
+        let p = (phase ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return p.isEmpty ? "smoke" : p
+    }
+
+    var isTerminal: Bool {
+        let p = effectivePhase
+        return p == "done" || p == "error" || p == "cancelled"
+    }
+
+    var displayTarget: String {
+        let prov = (provider ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return prov.isEmpty ? model : "\(prov) / \(model)"
+    }
+}
+
+struct CacheWindowsResponse: Decodable {
+    var profiles: [CacheWindowProfile]?
+    var activeProbes: [CacheProbeJob]?
+}
+
+struct CacheProbeCancelResp: Decodable {
+    var cancelled: Bool?
+}
+
+struct CacheProfileDeleteResp: Decodable {
+    var deleted: Bool?
 }

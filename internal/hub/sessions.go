@@ -166,3 +166,24 @@ func (h *Hub) RecallSession(callerBotID string, opts state.RecallOptions) (*stat
 	}
 	return res, nil
 }
+
+// SearchHistory searches cross-session message history while enforcing PrivateSessions isolation.
+func (h *Hub) SearchHistory(callerBotID string, opts state.HistorySearchOptions) (*state.HistorySearchResult, error) {
+	if h.store == nil {
+		return &state.HistorySearchResult{
+			Query: strings.TrimSpace(opts.Query),
+			Hits:  []state.HistoryHit{},
+		}, nil
+	}
+	callerBotID = strings.TrimSpace(callerBotID)
+	botFilter := strings.TrimSpace(opts.BotID)
+	if botFilter == "" && callerBotID != "" {
+		botFilter = callerBotID
+		opts.BotID = botFilter
+	}
+	if botFilter != "" && botFilter != "*" && h.isPrivateFor(botFilter, callerBotID) {
+		return nil, fmt.Errorf("%w: bot %q sessions are private", ErrForbidden, botFilter)
+	}
+	opts.ExcludedBotIDs = append(opts.ExcludedBotIDs, h.privateBotIDsExcept(callerBotID)...)
+	return h.store.SearchHistory(opts)
+}

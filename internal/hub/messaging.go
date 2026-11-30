@@ -46,11 +46,26 @@ func (h *Hub) appendMessage(msg state.ChatMessage) state.ChatMessage {
 	return saved
 }
 
-func (h *Hub) updateMessageMeta(msgID string, tools []string, durationMs int64, costUSD float64, inTok, outTok int) {
+func (h *Hub) updateMessageMeta(msgID string, tools []string, durationMs int64, costUSD float64, inTok, outTok int, cacheToks ...int) {
 	if msgID == "" || h.store == nil {
 		return
 	}
-	updated, ok, err := h.store.UpdateMessageMeta(msgID, tools, durationMs, costUSD, inTok, outTok)
+	updated, ok, err := h.store.UpdateMessageMeta(msgID, tools, durationMs, costUSD, inTok, outTok, cacheToks...)
+	if err != nil || !ok {
+		return
+	}
+	h.broadcast(Event{
+		Type:    "message_updated",
+		BotID:   updated.BotID,
+		Payload: updated,
+	})
+}
+
+func (h *Hub) updateMessageTurnMeta(msgID string, meta state.MessageTurnMeta) {
+	if msgID == "" || h.store == nil {
+		return
+	}
+	updated, ok, err := h.store.UpdateMessageTurnMeta(msgID, meta)
 	if err != nil || !ok {
 		return
 	}

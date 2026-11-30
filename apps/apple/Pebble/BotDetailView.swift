@@ -13,12 +13,17 @@ struct BotDetailView: View {
     @State private var previewUseFrame = false
     @State private var previewFrameImage: PlatformImage?
     @State private var previewFrameError = ""
+    @State private var selectedPreviewTarget: String? = nil
+    @State private var viewerClientId = "apple-side-\(UUID().uuidString.prefix(8))"
 
     private var previewStream: H264StreamController {
         hub.desktopStream.controller
     }
 
     private var effectiveTarget: String {
+        if let manual = selectedPreviewTarget, !manual.isEmpty {
+            return manual
+        }
         if let to = hub.takeovers.first(where: { $0.botId == botId }), let t = to.target, !t.isEmpty {
             return t
         }
@@ -52,9 +57,39 @@ struct BotDetailView: View {
         return min(max(raw, 1.25), 2.2)
     }
 
+    private var currentBot: BotStatus? {
+        hub.bots.first { $0.id == botId }
+    }
+
+    @ViewBuilder
+    private var botContextSummaryCard: some View {
+        if hub.showContextStatsInChat,
+           let session = currentBot?.session,
+           (session.lastContextTokens ?? 0) > 0 {
+            let ttl = session.effectiveTtlSec ?? hub.settings?.sessionContext?.fallbackTtlSec ?? 300
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(hub.t("ctxCurrentContext"))
+                        .font(.system(size: AppFont.secondary, weight: .semibold))
+                        .foregroundStyle(p.text)
+                    Spacer(minLength: 8)
+                    ContextWaterlineBadge(session: session)
+                }
+                Text(hub.t("ctxEffectiveTtl", ["ttl": formatContextDurationSec(ttl)]))
+                    .font(.system(size: AppFont.caption))
+                    .foregroundStyle(p.mute)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(p.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+    }
+
     private var panelScrollBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                botContextSummaryCard
                 desktopPreviewCard
                 RoutinesSection(botId: botId)
                 BotTasksSection(
@@ -89,10 +124,24 @@ struct BotDetailView: View {
             }
         }
         .task(id: botId) {
-            if hub.isConnected && hub.desktopTargets.isEmpty {
+            selectedPreviewTarget = nil
+            if hub.isConnected {
                 _ = try? await hub.refreshDesktopTargets()
             }
             try? await hub.fetchRoutines(botId)
+        }
+        .task(id: "\(botId)-\(hub.isConnected)-\(windowVisible)-\(effectiveTarget)-viewer") {
+            guard windowVisible, hub.isConnected else { return }
+            while !Task.isCancelled {
+                await hub.reportViewerFocus(
+                    clientId: viewerClientId,
+                    botId: botId,
+                    mode: "single",
+                    target: effectiveTarget,
+                    name: targetBadgeLabel
+                )
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+            }
         }
         .onChange(of: effectiveTarget) { _, nextTarget in
             previewUseFrame = false
@@ -131,6 +180,8 @@ struct BotDetailView: View {
         }
         .onDisappear {
             hub.desktopStream.release(owner: .sidebar, hub: hub, immediate: false)
+            let cid = viewerClientId
+            Task { await hub.reportViewerFocus(clientId: cid, clear: true) }
         }
     }
 
@@ -222,7 +273,43 @@ struct BotDetailView: View {
             .aspectRatio(previewAspectRatio, contentMode: .fit)
             .clipShape(shape)
             .overlay(alignment: .bottomLeading) {
-                if effectiveTarget != "local" {
+                if hub.desktopTargets.count > 1 {
+                    Menu {
+                        ForEach(hub.desktopTargets, id: \.id) { tr in
+                            let lbl = (tr.name?.isEmpty == false ? tr.name! : tr.id)
+                            Button {
+                                selectedPreviewTarget = tr.id
+                            } label: {
+                                if effectiveTarget == tr.id {
+                                    Label(lbl, systemImage: "checkmark")
+                                } else {
+                                    Text(lbl)
+                                }
+                            }
+                        }
+                        Divider()
+                        Button {
+                            let tab = StageStateOps.desktopGridTab(title: hub.t("stageAllScreens"))
+                            router.openStage(botId: botId, tab: tab, replaceNew: false)
+                        } label: {
+                            Label(hub.t("stageAllScreens"), systemImage: "square.grid.2x2")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(targetBadgeLabel)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: AppFont.caption - 2, weight: .semibold))
+                        }
+                        .font(.system(size: AppFont.caption, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.60), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(8)
+                } else if effectiveTarget != "local" {
                     Text(targetBadgeLabel)
                         .font(.system(size: AppFont.caption, weight: .medium))
                         .foregroundStyle(.white)

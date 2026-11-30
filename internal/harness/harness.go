@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,16 +14,101 @@ import (
 	"bot-hub/internal/config"
 )
 
+// StepUsage captures single LLM API step token usage inside a multi-step agent turn.
+type StepUsage struct {
+	InputTokens      int `json:"inputTokens,omitempty"`
+	OutputTokens     int `json:"outputTokens,omitempty"`
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
+}
+
+func (s StepUsage) totalInputTokens(includesCache bool) int {
+	if includesCache {
+		if s.CacheReadTokens > s.InputTokens {
+			return s.CacheReadTokens
+		}
+		return s.InputTokens
+	}
+	return s.InputTokens + s.CacheReadTokens + s.CacheWriteTokens
+}
+
 type Usage struct {
-	CostUSD         float64 `json:"costUsd,omitempty"`
-	InputTokens     int     `json:"inputTokens,omitempty"`
-	OutputTokens    int     `json:"outputTokens,omitempty"`
-	CacheReadTokens int     `json:"cacheReadTokens,omitempty"`
+	CostUSD            float64    `json:"costUsd,omitempty"`
+	InputTokens        int        `json:"inputTokens,omitempty"`
+	OutputTokens       int        `json:"outputTokens,omitempty"`
+	CacheReadTokens    int        `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens   int        `json:"cacheWriteTokens,omitempty"`
+	InputIncludesCache bool       `json:"inputIncludesCache,omitempty"`
+	Steps              int        `json:"steps,omitempty"`
+	FirstStep          *StepUsage `json:"firstStep,omitempty"`
+	LastStep           *StepUsage `json:"lastStep,omitempty"`
+	AggregatedOnly     bool       `json:"aggregatedOnly,omitempty"`
+}
+
+// RecordStep records a single LLM step's token counts into the cumulative turn
+// totals while preserving FirstStep (for prompt-cache hit/miss classification)
+// and LastStep (for true single-step context size).
+func (u *Usage) RecordStep(in, out, cacheRead, cacheWrite int) {
+	u.Steps++
+	step := StepUsage{
+		InputTokens:      in,
+		OutputTokens:     out,
+		CacheReadTokens:  cacheRead,
+		CacheWriteTokens: cacheWrite,
+	}
+	if u.FirstStep == nil {
+		first := step
+		u.FirstStep = &first
+	}
+	last := step
+	u.LastStep = &last
+	u.InputTokens += in
+	u.OutputTokens += out
+	u.CacheReadTokens += cacheRead
+	u.CacheWriteTokens += cacheWrite
+}
+
+// TotalInputTokens returns the cumulative input tokens across the turn
+// regardless of whether the underlying harness reports InputTokens inclusive of
+// cached input (e.g. Codex/OpenAI) or exclusive of cached input (e.g. Claude/Pi/OpenCode).
+func (u Usage) TotalInputTokens() int {
+	if u.InputIncludesCache {
+		if u.CacheReadTokens > u.InputTokens {
+			return u.CacheReadTokens
+		}
+		return u.InputTokens
+	}
+	return u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens
+}
+
+// ContextTokens returns the true single-step prompt size at the end of the turn
+// (LastStep when per-step usage was captured, falling back to TotalInputTokens).
+func (u Usage) ContextTokens() int {
+	if u.LastStep != nil {
+		return u.LastStep.totalInputTokens(u.InputIncludesCache)
+	}
+	return u.TotalInputTokens()
+}
+
+// FirstStepTelemetry returns Step 1 input/cache token counts for prompt-cache
+// classification. When a harness only emits a cumulative multi-step sum
+// (AggregatedOnly == true without FirstStep), exact is false so passive
+// learning skips potentially contaminated intra-turn tool-loop cache hits.
+func (u Usage) FirstStepTelemetry() (totalInput, cacheRead, cacheWrite int, exact bool) {
+	if u.FirstStep != nil {
+		return u.FirstStep.totalInputTokens(u.InputIncludesCache), u.FirstStep.CacheReadTokens, u.FirstStep.CacheWriteTokens, true
+	}
+	if u.AggregatedOnly {
+		return 0, 0, 0, false
+	}
+	return u.TotalInputTokens(), u.CacheReadTokens, u.CacheWriteTokens, true
 }
 
 type TurnResult struct {
 	BotID      string        `json:"botId"`
 	SessionID  string        `json:"sessionId"`
+	Provider   string        `json:"provider,omitempty"`
+	Model      string        `json:"model,omitempty"`
 	Text       string        `json:"text"`
 	Tools      []string      `json:"tools,omitempty"`
 	DurationMs int64         `json:"durationMs"`
@@ -87,6 +173,11 @@ type RunOptions struct {
 	Attachments              []Attachment
 	SessionID                string
 	Ephemeral                bool
+	// NoPool runs the turn in a dedicated unpooled process (terminated when the
+	// turn returns) while still honoring SessionID persistence/resume. Used by
+	// multi-turn isolated probes so they never leak idle processes or pollute a
+	// real bot's process pool.
+	NoPool                   bool
 	PermissionMode           string
 	PlatformInstructionsPath string
 	// MCPCommand/MCPEnv describe the bot-hub MCP server for harnesses that
@@ -171,6 +262,54 @@ type AgentLister interface {
 // or catalog should be restarted after CLI model/provider changes.
 type Reloader interface {
 	Reload()
+}
+
+// SessionCleaner is optionally implemented by harnesses that manage remote or
+// shared-process sessions and can clean up an isolated session (such as a probe).
+type SessionCleaner interface {
+	CleanupSession(ctx context.Context, sessionID string) error
+}
+
+// splitProviderModel extracts (provider, model) from "provider/model", or
+// ("", model) when no slash is present.
+func splitProviderModel(raw string) (provider, model string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ""
+	}
+	if p, m, ok := strings.Cut(s, "/"); ok && strings.TrimSpace(p) != "" && strings.TrimSpace(m) != "" {
+		return strings.TrimSpace(p), strings.TrimSpace(m)
+	}
+	return "", s
+}
+
+// providerFromBaseURL inspects envMaps (highest priority first) for envKey. If
+// set to a custom endpoint outside defaultDomain, it returns the lowercased
+// host (including port if specified) so proxies/relays map to distinct cache
+// profiles; otherwise it returns defaultProvider.
+func providerFromBaseURL(envKey, defaultProvider, defaultDomain string, envMaps ...map[string]string) string {
+	var raw string
+	for _, m := range envMaps {
+		if m == nil {
+			continue
+		}
+		if v := strings.TrimSpace(m[envKey]); v != "" {
+			raw = v
+			break
+		}
+	}
+	if raw == "" {
+		return defaultProvider
+	}
+	u, err := url.Parse(raw)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return defaultProvider
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Host))
+	if defaultDomain != "" && (host == defaultDomain || strings.HasSuffix(host, "."+defaultDomain)) {
+		return defaultProvider
+	}
+	return host
 }
 
 // ParseSlashCommand extracts a leading "/<name> [args]" from the first line of prompt.

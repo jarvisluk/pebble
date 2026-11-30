@@ -48,18 +48,24 @@ const (
 
 // Server capabilities advertised in GET /api/bots ("server") and GET /api/meta.
 const (
-	CapBotDesktopBinding   = "bot.desktop_binding"
-	CapBotBrowserIsolation = "bot.browser_isolation"
-	CapDesktopVirtualSlots = "desktop.virtual_slots"
-	CapDesktopPermissions  = "desktop.permissions"
-	CapDesktopWSH264       = "desktop.ws_h264"
-	CapDesktopWSHEVC       = "desktop.ws_hevc"
-	CapDesktopFramePolling = "desktop.frame_polling"
-	CapStageFiles          = "stage.files"
-	CapStageTabs           = "stage.tabs"
-	CapQuestions           = "questions"
-	CapRoutines            = "routines"
-	CapUpdateCheck         = "update.check"
+	CapBotDesktopBinding    = "bot.desktop_binding"
+	CapBotBrowserIsolation  = "bot.browser_isolation"
+	CapDesktopVirtualSlots  = "desktop.virtual_slots"
+	CapDesktopPermissions   = "desktop.permissions"
+	CapDesktopWSH264        = "desktop.ws_h264"
+	CapDesktopWSHEVC        = "desktop.ws_hevc"
+	CapDesktopFramePolling  = "desktop.frame_polling"
+	CapDesktopDirectoryV2   = "desktop.directory_v2"
+	CapDesktopGridWS        = "desktop.grid_ws"
+	CapDesktopControlV2     = "desktop.control_v2"
+	CapDesktopRemoteWSVideo = "desktop.remote_ws_video"
+	CapClusterFleet         = "cluster.fleet"
+	CapSyncV2               = "sync.v2"
+	CapStageFiles           = "stage.files"
+	CapStageTabs            = "stage.tabs"
+	CapQuestions            = "questions"
+	CapRoutines             = "routines"
+	CapUpdateCheck          = "update.check"
 )
 
 // Remote node capabilities advertised in POST /api/nodes/poll and WS hello.
@@ -164,14 +170,20 @@ func ServerCapabilities(virtualSupported bool) []string {
 	caps := []string{
 		CapBotBrowserIsolation,
 		CapBotDesktopBinding,
+		CapClusterFleet,
+		CapDesktopControlV2,
+		CapDesktopDirectoryV2,
 		CapDesktopFramePolling,
+		CapDesktopGridWS,
 		CapDesktopPermissions,
+		CapDesktopRemoteWSVideo,
 		CapDesktopWSH264,
 		CapDesktopWSHEVC,
 		CapQuestions,
 		CapRoutines,
 		CapStageFiles,
 		CapStageTabs,
+		CapSyncV2,
 		CapUpdateCheck,
 	}
 	if virtualSupported {

@@ -86,11 +86,14 @@ import ai.pebble.android.data.MemoryList
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.RoutineItem
 import ai.pebble.android.data.errText
+import ai.pebble.android.data.formatCacheDurationSec
 import ai.pebble.android.data.resolveDefaultModel
 import ai.pebble.android.ui.settings.ModelInputWithMenu
 import ai.pebble.android.ui.settings.localizedMemoryKind
 import ai.pebble.android.ui.settings.settingsHarnessList
 import ai.pebble.android.ui.chat.BotTasksBlock
+import ai.pebble.android.ui.chat.formatThermalPillLabel
+import ai.pebble.android.ui.chat.rememberContextThermal
 import ai.pebble.android.ui.desktop.DesktopStreamHub
 import ai.pebble.android.ui.desktop.DesktopStreamMeta
 import ai.pebble.android.ui.desktop.DesktopStreamOwner
@@ -101,6 +104,7 @@ import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.CardDivider
 import ai.pebble.android.ui.theme.ConfirmAlertDialog
 import ai.pebble.android.ui.theme.ConfirmItem
+import ai.pebble.android.ui.theme.ContextThermalPill
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
 import ai.pebble.android.ui.theme.PebbleDimens
@@ -128,9 +132,11 @@ fun BotDetailScreen(
     showClose: Boolean = true,
     onClose: () -> Unit,
     onOpenDesktop: (String) -> Unit,
+    onOpenAllScreens: (() -> Unit)? = null,
     onOpenTask: (BotTask) -> Unit,
 ) {
     val p = LocalPalette.current
+    val scope = rememberCoroutineScope()
 
     var err by remember(botId) { mutableStateOf("") }
     var previewConnected by remember(botId) { mutableStateOf(false) }
@@ -139,13 +145,14 @@ fun BotDetailScreen(
     var previewUseFrame by remember(botId) { mutableStateOf(false) }
     var previewBitmap by remember(botId) { mutableStateOf<ImageBitmap?>(null) }
     var previewFrameError by remember(botId) { mutableStateOf("") }
+    var selectedPreviewTarget by remember(botId) { mutableStateOf<String?>(null) }
+    var targetMenuOpen by remember(botId) { mutableStateOf(false) }
+    val viewerClientId = remember { "android-side-${java.util.UUID.randomUUID().toString().take(8)}" }
     var editingRoutine by remember(botId) { mutableStateOf<RoutineItem?>(null) }
     var creatingRoutine by remember(botId) { mutableStateOf(false) }
 
     LaunchedEffect(botId) {
-        if (store.desktopTargets.isEmpty()) {
-            runCatching { store.refreshDesktopTargets() }
-        }
+        runCatching { store.refreshDesktopTargets() }
         runCatching { store.fetchBotTasks(botId) }
         runCatching { store.fetchRoutines(botId) }
     }
@@ -171,7 +178,8 @@ fun BotDetailScreen(
         }
     }
 
-    val previewTarget = store.takeovers.firstOrNull { it.botId == botId }?.target?.takeIf { it.isNotEmpty() }
+    val previewTarget = selectedPreviewTarget?.takeIf { it.isNotEmpty() }
+        ?: store.takeovers.firstOrNull { it.botId == botId }?.target?.takeIf { it.isNotEmpty() }
         ?: store.bots.firstOrNull { it.id == botId }?.desktopTarget?.takeIf { it.isNotEmpty() }
         ?: store.activeDesktopTarget.target.takeIf { it.isNotEmpty() }
         ?: "local"
@@ -191,6 +199,26 @@ fun BotDetailScreen(
         }
         lifecycleOwner.lifecycle.addObserver(obs)
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    LaunchedEffect(botId, previewTarget, previewBadgeLabel, store.isConnected, isStarted) {
+        if (!store.isConnected || !isStarted) return@LaunchedEffect
+        while (isActive) {
+            store.reportViewerFocus(
+                clientId = viewerClientId,
+                botId = botId,
+                mode = "single",
+                target = previewTarget,
+                name = previewBadgeLabel,
+            )
+            delay(45_000L)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            scope.launch { store.reportViewerFocus(clientId = viewerClientId, clear = true) }
+        }
     }
 
     LaunchedEffect(previewTarget, previewStreamKey) {
@@ -286,6 +314,51 @@ fun BotDetailScreen(
                 }
             }
 
+            val detailBot = store.bots.firstOrNull { it.id == botId }
+            val detailThermal = if (store.showContextStatsInChat) {
+                rememberContextThermal(
+                    session = detailBot?.session,
+                    fallbackTtlSec = store.settings?.sessionContext?.fallbackTtlSec ?: 300,
+                )
+            } else {
+                null
+            }
+            if (detailThermal != null) {
+                SectionCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = store.t("ctxWaterlineLabel"),
+                                color = p.text,
+                                fontSize = PebbleFont.body,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            val ttlLabel = formatCacheDurationSec(detailThermal.ttlSec)
+                            if (ttlLabel.isNotEmpty()) {
+                                Text(
+                                    text = store.t("ctxWaterlineTtl", mapOf("ttl" to ttlLabel)),
+                                    color = p.mute,
+                                    fontSize = PebbleFont.caption,
+                                )
+                            }
+                        }
+                        ContextThermalPill(
+                            text = formatThermalPillLabel(store, detailThermal),
+                            hot = detailThermal.isHot,
+                        )
+                    }
+                }
+            }
+
             // Borderless Live Remote Desktop Thumbnail Preview
             if (store.isConnected && (shouldUsePreviewFrame || previewWsUrl.isNotEmpty())) {
                 val hasPreview = previewConnected || (shouldUsePreviewFrame && previewBitmap != null)
@@ -360,7 +433,71 @@ fun BotDetailScreen(
                             }
                         }
                     }
-                    if (previewTarget != "local") {
+                    if (store.desktopTargets.size > 1) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.60f))
+                                    .clickable { targetMenuOpen = true }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = previewBadgeLabel,
+                                    color = Color.White,
+                                    fontSize = PebbleFont.caption,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    painter = painterResource(PebbleIcons.ArrowDropDown),
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = targetMenuOpen,
+                                onDismissRequest = { targetMenuOpen = false },
+                                containerColor = p.card,
+                            ) {
+                                store.desktopTargets.forEach { tr ->
+                                    DropdownMenuItem(
+                                        text = { Text(tr.displayName, color = p.text, fontSize = PebbleFont.secondary) },
+                                        trailingIcon = {
+                                            if (previewTarget == tr.id) {
+                                                Icon(painterResource(PebbleIcons.Check), contentDescription = null, tint = p.text, modifier = Modifier.size(16.dp))
+                                            }
+                                        },
+                                        onClick = {
+                                            selectedPreviewTarget = tr.id
+                                            targetMenuOpen = false
+                                        },
+                                    )
+                                }
+                                if (onOpenAllScreens != null) {
+                                    HorizontalDivider(color = p.s2)
+                                    DropdownMenuItem(
+                                        text = { Text(store.t("stageAllScreens"), color = p.text, fontSize = PebbleFont.secondary) },
+                                        leadingIcon = {
+                                            Icon(painterResource(PebbleIcons.Devices), contentDescription = null, tint = p.text2, modifier = Modifier.size(16.dp))
+                                        },
+                                        onClick = {
+                                            targetMenuOpen = false
+                                            onOpenAllScreens()
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    } else if (previewTarget != "local") {
                         Text(
                             text = previewBadgeLabel,
                             color = Color.White,

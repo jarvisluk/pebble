@@ -266,3 +266,47 @@ func (h *Hub) SetDesktopWorker(harnessKind, model string) error {
 	h.cfg.DesktopModel = model
 	return nil
 }
+
+// SessionContextConfig returns the resolved hub-wide session context rotation
+// and seeding configuration with effective defaults filled in.
+func (h *Hub) SessionContextConfig() *config.SessionContextConfig {
+	h.lanesMu.RLock()
+	sc := h.cfg.SessionContext
+	h.lanesMu.RUnlock()
+
+	autoRotate := sc.IsAutoRotate()
+	recent := sc.EffectiveRecentMessages()
+	showStats := sc.ShouldShowContextStats()
+	return &config.SessionContextConfig{
+		AutoRotate:       &autoRotate,
+		RecentMessages:   &recent,
+		MinRotateTokens:  sc.EffectiveMinRotateTokens(),
+		SeedMaxChars:     sc.EffectiveSeedMaxChars(),
+		FallbackTTLSec:   sc.EffectiveFallbackTTLSec(),
+		ShowContextStats: &showStats,
+	}
+}
+
+// SetSessionContextConfig validates, merges, and persists hub-wide session context settings.
+func (h *Hub) SetSessionContextConfig(patch *config.SessionContextConfig) error {
+	if patch == nil {
+		return nil
+	}
+	if err := config.ValidateSessionContextConfig(patch); err != nil {
+		return err
+	}
+	h.lanesMu.Lock()
+	defer h.lanesMu.Unlock()
+
+	merged := h.cfg.SessionContext.Merge(patch)
+	if h.cfg.ConfigPath != "" {
+		if err := config.UpdateRaw(h.cfg, func(raw *config.HubConfig) error {
+			raw.SessionContext = raw.SessionContext.Merge(patch)
+			return nil
+		}); err != nil {
+			return fmt.Errorf("save config: %w", err)
+		}
+	}
+	h.cfg.SessionContext = merged
+	return nil
+}

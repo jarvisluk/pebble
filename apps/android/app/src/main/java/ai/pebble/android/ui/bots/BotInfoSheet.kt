@@ -79,8 +79,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.PebbleStore
+import ai.pebble.android.data.applyBotSessionContextPatch
 import ai.pebble.android.data.errText
 import ai.pebble.android.data.resolveDefaultModel
+import ai.pebble.android.ui.chat.formatThermalPillLabel
+import ai.pebble.android.ui.chat.rememberContextThermal
 import ai.pebble.android.ui.settings.settingsHarnessList
 import ai.pebble.android.ui.desktop.H264SurfaceView
 import ai.pebble.android.ui.theme.BotAppearancePicker
@@ -89,6 +92,7 @@ import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.CardDivider
 import ai.pebble.android.ui.theme.ConfirmAlertDialog
 import ai.pebble.android.ui.theme.ConfirmItem
+import ai.pebble.android.ui.theme.ContextThermalPill
 import ai.pebble.android.ui.theme.LoadingContent
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
@@ -131,6 +135,7 @@ fun BotInfoSheet(
     var editHarness by remember(botId) { mutableStateOf("") }
     var editModel by remember(botId) { mutableStateOf("") }
     var editPrivate by remember(botId) { mutableStateOf(false) }
+    var editRecentMessages by remember(botId) { mutableStateOf("") }
     var editDesktopTarget by remember(botId) { mutableStateOf("") }
     var editBrowserMode by remember(botId) { mutableStateOf("") }
     var editPermMode by remember(botId) { mutableStateOf("auto") }
@@ -156,9 +161,15 @@ fun BotInfoSheet(
         ph.ifEmpty { store.t("inheritDefaultPh") }
     }
 
-    val dirty = remember(active, detail, editName, editDesc, editAvatar, editColor, editHarness, editModel, editPrivate, editDesktopTarget, editBrowserMode, editPermMode, editInst, canBindDesktop, canIsolateBrowser) {
+    val recentMessagesPlaceholder = remember(store.settings, store.langRevision) {
+        val globalN = (store.settings?.sessionContext?.recentMessages ?: 16).coerceIn(0, 100)
+        store.t("botRecentMessagesPh", mapOf("n" to globalN))
+    }
+
+    val dirty = remember(active, detail, editName, editDesc, editAvatar, editColor, editHarness, editModel, editPrivate, editRecentMessages, editDesktopTarget, editBrowserMode, editPermMode, editInst, canBindDesktop, canIsolateBrowser) {
         val activePerm = store.clampPermissionMode(active?.permissionMode, active?.harness)
         val baseModel = (if (active?.modelInherited == true) "" else active?.model.orEmpty()).trim()
+        val baseRecent = active?.sessionContext?.recentMessages?.toString().orEmpty()
         active != null && (
             editName != (active.name ?: botId) ||
                 editDesc != active.description.orEmpty() ||
@@ -167,6 +178,7 @@ fun BotInfoSheet(
                 editHarness != active.harness.orEmpty() ||
                 editModel.trim() != baseModel ||
                 editPrivate != (active.privateSessions == true) ||
+                editRecentMessages.trim() != baseRecent ||
                 (canBindDesktop && editDesktopTarget != active.desktopTarget.orEmpty()) ||
                 (canIsolateBrowser && editBrowserMode != active.browserMode.orEmpty()) ||
                 editPermMode != activePerm ||
@@ -220,6 +232,7 @@ fun BotInfoSheet(
         editModel = (if (d.modelInherited == true) "" else d.model.orEmpty()).trim()
         editInst = d.instructions.orEmpty()
         editPrivate = d.privateSessions == true
+        editRecentMessages = d.sessionContext?.recentMessages?.toString().orEmpty()
         editDesktopTarget = d.desktopTarget.orEmpty()
         editBrowserMode = d.browserMode.orEmpty()
         editPermMode = store.clampPermissionMode(d.permissionMode, d.harness)
@@ -238,6 +251,7 @@ fun BotInfoSheet(
         editModel = (if (src?.modelInherited == true) "" else src?.model.orEmpty()).trim()
         editInst = detail?.instructions.orEmpty()
         editPrivate = src?.privateSessions == true
+        editRecentMessages = src?.sessionContext?.recentMessages?.toString().orEmpty()
         editDesktopTarget = src?.desktopTarget.orEmpty()
         editBrowserMode = src?.browserMode.orEmpty()
         editPermMode = store.clampPermissionMode(src?.permissionMode, src?.harness)
@@ -274,6 +288,7 @@ fun BotInfoSheet(
                 )
                 if (canBindDesktop) payload["desktopTarget"] = editDesktopTarget
                 if (canIsolateBrowser) payload["browserMode"] = editBrowserMode
+                applyBotSessionContextPatch(payload, active?.sessionContext, editRecentMessages)
                 store.updateBot(botId, payload)
                 apply(store.botDetail(botId))
             } catch (e: Throwable) {
@@ -413,6 +428,33 @@ fun BotInfoSheet(
                     DetailRow(store.t("statTurns"), "${active?.session?.turnCount ?: 0}")
                     CardDivider()
                     DetailRow(store.t("statCost"), String.format(Locale.US, "$%.4f", active?.session?.totalCostUsd ?: 0.0))
+                    val infoThermal = if (store.showContextStatsInChat) {
+                        rememberContextThermal(
+                            session = active?.session,
+                            fallbackTtlSec = store.settings?.sessionContext?.fallbackTtlSec ?: 300,
+                        )
+                    } else {
+                        null
+                    }
+                    if (infoThermal != null) {
+                        CardDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = store.t("ctxWaterlineLabel"),
+                                color = p.text2,
+                                fontSize = PebbleFont.secondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            ContextThermalPill(
+                                text = formatThermalPillLabel(store, infoThermal),
+                                hot = infoThermal.isHot,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -450,6 +492,9 @@ fun BotInfoSheet(
                 onEditBrowserModeChange = { editBrowserMode = it },
                 editPrivate = editPrivate,
                 onEditPrivateChange = { editPrivate = it },
+                editRecentMessages = editRecentMessages,
+                onEditRecentMessagesChange = { editRecentMessages = it },
+                recentMessagesPlaceholder = recentMessagesPlaceholder,
                 editInst = editInst,
                 onEditInstChange = { editInst = it },
                 onClose = onClose,

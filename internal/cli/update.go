@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"bot-hub/internal/config"
 	"bot-hub/internal/desktophost"
+	"bot-hub/internal/pebbleapi"
 	"bot-hub/internal/protocol"
 	"bot-hub/internal/update"
 )
@@ -49,8 +49,8 @@ func resolveUpdateStateDir(co connOpts, cwd string) string {
 		cfgPath = config.LookupEnv("PEBBLE_CONFIG", "BOT_HUB_CONFIG")
 	}
 	if cfgPath == "" && strings.TrimSpace(cwd) != "" {
-		if ws := discoverWorkspaceContext(cwd); ws.cfg != "" {
-			cfgPath = ws.cfg
+		if ws := pebbleapi.DiscoverWorkspaceContext(cwd); ws.ConfigPath != "" {
+			cfgPath = ws.ConfigPath
 		}
 	}
 	if cfgPath != "" {
@@ -98,7 +98,7 @@ func syncUpdateConfigToRunningHub(ctx context.Context, co connOpts, cwd string, 
 	c := resolveClient(co, cwd)
 	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	body, err := c.DoJSON(sctx, http.MethodPatch, "/api/update/config", patch)
+	body, err := c.PatchUpdateConfig(sctx, patch)
 	if err != nil {
 		return nil, false
 	}
@@ -116,6 +116,9 @@ func runUpdateCheckCmd(ctx context.Context, args []string, cwd string, stdout, s
 	proxy := fs.String("proxy", "", "http(s):// or socks5:// proxy URL")
 	jsonOut := fs.Bool("json", false, "output result as JSON")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := resolveClient(co, cwd).Check(pebbleapi.CapUpdate, "update"); err != nil {
 		return err
 	}
 	if c := strings.ToLower(strings.TrimSpace(*ch)); c != "" && c != update.ChannelStable && c != update.ChannelPrerelease {
@@ -168,6 +171,9 @@ func runUpdateAutoCmd(ctx context.Context, args []string, cwd string, stdout, st
 	fs := newSubFlagSet("update auto", stderr, &co)
 	jsonOut := fs.Bool("json", false, "output result as JSON")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := resolveClient(co, cwd).Check(pebbleapi.CapUpdate, "update"); err != nil {
 		return err
 	}
 	pos := fs.Args()
@@ -229,6 +235,9 @@ func runUpdateChannelCmd(ctx context.Context, args []string, cwd string, stdout,
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := resolveClient(co, cwd).Check(pebbleapi.CapUpdate, "update"); err != nil {
+		return err
+	}
 	pos := fs.Args()
 	if len(pos) > 1 {
 		return errors.New("usage: pebble update channel [stable|prerelease]")
@@ -265,6 +274,9 @@ func runUpdateProxyCmd(ctx context.Context, args []string, cwd string, stdout, s
 	fs := newSubFlagSet("update proxy", stderr, &co)
 	jsonOut := fs.Bool("json", false, "output result as JSON")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := resolveClient(co, cwd).Check(pebbleapi.CapUpdate, "update"); err != nil {
 		return err
 	}
 	pos := fs.Args()

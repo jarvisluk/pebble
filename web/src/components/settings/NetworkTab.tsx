@@ -10,6 +10,7 @@ import type {
 import { api, CLIENT_PROTOCOL } from '../../lib/api';
 import { translate } from '../../lib/i18n';
 import { buildPairingLink, maskedPairingLink, stripLinkFragment } from '../../lib/pairing';
+import { DevicesMatrixCard } from './DevicesMatrixCard';
 
 interface NetworkTabProps {
   active: boolean;
@@ -267,6 +268,13 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
 
   return (
     <div id="sTabRemote" className="tab-pane tab-anim">
+      <DevicesMatrixCard
+        active={active}
+        lang={lang}
+        onToast={onToast}
+        onConfirm={onConfirm}
+        onOpenDesktopTarget={onOpenDesktopTarget}
+      />
       {localNode && (
         <section className="set-card" id="localNodeBox">
           <div className="set-card-hd">

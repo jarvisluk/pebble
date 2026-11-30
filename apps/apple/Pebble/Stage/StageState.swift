@@ -25,6 +25,8 @@ enum StageStateOps {
             return "doc.text"
         case .desktop:
             return "display"
+        case .desktopGrid:
+            return "square.grid.2x2"
         case .task:
             return "terminal"
         case .browser:
@@ -69,6 +71,16 @@ enum StageStateOps {
             title: resolvedTitle.isEmpty ? (base.isEmpty ? clean : base) : resolvedTitle,
             subtitle: clean.isEmpty ? nil : clean,
             path: clean,
+            closable: true
+        )
+    }
+
+    static func desktopGridTab(title: String) -> StageTab {
+        StageTab(
+            id: "desktop_grid",
+            kind: .desktopGrid,
+            rawKind: StageKind.desktopGrid.rawValue,
+            title: title,
             closable: true
         )
     }
@@ -146,6 +158,9 @@ enum StageStateOps {
                 botId: botId,
                 closable: ref.closable ?? true
             )
+        case .desktopGrid:
+            let rawTitle = (ref.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return desktopGridTab(title: rawTitle.isEmpty ? L.t("stageAllScreens") : rawTitle)
         case .desktop:
             let target = (ref.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let dest = target.isEmpty ? "local" : target

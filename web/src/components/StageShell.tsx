@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type {
   ActiveDesktopTarget,
   BotStatus,
@@ -19,6 +19,7 @@ import type {
 import { translate } from '../lib/i18n';
 import {
   type BotStageState,
+  createDesktopGridTab,
   createDesktopTab,
   createFileTab,
   createFilesTab,
@@ -27,8 +28,10 @@ import {
   ensureNonEmptyStageState,
 } from '../lib/stageTabs';
 import { botColor, contrastText } from '../lib/theme';
+import { api } from '../lib/api';
 import { ChatView } from './ChatView';
 import { DesktopStage } from './DesktopStage';
+import { DesktopGridPane, type GridLayoutMode } from './desktop/DesktopGridPane';
 import { WorkspaceFilesPane } from './WorkspaceFilesPane';
 import { StageExtensionPane } from './stage/StageExtensionPane';
 import { StageFilePreviewPane } from './stage/StageFilePreviewPane';
@@ -56,6 +59,8 @@ interface StageShellProps {
   approvals: PendingApproval[];
   questions: PendingQuestion[];
   harnesses?: HarnessInfo[];
+  showContextStats?: boolean;
+  fallbackCacheTtlSec?: number;
   lang: ResolvedLang;
   deskInputRef: React.RefObject<HTMLTextAreaElement | null>;
   stageInsert: { seq: number; botId: string; text: string } | null;
@@ -119,6 +124,8 @@ export const StageShell: React.FC<StageShellProps> = ({
   approvals,
   questions,
   harnesses,
+  showContextStats = false,
+  fallbackCacheTtlSec = 300,
   lang,
   deskInputRef,
   stageInsert,
@@ -157,6 +164,8 @@ export const StageShell: React.FC<StageShellProps> = ({
   showToast,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+  const [gridLayout, setGridLayout] = useState<GridLayoutMode>('grid');
+  const viewerClientIdRef = useRef(`web-${Math.random().toString(36).slice(2, 10)}`);
 
   const stageState = ensureNonEmptyStageState(botStageState, t);
   const activeTab =
@@ -164,6 +173,57 @@ export const StageShell: React.FC<StageShellProps> = ({
   const hasDesktopTab = stageState.tabs.some((x) => x.kind === 'desktop');
   const activeDesktopTarget =
     (activeTab?.kind === 'desktop' && activeTab.target) || deskTarget || 'local';
+
+  // Report current Stage screen focus so bots can inspect via `pebble desktop focus`.
+  useEffect(() => {
+    const clientId = viewerClientIdRef.current;
+    const isDesktop = deskOpen && activeTab?.kind === 'desktop';
+    const isGrid = deskOpen && activeTab?.kind === 'desktop_grid';
+    if (!isDesktop && !isGrid) {
+      api('/api/desktop/viewer', {
+        method: 'POST',
+        body: { clientId, clear: true },
+      }).catch(() => {});
+      return;
+    }
+    const sendFocus = () => {
+      const payload = isGrid
+        ? {
+            clientId,
+            botId: activeBotId || '',
+            mode: 'grid',
+            targets: [
+              'local',
+              ...nodes
+                .filter((n) => n.connected && (n.permissions || []).includes('desktop'))
+                .map((n) => n.id),
+            ],
+          }
+        : {
+            clientId,
+            botId: activeBotId || '',
+            mode: 'single',
+            target: activeDesktopTarget,
+            name:
+              activeTab?.title ||
+              nodes.find((n) => n.id === activeDesktopTarget)?.name ||
+              activeDesktopTarget,
+          };
+      api('/api/desktop/viewer', { method: 'POST', body: payload }).catch(() => {});
+    };
+    sendFocus();
+    const timer = window.setInterval(sendFocus, 45_000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [deskOpen, activeTab?.kind, activeTab?.title, activeDesktopTarget, activeBotId, nodes]);
+
+  useEffect(() => {
+    const clientId = viewerClientIdRef.current;
+    return () => {
+      api('/api/desktop/viewer', { method: 'POST', body: { clientId, clear: true } }).catch(() => {});
+    };
+  }, []);
   const activeBotTasks = activeBotId ? tasksMap[activeBotId] || [] : [];
   const activeTaskId =
     activeTab?.kind === 'task'
@@ -212,6 +272,8 @@ export const StageShell: React.FC<StageShellProps> = ({
             approvals={activeBotId ? approvals.filter((a) => a.botId === activeBotId) : []}
             questions={activeBotId ? questions.filter((q) => q.botId === activeBotId) : []}
             harnesses={harnesses}
+            showContextStats={showContextStats}
+            fallbackCacheTtlSec={fallbackCacheTtlSec}
             deskOpen={deskOpen}
             inDesktopSidebar
             lang={lang}
@@ -258,6 +320,10 @@ export const StageShell: React.FC<StageShellProps> = ({
           bots={bots}
           activeBotId={activeBotId || ''}
           lang={lang}
+          takeovers={takeovers}
+          showGridLayout={activeTab.kind === 'desktop_grid'}
+          gridLayout={gridLayout}
+          onChangeGridLayout={setGridLayout}
           onBack={() => setDeskOpen(false)}
           onToggleChat={() => setDeskChatOpen((v) => !v)}
           onSelectBot={(id) => void selectBot(id)}
@@ -268,6 +334,22 @@ export const StageShell: React.FC<StageShellProps> = ({
 
         {deskOpen && (
           <div className="stage-body">
+            {activeTab.kind === 'desktop_grid' && (
+              <div className="stage-pane-slot">
+                <DesktopGridPane
+                  active={deskOpen && activeTab.kind === 'desktop_grid'}
+                  layout={gridLayout}
+                  takeovers={takeovers}
+                  lang={lang}
+                  onTakeoversChange={setTakeovers}
+                  onOpenScreen={(target, label) => {
+                    setDeskTarget(target);
+                    onOpenStageTab(createDesktopTab(t, target, label), false);
+                  }}
+                />
+              </div>
+            )}
+
             {hasDesktopTab && (
               <div className="stage-pane-slot stage-desktop-slot" hidden={activeTab.kind !== 'desktop'}>
                 <DesktopStage
@@ -284,7 +366,10 @@ export const StageShell: React.FC<StageShellProps> = ({
                   supportsWS={supportsWS}
                   supportsHEVC={supportsHEVC}
                   onUnsupportedCap={onUnsupportedCap}
-                  onChangeTarget={(next) => void selectDesktopTarget(next)}
+                  onChangeTarget={(next) => {
+                    setDeskTarget(next);
+                    onOpenStageTab(createDesktopTab(t, next), false);
+                  }}
                   onActiveTargetSync={(next) => applyActiveDesktopTarget(next)}
                   onTakeoversChange={setTakeovers}
                   onResolveTakeover={handleResolveTakeover}
@@ -303,9 +388,11 @@ export const StageShell: React.FC<StageShellProps> = ({
                   nodes={nodes}
                   lang={lang}
                   onOpenFiles={() => onOpenStageTab(createFilesTab(t), true)}
-                  onOpenDesktop={() => {
-                    const target = activeBot?.desktopTarget || activeDeskTarget.target || 'local';
-                    onOpenStageTab(createDesktopTab(t, target), true);
+                  onOpenAllScreens={() => onOpenStageTab(createDesktopGridTab(t), true)}
+                  onOpenDesktop={(explicitTarget, label) => {
+                    const target = explicitTarget || activeBot?.desktopTarget || activeDeskTarget.target || 'local';
+                    setDeskTarget(target);
+                    onOpenStageTab(createDesktopTab(t, target, label), true);
                   }}
                   onOpenTask={(task) => onOpenStageTab(createTaskTab(task, t), true)}
                 />
@@ -372,6 +459,7 @@ export const StageShell: React.FC<StageShellProps> = ({
               activeTab.kind !== 'files' &&
               activeTab.kind !== 'file' &&
               activeTab.kind !== 'desktop' &&
+              activeTab.kind !== 'desktop_grid' &&
               activeTab.kind !== 'task' && (
                 <div className="stage-pane-slot">
                   <StageExtensionPane tab={activeTab} lang={lang} />

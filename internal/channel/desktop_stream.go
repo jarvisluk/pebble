@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -23,7 +24,8 @@ func (s *HTTPServer) handleDesktopFrame(w http.ResponseWriter, r *http.Request) 
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 
-	if spec.IsLocal() {
+	selfHostID := s.selfHostID()
+	if spec.IsLocalFor(selfHostID) {
 		eng, err := s.localDeskPool().ForSlot(spec.VirtualSlot)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -36,6 +38,37 @@ func (s *HTTPServer) handleDesktopFrame(w http.ResponseWriter, r *http.Request) 
 			if desktop.IsScreenRecordingDeniedError(err) {
 				status = http.StatusForbidden
 				payload["code"] = "screen_recording_denied"
+			}
+			writeJSON(w, status, payload)
+			return
+		}
+		writeJSON(w, http.StatusOK, fr)
+		return
+	}
+	if spec.IsPeerHost(selfHostID) {
+		q := url.Values{}
+		if spec.VirtualSlot != "" {
+			q.Set("slot", spec.VirtualSlot)
+		}
+		if winID != "" {
+			q.Set("windowId", winID)
+		}
+		if maxDim > 0 {
+			q.Set("maxDim", strconv.Itoa(maxDim))
+		}
+		if quality > 0 {
+			q.Set("quality", strconv.Itoa(quality))
+		}
+		var fr desktop.FrameResult
+		if err := s.callPeerDesktopJSON(ctx, spec.HostID, http.MethodGet, "/api/peer/desktop/frame?"+q.Encode(), nil, &fr); err != nil {
+			status := http.StatusBadRequest
+			payload := map[string]any{"error": err.Error()}
+			var pe *peerHTTPError
+			if errors.As(err, &pe) && pe.Status >= 400 {
+				status = pe.Status
+				if pe.Code != "" {
+					payload["code"] = pe.Code
+				}
 			}
 			writeJSON(w, status, payload)
 			return
@@ -83,12 +116,15 @@ func (s *HTTPServer) handleDesktopInput(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 
 	var err error
-	if spec.IsLocal() {
+	selfHostID := s.selfHostID()
+	if spec.IsLocalFor(selfHostID) {
 		var eng *desktop.Engine
 		eng, err = s.localDeskPool().ForSlot(spec.VirtualSlot)
 		if err == nil {
 			err = eng.SendInput(ctx, body.UnifiedInput)
 		}
+	} else if spec.IsPeerHost(selfHostID) {
+		err = s.callPeerDesktopJSON(ctx, spec.HostID, http.MethodPost, "/api/peer/desktop/input", withSlotInput(body.UnifiedInput, spec.VirtualSlot), nil)
 	} else {
 		if status, msg, reqCap, ok := s.checkRemoteDesktopCapability(spec.NodeID, spec.VirtualSlot, ""); !ok {
 			writeNodeUpgradeErr(w, status, msg, reqCap)
@@ -97,7 +133,16 @@ func (s *HTTPServer) handleDesktopInput(w http.ResponseWriter, r *http.Request) 
 		err = s.callRemoteDesktop(ctx, spec.NodeID, "desktop_input", withSlotInput(body.UnifiedInput, spec.VirtualSlot), 8*time.Second, nil)
 	}
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		status := http.StatusBadRequest
+		payload := map[string]any{"error": err.Error()}
+		var pe *peerHTTPError
+		if errors.As(err, &pe) && pe.Status >= 400 {
+			status = pe.Status
+			if pe.Code != "" {
+				payload["code"] = pe.Code
+			}
+		}
+		writeJSON(w, status, payload)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

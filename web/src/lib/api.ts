@@ -1,6 +1,9 @@
 import type {
   BotTask,
   BotTaskEvent,
+  CacheProbeJob,
+  CacheWindowsResponse,
+  ContextStatsSummary,
   MentionCandidate,
   MessageMedia,
   NodeInfo,
@@ -277,4 +280,45 @@ export async function rollbackTask(taskId: string, removeWorktree = false): Prom
     method: 'POST',
     body: { removeWorktree },
   });
+}
+
+export async function fetchCacheWindows(): Promise<CacheWindowsResponse> {
+  return api<CacheWindowsResponse>('/api/cache-windows');
+}
+
+export async function startCacheProbe(req: {
+  harness: string;
+  provider?: string;
+  model: string;
+  botId?: string;
+}): Promise<CacheProbeJob> {
+  return api<CacheProbeJob>('/api/cache-windows/probe', {
+    method: 'POST',
+    body: req,
+  });
+}
+
+export async function cancelCacheProbe(profileKey: string): Promise<{ cancelled: boolean }> {
+  return api<{ cancelled: boolean }>('/api/cache-windows/probe/cancel', {
+    method: 'POST',
+    body: { profileKey },
+  });
+}
+
+export async function deleteCacheWindowProfile(profileKey: string): Promise<{ deleted: boolean }> {
+  return api<{ deleted: boolean }>('/api/cache-windows/profile/delete', {
+    method: 'POST',
+    body: { profileKey },
+  });
+}
+
+export async function fetchContextStats(
+  opts: { botId?: string; days?: number; limit?: number } = {}
+): Promise<ContextStatsSummary> {
+  const qs = new URLSearchParams();
+  if (opts.botId) qs.set('botId', opts.botId);
+  if (typeof opts.days === 'number' && opts.days > 0) qs.set('days', String(opts.days));
+  if (typeof opts.limit === 'number' && opts.limit > 0) qs.set('limit', String(opts.limit));
+  const q = qs.toString();
+  return api<ContextStatsSummary>(`/api/context-stats${q ? `?${q}` : ''}`);
 }

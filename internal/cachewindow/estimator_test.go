@@ -1,0 +1,381 @@
+package cachewindow
+
+import (
+	"math"
+	"testing"
+	"time"
+)
+
+func TestClassifyHit(t *testing.T) {
+	tests := []struct {
+		name       string
+		prevCtx    int
+		totalIn    int
+		cacheRead  int
+		cacheWrite int
+		supported  bool
+		wantUsable bool
+		wantHit    bool
+		minRatio   float64
+		maxRatio   float64
+	}{
+		{
+			name:       "telemetry unsupported is unusable",
+			prevCtx:    10000,
+			totalIn:    10500,
+			cacheRead:  9000,
+			supported:  false,
+			wantUsable: false,
+			wantHit:    false,
+		},
+		{
+			name:       "small previous context is unusable",
+			prevCtx:    1024,
+			totalIn:    3000,
+			cacheRead:  900,
+			supported:  true,
+			wantUsable: false,
+			wantHit:    false,
+		},
+		{
+			name:       "small total input is unusable",
+			prevCtx:    4000,
+			totalIn:    1500,
+			cacheRead:  1200,
+			supported:  true,
+			wantUsable: false,
+			wantHit:    false,
+		},
+		{
+			name:       "zero cache read with sufficient tokens is clear miss",
+			prevCtx:    8000,
+			totalIn:    8500,
+			cacheRead:  0,
+			cacheWrite: 8500,
+			supported:  true,
+			wantUsable: true,
+			wantHit:    false,
+			minRatio:   0,
+			maxRatio:   0,
+		},
+		{
+			name:       "strong cache read is clear hit",
+			prevCtx:    8000,
+			totalIn:    8400,
+			cacheRead:  7600,
+			cacheWrite: 800,
+			supported:  true,
+			wantUsable: true,
+			wantHit:    true,
+			minRatio:   0.94,
+			maxRatio:   0.96,
+		},
+		{
+			name:       "tiny static prefix hit below 0.35 ratio is miss",
+			prevCtx:    20000,
+			totalIn:    20500,
+			cacheRead:  1200,
+			supported:  true,
+			wantUsable: true,
+			wantHit:    false,
+			minRatio:   0.05,
+			maxRatio:   0.07,
+		},
+		{
+			name:       "below 512 cache read tokens is miss even if ratio could be marginal",
+			prevCtx:    2048,
+			totalIn:    2048,
+			cacheRead:  500,
+			supported:  true,
+			wantUsable: true,
+			wantHit:    false,
+			minRatio:   0.24,
+			maxRatio:   0.25,
+		},
+		{
+			name:       "large new user turn still counts hit against previous context",
+			prevCtx:    4000,
+			totalIn:    14000,
+			cacheRead:  3600,
+			supported:  true,
+			wantUsable: true,
+			wantHit:    true,
+			minRatio:   0.89,
+			maxRatio:   0.91,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			usable, hit, ratio := ClassifyHit(tc.prevCtx, tc.totalIn, tc.cacheRead, tc.cacheWrite, tc.supported)
+			if usable != tc.wantUsable || hit != tc.wantHit {
+				t.Fatalf("ClassifyHit() = (usable=%v, hit=%v, ratio=%.3f), want (usable=%v, hit=%v)",
+					usable, hit, ratio, tc.wantUsable, tc.wantHit)
+			}
+			if usable && (ratio < tc.minRatio-1e-6 || ratio > tc.maxRatio+1e-6) {
+				t.Fatalf("ratio = %.4f, want in [%.4f, %.4f]", ratio, tc.minRatio, tc.maxRatio)
+			}
+		})
+	}
+}
+
+func TestRecomputeProfilePassiveRaisesAndLowersEstimate(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	// 1. Empty profile -> unknown.
+	empty := RecomputeProfile(nil, now)
+	if empty.Status != StatusUnknown || empty.EstimatedTTLSec != 0 || empty.Confidence != 0 {
+		t.Fatalf("empty profile = %+v, want unknown/0/0", empty)
+	}
+
+	// 2. Passive hits at 600s raise effective TTL above 300s fallback.
+	obsHigh := []Observation{
+		{Source: SourcePassive, IdleSec: 300, Hit: true, ObservedAt: now.Add(-2 * time.Hour)},
+		{Source: SourcePassive, IdleSec: 600, Hit: true, ObservedAt: now.Add(-1 * time.Hour)},
+	}
+	pHigh := RecomputeProfile(obsHigh, now)
+	if pHigh.Status != StatusLearning {
+		t.Fatalf("status = %q, want %q", pHigh.Status, StatusLearning)
+	}
+	if pHigh.LowerBoundSec != 600 || pHigh.UpperBoundSec != 0 || pHigh.EstimatedTTLSec < 600 {
+		t.Fatalf("pHigh = %+v, want lower=600 upper=0 est>=600", pHigh)
+	}
+	dKeep := DecideRotation(RotationInput{
+		Profile:              pHigh,
+		IdleSec:              450,
+		CurrentContextTokens: 60000,
+		EstSeedTokens:        5000,
+		MinRotateTokens:      24000,
+		FallbackTTLSec:       300,
+		AutoRotateEnabled:    true,
+	})
+	if dKeep.ShouldRotate {
+		t.Fatalf("expected keep inside passive-raised hot window, got %+v", dKeep)
+	}
+
+	// 3. Passive observations tightening downwards (provider shrinks TTL from 600s to ~180s):
+	// Old hit at 600s decays (45 days old), fresh misses at 200s-240s dominate.
+	obsShrunk := []Observation{
+		{Source: SourcePassive, IdleSec: 600, Hit: true, ObservedAt: now.Add(-45 * 24 * time.Hour)},
+		{Source: SourcePassive, IdleSec: 120, Hit: true, ObservedAt: now.Add(-2 * time.Hour)},
+		{Source: SourcePassive, IdleSec: 150, Hit: true, ObservedAt: now.Add(-90 * time.Minute)},
+		{Source: SourcePassive, IdleSec: 210, Hit: false, ObservedAt: now.Add(-60 * time.Minute)},
+		{Source: SourcePassive, IdleSec: 240, Hit: false, ObservedAt: now.Add(-30 * time.Minute)},
+	}
+	pLow := RecomputeProfile(obsShrunk, now)
+	if pLow.LowerBoundSec != 150 {
+		t.Fatalf("pLow.LowerBoundSec = %d, want 150 (old 600s hit should be superseded)", pLow.LowerBoundSec)
+	}
+	if pLow.UpperBoundSec != 210 {
+		t.Fatalf("pLow.UpperBoundSec = %d, want 210", pLow.UpperBoundSec)
+	}
+	if pLow.EstimatedTTLSec < 150 || pLow.EstimatedTTLSec > 210 {
+		t.Fatalf("pLow.EstimatedTTLSec = %d, want in [150, 210]", pLow.EstimatedTTLSec)
+	}
+	dRotate := DecideRotation(RotationInput{
+		Profile:              pLow,
+		IdleSec:              220,
+		CurrentContextTokens: 60000,
+		EstSeedTokens:        5000,
+		MinRotateTokens:      24000,
+		FallbackTTLSec:       300,
+		AutoRotateEnabled:    true,
+	})
+	if !dRotate.ShouldRotate {
+		t.Fatalf("expected rotate after lowered TTL expired, got %+v", dRotate)
+	}
+}
+
+func TestRecomputeProfileResistsSingleLRUMissOutlier(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	obs := []Observation{
+		{Source: SourcePassive, IdleSec: 120, Hit: true, ObservedAt: now.Add(-3 * time.Hour)},
+		// Single LRU eviction outlier at 180s even though cache hits at 270s!
+		{Source: SourcePassive, IdleSec: 180, Hit: false, ObservedAt: now.Add(-2 * time.Hour)},
+		{Source: SourcePassive, IdleSec: 270, Hit: true, ObservedAt: now.Add(-1 * time.Hour)},
+		{Source: SourcePassive, IdleSec: 330, Hit: false, ObservedAt: now.Add(-30 * time.Minute)},
+	}
+	p := RecomputeProfile(obs, now)
+	if p.LowerBoundSec != 270 {
+		t.Fatalf("LowerBoundSec = %d, want 270 (outlier miss at 180s must not collapse lower bound)", p.LowerBoundSec)
+	}
+	if p.UpperBoundSec != 330 {
+		t.Fatalf("UpperBoundSec = %d, want 330 (outlier miss at 180s must not become upper bound)", p.UpperBoundSec)
+	}
+	if p.EstimatedTTLSec < 285 || p.EstimatedTTLSec > 315 {
+		t.Fatalf("EstimatedTTLSec = %d, want near 300 in [285, 315]", p.EstimatedTTLSec)
+	}
+}
+
+func TestHitProbabilityMonotonicityAndMidpoint(t *testing.T) {
+	p := Profile{
+		Status:          StatusProbed,
+		LowerBoundSec:   240,
+		UpperBoundSec:   360,
+		EstimatedTTLSec: 300,
+		Confidence:      0.85,
+	}
+
+	p0 := HitProbability(p, 0, 300)
+	p240 := HitProbability(p, 240, 300)
+	p300 := HitProbability(p, 300, 300)
+	p360 := HitProbability(p, 360, 300)
+	p600 := HitProbability(p, 600, 300)
+
+	if p0 != 1.0 {
+		t.Fatalf("HitProbability(0) = %.4f, want 1.0", p0)
+	}
+	if math.Abs(p300-0.5) > 1e-6 {
+		t.Fatalf("HitProbability(EstimatedTTL) = %.4f, want 0.5", p300)
+	}
+	if !(p0 > p240 && p240 > p300 && p300 > p360 && p360 > p600 && p600 > 0) {
+		t.Fatalf("HitProbability not strictly decreasing: %.4f, %.4f, %.4f, %.4f, %.4f", p0, p240, p300, p360, p600)
+	}
+}
+
+func TestDecideRotationRules(t *testing.T) {
+	bracketed := Profile{
+		Status:          StatusProbed,
+		LowerBoundSec:   240,
+		UpperBoundSec:   360,
+		EstimatedTTLSec: 300,
+		Confidence:      0.85,
+	}
+
+	t.Run("disabled auto rotate never rotates", func(t *testing.T) {
+		d := DecideRotation(RotationInput{
+			Profile:              bracketed,
+			IdleSec:              1000,
+			CurrentContextTokens: 80000,
+			EstSeedTokens:        5000,
+			MinRotateTokens:      24000,
+			FallbackTTLSec:       300,
+			AutoRotateEnabled:    false,
+		})
+		if d.ShouldRotate || d.Reason != "auto_rotate_disabled" {
+			t.Fatalf("got %+v, want no rotate (auto_rotate_disabled)", d)
+		}
+	})
+
+	t.Run("tiny session below minRotateTokens never rotates", func(t *testing.T) {
+		d := DecideRotation(RotationInput{
+			Profile:              bracketed,
+			IdleSec:              1000,
+			CurrentContextTokens: 15000,
+			EstSeedTokens:        4000,
+			MinRotateTokens:      24000,
+			FallbackTTLSec:       300,
+			AutoRotateEnabled:    true,
+		})
+		if d.ShouldRotate || d.Reason != "below_min_rotate_tokens" {
+			t.Fatalf("got %+v, want no rotate (below_min_rotate_tokens)", d)
+		}
+	})
+
+	t.Run("session smaller than 1.5x seed never rotates", func(t *testing.T) {
+		d := DecideRotation(RotationInput{
+			Profile:              bracketed,
+			IdleSec:              1000,
+			CurrentContextTokens: 28000,
+			EstSeedTokens:        20000,
+			MinRotateTokens:      24000,
+			FallbackTTLSec:       300,
+			AutoRotateEnabled:    true,
+		})
+		if d.ShouldRotate || d.Reason != "insufficient_token_savings" {
+			t.Fatalf("got %+v, want no rotate (insufficient_token_savings)", d)
+		}
+	})
+
+	t.Run("firmly hot cache inside LowerBoundSec never rotates", func(t *testing.T) {
+		d := DecideRotation(RotationInput{
+			Profile:              bracketed,
+			IdleSec:              200,
+			CurrentContextTokens: 120000,
+			EstSeedTokens:        5000,
+			MinRotateTokens:      24000,
+			FallbackTTLSec:       300,
+			AutoRotateEnabled:    true,
+		})
+		if d.ShouldRotate || d.Reason != "cache_hot_lower_bound" {
+			t.Fatalf("got %+v, want no rotate (cache_hot_lower_bound)", d)
+		}
+	})
+
+	t.Run("heavy expired session rotates", func(t *testing.T) {
+		d := DecideRotation(RotationInput{
+			Profile:              bracketed,
+			IdleSec:              310,
+			CurrentContextTokens: 80000,
+			EstSeedTokens:        6000,
+			MinRotateTokens:      24000,
+			FallbackTTLSec:       300,
+			AutoRotateEnabled:    true,
+		})
+		if !d.ShouldRotate || d.Reason != "cache_expired" {
+			t.Fatalf("got %+v, want rotate (cache_expired)", d)
+		}
+	})
+
+	t.Run("cost-aware uncertain zone rotates when savings exceed expected keep cost", func(t *testing.T) {
+		// At idle=296 with [240, 360] and Est=300: hitProb is ~0.533 (< 0.55).
+		// Heavy context C_cur=100,000 vs C_seed=5,000:
+		// E[keep] = 0.533*(10,000) + 0.467*(125,000) = 63,705 >> E[rotate] = 6,250 -> ROTATE!
+		dHeavy := DecideRotation(RotationInput{
+			Profile:              bracketed,
+			IdleSec:              296,
+			CurrentContextTokens: 100000,
+			EstSeedTokens:        5000,
+			MinRotateTokens:      24000,
+			FallbackTTLSec:       300,
+			AutoRotateEnabled:    true,
+		})
+		if !dHeavy.ShouldRotate || dHeavy.Reason != "cost_optimal_uncertain_zone" {
+			t.Fatalf("heavy uncertain zone: got %+v, want rotate (cost_optimal_uncertain_zone)", dHeavy)
+		}
+
+		// Same idle=296, but C_seed is close to C_cur (C_cur=40,000, C_seed=24,000 -> ratio 1.67x >= 1.5x):
+		// E[keep] = 0.533*(4,000) + 0.467*(50,000) = 25,482 < E[rotate] = 1.25*24,000 = 30,000 -> KEEP!
+		dClose := DecideRotation(RotationInput{
+			Profile:              bracketed,
+			IdleSec:              296,
+			CurrentContextTokens: 40000,
+			EstSeedTokens:        24000,
+			MinRotateTokens:      24000,
+			FallbackTTLSec:       300,
+			AutoRotateEnabled:    true,
+		})
+		if dClose.ShouldRotate || dClose.Reason != "cache_likely_warm" {
+			t.Fatalf("cost-unfavorable uncertain zone: got %+v, want keep (cache_likely_warm)", dClose)
+		}
+	})
+
+	t.Run("unknown profile falls back to fallbackTTLSec", func(t *testing.T) {
+		unknown := Profile{Status: StatusUnknown}
+		dKeep := DecideRotation(RotationInput{
+			Profile:              unknown,
+			IdleSec:              120,
+			CurrentContextTokens: 60000,
+			EstSeedTokens:        5000,
+			MinRotateTokens:      24000,
+			FallbackTTLSec:       300,
+			AutoRotateEnabled:    true,
+		})
+		if dKeep.ShouldRotate || dKeep.EffectiveTTLSec != 300 {
+			t.Fatalf("unknown keep: got %+v, want keep with effectiveTTL=300", dKeep)
+		}
+		dRot := DecideRotation(RotationInput{
+			Profile:              unknown,
+			IdleSec:              305,
+			CurrentContextTokens: 60000,
+			EstSeedTokens:        5000,
+			MinRotateTokens:      24000,
+			FallbackTTLSec:       300,
+			AutoRotateEnabled:    true,
+		})
+		if !dRot.ShouldRotate || dRot.EffectiveTTLSec != 300 {
+			t.Fatalf("unknown rotate: got %+v, want rotate with effectiveTTL=300", dRot)
+		}
+	})
+}

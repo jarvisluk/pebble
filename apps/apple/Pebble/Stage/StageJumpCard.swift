@@ -16,6 +16,7 @@ struct StageJumpCard: View {
         switch kind {
         case .files: return hub.t("stageFilesTab")
         case .desktop: return hub.t("stageDesktopTab")
+        case .desktopGrid: return hub.t("stageAllScreens")
         case .task: return hub.t("stageTaskTab")
         default:
             let base = StageStateOps.basename(of: ref.path)

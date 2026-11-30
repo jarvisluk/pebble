@@ -18,6 +18,7 @@ import (
 type codexEvent struct {
 	Type     string `json:"type"`
 	ThreadID string `json:"thread_id"`
+	Model    string `json:"model"`
 	Message  string `json:"message"`
 	Error    *struct {
 		Message string `json:"message"`
@@ -55,8 +56,9 @@ func (h *CodexHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResul
 func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts RunOptions, started time.Time) (res *TurnResult, fallback bool, err error) {
 	bot := opts.Bot
 	var p *codexAppProc
-	if opts.Ephemeral {
-		p, err = h.startAppServerProc(ctx, bin, opts, true)
+	unpooled := opts.Ephemeral || opts.NoPool
+	if unpooled {
+		p, err = h.startAppServerProc(ctx, bin, opts, opts.Ephemeral)
 		if err != nil {
 			if errors.Is(err, errCodexAppServerInit) {
 				return nil, true, nil
@@ -77,7 +79,7 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 	}
 
 	dropProc := func() {
-		if opts.Ephemeral {
+		if unpooled {
 			p.kill()
 		} else {
 			h.pool.drop(bot.ID, p)
@@ -123,12 +125,25 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 		turnStartParams["model"] = m
 	}
 
-	partial := &TurnResult{BotID: bot.ID, SessionID: p.threadID}
+	resolvedProvider := p.provider
+	if resolvedProvider == "" {
+		resolvedProvider = providerFromBaseURL("OPENAI_BASE_URL", "openai", "openai.com", opts.ExtraEnv, bot.Env)
+	}
+	resolvedModel := p.appliedModel
+	if m := strings.TrimSpace(bot.Model); m != "" && m != "default" {
+		resolvedModel = m
+	}
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: p.threadID,
+		Provider:  resolvedProvider,
+		Model:     resolvedModel,
+	}
 	var (
 		textBuf     strings.Builder
 		fallbackMsg string
 		tools       []string
-		usage       Usage
+		usage       = Usage{InputIncludesCache: true}
 		turnID      string
 		turnDone    bool
 		turnFailed  string
@@ -192,6 +207,11 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 		case "thread/tokenUsage/updated":
 			var tu struct {
 				TokenUsage *struct {
+					Total *struct {
+						InputTokens       int `json:"inputTokens"`
+						CachedInputTokens int `json:"cachedInputTokens"`
+						OutputTokens      int `json:"outputTokens"`
+					} `json:"total"`
 					Last *struct {
 						InputTokens       int `json:"inputTokens"`
 						CachedInputTokens int `json:"cachedInputTokens"`
@@ -199,10 +219,42 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 					} `json:"last"`
 				} `json:"tokenUsage"`
 			}
-			if json.Unmarshal(msg.Params, &tu) == nil && tu.TokenUsage != nil && tu.TokenUsage.Last != nil {
-				usage.InputTokens = tu.TokenUsage.Last.InputTokens
-				usage.OutputTokens = tu.TokenUsage.Last.OutputTokens
-				usage.CacheReadTokens = tu.TokenUsage.Last.CachedInputTokens
+			if json.Unmarshal(msg.Params, &tu) == nil && tu.TokenUsage != nil {
+				if tu.TokenUsage.Last != nil {
+					last := tu.TokenUsage.Last
+					if last.InputTokens > 0 || last.OutputTokens > 0 || last.CachedInputTokens > 0 {
+						step := StepUsage{
+							InputTokens:     last.InputTokens,
+							OutputTokens:    last.OutputTokens,
+							CacheReadTokens: last.CachedInputTokens,
+						}
+						usage.Steps++
+						if usage.FirstStep == nil && last.InputTokens > 0 {
+							firstCopy := step
+							usage.FirstStep = &firstCopy
+						}
+						lastCopy := step
+						usage.LastStep = &lastCopy
+					}
+				}
+				if tu.TokenUsage.Total != nil {
+					usage.InputTokens = tu.TokenUsage.Total.InputTokens
+					usage.OutputTokens = tu.TokenUsage.Total.OutputTokens
+					usage.CacheReadTokens = tu.TokenUsage.Total.CachedInputTokens
+				} else if tu.TokenUsage.Last != nil {
+					last := tu.TokenUsage.Last
+					if last.InputTokens > 0 || last.OutputTokens > 0 || last.CachedInputTokens > 0 {
+						if usage.Steps <= 1 {
+							usage.InputTokens = last.InputTokens
+							usage.OutputTokens = last.OutputTokens
+							usage.CacheReadTokens = last.CachedInputTokens
+						} else {
+							usage.InputTokens += last.InputTokens
+							usage.OutputTokens += last.OutputTokens
+							usage.CacheReadTokens += last.CachedInputTokens
+						}
+					}
+				}
 			}
 		case "turn/completed":
 			var tc struct {
@@ -381,11 +433,20 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 		}
 	}()
 
-	partial := &TurnResult{BotID: bot.ID, SessionID: opts.SessionID}
+	initModel := strings.TrimSpace(bot.Model)
+	if initModel == "default" {
+		initModel = ""
+	}
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: opts.SessionID,
+		Provider:  providerFromBaseURL("OPENAI_BASE_URL", "openai", "openai.com", opts.ExtraEnv, bot.Env),
+		Model:     initModel,
+	}
 	var lastText string
 	var texts []string
 	var tools []string
-	var usage Usage
+	usage := Usage{InputIncludesCache: true}
 	var errMsg string
 
 	r := bufio.NewReaderSize(stdout, 64*1024)
@@ -397,6 +458,9 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 			if json.Unmarshal(trimmed, &evt) == nil {
 				if evt.ThreadID != "" {
 					partial.SessionID = evt.ThreadID
+				}
+				if m := strings.TrimSpace(evt.Model); m != "" {
+					partial.Model = m
 				}
 				switch evt.Type {
 				case "item.updated", "item.completed":
@@ -438,6 +502,9 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 						usage.InputTokens = evt.Usage.InputTokens
 						usage.OutputTokens = evt.Usage.OutputTokens
 						usage.CacheReadTokens = evt.Usage.CachedInputTokens
+					}
+					if len(tools) > 0 {
+						usage.AggregatedOnly = true
 					}
 				case "error":
 					if evt.Message != "" {

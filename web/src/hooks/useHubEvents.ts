@@ -5,6 +5,7 @@ import type {
   BotDetail,
   BotStatus,
   BotTask,
+  CacheProbeJob,
   ChatMessage,
   NodeInfo,
   PendingApproval,
@@ -55,6 +56,7 @@ export interface UseHubEventsOpts {
   setApprovals: React.Dispatch<React.SetStateAction<PendingApproval[]>>;
   setRoutineRefreshSeq: React.Dispatch<React.SetStateAction<number>>;
   setUpdateStatus: React.Dispatch<React.SetStateAction<UpdateStatus | null>>;
+  setCacheProbeEvent: React.Dispatch<React.SetStateAction<{ seq: number; job: CacheProbeJob } | null>>;
   setUnboxStep: React.Dispatch<React.SetStateAction<1 | 2 | 3>>;
   setUnboxOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setBootReady: React.Dispatch<React.SetStateAction<boolean>>;
@@ -99,6 +101,7 @@ export function useHubEvents(opts: UseHubEventsOpts) {
     setApprovals,
     setRoutineRefreshSeq,
     setUpdateStatus,
+    setCacheProbeEvent,
     setUnboxStep,
     setUnboxOpen,
     setBootReady,
@@ -131,7 +134,7 @@ export function useHubEvents(opts: UseHubEventsOpts) {
         if (m.id && list.some((x) => x.id === m.id)) return prev;
         return { ...prev, [m.botId]: [...list, m] };
       });
-      if (m.role !== 'system') {
+      if (m.role !== 'system' && m.role !== 'context_rotation') {
         setLastMap((prev) => ({ ...prev, [m.botId]: m }));
         if (activeBotIdRef.current !== m.botId) {
           setUnreadMap((prev) => ({ ...prev, [m.botId]: (prev[m.botId] || 0) + 1 }));
@@ -238,6 +241,12 @@ export function useHubEvents(opts: UseHubEventsOpts) {
 
     on('update_status', ({ payload }: { payload?: UpdateStatus }) => {
       if (payload) setUpdateStatus(payload);
+    });
+
+    on('cache_probe_updated', ({ payload }: { payload?: CacheProbeJob }) => {
+      if (payload?.profileKey) {
+        setCacheProbeEvent((prev) => ({ seq: (prev?.seq || 0) + 1, job: payload }));
+      }
     });
 
     on('task_created', ({ payload: task }: { payload?: BotTask }) => {

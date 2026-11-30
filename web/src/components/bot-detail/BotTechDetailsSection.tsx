@@ -14,6 +14,7 @@ interface BotTechDetailsSectionProps {
   editDesktopTarget: string;
   editBrowserMode: string;
   editPermissionMode: PermissionMode;
+  editRecentMessages: string;
   editPrivate: boolean;
   editInst: string;
   canBindDesktop: boolean;
@@ -24,6 +25,7 @@ interface BotTechDetailsSectionProps {
   onChangeDesktopTarget: (v: string) => void;
   onChangeBrowserMode: (v: string) => void;
   onChangePermissionMode: (v: PermissionMode) => void;
+  onChangeRecentMessages: (v: string) => void;
   onChangePrivate: (v: boolean) => void;
   onChangeInst: (v: string) => void;
   onLoadModels: (harness: string, force?: boolean) => Promise<unknown>;
@@ -41,6 +43,7 @@ export const BotTechDetailsSection: React.FC<BotTechDetailsSectionProps> = ({
   editDesktopTarget,
   editBrowserMode,
   editPermissionMode,
+  editRecentMessages,
   editPrivate,
   editInst,
   canBindDesktop,
@@ -51,6 +54,7 @@ export const BotTechDetailsSection: React.FC<BotTechDetailsSectionProps> = ({
   onChangeDesktopTarget,
   onChangeBrowserMode,
   onChangePermissionMode,
+  onChangeRecentMessages,
   onChangePrivate,
   onChangeInst,
   onLoadModels,
@@ -291,6 +295,22 @@ export const BotTechDetailsSection: React.FC<BotTechDetailsSectionProps> = ({
             </div>
           );
         })()}
+        <div className="fld mt-10">
+          <label htmlFor="peRecentMessages">{t('botRecentMessages')}</label>
+          <input
+            id="peRecentMessages"
+            type="number"
+            min={0}
+            max={100}
+            className="mono"
+            placeholder={t('botRecentMessagesPh', {
+              n: settings?.sessionContext?.recentMessages ?? 16,
+            })}
+            value={editRecentMessages}
+            onChange={(e) => onChangeRecentMessages(e.target.value)}
+          />
+          <div className="set-card-desc mt-4">{t('botRecentMessagesHint')}</div>
+        </div>
         <label className="perm self-start mt-10">
           <input
             type="checkbox"

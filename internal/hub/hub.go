@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bot-hub/internal/cachewindow"
 	"bot-hub/internal/config"
 	"bot-hub/internal/desktop"
 	"bot-hub/internal/harness"
@@ -135,6 +136,13 @@ type Hub struct {
 
 	stageMu      sync.RWMutex
 	latestStages map[string]*state.StageRef
+
+	cacheProber       *cachewindow.Prober
+	probeRunner       *hubProbeRunner
+	probeJobsMu       sync.Mutex
+	probeJobs         map[string]CacheProbeJob
+	probeOptsOverride func() cachewindow.ProbeOptions
+	nowFunc           func() time.Time
 }
 
 func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore, reg *harness.Registry) *Hub {
@@ -195,8 +203,11 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		sessionAllow:       make(map[string]map[string]bool),
 		inboundAtts:        make(map[string]inboundAttEntry),
 		latestStages:       make(map[string]*state.StageRef),
+		probeJobs:          make(map[string]CacheProbeJob),
 		push:               push.NewManager(cfg, store),
 	}
+	h.probeRunner = newHubProbeRunner(h)
+	h.cacheProber = cachewindow.NewProber(h.probeRunner)
 	if store != nil {
 		_, _ = store.SettleInterruptedTasks("interrupted by hub restart")
 	}
@@ -247,6 +258,7 @@ func (h *Hub) Close() {
 	if bgCancel != nil {
 		bgCancel()
 	}
+	h.cancelAllCacheProbes()
 
 	h.lanesMu.RLock()
 	lanes := make([]*botLane, 0, len(h.order))
@@ -381,6 +393,30 @@ func (h *Hub) BroadcastUpdateStatus(payload any) {
 		Type:    "update_status",
 		Payload: payload,
 	})
+}
+
+// BroadcastEvent emits a server-side SSE event to all connected clients.
+func (h *Hub) BroadcastEvent(eventType, botID string, payload any) {
+	if h == nil || eventType == "" {
+		return
+	}
+	h.broadcast(Event{
+		Type:    eventType,
+		BotID:   botID,
+		Payload: payload,
+	})
+}
+
+// HostID returns this hub's stable host identifier (persisted in SQLite when available).
+func (h *Hub) HostID() string {
+	fallback, _ := os.Hostname()
+	if fallback == "" {
+		fallback = "pebble"
+	}
+	if h != nil && h.store != nil {
+		return h.store.GetOrCreateHostID(fallback)
+	}
+	return fallback
 }
 
 func (h *Hub) PushStatus() push.Status {

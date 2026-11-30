@@ -6,33 +6,122 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
-	"strconv"
 	"strings"
 
 	"bot-hub/internal/config"
+	"bot-hub/internal/pebbleapi"
 )
 
+const (
+	ToolsetCore = "core"
+	ToolsetFull = "full"
+)
+
+// ServerOptions configures the stdio MCP server.
+type ServerOptions struct {
+	HubURL     string
+	SelfBotID  string
+	ConfigPath string
+	Token      string
+	Cwd        string
+	Toolset    string
+}
+
 type Server struct {
-	client                *Client
-	role                  string
-	coordinatorCanApprove bool
-	taskID                string
-	deviceID              string
+	client  *pebbleapi.Client
+	toolset string
 }
 
 func NewServer(hubURL, selfBotID string) *Server {
-	return NewServerWithConfig(hubURL, selfBotID, "")
+	return NewServerWithOptions(ServerOptions{
+		HubURL:    hubURL,
+		SelfBotID: selfBotID,
+	})
 }
 
 func NewServerWithConfig(hubURL, selfBotID, configPath string) *Server {
+	return NewServerWithOptions(ServerOptions{
+		HubURL:     hubURL,
+		SelfBotID:  selfBotID,
+		ConfigPath: configPath,
+	})
+}
+
+// NewServerWithOptions constructs a stdio MCP server backed by internal/pebbleapi.
+func NewServerWithOptions(opts ServerOptions) *Server {
+	client := pebbleapi.NewClientFromWorkspace(pebbleapi.Options{
+		HubURL:     opts.HubURL,
+		BotID:      opts.SelfBotID,
+		ConfigPath: opts.ConfigPath,
+		Token:      opts.Token,
+	}, opts.Cwd)
 	return &Server{
-		client:                NewClient(hubURL, selfBotID, configPath, ""),
-		role:                  config.LookupEnv("PEBBLE_MCP_ROLE", "BOT_HUB_MCP_ROLE"),
-		coordinatorCanApprove: config.LookupEnv("PEBBLE_COORDINATOR_CAN_APPROVE", "") == "1",
-		taskID:                config.LookupEnv("PEBBLE_TASK_ID", ""),
-		deviceID:              config.LookupEnv("PEBBLE_DEVICE_ID", ""),
+		client:  client,
+		toolset: resolveToolset(opts.Toolset),
+	}
+}
+
+func resolveToolset(explicit string) string {
+	v := strings.ToLower(strings.TrimSpace(explicit))
+	if v == "" {
+		v = strings.ToLower(strings.TrimSpace(config.LookupEnv("PEBBLE_MCP_TOOLSET", "BOT_HUB_MCP_TOOLSET")))
+	}
+	if v == ToolsetFull {
+		return ToolsetFull
+	}
+	return ToolsetCore
+}
+
+// CoreToolNames returns the 10 default runtime MCP primitives exposed when
+// PEBBLE_MCP_TOOLSET=core (the default).
+func CoreToolNames() []string {
+	return []string{
+		"send_message",
+		"message_bot",
+		"recall_memory",
+		"read_memory",
+		"save_memory",
+		"search_history",
+		"recall_session",
+		"open_stage",
+		"desktop_task",
+		"request_takeover",
+	}
+}
+
+// FullToolNames returns all 18 unconditional MCP tools exposed when
+// PEBBLE_MCP_TOOLSET=full (excluding conditional task_approve, which requires
+// PEBBLE_COORDINATOR_CAN_APPROVE=1).
+func FullToolNames() []string {
+	return []string{
+		"send_message",
+		"message_bot",
+		"recall_memory",
+		"read_memory",
+		"save_memory",
+		"forget_memory",
+		"search_history",
+		"recall_session",
+		"open_stage",
+		"desktop_task",
+		"request_takeover",
+		"node_exec",
+		"node_file",
+		"task_spawn",
+		"task_status",
+		"task_read",
+		"task_send",
+		"task_cancel",
+	}
+}
+
+// ComputerUseToolNames returns the strict allowlist of MCP tools permitted
+// under PEBBLE_MCP_ROLE=computer_use.
+func ComputerUseToolNames() []string {
+	return []string{
+		"node_exec",
+		"node_file",
+		"request_takeover",
 	}
 }
 
@@ -381,6 +470,44 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
+			"name":        "search_history",
+			"description": "Full-text search across historical and active conversation sessions (yours or another accessible bot's). Use this to find older discussions, then call recall_session(sessionId) if you need the full surrounding context.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type":        "string",
+						"description": "Search query text (substring or keyword phrase).",
+					},
+					"botId": map[string]any{
+						"type":        "string",
+						"description": "Optional target bot ID (defaults to this bot; pass '*' to search all accessible bots).",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum number of matching snippets to return (default 10, max 100).",
+					},
+					"before": map[string]any{
+						"type":        "string",
+						"description": "Optional ISO-8601 timestamp upper bound (exclusive).",
+					},
+					"after": map[string]any{
+						"type":        "string",
+						"description": "Optional ISO-8601 timestamp lower bound (inclusive).",
+					},
+					"sessionId": map[string]any{
+						"type":        "string",
+						"description": "Optional session ID filter.",
+					},
+					"maxChars": map[string]any{
+						"type":        "integer",
+						"description": "Optional max characters per snippet excerpt (default 320).",
+					},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
 			"name":        "open_stage",
 			"description": "Submit a side-tab item to the user's Single-Bot Stage UI and post a clickable jump card in chat. By default autoOpen is false (the user clicks the jump card or topbar Stage button to jump to fullscreen; set autoOpen=true only when explicitly asked to jump immediately). Use kind='file' (or 'files' with path) to submit a file preview tab, kind='files' without path for the workspace browser, kind='task' with taskId for a child task detail tab, or kind='desktop' for Remote Desktop.",
 			"inputSchema": map[string]any{
@@ -613,15 +740,14 @@ func toolDefinitions() []map[string]any {
 }
 
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool) {
+	if s.client.Policy().IsComputerUse() && !isComputerUseTool(name) {
+		return name + " cannot be called from inside a computer-use worker", true
+	}
 	if text, isErr, handled := s.callMemoryTool(ctx, name, rawArgs); handled {
 		return text, isErr
 	}
-	selfBotID := s.client.SelfBotID()
 	switch name {
 	case "send_message":
-		if selfBotID == "" {
-			return "caller bot ID is unknown", true
-		}
 		var args struct {
 			Text   string            `json:"text"`
 			Images []json.RawMessage `json:"images"`
@@ -632,24 +758,16 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 				return "invalid arguments", true
 			}
 		}
-		type imgArg struct {
-			Path string `json:"path"`
-			Alt  string `json:"alt,omitempty"`
-		}
-		type fileArg struct {
-			Path string `json:"path"`
-			Name string `json:"name,omitempty"`
-		}
-		var images []imgArg
+		var images []pebbleapi.OutboundImage
 		for _, rawImg := range args.Images {
 			var strPath string
 			if err := json.Unmarshal(rawImg, &strPath); err == nil {
 				if strings.TrimSpace(strPath) != "" {
-					images = append(images, imgArg{Path: strings.TrimSpace(strPath)})
+					images = append(images, pebbleapi.OutboundImage{Path: strings.TrimSpace(strPath)})
 				}
 				continue
 			}
-			var obj imgArg
+			var obj pebbleapi.OutboundImage
 			if err := json.Unmarshal(rawImg, &obj); err == nil && strings.TrimSpace(obj.Path) != "" {
 				obj.Path = strings.TrimSpace(obj.Path)
 				images = append(images, obj)
@@ -657,16 +775,16 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			}
 			return "each image must be a file path string or {path, alt} object", true
 		}
-		var files []fileArg
+		var files []pebbleapi.OutboundFile
 		for _, rawFile := range args.Files {
 			var strPath string
 			if err := json.Unmarshal(rawFile, &strPath); err == nil {
 				if strings.TrimSpace(strPath) != "" {
-					files = append(files, fileArg{Path: strings.TrimSpace(strPath)})
+					files = append(files, pebbleapi.OutboundFile{Path: strings.TrimSpace(strPath)})
 				}
 				continue
 			}
-			var obj fileArg
+			var obj pebbleapi.OutboundFile
 			if err := json.Unmarshal(rawFile, &obj); err == nil && strings.TrimSpace(obj.Path) != "" {
 				obj.Path = strings.TrimSpace(obj.Path)
 				files = append(files, obj)
@@ -674,19 +792,11 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			}
 			return "each file must be a file path string or {path, name} object", true
 		}
-		if strings.TrimSpace(args.Text) == "" && len(images) == 0 && len(files) == 0 {
-			return "text, images, or files is required", true
-		}
-		payload := map[string]any{
-			"text": args.Text,
-		}
-		if len(images) > 0 {
-			payload["images"] = images
-		}
-		if len(files) > 0 {
-			payload["files"] = files
-		}
-		body, err := s.client.DoJSON(ctx, http.MethodPost, "/api/bots/"+url.PathEscape(selfBotID)+"/outbound", payload)
+		body, err := s.client.SendMessage(ctx, pebbleapi.SendMessageRequest{
+			Text:   args.Text,
+			Images: images,
+			Files:  files,
+		})
 		if err != nil {
 			return err.Error(), true
 		}
@@ -697,7 +807,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if json.Unmarshal(body, &resp) == nil && resp.ID != "" {
 			return fmt.Sprintf("Message sent to user (id=%s, attachments=%d).", resp.ID, len(resp.Media)), false
 		}
-		return PrettyJSON(body), false
+		return pebbleapi.PrettyJSON(body), false
 
 	case "message_bot":
 		var args struct {
@@ -705,24 +815,19 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Message string `json:"message"`
 			Async   bool   `json:"async"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.BotID) == "" || strings.TrimSpace(args.Message) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "botId and message are required", true
 		}
-		hop, _ := strconv.Atoi(config.LookupEnv("PEBBLE_HOP", "BOT_HUB_HOP"))
-		payload := map[string]any{
-			"message":   args.Message,
-			"fromBotId": selfBotID,
-			"hop":       hop,
-		}
-		if args.Async {
-			payload["async"] = true
-		}
-		body, err := s.client.DoJSON(ctx, http.MethodPost, "/api/bots/"+url.PathEscape(args.BotID)+"/message", payload)
+		body, err := s.client.MessageBot(ctx, pebbleapi.BotMessageRequest{
+			BotID:   args.BotID,
+			Message: args.Message,
+			Async:   args.Async,
+		})
 		if err != nil {
 			return err.Error(), true
 		}
 		if args.Async {
-			return PrettyJSON(body), false
+			return pebbleapi.PrettyJSON(body), false
 		}
 		var resp struct {
 			Text      string `json:"text"`
@@ -732,7 +837,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err := json.Unmarshal(body, &resp); err == nil && resp.Text != "" {
 			return fmt.Sprintf("[Reply from bot:%s (session=%s)]\n%s", args.BotID, resp.SessionID, resp.Text), false
 		}
-		return PrettyJSON(body), false
+		return pebbleapi.PrettyJSON(body), false
 
 	case "node_exec":
 		var args struct {
@@ -741,13 +846,15 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Cwd        string `json:"cwd"`
 			TimeoutSec int    `json:"timeoutSec"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Command) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "command is required", true
 		}
-		return s.client.CallNode(ctx, args.NodeID, "exec", map[string]any{
-			"command": args.Command,
-			"cwd":     args.Cwd,
-		}, args.TimeoutSec)
+		return s.client.NodeExec(ctx, pebbleapi.NodeExecRequest{
+			NodeID:     args.NodeID,
+			Command:    args.Command,
+			Cwd:        args.Cwd,
+			TimeoutSec: args.TimeoutSec,
+		})
 
 	case "node_file":
 		var args struct {
@@ -757,46 +864,32 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Content string `json:"content"`
 			Append  bool   `json:"append"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Path) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "op and path are required", true
 		}
-		actionMap := map[string]string{
-			"read":  "file_read",
-			"write": "file_write",
-			"list":  "file_list",
-		}
-		action := actionMap[args.Op]
-		if action == "" {
-			return "op must be read, write, or list", true
-		}
-		return s.client.CallNode(ctx, args.NodeID, action, map[string]any{
-			"path":    args.Path,
-			"content": args.Content,
-			"append":  args.Append,
-		}, 0)
+		return s.client.NodeFile(ctx, pebbleapi.NodeFileRequest{
+			NodeID:  args.NodeID,
+			Op:      args.Op,
+			Path:    args.Path,
+			Content: args.Content,
+			Append:  args.Append,
+		})
 
 	case "desktop_task":
-		if s.role == "computer_use" {
-			return "desktop_task cannot be called from inside a computer-use worker", true
-		}
-		if selfBotID == "" {
-			return "caller bot ID is unknown", true
-		}
 		var args struct {
 			Goal       string `json:"goal"`
 			NodeID     string `json:"nodeId"`
 			App        string `json:"app"`
 			TimeoutSec int    `json:"timeoutSec"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Goal) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "goal is required", true
 		}
-		body, err := s.client.DoJSON(ctx, http.MethodPost, "/api/desktop/task", map[string]any{
-			"botId":      selfBotID,
-			"nodeId":     args.NodeID,
-			"goal":       args.Goal,
-			"app":        args.App,
-			"timeoutSec": args.TimeoutSec,
+		body, err := s.client.DesktopTask(ctx, pebbleapi.DesktopTaskRequest{
+			Goal:       args.Goal,
+			NodeID:     args.NodeID,
+			App:        args.App,
+			TimeoutSec: args.TimeoutSec,
 		})
 		if err != nil {
 			return err.Error(), true
@@ -807,7 +900,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if json.Unmarshal(body, &resp) == nil && resp.Text != "" {
 			return resp.Text, false
 		}
-		return PrettyJSON(body), false
+		return pebbleapi.PrettyJSON(body), false
 
 	case "request_takeover":
 		var args struct {
@@ -815,22 +908,14 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			NodeID string `json:"nodeId"`
 			App    string `json:"app"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Reason) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "reason is required", true
 		}
-		payload := map[string]any{
-			"target": args.NodeID,
-			"botId":  selfBotID,
-			"reason": args.Reason,
-			"app":    args.App,
-		}
-		if s.taskID != "" {
-			payload["taskId"] = s.taskID
-		}
-		if s.deviceID != "" {
-			payload["deviceId"] = s.deviceID
-		}
-		body, err := s.client.DoJSON(ctx, http.MethodPost, "/api/desktop/takeover/request", payload)
+		body, err := s.client.DesktopTakeover(ctx, pebbleapi.DesktopTakeoverRequest{
+			Reason: args.Reason,
+			NodeID: args.NodeID,
+			App:    args.App,
+		})
 		if err != nil {
 			return err.Error(), true
 		}
@@ -858,53 +943,49 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 				return "invalid arguments", true
 			}
 		}
-		sid := strings.TrimSpace(args.SessionID)
-		if sid == "" {
-			sid = "previous"
-		}
-		botID := strings.TrimSpace(args.BotID)
-		if botID == "" && sid == "previous" {
-			botID = selfBotID
-		}
-		q := url.Values{}
-		if botID != "" {
-			q.Set("botId", botID)
-		}
-		if selfBotID != "" {
-			q.Set("callerBotId", selfBotID)
-		}
-		if args.Tail > 0 {
-			q.Set("tail", strconv.Itoa(args.Tail))
-		}
-		if args.Offset > 0 {
-			q.Set("offset", strconv.Itoa(args.Offset))
-		}
-		if args.Limit > 0 {
-			q.Set("limit", strconv.Itoa(args.Limit))
-		}
-		if strings.TrimSpace(args.Query) != "" {
-			q.Set("query", strings.TrimSpace(args.Query))
-		}
-		if args.MaxChars > 0 {
-			q.Set("maxChars", strconv.Itoa(args.MaxChars))
-		}
-		if strings.TrimSpace(args.MessageID) != "" {
-			q.Set("messageId", strings.TrimSpace(args.MessageID))
-		}
-		path := "/api/sessions/" + url.PathEscape(sid)
-		if enc := q.Encode(); enc != "" {
-			path += "?" + enc
-		}
-		body, err := s.client.DoJSON(ctx, http.MethodGet, path, nil)
+		body, err := s.client.RecallSession(ctx, pebbleapi.SessionRecallRequest{
+			SessionID: args.SessionID,
+			BotID:     args.BotID,
+			Tail:      args.Tail,
+			Offset:    args.Offset,
+			Limit:     args.Limit,
+			Query:     args.Query,
+			MaxChars:  args.MaxChars,
+			MessageID: args.MessageID,
+		})
 		if err != nil {
 			return err.Error(), true
 		}
-		return PrettyJSON(body), false
+		return pebbleapi.PrettyJSON(body), false
+
+	case "search_history":
+		var args struct {
+			Query     string `json:"query"`
+			BotID     string `json:"botId"`
+			Limit     int    `json:"limit"`
+			Before    string `json:"before"`
+			After     string `json:"after"`
+			SessionID string `json:"sessionId"`
+			MaxChars  int    `json:"maxChars"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "query is required", true
+		}
+		body, err := s.client.SearchHistory(ctx, pebbleapi.HistorySearchRequest{
+			Query:     args.Query,
+			BotID:     args.BotID,
+			Limit:     args.Limit,
+			Before:    args.Before,
+			After:     args.After,
+			SessionID: args.SessionID,
+			MaxChars:  args.MaxChars,
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return pebbleapi.PrettyJSON(body), false
 
 	case "open_stage":
-		if selfBotID == "" {
-			return "caller bot ID is unknown", true
-		}
 		var args struct {
 			Kind     string `json:"kind"`
 			Path     string `json:"path"`
@@ -915,23 +996,23 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Target   string `json:"target"`
 			AutoOpen bool   `json:"autoOpen"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Kind) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "kind is required", true
 		}
-		body, err := s.client.DoJSON(ctx, http.MethodPost, "/api/bots/"+url.PathEscape(selfBotID)+"/stage", map[string]any{
-			"kind":     strings.TrimSpace(args.Kind),
-			"path":     strings.TrimSpace(args.Path),
-			"taskId":   strings.TrimSpace(args.TaskID),
-			"title":    strings.TrimSpace(args.Title),
-			"subtitle": strings.TrimSpace(args.Subtitle),
-			"url":      strings.TrimSpace(args.URL),
-			"target":   strings.TrimSpace(args.Target),
-			"autoOpen": args.AutoOpen,
+		body, err := s.client.OpenStage(ctx, pebbleapi.StageOpenRequest{
+			Kind:     args.Kind,
+			Path:     args.Path,
+			TaskID:   args.TaskID,
+			Title:    args.Title,
+			Subtitle: args.Subtitle,
+			URL:      args.URL,
+			Target:   args.Target,
+			AutoOpen: args.AutoOpen,
 		})
 		if err != nil {
 			return err.Error(), true
 		}
-		return PrettyJSON(body), false
+		return pebbleapi.PrettyJSON(body), false
 
 	case "task_spawn":
 		var args struct {
@@ -951,66 +1032,30 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			ParentTaskID   string   `json:"parentTaskId"`
 			TimeoutSec     int      `json:"timeoutSec"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Prompt) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "prompt is required", true
 		}
-		targetBot := s.client.ResolveBotID(args.BotID)
-		if targetBot == "" {
-			return "caller bot ID is unknown", true
-		}
-		parentTaskID := strings.TrimSpace(args.ParentTaskID)
-		if parentTaskID == "" {
-			parentTaskID = s.taskID
-		}
-		hop, _ := strconv.Atoi(config.LookupEnv("PEBBLE_HOP", "BOT_HUB_HOP"))
-		payload := map[string]any{
-			"prompt": args.Prompt,
-			"hop":    hop,
-		}
-		if strings.TrimSpace(args.Title) != "" {
-			payload["title"] = strings.TrimSpace(args.Title)
-		}
-		if strings.TrimSpace(args.Kind) != "" {
-			payload["kind"] = strings.TrimSpace(args.Kind)
-		}
-		if strings.TrimSpace(args.DeviceID) != "" {
-			payload["deviceId"] = strings.TrimSpace(args.DeviceID)
-		}
-		if strings.TrimSpace(args.WorkspaceID) != "" {
-			payload["workspaceId"] = strings.TrimSpace(args.WorkspaceID)
-		}
-		if strings.TrimSpace(args.Isolation) != "" {
-			payload["isolation"] = strings.TrimSpace(args.Isolation)
-		}
-		if strings.TrimSpace(args.Harness) != "" {
-			payload["harness"] = strings.TrimSpace(args.Harness)
-		}
-		if strings.TrimSpace(args.Model) != "" {
-			payload["model"] = strings.TrimSpace(args.Model)
-		}
-		if strings.TrimSpace(args.PermissionMode) != "" {
-			payload["permissionMode"] = strings.TrimSpace(args.PermissionMode)
-		}
-		if strings.TrimSpace(args.Workdir) != "" {
-			payload["workdir"] = strings.TrimSpace(args.Workdir)
-		}
-		if strings.TrimSpace(args.Delivery) != "" {
-			payload["delivery"] = strings.TrimSpace(args.Delivery)
-		}
-		if len(args.DependsOn) > 0 {
-			payload["dependsOn"] = args.DependsOn
-		}
-		if parentTaskID != "" {
-			payload["parentTaskId"] = parentTaskID
-		}
-		if args.TimeoutSec > 0 {
-			payload["timeoutSec"] = args.TimeoutSec
-		}
-		body, err := s.client.DoJSON(ctx, http.MethodPost, "/api/bots/"+url.PathEscape(targetBot)+"/tasks", payload)
+		body, err := s.client.SpawnTask(ctx, pebbleapi.TaskSpawnRequest{
+			BotID:          args.BotID,
+			Title:          args.Title,
+			Prompt:         args.Prompt,
+			Kind:           args.Kind,
+			DeviceID:       args.DeviceID,
+			WorkspaceID:    args.WorkspaceID,
+			Isolation:      args.Isolation,
+			Harness:        args.Harness,
+			Model:          args.Model,
+			PermissionMode: args.PermissionMode,
+			Workdir:        args.Workdir,
+			Delivery:       args.Delivery,
+			DependsOn:      args.DependsOn,
+			ParentTaskID:   args.ParentTaskID,
+			TimeoutSec:     args.TimeoutSec,
+		})
 		if err != nil {
 			return err.Error(), true
 		}
-		return PrettyJSON(body), false
+		return pebbleapi.PrettyJSON(body), false
 
 	case "task_status":
 		var args struct {
@@ -1026,35 +1071,22 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			}
 		}
 		if tid := strings.TrimSpace(args.TaskID); tid != "" {
-			body, err := s.client.DoJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(tid), nil)
+			body, err := s.client.GetTask(ctx, tid)
 			if err != nil {
 				return err.Error(), true
 			}
-			return PrettyJSON(body), false
+			return pebbleapi.PrettyJSON(body), false
 		}
-		targetBot := s.client.ResolveBotID(args.BotID)
-		if targetBot == "" {
-			return "botId or taskId is required", true
-		}
-		q := url.Values{}
-		if strings.TrimSpace(args.Kind) != "" {
-			q.Set("kind", strings.TrimSpace(args.Kind))
-		}
-		if strings.TrimSpace(args.Status) != "" {
-			q.Set("status", strings.TrimSpace(args.Status))
-		}
-		if args.Limit > 0 {
-			q.Set("limit", strconv.Itoa(args.Limit))
-		}
-		path := "/api/bots/" + url.PathEscape(targetBot) + "/tasks"
-		if enc := q.Encode(); enc != "" {
-			path += "?" + enc
-		}
-		body, err := s.client.DoJSON(ctx, http.MethodGet, path, nil)
+		body, err := s.client.ListTasks(ctx, pebbleapi.TaskListRequest{
+			BotID:  args.BotID,
+			Kind:   args.Kind,
+			Status: args.Status,
+			Limit:  args.Limit,
+		})
 		if err != nil {
 			return err.Error(), true
 		}
-		return PrettyJSON(body), false
+		return pebbleapi.PrettyJSON(body), false
 
 	case "task_read":
 		var args struct {
@@ -1062,71 +1094,51 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			AfterSeq int64  `json:"afterSeq"`
 			Limit    int    `json:"limit"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.TaskID) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "taskId is required", true
 		}
-		tid := strings.TrimSpace(args.TaskID)
-		taskBody, err := s.client.DoJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(tid), nil)
+		body, err := s.client.ReadTask(ctx, pebbleapi.TaskReadRequest{
+			TaskID:   args.TaskID,
+			AfterSeq: args.AfterSeq,
+			Limit:    args.Limit,
+		})
 		if err != nil {
 			return err.Error(), true
 		}
-		q := url.Values{}
-		if args.AfterSeq > 0 {
-			q.Set("afterSeq", strconv.FormatInt(args.AfterSeq, 10))
-		}
-		if args.Limit > 0 {
-			q.Set("limit", strconv.Itoa(args.Limit))
-		}
-		evPath := "/api/tasks/" + url.PathEscape(tid) + "/events"
-		if enc := q.Encode(); enc != "" {
-			evPath += "?" + enc
-		}
-		evBody, err := s.client.DoJSON(ctx, http.MethodGet, evPath, nil)
-		if err != nil {
-			return err.Error(), true
-		}
-		var taskObj json.RawMessage = taskBody
-		var evDoc struct {
-			Events json.RawMessage `json:"events"`
-		}
-		_ = json.Unmarshal(evBody, &evDoc)
-		combined, _ := json.MarshalIndent(map[string]any{
-			"task":   taskObj,
-			"events": evDoc.Events,
-		}, "", "  ")
-		return string(combined), false
+		return pebbleapi.PrettyJSON(body), false
 
 	case "task_send":
 		var args struct {
 			TaskID  string `json:"taskId"`
 			Message string `json:"message"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.TaskID) == "" || strings.TrimSpace(args.Message) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "taskId and message are required", true
 		}
-		body, err := s.client.DoJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(strings.TrimSpace(args.TaskID))+"/send", map[string]any{
-			"message": args.Message,
-		})
+		body, err := s.client.SendTask(ctx, args.TaskID, args.Message)
 		if err != nil {
 			return err.Error(), true
 		}
-		return PrettyJSON(body), false
+		return pebbleapi.PrettyJSON(body), false
 
 	case "task_cancel":
 		var args struct {
 			TaskID string `json:"taskId"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.TaskID) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "taskId is required", true
 		}
-		body, err := s.client.DoJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(strings.TrimSpace(args.TaskID))+"/cancel", nil)
+		body, err := s.client.CancelTask(ctx, args.TaskID)
 		if err != nil {
 			return err.Error(), true
 		}
-		return PrettyJSON(body), false
+		return pebbleapi.PrettyJSON(body), false
 
 	case "task_approve":
-		if selfBotID == "" {
+		if err := s.client.Check(pebbleapi.CapTaskApprove, "task_approve"); err != nil {
+			return err.Error(), true
+		}
+		if s.client.SelfBotID() == "" {
 			return "caller bot ID is unknown", true
 		}
 		var args struct {
@@ -1135,46 +1147,76 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			OptionID   string `json:"optionId"`
 			Reason     string `json:"reason"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.ApprovalID) == "" || strings.TrimSpace(args.Decision) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "approvalId and decision are required", true
 		}
-		body, err := s.client.DoJSON(ctx, http.MethodPost, "/api/approvals/"+url.PathEscape(strings.TrimSpace(args.ApprovalID))+"/reply", map[string]any{
-			"decision":    strings.TrimSpace(args.Decision),
-			"optionId":    strings.TrimSpace(args.OptionID),
-			"reason":      strings.TrimSpace(args.Reason),
-			"callerBotId": selfBotID,
+		body, err := s.client.ApproveTask(ctx, pebbleapi.TaskApproveRequest{
+			ApprovalID: args.ApprovalID,
+			Decision:   args.Decision,
+			OptionID:   args.OptionID,
+			Reason:     args.Reason,
 		})
 		if err != nil {
 			return err.Error(), true
 		}
-		return PrettyJSON(body), false
+		return pebbleapi.PrettyJSON(body), false
 
 	default:
 		return fmt.Sprintf("unknown tool %q", name), true
 	}
 }
 
+func isComputerUseTool(name string) bool {
+	for _, allowed := range ComputerUseToolNames() {
+		if name == allowed {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) visibleTools() []map[string]any {
 	all := toolDefinitions()
-	if s.role == "computer_use" {
-		out := make([]map[string]any, 0, 3)
-		for _, t := range all {
-			switch t["name"] {
-			case "node_exec", "node_file", "request_takeover":
-				out = append(out, t)
+	byName := make(map[string]map[string]any, len(all))
+	for _, t := range all {
+		if n, ok := t["name"].(string); ok {
+			byName[n] = t
+		}
+	}
+
+	if s.client.Policy().IsComputerUse() {
+		names := ComputerUseToolNames()
+		out := make([]map[string]any, 0, len(names))
+		for _, n := range names {
+			if def, ok := byName[n]; ok {
+				out = append(out, def)
 			}
 		}
 		return out
 	}
-	if s.coordinatorCanApprove {
-		return all
-	}
-	out := make([]map[string]any, 0, len(all))
-	for _, t := range all {
-		if t["name"] == "task_approve" {
-			continue
+
+	if s.toolset == ToolsetFull {
+		names := FullToolNames()
+		out := make([]map[string]any, 0, len(names)+1)
+		for _, n := range names {
+			if def, ok := byName[n]; ok {
+				out = append(out, def)
+			}
 		}
-		out = append(out, t)
+		if s.client.Policy().CoordinatorCanApprove {
+			if def, ok := byName["task_approve"]; ok {
+				out = append(out, def)
+			}
+		}
+		return out
+	}
+
+	names := CoreToolNames()
+	out := make([]map[string]any, 0, len(names))
+	for _, n := range names {
+		if def, ok := byName[n]; ok {
+			out = append(out, def)
+		}
 	}
 	return out
 }

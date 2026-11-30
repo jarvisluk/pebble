@@ -275,7 +275,7 @@ func (h *Hub) ResolveBotDesktopTarget(botID, explicitTarget string) (string, err
 	}
 
 	spec := desktop.ParseTarget(raw)
-	if spec.IsLocal() {
+	if spec.IsLocalFor(h.HostID()) {
 		if spec.IsVirtualSlot() && (h.localDeskPool == nil || !h.localDeskPool.VirtualSupported()) {
 			return "", errors.New("this host does not support dedicated virtual screens (Linux only)")
 		}
@@ -404,8 +404,9 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 	if err != nil {
 		return nil, err
 	}
+	selfHostID := h.HostID()
 	spec := desktop.ParseTarget(target)
-	if !spec.IsLocal() {
+	if !spec.IsLocalFor(selfHostID) {
 		h.touchActiveDesktopTarget(spec.HostKey())
 	}
 
@@ -416,7 +417,13 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 	}
 	h.activeDesktopTasks[target] = botID
 	h.desktopTaskMu.Unlock()
+	if h.desktop != nil {
+		h.desktop.BeginAITask(target, botID, h.BotName(botID), "", selfHostID)
+	}
 	defer func() {
+		if h.desktop != nil {
+			h.desktop.EndAITask(target, "")
+		}
 		h.desktopTaskMu.Lock()
 		if h.activeDesktopTasks[target] == botID {
 			delete(h.activeDesktopTasks, target)
@@ -425,7 +432,7 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 	}()
 
 	var taskEnv map[string]string
-	if spec.IsLocal() && h.localDeskPool != nil {
+	if spec.IsLocalFor(selfHostID) && h.localDeskPool != nil {
 		eng, err := h.localDeskPool.ForSlot(spec.VirtualSlot)
 		if err != nil {
 			return nil, err
@@ -456,8 +463,8 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 	}
 	lines = append(lines,
 		"Rules:",
-		"- Operate ONLY on the visible desktop via `node_desktop` (never launch headless browsers or hidden background UI sessions) so the user can observe and take over at any moment.",
-		"- Capture a screenshot with `node_desktop(op=\"screenshot\")` and inspect it before clicking/typing; verify the final state visually after acting.",
+		"- Operate ONLY on the visible desktop via `agent-desktop` / visible browser (locally or via `node_exec` on remote nodes; never launch headless browsers or hidden background UI sessions) so the user can observe and take over at any moment.",
+		"- Inspect the current UI state (`agent-desktop snapshot` or screenshot) before clicking/typing; verify the final state visually after acting.",
 		"- If login/QR/2FA/CAPTCHA/payment confirmation is required, call `request_takeover(reason=...)` and wait for the human to finish.",
 		"- Never call `desktop_task` recursively.",
 		"- Return a concise factual summary of what was done and observed.",

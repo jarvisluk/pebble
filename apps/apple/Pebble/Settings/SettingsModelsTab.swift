@@ -69,7 +69,7 @@ struct SettingsModelsTab: View {
     }
 
     private var settingsChanged: Bool {
-        guard let s = hub.settings else { return false }
+        guard hub.settings != nil else { return false }
         return (defaultHarnessTouched && defaultHarness != baseDefaultHarness)
             || (defaultPermModeTouched && defaultPermMode != baseDefaultPermMode)
             || (defaultTouched && defaultModel.trimmingCharacters(in: .whitespaces) != baseDefaultModel)
@@ -101,7 +101,10 @@ struct SettingsModelsTab: View {
                 router.settingsSaveAction = nil
                 router.settingsDiscardAction = nil
             }
-            .onChange(of: dirty) { _, v in router.settingsDirty = v }
+            .onChange(of: dirty) { _, v in
+                router.settingsDirty = v
+                if v { registerHandlers() }
+            }
             .onChange(of: hub.settings?.defaultHarness) { _, _ in sync() }
             .onChange(of: hub.settings?.defaultPermissionMode) { _, _ in sync() }
             .onChange(of: hub.settings?.defaultModel) { _, _ in sync() }
@@ -259,7 +262,7 @@ struct SettingsModelsTab: View {
     // MARK: Actions & Sync
 
     private func sync() {
-        guard let s = hub.settings else { return }
+        guard hub.settings != nil else { return }
         if !defaultHarnessTouched { defaultHarness = baseDefaultHarness }
         if !defaultPermModeTouched { defaultPermMode = baseDefaultPermMode }
         if !defaultTouched { defaultModel = baseDefaultModel }

@@ -51,6 +51,7 @@ internal suspend fun PebbleStore.saveModelsSettingsImpl(
     defaultPermissionMode: String? = null,
     defaultModel: String,
     defaultModelsPatch: Map<String, String>? = null,
+    sessionContext: Map<String, Any?>? = null,
     botUpdates: List<Triple<String, String, String>>,
 ) {
     if (changed) {
@@ -66,6 +67,9 @@ internal suspend fun PebbleStore.saveModelsSettingsImpl(
         if (!defaultPermissionMode.isNullOrEmpty()) {
             body["defaultPermissionMode"] = defaultPermissionMode
         }
+        if (sessionContext != null) {
+            body["sessionContext"] = sessionContext
+        }
         settings = api.call("/api/settings", method = "PUT", body = body)
     }
     for ((bid, h, m) in botUpdates) {
@@ -73,6 +77,107 @@ internal suspend fun PebbleStore.saveModelsSettingsImpl(
     }
     loadSettings()
     refreshBots()
+}
+
+internal suspend fun PebbleStore.saveSessionContextImpl(
+    autoRotate: Boolean,
+    recentMessages: Int,
+    minRotateTokens: Int,
+    seedMaxChars: Int,
+    fallbackTtlSec: Int,
+    showContextStats: Boolean = false,
+) {
+    settings = api.call(
+        "/api/settings",
+        method = "PUT",
+        body = mapOf(
+            "sessionContext" to mapOf(
+                "autoRotate" to autoRotate,
+                "recentMessages" to recentMessages.coerceIn(0, 100),
+                "minRotateTokens" to minRotateTokens.coerceAtLeast(0),
+                "seedMaxChars" to seedMaxChars.coerceAtLeast(0),
+                "fallbackTtlSec" to fallbackTtlSec.coerceAtLeast(0),
+                "showContextStats" to showContextStats,
+            ),
+        ),
+    )
+}
+
+internal suspend fun PebbleStore.loadContextStatsImpl(
+    botId: String? = null,
+    days: Int = 30,
+    limit: Int = 20,
+): ContextStatsSummary {
+    val params = mutableListOf(
+        "days=${days.coerceAtLeast(1)}",
+        "limit=${limit.coerceAtLeast(1)}",
+    )
+    botId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        params.add("botId=${encodeURIComponent(it)}")
+    }
+    val resp = api.call<ContextStatsSummary>("/api/context-stats?${params.joinToString("&")}")
+    if (botId.isNullOrBlank()) {
+        contextStats = resp
+    }
+    return resp
+}
+
+internal fun PebbleStore.upsertCacheProbeJob(job: CacheProbeJob) {
+    lastCacheProbeEvent = job
+    val list = activeCacheProbes.toMutableList()
+    val idx = list.indexOfFirst { it.profileKey == job.profileKey }
+    if (job.isTerminal) {
+        if (idx >= 0) list.removeAt(idx)
+    } else if (idx >= 0) {
+        list[idx] = job
+    } else {
+        list.add(0, job)
+    }
+    activeCacheProbes = list
+}
+
+internal suspend fun PebbleStore.loadCacheWindowsImpl(): CacheWindowsResponse {
+    val resp = api.call<CacheWindowsResponse>("/api/cache-windows")
+    cacheWindowProfiles = resp.profiles
+    activeCacheProbes = resp.activeProbes.filterNot { it.isTerminal }
+    return resp
+}
+
+internal suspend fun PebbleStore.startCacheProbeImpl(
+    harness: String,
+    model: String,
+    provider: String? = null,
+    botId: String? = null,
+): CacheProbeJob {
+    val body = mutableMapOf<String, Any?>(
+        "harness" to harness.trim(),
+        "model" to model.trim(),
+    )
+    provider?.trim()?.takeIf { it.isNotEmpty() }?.let { body["provider"] = it }
+    botId?.trim()?.takeIf { it.isNotEmpty() }?.let { body["botId"] = it }
+    val job = api.call<CacheProbeJob>("/api/cache-windows/probe", method = "POST", body = body)
+    upsertCacheProbeJob(job)
+    return job
+}
+
+internal suspend fun PebbleStore.cancelCacheProbeImpl(profileKey: String): Boolean {
+    val resp = api.call<CacheProbeCancelResp>(
+        "/api/cache-windows/probe/cancel",
+        method = "POST",
+        body = mapOf("profileKey" to profileKey),
+    )
+    activeCacheProbes = activeCacheProbes.filterNot { it.profileKey == profileKey }
+    return resp.cancelled
+}
+
+internal suspend fun PebbleStore.deleteCacheProfileImpl(profileKey: String): Boolean {
+    val resp = api.call<CacheProfileDeleteResp>(
+        "/api/cache-windows/profile/delete",
+        method = "POST",
+        body = mapOf("profileKey" to profileKey),
+    )
+    cacheWindowProfiles = cacheWindowProfiles.filterNot { it.profileKey == profileKey }
+    return resp.deleted
 }
 
 internal suspend fun PebbleStore.saveSharedUserMdImpl(content: String) {

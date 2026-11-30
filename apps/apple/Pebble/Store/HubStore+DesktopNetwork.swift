@@ -166,6 +166,81 @@ extension HubStore {
         return req
     }
 
+    func makeDesktopGridWSRequest() -> URLRequest? {
+        guard !baseURL.isEmpty, var comps = URLComponents(string: baseURL) else { return nil }
+        comps.scheme = (comps.scheme?.lowercased() == "https") ? "wss" : "ws"
+        comps.path = "/api/desktop/grid/ws"
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        APIClient.attachClientHeaders(&req)
+        if !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    func fetchDesktopDirectory() async throws -> TargetsResp {
+        let d: TargetsResp = try await callAPI("/api/desktop/targets")
+        desktopTargets = d.targets ?? []
+        if let at = d.activeTarget { activeDesktopTarget = at }
+        takeovers = d.takeovers ?? []
+        return d
+    }
+
+    func wakeDesktopTarget(_ target: String) async throws {
+        _ = try await rawAPI("/api/desktop/power", method: "POST", body: ["target": target, "action": "wake"])
+    }
+
+    func reportViewerFocus(
+        clientId: String,
+        botId: String? = nil,
+        mode: String = "single",
+        target: String? = nil,
+        targets: [String]? = nil,
+        name: String? = nil,
+        clear: Bool = false
+    ) async {
+        guard isConnected else { return }
+        var body: [String: Any] = ["clientId": clientId]
+        if clear {
+            body["clear"] = true
+        } else {
+            body["mode"] = mode
+            if let botId, !botId.isEmpty { body["botId"] = botId }
+            if let target, !target.isEmpty { body["target"] = target }
+            if let targets, !targets.isEmpty { body["targets"] = targets }
+            if let name, !name.isEmpty { body["name"] = name }
+        }
+        _ = try? await rawAPI("/api/desktop/viewer", method: "POST", body: body)
+    }
+
+    func fetchClusterStatus() async throws -> ClusterStatus {
+        try await callAPI("/api/cluster/status")
+    }
+
+    func reorderClusterHosts(_ hostIds: [String]) async throws {
+        _ = try await rawAPI("/api/cluster/hosts/reorder", method: "POST", body: ["hostIds": hostIds])
+    }
+
+    func removeClusterHost(_ hostId: String, confirmLocalAuth: Bool) async throws {
+        _ = try await rawAPI("/api/cluster/hosts/remove", method: "POST",
+                             body: ["hostId": hostId, "confirmLocalAuth": confirmLocalAuth])
+    }
+
+    func syncClusterNow() async throws {
+        _ = try await rawAPI("/api/sync/now", method: "POST")
+    }
+
+    func fetchSyncConflicts(diff: Bool = true) async throws -> [SyncConflictDetail] {
+        let q = diff ? "?diff=1" : ""
+        let r: SyncConflictsResp = try await callAPI("/api/sync/conflicts\(q)")
+        return r.items ?? []
+    }
+
+    func resolveSyncConflict(id: String, action: String) async throws {
+        _ = try await rawAPI("/api/sync/conflicts/\(enc(id))/resolve", method: "POST", body: ["action": action])
+    }
+
     func sendDesktopInput(_ body: [String: Any]) async throws {
         _ = try await rawAPI("/api/desktop/input", method: "POST", body: body)
     }

@@ -21,9 +21,11 @@ type settingsBody struct {
 	DefaultModelsPatch    map[string]string `json:"defaultModelsPatch,omitempty"`
 	DesktopHarness        *string           `json:"desktopHarness,omitempty"`
 	DesktopModel          *string           `json:"desktopModel,omitempty"`
-	SharedUserMD          *string                `json:"sharedUserMd,omitempty"`
-	OnboardingCompleted   *bool                  `json:"onboardingCompleted,omitempty"`
-	Memory                *hub.MemoryConfigPatch `json:"memory,omitempty"`
+	SharedUserMD          *string                      `json:"sharedUserMd,omitempty"`
+	OnboardingCompleted   *bool                        `json:"onboardingCompleted,omitempty"`
+	Memory                *hub.MemoryConfigPatch       `json:"memory,omitempty"`
+	SessionContext        *config.SessionContextConfig `json:"sessionContext,omitempty"`
+	ShowContextStats      *bool                        `json:"showContextStats,omitempty"`
 }
 
 // DesktopResetFunc is registered by the native desktop host (bot-hub-desktop)
@@ -68,6 +70,7 @@ func (s *HTTPServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	completed := s.hub.OnboardingCompleted()
 	hasConversation := s.hub.HasAnyConversation()
+	sessionCtx := s.hub.SessionContextConfig()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"desktopHarness":        deskHarness,
 		"desktopModel":          deskModel,
@@ -77,6 +80,8 @@ func (s *HTTPServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 		"defaultModels":         defaultModels,
 		"sharedUserMd":          s.hub.SharedUserMD(),
 		"memory":                s.hub.MemoryConfig(),
+		"sessionContext":        sessionCtx,
+		"showContextStats":      sessionCtx.ShouldShowContextStats(),
 		"harnesses":             harnesses,
 		"canResetDesktopMode":   DesktopResetFunc != nil,
 		"onboarding": map[string]any{
@@ -203,6 +208,21 @@ func (s *HTTPServer) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if body.ShowContextStats != nil {
+		if body.SessionContext == nil {
+			body.SessionContext = &config.SessionContextConfig{}
+		}
+		if body.SessionContext.ShowContextStats == nil {
+			v := *body.ShowContextStats
+			body.SessionContext.ShowContextStats = &v
+		}
+	}
+	if body.SessionContext != nil {
+		if err := config.ValidateSessionContextConfig(body.SessionContext); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
 
 	if queryBool(r, "validate") {
 		vctx, vcancel := context.WithTimeout(r.Context(), 30*time.Second)
@@ -322,6 +342,12 @@ func (s *HTTPServer) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Memory != nil {
 		if err := s.hub.SetMemoryConfig(*body.Memory); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	if body.SessionContext != nil {
+		if err := s.hub.SetSessionContextConfig(body.SessionContext); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}

@@ -44,6 +44,7 @@ internal fun StageJumpCard(
         when (kind) {
             StageKind.FILES -> store.t("stageFilesTab")
             StageKind.DESKTOP -> store.t("stageDesktopTab")
+            StageKind.DESKTOP_GRID -> store.t("stageAllScreens")
             StageKind.TASK -> store.t("stageTaskTab")
             else -> StageStateOps.basename(ref.path).ifEmpty { ref.kind }
         }
