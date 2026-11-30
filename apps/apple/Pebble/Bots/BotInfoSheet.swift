@@ -121,11 +121,21 @@ struct BotInfoSheet: View {
                     }
                     LabeledContent(hub.t("statTurns"), value: "\(active?.session?.turnCount ?? 0)")
                     LabeledContent(hub.t("statCost"), value: String(format: "$%.4f", active?.session?.totalCostUsd ?? 0))
-                    if hub.showContextStatsInChat(for: botId, override: active?.sessionContext),
-                       let session = active?.session,
-                       (session.lastContextTokens ?? 0) > 0 {
-                        LabeledContent(hub.t("ctxCurrentContext")) {
-                            ContextWaterlineBadge(session: session, botId: botId, sessionContextOverride: active?.sessionContext)
+                    if let session = active?.session,
+                       let fillState = computeContextFillState(
+                           session: session,
+                           fallbackWindowTokens: hub.effectiveContextWindowTokens(for: botId, override: active?.sessionContext)
+                       ) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            LabeledContent(hub.t("ctxCurrentContext")) {
+                                ContextFillBadgeView(
+                                    session: session,
+                                    botId: botId,
+                                    sessionContextOverride: active?.sessionContext,
+                                    compactMode: false
+                                )
+                            }
+                            ContextFillBarView(state: fillState)
                         }
                     }
                 }
@@ -334,8 +344,8 @@ struct BotInfoSheet: View {
         if rmChanged {
             if trimmedRM.isEmpty {
                 if var existing = active?.sessionContext {
-                    if existing.autoRotate != nil || existing.minRotateTokens != nil || existing.seedMaxChars != nil || existing.fallbackTtlSec != nil || existing.showContextStats != nil {
-                        existing.recentMessages = nil
+                    existing.recentMessages = nil
+                    if existing.hasAnyField {
                         scOverride = existing
                     } else {
                         clearSC = true

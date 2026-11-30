@@ -34,16 +34,18 @@ func (s StepUsage) totalInputTokens(includesCache bool) int {
 }
 
 type Usage struct {
-	CostUSD            float64    `json:"costUsd,omitempty"`
-	InputTokens        int        `json:"inputTokens,omitempty"`
-	OutputTokens       int        `json:"outputTokens,omitempty"`
-	CacheReadTokens    int        `json:"cacheReadTokens,omitempty"`
-	CacheWriteTokens   int        `json:"cacheWriteTokens,omitempty"`
-	InputIncludesCache bool       `json:"inputIncludesCache,omitempty"`
-	Steps              int        `json:"steps,omitempty"`
-	FirstStep          *StepUsage `json:"firstStep,omitempty"`
-	LastStep           *StepUsage `json:"lastStep,omitempty"`
-	AggregatedOnly     bool       `json:"aggregatedOnly,omitempty"`
+	CostUSD             float64    `json:"costUsd,omitempty"`
+	InputTokens         int        `json:"inputTokens,omitempty"`
+	OutputTokens        int        `json:"outputTokens,omitempty"`
+	CacheReadTokens     int        `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens    int        `json:"cacheWriteTokens,omitempty"`
+	InputIncludesCache  bool       `json:"inputIncludesCache,omitempty"`
+	Steps               int        `json:"steps,omitempty"`
+	FirstStep           *StepUsage `json:"firstStep,omitempty"`
+	LastStep            *StepUsage `json:"lastStep,omitempty"`
+	AggregatedOnly      bool       `json:"aggregatedOnly,omitempty"`
+	ContextUsedTokens   int        `json:"contextUsedTokens,omitempty"`
+	ContextWindowTokens int        `json:"contextWindowTokens,omitempty"`
 }
 
 // RecordStep records a single LLM step's token counts into the cumulative turn
@@ -88,6 +90,9 @@ func (u Usage) TotalInputTokens() int {
 // AggregatedOnly turns without per-step usage prevents multi-step cumulative
 // sums from inflating context size by 2x-15x and triggering false rotations.
 func (u Usage) ContextTokens() int {
+	if u.ContextUsedTokens > 0 {
+		return u.ContextUsedTokens
+	}
 	if u.LastStep != nil {
 		return u.LastStep.totalInputTokens(u.InputIncludesCache)
 	}

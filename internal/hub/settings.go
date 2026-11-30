@@ -277,13 +277,18 @@ func (h *Hub) SessionContextConfig() *config.SessionContextConfig {
 	autoRotate := sc.IsAutoRotate()
 	recent := sc.EffectiveRecentMessages()
 	showStats := sc.ShouldShowContextStats()
+	autoCompact := sc.IsAutoCompact()
 	return &config.SessionContextConfig{
-		AutoRotate:       &autoRotate,
-		RecentMessages:   &recent,
-		MinRotateTokens:  sc.EffectiveMinRotateTokens(),
-		SeedMaxChars:     sc.EffectiveSeedMaxChars(),
-		FallbackTTLSec:   sc.EffectiveFallbackTTLSec(),
-		ShowContextStats: &showStats,
+		AutoRotate:              &autoRotate,
+		RecentMessages:          &recent,
+		MinRotateTokens:         sc.EffectiveMinRotateTokens(),
+		SeedMaxChars:            sc.EffectiveSeedMaxChars(),
+		FallbackTTLSec:          sc.EffectiveFallbackTTLSec(),
+		ShowContextStats:        &showStats,
+		ContextWindowTokens:     sc.EffectiveContextWindowTokens(),
+		AutoCompact:             &autoCompact,
+		AutoCompactThresholdPct: sc.EffectiveAutoCompactThresholdPct(),
+		AutoCompactHarnesses:    sc.EffectiveAutoCompactHarnesses(),
 	}
 }
 
@@ -296,7 +301,6 @@ func (h *Hub) SetSessionContextConfig(patch *config.SessionContextConfig) error 
 		return err
 	}
 	h.lanesMu.Lock()
-	defer h.lanesMu.Unlock()
 
 	merged := h.cfg.SessionContext.Merge(patch)
 	if h.cfg.ConfigPath != "" {
@@ -304,9 +308,20 @@ func (h *Hub) SetSessionContextConfig(patch *config.SessionContextConfig) error 
 			raw.SessionContext = raw.SessionContext.Merge(patch)
 			return nil
 		}); err != nil {
+			h.lanesMu.Unlock()
 			return fmt.Errorf("save config: %w", err)
 		}
 	}
 	h.cfg.SessionContext = merged
+	statuses := make([]BotStatus, 0, len(h.order))
+	for _, id := range h.order {
+		if lane := h.lanes[id]; lane != nil {
+			statuses = append(statuses, h.statusOfLocked(lane))
+		}
+	}
+	h.lanesMu.Unlock()
+	for _, st := range statuses {
+		h.broadcast(Event{Type: "bot_status", BotID: st.ID, Payload: st})
+	}
 	return nil
 }

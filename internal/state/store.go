@@ -31,8 +31,10 @@ type SessionRecord struct {
 	LastInputTokens      int     `json:"lastInputTokens,omitempty"`
 	LastCacheReadTokens  int     `json:"lastCacheReadTokens,omitempty"`
 	LastCacheWriteTokens int     `json:"lastCacheWriteTokens,omitempty"`
-	LastContextTokens    int     `json:"lastContextTokens,omitempty"`
-	LastCacheTouchAt     string  `json:"lastCacheTouchAt,omitempty"`
+	LastContextTokens       int     `json:"lastContextTokens,omitempty"`
+	LastContextWindowTokens int     `json:"lastContextWindowTokens,omitempty"`
+	ContextWindowTokens     int     `json:"contextWindowTokens,omitempty"`
+	LastCacheTouchAt        string  `json:"lastCacheTouchAt,omitempty"`
 	EffectiveTTLSec      int     `json:"effectiveTtlSec,omitempty"`
 	MagpieSession        string  `json:"magpieSession,omitempty"`
 }
@@ -61,8 +63,9 @@ type SessionSummary struct {
 	LastInputTokens      int             `json:"lastInputTokens,omitempty"`
 	LastCacheReadTokens  int             `json:"lastCacheReadTokens,omitempty"`
 	LastCacheWriteTokens int             `json:"lastCacheWriteTokens,omitempty"`
-	LastContextTokens    int             `json:"lastContextTokens,omitempty"`
-	LastCacheTouchAt     string          `json:"lastCacheTouchAt,omitempty"`
+	LastContextTokens       int             `json:"lastContextTokens,omitempty"`
+	LastContextWindowTokens int             `json:"lastContextWindowTokens,omitempty"`
+	LastCacheTouchAt        string          `json:"lastCacheTouchAt,omitempty"`
 	CreatedAt            string          `json:"createdAt"`
 	LastActiveAt         string          `json:"lastActiveAt"`
 	EndedAt              string          `json:"endedAt,omitempty"`
@@ -108,8 +111,9 @@ type TurnRecordUpdate struct {
 	InputTokens      int
 	CacheReadTokens  int
 	CacheWriteTokens int
-	ContextTokens    int
-	ContextUnknown   bool
+	ContextTokens       int
+	ContextWindowTokens int
+	ContextUnknown      bool
 	TouchAt          string
 	IncrementTurn    bool
 }

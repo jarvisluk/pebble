@@ -39,6 +39,10 @@ data class SessionContextConfig(
     val seedMaxChars: Int? = null,
     val fallbackTtlSec: Int? = null,
     val showContextStats: Boolean? = null,
+    val contextWindowTokens: Int? = null,
+    val autoCompact: Boolean? = null,
+    val autoCompactThresholdPct: Int? = null,
+    val autoCompactHarnesses: List<String>? = null,
 )
 
 @Serializable
@@ -49,6 +53,8 @@ data class SessionRecord(
     val lastCacheReadTokens: Int? = null,
     val lastCacheWriteTokens: Int? = null,
     val lastContextTokens: Int? = null,
+    val lastContextWindowTokens: Int? = null,
+    val contextWindowTokens: Int? = null,
     val lastCacheTouchAt: String? = null,
     val provider: String? = null,
     val effectiveTtlSec: Int? = null,
@@ -109,6 +115,7 @@ data class BotStatus(
     val permissionMode: String? = null,
     val archivedSessions: Int? = null,
     val busy: Boolean? = null,
+    val compacting: Boolean = false,
     val queued: Int? = null,
     val session: SessionRecord? = null,
     val sessionContext: SessionContextConfig? = null,

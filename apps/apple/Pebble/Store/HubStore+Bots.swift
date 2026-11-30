@@ -106,6 +106,10 @@ extension HubStore {
             if let seedMaxChars = sc.seedMaxChars { scDict["seedMaxChars"] = seedMaxChars }
             if let fallbackTtlSec = sc.fallbackTtlSec { scDict["fallbackTtlSec"] = fallbackTtlSec }
             if let showContextStats = sc.showContextStats { scDict["showContextStats"] = showContextStats }
+            if let contextWindowTokens = sc.contextWindowTokens { scDict["contextWindowTokens"] = contextWindowTokens }
+            if let autoCompact = sc.autoCompact { scDict["autoCompact"] = autoCompact }
+            if let autoCompactThresholdPct = sc.autoCompactThresholdPct { scDict["autoCompactThresholdPct"] = autoCompactThresholdPct }
+            if let autoCompactHarnesses = sc.autoCompactHarnesses { scDict["autoCompactHarnesses"] = autoCompactHarnesses }
             payload["sessionContext"] = scDict
         }
         let st: BotStatus = try await callAPI("/api/bots/\(enc(botId))", method: "PATCH", body: payload)

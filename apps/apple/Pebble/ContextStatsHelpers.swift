@@ -1,5 +1,60 @@
 import SwiftUI
 
+let defaultContextWindowTokens = 300_000
+let minContextWindowTokens = 16_000
+let maxContextWindowTokens = 4_000_000
+let defaultAutoCompactThresholdPct = 75
+let minAutoCompactThresholdPct = 50
+let maxAutoCompactThresholdPct = 95
+let defaultAutoCompactHarnesses = ["agy"]
+
+enum ContextFillLevel: Equatable {
+    case normal
+    case warn
+    case high
+}
+
+struct ContextFillState: Equatable {
+    let usedTokens: Int
+    let windowTokens: Int
+    let pct: Int
+    let fillRatio: Double
+    let level: ContextFillLevel
+}
+
+func computeContextFillState(
+    session: SessionRecord?,
+    fallbackWindowTokens: Int = defaultContextWindowTokens
+) -> ContextFillState? {
+    guard let session, let used = session.lastContextTokens, used > 0 else { return nil }
+    let window: Int
+    if let sw = session.contextWindowTokens, sw > 0 {
+        window = sw
+    } else if fallbackWindowTokens > 0 {
+        window = fallbackWindowTokens
+    } else {
+        window = defaultContextWindowTokens
+    }
+    let ratio = Double(used) / Double(window)
+    let pct = Int((ratio * 100.0).rounded())
+    let fillRatio = min(max(ratio, 0), 1)
+    let level: ContextFillLevel
+    if pct >= 80 {
+        level = .high
+    } else if pct >= 65 {
+        level = .warn
+    } else {
+        level = .normal
+    }
+    return ContextFillState(
+        usedTokens: used,
+        windowTokens: window,
+        pct: pct,
+        fillRatio: fillRatio,
+        level: level
+    )
+}
+
 func formatCompactTokens(_ n: Int?) -> String {
     guard let n, n > 0 else { return "0" }
     if n < 1000 { return "\(n)" }
@@ -51,7 +106,7 @@ func formatContextDurationSec(_ sec: Int) -> String {
 func contextRotationReasonLabel(_ reason: String, hub: HubStore) -> String {
     let clean = reason.trimmingCharacters(in: .whitespacesAndNewlines)
     switch clean {
-    case "cache_expired", "cost_optimal_uncertain_zone", "manual":
+    case "cache_expired", "cost_optimal_uncertain_zone", "manual", "auto_compact":
         return hub.t("ctxRotationReason_\(clean)")
     case "cost_saving":
         return hub.t("ctxRotationReason_cost_optimal_uncertain_zone")
@@ -124,7 +179,121 @@ func formatAssistantContextFooter(msg: ChatMessage, hub: HubStore) -> String? {
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
 }
 
-struct ContextWaterlineBadge: View {
+struct ContextFillBarView: View {
+    @Environment(\.palette) private var p
+    var state: ContextFillState
+    var height: CGFloat = 4
+
+    private var fillColor: Color {
+        switch state.level {
+        case .normal: return p.text2
+        case .warn: return p.busy
+        case .high: return p.danger
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let clamped = max(0.0, min(1.0, state.fillRatio))
+            let barWidth = clamped > 0 ? min(geo.size.width, max(height, geo.size.width * clamped)) : 0
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(p.s2)
+                Capsule()
+                    .fill(fillColor)
+                    .frame(width: barWidth)
+            }
+        }
+        .frame(height: height)
+        .accessibilityLabel("\(state.pct)%")
+    }
+}
+
+struct ContextFillBadgeView: View {
+    @Environment(HubStore.self) private var hub
+    @Environment(\.palette) private var p
+    @Environment(\.hubWindowVisible) private var windowVisible
+    var session: SessionRecord?
+    var botId: String? = nil
+    var sessionContextOverride: SessionContextConfig? = nil
+    var compactMode: Bool = false
+    var showThermalDot: Bool = true
+
+    @State private var now = Date()
+
+    private var fillState: ContextFillState? {
+        computeContextFillState(
+            session: session,
+            fallbackWindowTokens: hub.effectiveContextWindowTokens(for: botId, override: sessionContextOverride)
+        )
+    }
+
+    private var showStats: Bool {
+        hub.showContextStatsInChat(for: botId, override: sessionContextOverride)
+    }
+
+    private var thermalState: BotContextThermalState? {
+        guard showStats else { return nil }
+        return computeBotContextThermalState(
+            session: session,
+            fallbackTtlSec: hub.effectiveFallbackTtlSec(for: botId, override: sessionContextOverride),
+            now: now
+        )
+    }
+
+    private func colors(for level: ContextFillLevel) -> (fg: Color, bg: Color) {
+        switch level {
+        case .normal: return (p.text2, p.s1)
+        case .warn: return (p.busy, p.busy.opacity(0.16))
+        case .high: return (p.pinkInk, p.pink)
+        }
+    }
+
+    var body: some View {
+        if let fill = fillState {
+            let palette = colors(for: fill.level)
+            let fullText = "\(formatCompactTokens(fill.usedTokens)) / \(formatCompactTokens(fill.windowTokens)) · \(fill.pct)%"
+            let displayText = compactMode
+                ? "\(formatCompactTokens(fill.usedTokens)) · \(fill.pct)%"
+                : fullText
+            let thermal = thermalState
+            let tooltip: String = {
+                guard let thermal else { return fullText }
+                let thermalLabel = hub.t(thermal.isHot ? "ctxThermalHot" : "ctxThermalCold")
+                return "\(fullText) · \(thermalLabel)"
+            }()
+
+            HStack(spacing: 4) {
+                if showThermalDot, let thermal {
+                    Circle()
+                        .fill(thermal.isHot ? p.sageInk : p.mute.opacity(0.55))
+                        .frame(width: 6, height: 6)
+                }
+                Text(displayText)
+                    .font(.system(size: AppFont.caption, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, compactMode ? 6 : 7)
+            .padding(.vertical, compactMode ? 1 : 2)
+            .background(palette.bg, in: Capsule())
+            .fixedSize()
+            .help(tooltip)
+            .accessibilityLabel(tooltip)
+            .task(id: "\(session?.lastCacheTouchAt ?? "")|\(thermal?.effectiveTtlSec ?? 0)|\(thermal?.isHot ?? false)|\(showStats)|\(windowVisible)") {
+                guard windowVisible, let thermal, thermal.isHot else { return }
+                let wait = max(1, thermal.remainingSec + 1)
+                try? await Task.sleep(for: .seconds(wait))
+                if !Task.isCancelled {
+                    now = Date()
+                }
+            }
+        }
+    }
+}
+
+struct ContextThermalStatusRow: View {
     @Environment(HubStore.self) private var hub
     @Environment(\.palette) private var p
     @Environment(\.hubWindowVisible) private var windowVisible
@@ -134,7 +303,7 @@ struct ContextWaterlineBadge: View {
 
     @State private var now = Date()
 
-    private var state: BotContextThermalState? {
+    private var thermalState: BotContextThermalState? {
         computeBotContextThermalState(
             session: session,
             fallbackTtlSec: hub.effectiveFallbackTtlSec(for: botId, override: sessionContextOverride),
@@ -143,26 +312,31 @@ struct ContextWaterlineBadge: View {
     }
 
     var body: some View {
-        if hub.showContextStatsInChat(for: botId, override: sessionContextOverride), let st = state {
-            let thermal = hub.t(st.isHot ? "ctxThermalHot" : "ctxThermalCold")
-            let label = "\(formatCompactTokens(st.tokens)) · \(thermal)"
-            Text(label)
-                .font(.system(size: AppFont.caption, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(st.isHot ? p.sageInk : p.mute)
-                .lineLimit(1)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(st.isHot ? p.sage : p.s1, in: Capsule())
-                .fixedSize()
-                .task(id: "\(session?.lastCacheTouchAt ?? "")|\(st.effectiveTtlSec)|\(st.isHot)|\(windowVisible)") {
-                    guard windowVisible, st.isHot else { return }
-                    let wait = max(1, st.remainingSec + 1)
-                    try? await Task.sleep(for: .seconds(wait))
-                    if !Task.isCancelled {
-                        now = Date()
-                    }
+        if let st = thermalState {
+            let thermalLabel = hub.t(st.isHot ? "ctxThermalHot" : "ctxThermalCold")
+            let ttlLabel = hub.t("ctxEffectiveTtl", ["ttl": formatContextDurationSec(st.effectiveTtlSec)])
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(st.isHot ? p.sageInk : p.mute.opacity(0.55))
+                    .frame(width: 6, height: 6)
+                Text(thermalLabel)
+                    .font(.system(size: AppFont.caption, weight: .medium))
+                    .foregroundStyle(st.isHot ? p.sageInk : p.mute)
+                Text("·")
+                    .font(.system(size: AppFont.caption))
+                    .foregroundStyle(p.mute)
+                Text(ttlLabel)
+                    .font(.system(size: AppFont.caption))
+                    .foregroundStyle(p.mute)
+            }
+            .task(id: "\(session?.lastCacheTouchAt ?? "")|\(st.effectiveTtlSec)|\(st.isHot)|\(windowVisible)") {
+                guard windowVisible, st.isHot else { return }
+                let wait = max(1, st.remainingSec + 1)
+                try? await Task.sleep(for: .seconds(wait))
+                if !Task.isCancelled {
+                    now = Date()
                 }
+            }
         }
     }
 }
@@ -175,20 +349,26 @@ struct ContextRotationDivider: View {
 
     @State private var expanded = false
 
+    private var isAutoCompact: Bool {
+        msg.rotation?.reason == "auto_compact"
+    }
+
+    private var savedBadgeTokens: Int? {
+        guard let rot = msg.rotation, rot.prevContextTokens > 0 else { return nil }
+        let saved = rot.effectiveSavedTokens
+        return saved > 0 ? saved : nil
+    }
+
     private var pillSummary: String {
         guard let rot = msg.rotation else {
             let trimmed = msg.body.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? hub.t("ctxRotationCleanStart") : trimmed
         }
-        var parts: [String] = [hub.t("ctxRotationCleanStart")]
+        let titleKey = isAutoCompact ? "ctxRotationAutoCompact" : "ctxRotationCleanStart"
+        var parts: [String] = [hub.t(titleKey)]
         let transition = formatRotationTransition(rot)
         if !transition.isEmpty && rot.prevContextTokens > 0 {
-            let saved = rot.effectiveSavedTokens
-            if saved > 0 {
-                parts.append("\(transition) (\(hub.t("ctxStatsSavedBadge", ["tokens": formatCompactTokens(saved)])))")
-            } else {
-                parts.append(transition)
-            }
+            parts.append(transition)
         }
         return parts.joined(separator: " · ")
     }
@@ -198,8 +378,9 @@ struct ContextRotationDivider: View {
             HStack(spacing: 8) {
                 Rectangle()
                     .fill(p.s2)
+                    .frame(minWidth: 10, maxWidth: .infinity)
                     .frame(height: 0.5)
-                    .frame(maxWidth: .infinity)
+                    .layoutPriority(0)
 
                 Button {
                     guard msg.rotation != nil else { return }
@@ -208,17 +389,30 @@ struct ContextRotationDivider: View {
                     }
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "arrow.2.circlepath")
+                        Image(systemName: isAutoCompact ? "arrow.down.right.and.arrow.up.left" : "arrow.2.circlepath")
                             .font(.system(size: AppFont.caption, weight: .medium))
+                            .fixedSize()
                         Text(pillSummary)
                             .font(.system(size: AppFont.caption, weight: .medium))
                             .monospacedDigit()
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
+                        if let saved = savedBadgeTokens {
+                            Text(hub.t("ctxStatsSavedBadge", ["tokens": formatCompactTokens(saved)]))
+                                .font(.system(size: AppFont.caption, weight: .semibold))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .foregroundStyle(p.sageInk)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(p.sage, in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                         if msg.rotation != nil {
                             Image(systemName: "chevron.down")
                                 .font(.system(size: AppFont.caption, weight: .semibold))
                                 .rotationEffect(.degrees(expanded ? 180 : 0))
+                                .fixedSize()
                         }
                     }
                     .foregroundStyle(p.text2)
@@ -229,11 +423,13 @@ struct ContextRotationDivider: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(msg.rotation == nil)
+                .layoutPriority(1)
 
                 Rectangle()
                     .fill(p.s2)
+                    .frame(minWidth: 10, maxWidth: .infinity)
                     .frame(height: 0.5)
-                    .frame(maxWidth: .infinity)
+                    .layoutPriority(0)
             }
 
             if expanded, let rot = msg.rotation {
@@ -247,6 +443,7 @@ struct ContextRotationDivider: View {
 
     @ViewBuilder
     private func rotationDetailCard(_ rot: ContextRotationRecord) -> some View {
+        let compactEvent = rot.reason == "auto_compact"
         VStack(alignment: .leading, spacing: 6) {
             detailRow(label: hub.t("ctxRotationDetailReason")) {
                 Tag(text: contextRotationReasonLabel(rot.reason, hub: hub), bg: p.s1, fg: p.text2)
@@ -269,7 +466,7 @@ struct ContextRotationDivider: View {
                 }
             }
 
-            if rot.idleSec > 0 || rot.effectiveTtlSec > 0 {
+            if !compactEvent, rot.idleSec > 0 || rot.effectiveTtlSec > 0 {
                 detailRow(label: hub.t("ctxRotationDetailIdleTtl")) {
                     Text("\(formatContextDurationSec(rot.idleSec)) / \(formatContextDurationSec(rot.effectiveTtlSec))")
                         .font(.system(size: AppFont.caption, design: .monospaced))
@@ -277,13 +474,15 @@ struct ContextRotationDivider: View {
                 }
             }
 
-            detailRow(label: hub.t("ctxRotationDetailHitProb")) {
-                Text(formatHitRatePercent(rot.hitProb))
-                    .font(.system(size: AppFont.caption, design: .monospaced))
-                    .foregroundStyle(p.text2)
+            if !compactEvent {
+                detailRow(label: hub.t("ctxRotationDetailHitProb")) {
+                    Text(formatHitRatePercent(rot.hitProb))
+                        .font(.system(size: AppFont.caption, design: .monospaced))
+                        .foregroundStyle(p.text2)
+                }
             }
 
-            if rot.seedMessages > 0 || rot.seedChars > 0 {
+            if !compactEvent, rot.seedMessages > 0 || rot.seedChars > 0 {
                 detailRow(label: hub.t("ctxRotationDetailSeed")) {
                     Text(hub.t("ctxStatsSeedSummary", [
                         "msgs": rot.seedMessages,
@@ -294,7 +493,7 @@ struct ContextRotationDivider: View {
                 }
             }
 
-            if rot.memorySnapshotChars > 0 {
+            if !compactEvent, rot.memorySnapshotChars > 0 {
                 detailRow(label: hub.t("ctxRotationDetailMemory")) {
                     Text(hub.t("ctxStatsMemSummary", ["chars": formatCompactChars(rot.memorySnapshotChars)]))
                         .font(.system(size: AppFont.caption))

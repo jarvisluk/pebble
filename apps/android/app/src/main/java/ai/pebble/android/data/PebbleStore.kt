@@ -268,6 +268,14 @@ class PebbleStore(context: Context) {
         return settings?.sessionContext?.fallbackTtlSec?.takeIf { it > 0 } ?: 300
     }
 
+    fun effectiveContextWindowTokensFor(botId: String?, override: SessionContextConfig? = null): Int {
+        override?.contextWindowTokens?.takeIf { it > 0 }?.let { return it }
+        if (botId != null) {
+            bots.firstOrNull { it.id == botId }?.sessionContext?.contextWindowTokens?.takeIf { it > 0 }?.let { return it }
+        }
+        return settings?.sessionContext?.contextWindowTokens?.takeIf { it > 0 } ?: DEFAULT_CONTEXT_WINDOW_TOKENS
+    }
+
     fun updateThemePref(value: String) {
         themePref = value
         prefs.edit().putString("pebble.theme", value).apply()
@@ -524,7 +532,22 @@ class PebbleStore(context: Context) {
         seedMaxChars: Int,
         fallbackTtlSec: Int,
         showContextStats: Boolean = false,
-    ) = saveSessionContextImpl(autoRotate, recentMessages, minRotateTokens, seedMaxChars, fallbackTtlSec, showContextStats)
+        contextWindowTokens: Int = DEFAULT_CONTEXT_WINDOW_TOKENS,
+        autoCompact: Boolean = false,
+        autoCompactThresholdPct: Int = DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+        autoCompactHarnesses: List<String> = listOf("agy"),
+    ) = saveSessionContextImpl(
+        autoRotate = autoRotate,
+        recentMessages = recentMessages,
+        minRotateTokens = minRotateTokens,
+        seedMaxChars = seedMaxChars,
+        fallbackTtlSec = fallbackTtlSec,
+        showContextStats = showContextStats,
+        contextWindowTokens = contextWindowTokens,
+        autoCompact = autoCompact,
+        autoCompactThresholdPct = autoCompactThresholdPct,
+        autoCompactHarnesses = autoCompactHarnesses,
+    )
     suspend fun loadContextStats(
         botId: String? = null,
         days: Int = 30,

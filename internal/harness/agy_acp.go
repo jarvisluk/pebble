@@ -457,6 +457,8 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 
 	var textBuf strings.Builder
 	var tools []string
+	var acpContextUsed int
+	var acpContextSize int
 	rawRes, err := p.call(ctx, "session/prompt", map[string]any{
 		"sessionId": p.sessionID,
 		"prompt":    promptBlocks,
@@ -471,6 +473,8 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 				Kind              string          `json:"kind"`
 				ToolName          string          `json:"toolName"`
 				Content           json.RawMessage `json:"content"`
+				Used              int             `json:"used"`
+				Size              int             `json:"size"`
 				AvailableCommands []struct {
 					Name        string `json:"name"`
 					Description string `json:"description"`
@@ -486,6 +490,13 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 		switch params.Update.SessionUpdate {
 		case "available_commands_update":
 			h.captureAvailableCommands(bot.ID, params.Update.AvailableCommands)
+		case "usage_update":
+			if params.Update.Used > 0 {
+				acpContextUsed = params.Update.Used
+			}
+			if params.Update.Size > 0 {
+				acpContextSize = params.Update.Size
+			}
 		case "agent_message_chunk":
 			if chunk := extractACPChunkText(params.Update.Content); chunk != "" {
 				textBuf.WriteString(chunk)
@@ -560,6 +571,12 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 			usage.CacheReadTokens,
 			usage.CacheWriteTokens,
 		)
+	}
+	if acpContextUsed > 0 {
+		usage.ContextUsedTokens = acpContextUsed
+	}
+	if acpContextSize > 0 {
+		usage.ContextWindowTokens = acpContextSize
 	}
 	if len(tools) > 0 && usage.FirstStep == nil {
 		usage.AggregatedOnly = true

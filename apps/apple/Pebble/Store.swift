@@ -208,6 +208,15 @@ final class HubStore {
         return 300
     }
 
+    func effectiveContextWindowTokens(for botId: String?, override: SessionContextConfig? = nil) -> Int {
+        if let v = override?.contextWindowTokens, v > 0 { return v }
+        if let botId, let v = bots.first(where: { $0.id == botId })?.sessionContext?.contextWindowTokens, v > 0 {
+            return v
+        }
+        if let v = settings?.sessionContext?.contextWindowTokens, v > 0 { return v }
+        return defaultContextWindowTokens
+    }
+
     func normalizeEndpointURL(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)

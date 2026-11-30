@@ -72,9 +72,9 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
   onReplyQuestion,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
-  const hasVisibleMessages = showContextStats
-    ? messages.length > 0
-    : messages.some((m) => m.role !== 'context_rotation');
+  const isMessageVisible = (m: ChatMessage): boolean =>
+    m.role !== 'context_rotation' || showContextStats || m.rotation?.reason === 'auto_compact';
+  const hasVisibleMessages = messages.some(isMessageVisible);
   let lastTs = 0;
 
   const reasonLabel = (reason?: string): string => {
@@ -97,7 +97,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
               </button>
             </div>
           </div>
-        ) : !hasVisibleMessages && !activeBot.busy ? (
+        ) : !hasVisibleMessages && !activeBot.busy && !activeBot.compacting ? (
           <div className="hello">
             <BotAvatar id={activeBot.id} bots={bots} />
             <h2>{activeBot.name}</h2>
@@ -106,7 +106,12 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
         ) : (
           <>
             {timelineItems.map((entry) => {
-              if (entry.kind === 'msg' && entry.msg.role === 'context_rotation' && !showContextStats) {
+              if (
+                entry.kind === 'msg' &&
+                entry.msg.role === 'context_rotation' &&
+                !showContextStats &&
+                entry.msg.rotation?.reason !== 'auto_compact'
+              ) {
                 return null;
               }
               const stampSource = entry.kind === 'collab' ? entry.createdAt : entry.msg.createdAt;
@@ -162,23 +167,37 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
 
               if (m.role === 'context_rotation') {
                 const rot = m.rotation;
+                const isAutoCompact = rot?.reason === 'auto_compact';
+                const fromStr = rot ? formatTokenCount(rot.prevContextTokens) : '';
+                const hasAfter = Boolean(rot && rot.actualFirstTurnContextTokens > 0);
+                const toStr = rot
+                  ? hasAfter
+                    ? formatTokenCount(rot.actualFirstTurnContextTokens)
+                    : `~${formatTokenCount(rot.estSeedTokens)}`
+                  : '';
                 let summaryText = m.text || t('ctxRotCleanStart');
+                let savedBadge = '';
                 if (rot) {
-                  const fromStr = formatTokenCount(rot.prevContextTokens);
-                  const toStr =
-                    rot.actualFirstTurnContextTokens > 0
-                      ? formatTokenCount(rot.actualFirstTurnContextTokens)
-                      : `~${formatTokenCount(rot.estSeedTokens)}`;
-                  summaryText =
-                    rot.actualFirstTurnContextTokens > 0 && rot.savedTokens > 0
-                      ? t('ctxRotDividerSummarySaved', {
-                          from: fromStr,
-                          to: toStr,
-                          saved: formatTokenCount(rot.savedTokens),
-                        })
-                      : t('ctxRotDividerSummary', { from: fromStr, to: toStr });
+                  if (isAutoCompact) {
+                    summaryText = hasAfter
+                      ? t('ctxCompactDividerSummary', { from: fromStr, to: toStr })
+                      : t('ctxCompactDividerPending', { from: fromStr });
+                    if (hasAfter && rot.savedTokens > 0) {
+                      savedBadge = `-${formatTokenCount(rot.savedTokens)}`;
+                    }
+                  } else {
+                    summaryText =
+                      hasAfter && rot.savedTokens > 0
+                        ? t('ctxRotDividerSummarySaved', {
+                            from: fromStr,
+                            to: toStr,
+                            saved: formatTokenCount(rot.savedTokens),
+                          })
+                        : t('ctxRotDividerSummary', { from: fromStr, to: toStr });
+                  }
                 }
                 const hitProbPct = rot ? clampPercent(rot.hitProb) : null;
+                const modelLabel = rot ? [rot.harness, rot.model].filter(Boolean).join(' · ') : '';
                 return (
                   <React.Fragment key={m.id}>
                     {stampEl}
@@ -187,6 +206,9 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                         <summary className="ctx-rot-summary">
                           <span className="ctx-rot-pill">
                             <span>{summaryText}</span>
+                            {savedBadge && (
+                              <span className="ctx-rot-saved-inline">{savedBadge}</span>
+                            )}
                             <svg
                               className="ctx-rot-chev"
                               viewBox="0 0 24 24"
@@ -207,35 +229,62 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                                 <dt>{t('ctxRotFieldReason')}</dt>
                                 <dd>{reasonLabel(rot.reason)}</dd>
                               </div>
-                              <div>
-                                <dt>{t('ctxRotFieldIdleTtl')}</dt>
-                                <dd>
-                                  {formatDurationSec(rot.idleSec)} / {formatDurationSec(rot.effectiveTtlSec)}
-                                </dd>
-                              </div>
-                              {hitProbPct !== null && (
-                                <div>
-                                  <dt>{t('ctxRotFieldHitProb')}</dt>
-                                  <dd>{hitProbPct}%</dd>
-                                </div>
+                              {isAutoCompact ? (
+                                <>
+                                  <div>
+                                    <dt>{t('ctxRotFieldContext')}</dt>
+                                    <dd>{hasAfter ? `${fromStr} → ${toStr}` : fromStr}</dd>
+                                  </div>
+                                  {rot.savedTokens > 0 && (
+                                    <div>
+                                      <dt>{t('ctxRotFieldSaved')}</dt>
+                                      <dd>
+                                        <span className="mp ctx-rot-saved">
+                                          -{formatTokenCount(rot.savedTokens)}
+                                        </span>
+                                      </dd>
+                                    </div>
+                                  )}
+                                  {modelLabel && (
+                                    <div>
+                                      <dt>{t('ctxRotFieldModel')}</dt>
+                                      <dd>{modelLabel}</dd>
+                                    </div>
+                                  )}
+                                </>
+                              ) : (
+                                <>
+                                  <div>
+                                    <dt>{t('ctxRotFieldIdleTtl')}</dt>
+                                    <dd>
+                                      {formatDurationSec(rot.idleSec)} / {formatDurationSec(rot.effectiveTtlSec)}
+                                    </dd>
+                                  </div>
+                                  {hitProbPct !== null && (
+                                    <div>
+                                      <dt>{t('ctxRotFieldHitProb')}</dt>
+                                      <dd>{hitProbPct}%</dd>
+                                    </div>
+                                  )}
+                                  <div>
+                                    <dt>{t('ctxRotFieldSeed')}</dt>
+                                    <dd>
+                                      {t('ctxRotSeedMeta', {
+                                        msgs: rot.seedMessages,
+                                        chars: formatTokenCount(rot.seedChars),
+                                      })}
+                                    </dd>
+                                  </div>
+                                  <div>
+                                    <dt>{t('ctxRotFieldMemory')}</dt>
+                                    <dd>
+                                      {t('ctxRotMemChars', {
+                                        chars: formatTokenCount(rot.memorySnapshotChars),
+                                      })}
+                                    </dd>
+                                  </div>
+                                </>
                               )}
-                              <div>
-                                <dt>{t('ctxRotFieldSeed')}</dt>
-                                <dd>
-                                  {t('ctxRotSeedMeta', {
-                                    msgs: rot.seedMessages,
-                                    chars: formatTokenCount(rot.seedChars),
-                                  })}
-                                </dd>
-                              </div>
-                              <div>
-                                <dt>{t('ctxRotFieldMemory')}</dt>
-                                <dd>
-                                  {t('ctxRotMemChars', {
-                                    chars: formatTokenCount(rot.memorySnapshotChars),
-                                  })}
-                                </dd>
-                              </div>
                             </dl>
                           </div>
                         )}
@@ -372,10 +421,12 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                 </React.Fragment>
               );
             })}
-            {activeBot.busy && (
+            {(activeBot.busy || activeBot.compacting) && (
               <div className="live">
                 <BotAvatar id={activeBot.id} bots={bots} />
-                <span className="shimmer">{t('processing')}</span>
+                <span className="shimmer">
+                  {activeBot.compacting ? t('compactingContext') : t('processing')}
+                </span>
               </div>
             )}
             {approvals.map((apr) => (

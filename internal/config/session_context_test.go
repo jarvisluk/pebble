@@ -14,14 +14,30 @@ func TestSessionContextConfigDefaultsMergeAndValidation(t *testing.T) {
 	var nilSC *SessionContextConfig
 	if nilSC.IsAutoRotate() ||
 		nilSC.ShouldShowContextStats() ||
+		nilSC.IsAutoCompact() ||
+		nilSC.HasExplicitContextWindow() ||
+		nilSC.EffectiveContextWindowTokens() != DefaultSessionContextWindowTokens ||
+		nilSC.EffectiveAutoCompactThresholdPct() != DefaultSessionAutoCompactThreshold ||
 		nilSC.EffectiveRecentMessages() != DefaultSessionRecentMessages ||
 		nilSC.EffectiveMinRotateTokens() != DefaultSessionMinRotateTokens ||
 		nilSC.EffectiveSeedMaxChars() != DefaultSessionSeedMaxChars ||
 		nilSC.EffectiveFallbackTTLSec() != DefaultSessionFallbackTTLSec {
 		t.Fatalf("unexpected nil SessionContextConfig defaults")
 	}
+	if defH := nilSC.EffectiveAutoCompactHarnesses(); len(defH) != 1 || defH[0] != "agy" {
+		t.Fatalf("expected default autoCompactHarnesses=[agy], got %v", defH)
+	}
 	if !(&SessionContextConfig{AutoRotate: boolPtr(true)}).IsAutoRotate() {
 		t.Fatalf("expected explicit AutoRotate=true to return IsAutoRotate()==true")
+	}
+	if !(&SessionContextConfig{AutoCompact: boolPtr(true)}).ShouldAutoCompactHarness("AGY") {
+		t.Fatalf("expected AutoCompact=true with nil harnesses to match agy")
+	}
+	if (&SessionContextConfig{AutoCompact: boolPtr(true)}).ShouldAutoCompactHarness("claude") {
+		t.Fatalf("expected AutoCompact=true with default harnesses not to match claude")
+	}
+	if (&SessionContextConfig{AutoCompact: boolPtr(true), AutoCompactHarnesses: []string{}}).ShouldAutoCompactHarness("agy") {
+		t.Fatalf("expected explicit empty autoCompactHarnesses to disable all harnesses")
 	}
 
 	// Explicit 0 recentMessages must be preserved rather than defaulting to 16.
@@ -51,11 +67,32 @@ func TestSessionContextConfigDefaultsMergeAndValidation(t *testing.T) {
 		{MinRotateTokens: -100},
 		{SeedMaxChars: -1},
 		{FallbackTTLSec: -10},
+		{ContextWindowTokens: -1},
+		{ContextWindowTokens: MinSessionContextWindowTokens - 1},
+		{ContextWindowTokens: MaxSessionContextWindowTokens + 1},
+		{AutoCompactThresholdPct: -1},
+		{AutoCompactThresholdPct: MinSessionAutoCompactThreshold - 1},
+		{AutoCompactThresholdPct: MaxSessionAutoCompactThreshold + 1},
+		{AutoCompactHarnesses: []string{"bad harness!"}},
 	}
 	for i, tc := range invalidCases {
 		if err := ValidateSessionContextConfig(tc); err == nil {
 			t.Fatalf("case %d (%+v): expected validation error", i, tc)
 		}
+	}
+
+	// Explicit empty AutoCompactHarnesses survives Merge and UpdateRaw JSON serialization.
+	mergedEmpty := (&SessionContextConfig{
+		AutoCompact:          boolPtr(true),
+		AutoCompactHarnesses: []string{"agy", "dsh"},
+	}).Merge(&SessionContextConfig{
+		AutoCompactHarnesses: []string{},
+	})
+	if mergedEmpty.AutoCompactHarnesses == nil || len(mergedEmpty.AutoCompactHarnesses) != 0 {
+		t.Fatalf("expected non-nil empty AutoCompactHarnesses after Merge, got %#v", mergedEmpty.AutoCompactHarnesses)
+	}
+	if mergedEmpty.ShouldAutoCompactHarness("agy") {
+		t.Fatalf("merged empty harnesses must not match agy")
 	}
 
 	// Bot override merges cleanly over hub defaults without aliasing.
@@ -152,9 +189,13 @@ func TestSessionContextConfigLoadAndUpdateRaw(t *testing.T) {
 
 	if err := UpdateRaw(cfg, func(disk *HubConfig) error {
 		disk.SessionContext = &SessionContextConfig{
-			AutoRotate:      boolPtr(false),
-			RecentMessages:  intPtr(0),
-			MinRotateTokens: 40000,
+			AutoRotate:              boolPtr(false),
+			RecentMessages:          intPtr(0),
+			MinRotateTokens:         40000,
+			ContextWindowTokens:     250000,
+			AutoCompact:             boolPtr(true),
+			AutoCompactThresholdPct: 80,
+			AutoCompactHarnesses:    []string{},
 		}
 		return nil
 	}); err != nil {
@@ -169,7 +210,8 @@ func TestSessionContextConfigLoadAndUpdateRaw(t *testing.T) {
 	if !strings.Contains(diskStr, `"${TEST_HUB_TOKEN}"`) || strings.Contains(diskStr, "secret-token-value") {
 		t.Fatalf("expected env ref preserved after UpdateRaw:\n%s", diskStr)
 	}
-	if !strings.Contains(diskStr, `"autoRotate": false`) || !strings.Contains(diskStr, `"recentMessages": 0`) {
+	if !strings.Contains(diskStr, `"autoRotate": false`) || !strings.Contains(diskStr, `"recentMessages": 0`) ||
+		!strings.Contains(diskStr, `"contextWindowTokens": 250000`) || !strings.Contains(diskStr, `"autoCompactHarnesses": []`) {
 		t.Fatalf("expected updated sessionContext persisted:\n%s", diskStr)
 	}
 
@@ -177,7 +219,11 @@ func TestSessionContextConfigLoadAndUpdateRaw(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload failed: %v", err)
 	}
-	if reloaded.SessionContext == nil || reloaded.SessionContext.IsAutoRotate() || reloaded.SessionContext.EffectiveRecentMessages() != 0 {
+	if reloaded.SessionContext == nil || reloaded.SessionContext.IsAutoRotate() || reloaded.SessionContext.EffectiveRecentMessages() != 0 ||
+		reloaded.SessionContext.EffectiveContextWindowTokens() != 250000 ||
+		!reloaded.SessionContext.IsAutoCompact() ||
+		reloaded.SessionContext.EffectiveAutoCompactThresholdPct() != 80 ||
+		reloaded.SessionContext.AutoCompactHarnesses == nil || len(reloaded.SessionContext.AutoCompactHarnesses) != 0 {
 		t.Fatalf("unexpected reloaded sessionContext: %+v", reloaded.SessionContext)
 	}
 }

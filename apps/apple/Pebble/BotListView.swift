@@ -412,6 +412,9 @@ struct BotRow: View {
             if hub.questions.contains(where: { $0.botId == bot.id }) {
                 return (hub.t("questionWaitingBadge"), p.busy)
             }
+            if bot.isCompacting {
+                return (hub.t("ctxCompactingStatus"), p.busy)
+            }
             if bot.isBusy {
                 return (hub.t("processing"), p.busy)
             }

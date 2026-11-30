@@ -127,10 +127,15 @@ export const ContextStatsCard: React.FC<ContextStatsCardProps> = ({ active, lang
       ) : (
         <div className="ctx-rot-list">
           {rotations.map((r) => {
-            const afterText =
-              r.actualFirstTurnContextTokens > 0
-                ? formatTokenCount(r.actualFirstTurnContextTokens)
-                : `~${formatTokenCount(r.estSeedTokens)}`;
+            const isAutoCompact = r.reason === 'auto_compact';
+            const fromText = formatTokenCount(r.prevContextTokens);
+            const hasAfter = r.actualFirstTurnContextTokens > 0;
+            const tokenRangeText = isAutoCompact
+              ? hasAfter
+                ? `${fromText} → ${formatTokenCount(r.actualFirstTurnContextTokens)}`
+                : fromText
+              : `${fromText} → ${hasAfter ? formatTokenCount(r.actualFirstTurnContextTokens) : `~${formatTokenCount(r.estSeedTokens)}`}`;
+            const modelMeta = [r.harness, r.model].filter(Boolean).join(' · ');
             const timeText = formatShortTime(r.createdAt, lang);
             return (
               <div key={r.id} className="ctx-rot-item">
@@ -140,9 +145,7 @@ export const ContextStatsCard: React.FC<ContextStatsCardProps> = ({ active, lang
                     <span className="mp">{reasonLabel(r.reason)}</span>
                   </div>
                   <div className="ctx-rot-nums">
-                    <span className="ctx-rot-tokens">
-                      {formatTokenCount(r.prevContextTokens)} → {afterText}
-                    </span>
+                    <span className="ctx-rot-tokens">{tokenRangeText}</span>
                     {r.savedTokens > 0 && (
                       <span className="mp ctx-rot-saved">
                         -{formatTokenCount(r.savedTokens)}
@@ -151,20 +154,28 @@ export const ContextStatsCard: React.FC<ContextStatsCardProps> = ({ active, lang
                     {timeText && <span className="ctx-rot-time">{timeText}</span>}
                   </div>
                 </div>
-                <div className="ctx-rot-meta">
-                  <span>
-                    {t('ctxRotIdleTtl', {
-                      idle: formatDurationSec(r.idleSec),
-                      ttl: formatDurationSec(r.effectiveTtlSec),
-                    })}
-                  </span>
-                  <span>
-                    {t('ctxRotSeedMeta', {
-                      msgs: r.seedMessages,
-                      chars: formatTokenCount(r.seedChars),
-                    })}
-                  </span>
-                </div>
+                {isAutoCompact ? (
+                  modelMeta && (
+                    <div className="ctx-rot-meta">
+                      <span>{modelMeta}</span>
+                    </div>
+                  )
+                ) : (
+                  <div className="ctx-rot-meta">
+                    <span>
+                      {t('ctxRotIdleTtl', {
+                        idle: formatDurationSec(r.idleSec),
+                        ttl: formatDurationSec(r.effectiveTtlSec),
+                      })}
+                    </span>
+                    <span>
+                      {t('ctxRotSeedMeta', {
+                        msgs: r.seedMessages,
+                        chars: formatTokenCount(r.seedChars),
+                      })}
+                    </span>
+                  </div>
+                )}
               </div>
             );
           })}

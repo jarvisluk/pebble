@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
   clampPercent,
   computeCacheThermalState,
+  computeContextFillState,
   formatDurationSec,
   formatTokenCount,
   pickLatestSession,
@@ -79,10 +81,58 @@ test('pickLatestSession selects newer cache touch timestamp', () => {
   assert.equal(pickLatestSession(undefined, older), older);
 });
 
+test('computeContextFillState computes window fallback, ratio, percentage, and fill level', () => {
+  assert.equal(DEFAULT_CONTEXT_WINDOW_TOKENS, 300_000);
+  assert.equal(computeContextFillState(undefined), null);
+  assert.equal(computeContextFillState({}), null);
+  assert.equal(computeContextFillState({ lastContextTokens: 0 }), null);
+  assert.equal(computeContextFillState({ lastContextTokens: -10 }), null);
+
+  const normal = computeContextFillState({ lastContextTokens: 128_000 });
+  assert.deepEqual(normal, {
+    usedTokens: 128_000,
+    windowTokens: 300_000,
+    pct: 43,
+    fillRatio: 128_000 / 300_000,
+    level: 'normal',
+  });
+
+  const warnEdge = computeContextFillState({ lastContextTokens: 130_000, contextWindowTokens: 200_000 }, 500_000);
+  assert.ok(warnEdge);
+  assert.equal(warnEdge.windowTokens, 200_000);
+  assert.equal(warnEdge.pct, 65);
+  assert.equal(warnEdge.fillRatio, 0.65);
+  assert.equal(warnEdge.level, 'warn');
+
+  const belowWarn = computeContextFillState({ lastContextTokens: 64_000 }, 100_000);
+  assert.ok(belowWarn);
+  assert.equal(belowWarn.pct, 64);
+  assert.equal(belowWarn.level, 'normal');
+
+  const belowHigh = computeContextFillState({ lastContextTokens: 79_000 }, 100_000);
+  assert.ok(belowHigh);
+  assert.equal(belowHigh.pct, 79);
+  assert.equal(belowHigh.level, 'warn');
+
+  const highEdge = computeContextFillState({ lastContextTokens: 240_000 }, 300_000);
+  assert.ok(highEdge);
+  assert.equal(highEdge.pct, 80);
+  assert.equal(highEdge.fillRatio, 0.8);
+  assert.equal(highEdge.level, 'high');
+
+  const over = computeContextFillState({ lastContextTokens: 360_000 }, 0);
+  assert.ok(over);
+  assert.equal(over.windowTokens, 300_000);
+  assert.equal(over.pct, 120);
+  assert.equal(over.fillRatio, 1);
+  assert.equal(over.level, 'high');
+});
+
 test('rotationReasonKey and clampPercent map values safely', () => {
   assert.equal(rotationReasonKey('cache_expired'), 'ctxReasonCacheExpired');
   assert.equal(rotationReasonKey('cost_optimal_uncertain_zone'), 'ctxReasonCostOptimal');
   assert.equal(rotationReasonKey('manual'), 'ctxReasonManual');
+  assert.equal(rotationReasonKey('auto_compact'), 'ctxReasonAutoCompact');
   assert.equal(rotationReasonKey('custom_reason'), null);
   assert.equal(clampPercent(0.914), 91);
   assert.equal(clampPercent(0), 0);

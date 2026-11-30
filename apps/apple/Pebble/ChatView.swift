@@ -42,7 +42,7 @@ struct ChatView: View {
         var entries: [TimelineEntry] = []
         for m in list {
             if m.role == "context_rotation" {
-                if hub.showContextStatsInChat(for: botId) {
+                if hub.showContextStatsInChat(for: botId) || m.rotation?.reason == "auto_compact" {
                     entries.append(.message(m))
                 }
                 continue
@@ -292,11 +292,21 @@ struct ChatView: View {
     private var titleView: some View {
         HStack(spacing: 8) {
             BotAvatar(id: botId, size: 28, index: index, avatar: bot?.avatar, color: bot?.color, busy: bot?.isBusy ?? false)
-            Text(name).font(.system(size: AppFont.cardTitle, weight: .bold)).lineLimit(1)
-            ContextWaterlineBadge(session: bot?.session, botId: botId)
+            if compact {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name)
+                        .font(.system(size: AppFont.cardTitle, weight: .bold))
+                        .foregroundStyle(p.text)
+                        .lineLimit(1)
+                    ContextFillBadgeView(session: bot?.session, botId: botId, compactMode: true)
+                }
+            } else {
+                Text(name).font(.system(size: AppFont.cardTitle, weight: .bold)).lineLimit(1)
+                ContextFillBadgeView(session: bot?.session, botId: botId, compactMode: false)
+            }
         }
         .padding(.horizontal, 6)
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize(horizontal: !compact, vertical: false)
     }
 
     private var sidebarTitleView: some View {
@@ -306,14 +316,14 @@ struct ChatView: View {
                 .font(.system(size: AppFont.cardTitle, weight: .semibold))
                 .foregroundStyle(p.text)
                 .lineLimit(1)
-            ContextWaterlineBadge(session: bot?.session, botId: botId)
+            ContextFillBadgeView(session: bot?.session, botId: botId, compactMode: true)
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize(horizontal: false, vertical: false)
     }
 
     @ViewBuilder
     private func thread(_ pal: (accent: Color, text: Color, soft: Color)) -> some View {
-        if timelineEntries.isEmpty && bot?.isBusy != true && botQuestions.isEmpty && sendErr.isEmpty {
+        if timelineEntries.isEmpty && bot?.isBusy != true && bot?.isCompacting != true && botQuestions.isEmpty && sendErr.isEmpty {
             emptyState(pal)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 24)
@@ -353,10 +363,10 @@ struct ChatView: View {
                                 MessageBubble(msg: m, soft: pal.soft, botId: botId, inSidebar: inDesktopSidebar, onPreviewMedia: { previewMedia = $0 })
                             }
                         }
-                        if bot?.isBusy == true {
+                        if bot?.isBusy == true || bot?.isCompacting == true {
                             HStack(spacing: 8) {
                                 BotAvatar(id: botId, size: 24, index: index, avatar: bot?.avatar, color: bot?.color, busy: true)
-                                Text(hub.t("processing"))
+                                Text(hub.t(bot?.isCompacting == true ? "ctxCompactingStatus" : "processing"))
                                     .font(.system(size: AppFont.body)).foregroundStyle(p.busy)
                             }
                             .padding(.vertical, 6)
@@ -381,6 +391,7 @@ struct ChatView: View {
                 .onChange(of: botApprovals.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: botQuestions.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: bot?.isBusy) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                .onChange(of: bot?.isCompacting) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
             }
         }
     }

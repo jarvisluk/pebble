@@ -222,10 +222,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     {count > 0 && <i className="badge">{count}</i>}
                   </div>
                 );
-              } else if (b.busy) {
+              } else if (b.compacting || b.busy) {
                 previewNode = (
                   <div className="pv run">
-                    <span>{t('processing')}</span>
+                    <span>{b.compacting ? t('compactingContext') : t('processing')}</span>
                     {count > 0 && <i className="badge">{count}</i>}
                   </div>
                 );
@@ -280,7 +280,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   title={b.description || b.name}
                   onClick={() => onSelectBot(b.id)}
                 >
-                  <BotAvatar id={b.id} bots={bots} busy={Boolean(b.busy)} />
+                  <BotAvatar id={b.id} bots={bots} busy={Boolean(b.busy || b.compacting)} />
                   <div className="txt">
                     <div className="nm">
                       <span>{b.name}</span>

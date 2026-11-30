@@ -12,7 +12,9 @@ import type {
 } from '../types';
 import { api } from '../lib/api';
 import {
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
   computeCacheThermalState,
+  computeContextFillState,
   formatDurationSec,
   formatTokenCount,
   pickLatestSession,
@@ -106,11 +108,16 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
     botSC?.fallbackTtlSec && botSC.fallbackTtlSec > 0
       ? botSC.fallbackTtlSec
       : settings?.sessionContext?.fallbackTtlSec || 300;
+  const effectiveContextWindow =
+    botSC?.contextWindowTokens && botSC.contextWindowTokens > 0
+      ? botSC.contextWindowTokens
+      : settings?.sessionContext?.contextWindowTokens || DEFAULT_CONTEXT_WINDOW_TOKENS;
   const liveSession = pickLatestSession(liveBot?.session, detail?.session);
-  const hasDetailContext = open && showContextStats && (liveSession?.lastContextTokens || 0) > 0;
+  const fill = open ? computeContextFillState(liveSession, effectiveContextWindow) : null;
+  const hasDetailThermal = open && showContextStats && Boolean(fill);
 
   useEffect(() => {
-    if (!hasDetailContext) return;
+    if (!hasDetailThermal) return;
     setNowMs(Date.now());
     const tick = () => {
       if (!document.hidden) setNowMs(Date.now());
@@ -121,9 +128,9 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', tick);
     };
-  }, [hasDetailContext, detail?.id, liveSession?.lastCacheTouchAt, liveSession?.lastContextTokens]);
+  }, [hasDetailThermal, detail?.id, liveSession?.lastCacheTouchAt, liveSession?.lastContextTokens]);
 
-  const thermal = hasDetailContext
+  const thermal = hasDetailThermal
     ? computeCacheThermalState(liveSession, fallbackTtlSec, nowMs)
     : null;
 
@@ -269,6 +276,21 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
         if (existing?.showContextStats !== undefined) {
           kept.showContextStats = existing.showContextStats;
         }
+        if (existing?.contextWindowTokens !== undefined && existing.contextWindowTokens > 0) {
+          kept.contextWindowTokens = existing.contextWindowTokens;
+        }
+        if (existing?.autoCompact !== undefined) {
+          kept.autoCompact = existing.autoCompact;
+        }
+        if (
+          existing?.autoCompactThresholdPct !== undefined &&
+          existing.autoCompactThresholdPct > 0
+        ) {
+          kept.autoCompactThresholdPct = existing.autoCompactThresholdPct;
+        }
+        if (existing?.autoCompactHarnesses !== undefined) {
+          kept.autoCompactHarnesses = existing.autoCompactHarnesses;
+        }
         if (rawRecent === '') {
           if (Object.keys(kept).length > 0) {
             body.sessionContext = kept;
@@ -371,37 +393,62 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
                 <span>{t('statCost')}</span>
               </div>
               <div className="stat">
-                <b id="pState">{detail.busy ? t('busy') : t('idle')}</b>
+                <b id="pState">
+                  {liveBot?.compacting || detail.compacting
+                    ? t('compacting')
+                    : liveBot?.busy || detail.busy
+                      ? t('busy')
+                      : t('idle')}
+                </b>
                 <span>{t('statState')}</span>
               </div>
             </div>
-            {thermal && (
-              <div id="pContextRow" className="p-ctx-row">
-                <span className="p-ctx-lbl">{t('ctxDetailLabel')}</span>
-                <div className="p-ctx-val">
-                  <span className="p-ctx-tokens">{formatTokenCount(thermal.contextTokens)}</span>
-                  <span
-                    className={`ctx-pill ${thermal.isHot ? 'hot' : 'cold'}`}
-                    title={
-                      thermal.isHot
-                        ? t('ctxThermalHotTitle', {
-                            tokens: formatTokenCount(thermal.contextTokens),
-                            rem: formatDurationSec(thermal.remainingSec),
-                            ttl: formatDurationSec(thermal.ttlSec),
-                          })
-                        : t('ctxThermalColdTitle', {
-                            tokens: formatTokenCount(thermal.contextTokens),
-                            ttl: formatDurationSec(thermal.ttlSec),
-                          })
-                    }
-                  >
-                    <span className="ctx-pill-dot" aria-hidden="true" />
-                    <span>
-                      {thermal.isHot
-                        ? t('ctxCacheHotRemaining', { rem: formatDurationSec(thermal.remainingSec) })
-                        : t('ctxCacheColdLabel')}
+            {fill && (
+              <div id="pContextRow" className="p-ctx-block">
+                <div className="p-ctx-top">
+                  <span className="p-ctx-lbl">{t('ctxUsageLabel')}</span>
+                  <div className="p-ctx-val">
+                    <span className={`p-ctx-tokens p-ctx-lvl-${fill.level}`}>
+                      {formatTokenCount(fill.usedTokens)} / {formatTokenCount(fill.windowTokens)} · {fill.pct}%
                     </span>
-                  </span>
+                    {thermal && (
+                      <span
+                        className={`ctx-pill ${thermal.isHot ? 'hot' : 'cold'}`}
+                        title={
+                          thermal.isHot
+                            ? t('ctxThermalHotTitle', {
+                                tokens: formatTokenCount(thermal.contextTokens),
+                                rem: formatDurationSec(thermal.remainingSec),
+                                ttl: formatDurationSec(thermal.ttlSec),
+                              })
+                            : t('ctxThermalColdTitle', {
+                                tokens: formatTokenCount(thermal.contextTokens),
+                                ttl: formatDurationSec(thermal.ttlSec),
+                              })
+                        }
+                      >
+                        <span className="ctx-pill-dot" aria-hidden="true" />
+                        <span>
+                          {thermal.isHot
+                            ? t('ctxCacheHotRemaining', { rem: formatDurationSec(thermal.remainingSec) })
+                            : t('ctxCacheColdLabel')}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div
+                  className="p-ctx-bar"
+                  role="progressbar"
+                  aria-valuenow={fill.pct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label={t('ctxUsageLabel')}
+                >
+                  <div
+                    className={`p-ctx-bar-fill lvl-${fill.level}`}
+                    style={{ width: `${Math.round(fill.fillRatio * 100)}%` }}
+                  />
                 </div>
               </div>
             )}

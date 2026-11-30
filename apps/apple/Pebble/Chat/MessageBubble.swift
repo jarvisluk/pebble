@@ -93,7 +93,7 @@ struct MessageBubble: View {
                 }
             }
         case "context_rotation":
-            if hub.showContextStatsInChat(for: botId) {
+            if hub.showContextStatsInChat(for: botId) || msg.rotation?.reason == "auto_compact" {
                 ContextRotationDivider(msg: msg, inSidebar: inSidebar)
             } else {
                 EmptyView()

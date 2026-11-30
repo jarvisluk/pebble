@@ -40,6 +40,10 @@ export interface SessionContextConfig {
   seedMaxChars?: number;
   fallbackTtlSec?: number;
   showContextStats?: boolean;
+  contextWindowTokens?: number;
+  autoCompact?: boolean;
+  autoCompactThresholdPct?: number;
+  autoCompactHarnesses?: string[];
 }
 
 export interface ContextRotationRecord {
@@ -122,6 +126,8 @@ export interface BotSessionInfo {
   lastContextTokens?: number;
   lastCacheTouchAt?: string;
   effectiveTtlSec?: number;
+  contextWindowTokens?: number;
+  lastContextWindowTokens?: number;
   provider?: string;
 }
 
@@ -136,6 +142,7 @@ export interface BotStatus {
   modelInherited?: boolean;
   workspace?: string;
   busy?: boolean;
+  compacting?: boolean;
   privateSessions?: boolean;
   desktopTarget?: string;
   browserMode?: 'auto' | 'isolated' | 'attach' | string;

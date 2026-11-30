@@ -36,14 +36,20 @@ const (
 	DefaultMemoryEmbedIdleSec     = 300
 	MaxMemoryEmbedIdleSec         = 3600
 
-	DefaultSessionRecentMessages  = 16
-	MaxSessionRecentMessages      = 100
-	DefaultSessionMinRotateTokens = 24000
-	MaxSessionMinRotateTokens     = 2000000
-	DefaultSessionSeedMaxChars    = 28000
-	MaxSessionSeedMaxChars        = 200000
-	DefaultSessionFallbackTTLSec  = 300
-	MaxSessionFallbackTTLSec      = 86400
+	DefaultSessionRecentMessages       = 16
+	MaxSessionRecentMessages           = 100
+	DefaultSessionMinRotateTokens      = 24000
+	MaxSessionMinRotateTokens          = 2000000
+	DefaultSessionSeedMaxChars         = 28000
+	MaxSessionSeedMaxChars             = 200000
+	DefaultSessionFallbackTTLSec       = 300
+	MaxSessionFallbackTTLSec           = 86400
+	DefaultSessionContextWindowTokens  = 300000
+	MinSessionContextWindowTokens      = 16000
+	MaxSessionContextWindowTokens      = 4000000
+	DefaultSessionAutoCompactThreshold = 75
+	MinSessionAutoCompactThreshold     = 50
+	MaxSessionAutoCompactThreshold     = 95
 )
 
 type ScheduleConfig struct {
@@ -612,12 +618,16 @@ func (m *MemoryConfig) EffectiveEmbedding() MemoryEmbedConfig {
 }
 
 type SessionContextConfig struct {
-	AutoRotate       *bool `json:"autoRotate,omitempty"`       // default: false
-	RecentMessages   *int  `json:"recentMessages,omitempty"`   // default: 16, clamped 0..100
-	MinRotateTokens  int   `json:"minRotateTokens,omitempty"`  // default: 24000
-	SeedMaxChars     int   `json:"seedMaxChars,omitempty"`     // default: 28000
-	FallbackTTLSec   int   `json:"fallbackTtlSec,omitempty"`   // default: 300
-	ShowContextStats *bool `json:"showContextStats,omitempty"` // default: false
+	AutoRotate              *bool    `json:"autoRotate,omitempty"`              // default: false
+	RecentMessages          *int     `json:"recentMessages,omitempty"`          // default: 16, clamped 0..100
+	MinRotateTokens         int      `json:"minRotateTokens,omitempty"`         // default: 24000
+	SeedMaxChars            int      `json:"seedMaxChars,omitempty"`            // default: 28000
+	FallbackTTLSec          int      `json:"fallbackTtlSec,omitempty"`          // default: 300
+	ShowContextStats        *bool    `json:"showContextStats,omitempty"`        // default: false
+	ContextWindowTokens     int      `json:"contextWindowTokens,omitempty"`     // default: 300000 (300K)
+	AutoCompact             *bool    `json:"autoCompact,omitempty"`             // default: false
+	AutoCompactThresholdPct int      `json:"autoCompactThresholdPct,omitempty"` // default: 75 (50..95)
+	AutoCompactHarnesses    []string `json:"autoCompactHarnesses,omitzero"`     // default: ["agy"]
 }
 
 func (s *SessionContextConfig) IsAutoRotate() bool {
@@ -626,6 +636,70 @@ func (s *SessionContextConfig) IsAutoRotate() bool {
 
 func (s *SessionContextConfig) ShouldShowContextStats() bool {
 	return s != nil && s.ShowContextStats != nil && *s.ShowContextStats
+}
+
+func (s *SessionContextConfig) HasExplicitContextWindow() bool {
+	return s != nil && s.ContextWindowTokens > 0
+}
+
+func (s *SessionContextConfig) EffectiveContextWindowTokens() int {
+	if s == nil || s.ContextWindowTokens <= 0 {
+		return DefaultSessionContextWindowTokens
+	}
+	return s.ContextWindowTokens
+}
+
+func (s *SessionContextConfig) IsAutoCompact() bool {
+	return s != nil && s.AutoCompact != nil && *s.AutoCompact
+}
+
+func (s *SessionContextConfig) EffectiveAutoCompactThresholdPct() int {
+	if s == nil || s.AutoCompactThresholdPct <= 0 {
+		return DefaultSessionAutoCompactThreshold
+	}
+	if s.AutoCompactThresholdPct < MinSessionAutoCompactThreshold {
+		return MinSessionAutoCompactThreshold
+	}
+	if s.AutoCompactThresholdPct > MaxSessionAutoCompactThreshold {
+		return MaxSessionAutoCompactThreshold
+	}
+	return s.AutoCompactThresholdPct
+}
+
+// EffectiveAutoCompactHarnesses returns the normalized list of harness kinds
+// eligible for hub-side post-turn /compact queuing. Nil defaults to ["agy"];
+// an explicit empty slice disables all harnesses.
+func (s *SessionContextConfig) EffectiveAutoCompactHarnesses() []string {
+	if s == nil || s.AutoCompactHarnesses == nil {
+		return []string{"agy"}
+	}
+	seen := make(map[string]bool, len(s.AutoCompactHarnesses))
+	out := make([]string, 0, len(s.AutoCompactHarnesses))
+	for _, h := range s.AutoCompactHarnesses {
+		norm := strings.ToLower(strings.TrimSpace(h))
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
+func (s *SessionContextConfig) ShouldAutoCompactHarness(harnessKind string) bool {
+	if !s.IsAutoCompact() {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimSpace(harnessKind))
+	if norm == "" {
+		return false
+	}
+	for _, h := range s.EffectiveAutoCompactHarnesses() {
+		if h == norm {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *SessionContextConfig) EffectiveRecentMessages() int {
@@ -680,6 +754,15 @@ func (s *SessionContextConfig) Merge(override *SessionContextConfig) *SessionCon
 			v := *s.ShowContextStats
 			out.ShowContextStats = &v
 		}
+		if s.AutoCompact != nil {
+			v := *s.AutoCompact
+			out.AutoCompact = &v
+		}
+		if s.AutoCompactHarnesses != nil {
+			cloned := make([]string, len(s.AutoCompactHarnesses))
+			copy(cloned, s.AutoCompactHarnesses)
+			out.AutoCompactHarnesses = cloned
+		}
 	}
 	if override != nil {
 		if override.AutoRotate != nil {
@@ -702,6 +785,21 @@ func (s *SessionContextConfig) Merge(override *SessionContextConfig) *SessionCon
 		if override.ShowContextStats != nil {
 			v := *override.ShowContextStats
 			out.ShowContextStats = &v
+		}
+		if override.ContextWindowTokens > 0 {
+			out.ContextWindowTokens = override.ContextWindowTokens
+		}
+		if override.AutoCompact != nil {
+			v := *override.AutoCompact
+			out.AutoCompact = &v
+		}
+		if override.AutoCompactThresholdPct > 0 {
+			out.AutoCompactThresholdPct = override.AutoCompactThresholdPct
+		}
+		if override.AutoCompactHarnesses != nil {
+			cloned := make([]string, len(override.AutoCompactHarnesses))
+			copy(cloned, override.AutoCompactHarnesses)
+			out.AutoCompactHarnesses = cloned
 		}
 	}
 	return out

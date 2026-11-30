@@ -16,6 +16,7 @@ import type {
   StageTab,
   TakeoverRequest,
 } from '../types';
+import { DEFAULT_CONTEXT_WINDOW_TOKENS } from '../lib/contextStats';
 import { translate } from '../lib/i18n';
 import {
   type BotStageState,
@@ -61,6 +62,7 @@ interface StageShellProps {
   harnesses?: HarnessInfo[];
   showContextStats?: boolean;
   fallbackCacheTtlSec?: number;
+  contextWindowTokens?: number;
   lang: ResolvedLang;
   deskInputRef: React.RefObject<HTMLTextAreaElement | null>;
   stageInsert: { seq: number; botId: string; text: string } | null;
@@ -126,6 +128,7 @@ export const StageShell: React.FC<StageShellProps> = ({
   harnesses,
   showContextStats = false,
   fallbackCacheTtlSec = 300,
+  contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
   lang,
   deskInputRef,
   stageInsert,
@@ -274,6 +277,7 @@ export const StageShell: React.FC<StageShellProps> = ({
             harnesses={harnesses}
             showContextStats={showContextStats}
             fallbackCacheTtlSec={fallbackCacheTtlSec}
+            contextWindowTokens={contextWindowTokens}
             deskOpen={deskOpen}
             inDesktopSidebar
             lang={lang}

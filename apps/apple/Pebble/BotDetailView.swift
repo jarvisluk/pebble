@@ -63,21 +63,28 @@ struct BotDetailView: View {
 
     @ViewBuilder
     private var botContextSummaryCard: some View {
-        if hub.showContextStatsInChat(for: botId),
-           let session = currentBot?.session,
-           (session.lastContextTokens ?? 0) > 0 {
-            let ttl = session.effectiveTtlSec ?? hub.effectiveFallbackTtlSec(for: botId)
-            VStack(alignment: .leading, spacing: 6) {
+        if let session = currentBot?.session,
+           let fillState = computeContextFillState(
+               session: session,
+               fallbackWindowTokens: hub.effectiveContextWindowTokens(for: botId)
+           ) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 8) {
                     Text(hub.t("ctxCurrentContext"))
                         .font(.system(size: AppFont.secondary, weight: .semibold))
                         .foregroundStyle(p.text)
                     Spacer(minLength: 8)
-                    ContextWaterlineBadge(session: session, botId: botId)
+                    ContextFillBadgeView(
+                        session: session,
+                        botId: botId,
+                        compactMode: false,
+                        showThermalDot: false
+                    )
                 }
-                Text(hub.t("ctxEffectiveTtl", ["ttl": formatContextDurationSec(ttl)]))
-                    .font(.system(size: AppFont.caption))
-                    .foregroundStyle(p.mute)
+                ContextFillBarView(state: fillState)
+                if hub.showContextStatsInChat(for: botId) {
+                    ContextThermalStatusRow(session: session, botId: botId)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)

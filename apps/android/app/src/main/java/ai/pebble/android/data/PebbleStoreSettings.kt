@@ -86,6 +86,10 @@ internal suspend fun PebbleStore.saveSessionContextImpl(
     seedMaxChars: Int,
     fallbackTtlSec: Int,
     showContextStats: Boolean = false,
+    contextWindowTokens: Int = DEFAULT_CONTEXT_WINDOW_TOKENS,
+    autoCompact: Boolean = false,
+    autoCompactThresholdPct: Int = DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    autoCompactHarnesses: List<String> = listOf("agy"),
 ) {
     settings = api.call(
         "/api/settings",
@@ -98,6 +102,10 @@ internal suspend fun PebbleStore.saveSessionContextImpl(
                 "seedMaxChars" to seedMaxChars.coerceAtLeast(0),
                 "fallbackTtlSec" to fallbackTtlSec.coerceAtLeast(0),
                 "showContextStats" to showContextStats,
+                "contextWindowTokens" to contextWindowTokens.coerceIn(MIN_CONTEXT_WINDOW_TOKENS, MAX_CONTEXT_WINDOW_TOKENS),
+                "autoCompact" to autoCompact,
+                "autoCompactThresholdPct" to autoCompactThresholdPct.coerceIn(MIN_AUTO_COMPACT_THRESHOLD_PCT, MAX_AUTO_COMPACT_THRESHOLD_PCT),
+                "autoCompactHarnesses" to autoCompactHarnesses,
             ),
         ),
     )

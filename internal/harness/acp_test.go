@@ -311,3 +311,46 @@ done
 		}
 	}
 }
+
+func TestACPUsageUpdateParsing(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "mock-acp-usage")
+	body := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-u1"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-u1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-u1","update":{"sessionUpdate":"usage_update","used":184000,"size":1000000}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":640000,"outputTokens":2000,"cachedReadTokens":500000}}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_USAGE_TEST"})
+	defer h.Close()
+
+	res, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir},
+		Prompt: "check usage",
+	})
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if res.Usage.ContextUsedTokens != 184000 || res.Usage.ContextWindowTokens != 1000000 {
+		t.Fatalf("expected usage_update used=184000 size=1000000, got %+v", res.Usage)
+	}
+	if got := res.Usage.ContextTokens(); got != 184000 {
+		t.Fatalf("ContextTokens() = %d, want 184000 (preferring usage_update.used over cumulative inputTokens)", got)
+	}
+}

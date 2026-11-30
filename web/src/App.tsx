@@ -31,6 +31,7 @@ import {
   saveUpdateConfig,
   setUnauthorizedHandler,
 } from './lib/api';
+import { DEFAULT_CONTEXT_WINDOW_TOKENS } from './lib/contextStats';
 import { getLangPref, resolveLang, setLangPref, translate } from './lib/i18n';
 import { installMacWindowDragBridge } from './lib/macShell';
 import { useViewTransition } from './lib/useViewTransition';
@@ -797,6 +798,9 @@ export default function App() {
             harnesses={settings?.harnesses}
             showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
             fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
+            contextWindowTokens={
+              settings?.sessionContext?.contextWindowTokens || DEFAULT_CONTEXT_WINDOW_TOKENS
+            }
             deskOpen={deskOpen}
             hasUnreadLatestStage={Boolean(activeBotId && botStages[activeBotId]?.unreadLatestStageId)}
             lang={lang}
@@ -938,6 +942,9 @@ export default function App() {
         harnesses={settings?.harnesses}
         showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
         fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
+        contextWindowTokens={
+          settings?.sessionContext?.contextWindowTokens || DEFAULT_CONTEXT_WINDOW_TOKENS
+        }
         lang={lang}
         deskInputRef={deskInputRef}
         stageInsert={stageInsert}

@@ -34,8 +34,24 @@
 }
 .ctx-pill.hot { background: var(--sage); color: var(--sage-ink); }
 .ctx-pill.cold { background: var(--s1); color: var(--mute); }
+.ctx-pill.ctx-fill-normal { background: var(--s1); color: var(--text-2); }
+.ctx-pill.ctx-fill-warn { background: color-mix(in srgb, var(--busy) 16%, var(--card)); color: color-mix(in srgb, var(--busy) 80%, var(--text)); }
+.ctx-pill.ctx-fill-high { background: var(--pink); color: var(--pink-ink); }
 .ctx-pill-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: currentColor; }
 .ctx-pill.cold .ctx-pill-dot { background: var(--s3); }
+.ctx-pill.ctx-fill-normal .ctx-pill-dot { background: var(--mute); }
+.ctx-pill.ctx-fill-warn .ctx-pill-dot { background: var(--busy); }
+.ctx-pill.ctx-fill-high .ctx-pill-dot { background: var(--danger); }
+.ctx-pill-therm.hot { color: var(--sage-ink); }
+.ctx-pill-therm.cold { color: var(--mute); }
+.desk-chat-pane .ctx-pill { padding: 0 8px; gap: 4px; }
+.desk-chat-pane .ctx-fill-sp,
+.desk-chat-pane .ctx-pill-therm { display: none; }
+@media (max-width: 520px) {
+  .ctx-pill { padding: 0 8px; gap: 4px; }
+  .ctx-fill-sp,
+  .ctx-pill-therm { display: none; }
+}
 
 .ctx-rot-row { width: 100%; margin: 8px 0; }
 .ctx-rot-divider { width: 100%; }
@@ -56,7 +72,7 @@
 .ctx-rot-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   padding: 4px 12px;
   border-radius: 999px;
   background: var(--card);
@@ -66,6 +82,28 @@
   font-variant-numeric: tabular-nums;
   transition: background var(--dur-fast), color var(--dur-fast);
   max-width: 100%;
+}
+.ctx-rot-saved-inline {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--sage);
+  color: var(--sage-ink);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+}
+.ctx-rot-body .mp.ctx-rot-saved {
+  height: 20px;
+  padding: 0 8px;
+  background: var(--sage);
+  color: var(--sage-ink);
 }
 .desk-chat-pane .ctx-rot-pill { background: var(--s1); }
 .ctx-rot-summary:hover .ctx-rot-pill { background: var(--s1); color: var(--text); }

@@ -11,8 +11,10 @@ import ai.pebble.android.data.CacheProfileDeleteResp
 import ai.pebble.android.data.CacheWindowProfile
 import ai.pebble.android.data.CacheWindowsResponse
 import ai.pebble.android.data.ChatMessage
+import ai.pebble.android.data.ContextFillLevel
 import ai.pebble.android.data.ContextRotationRecord
 import ai.pebble.android.data.ContextStatsSummary
+import ai.pebble.android.data.DEFAULT_CONTEXT_WINDOW_TOKENS
 import ai.pebble.android.data.HarnessInfo
 import ai.pebble.android.data.HubJson
 import ai.pebble.android.data.NodeInfo
@@ -31,6 +33,7 @@ import ai.pebble.android.data.TakeoverRequest
 import ai.pebble.android.data.TaskDiffResult
 import ai.pebble.android.data.applyBotSessionContextPatch
 import ai.pebble.android.data.buildPairingLink
+import ai.pebble.android.data.computeContextFillState
 import ai.pebble.android.data.computeContextThermal
 import ai.pebble.android.data.countToolCalls
 import ai.pebble.android.data.effectiveNewContextTokens
@@ -42,11 +45,16 @@ import ai.pebble.android.data.formatCacheWindowTtl
 import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatDurationMs
 import ai.pebble.android.data.formatPercent
+import ai.pebble.android.data.localizedRotationReason
+import ai.pebble.android.data.mapToJsonObject
 import ai.pebble.android.data.maskedPairingLink
 import ai.pebble.android.data.normalizeAddress
 import ai.pebble.android.data.resolveDefaultModel
 import ai.pebble.android.data.stripLinkFragment
+import ai.pebble.android.ui.chat.formatContextFillText
 import ai.pebble.android.ui.chat.formatReplyContextMeta
+import ai.pebble.android.ui.chat.formatRotationSummary
+import kotlinx.serialization.encodeToString
 import java.time.Instant
 import ai.pebble.android.ui.desktop.BotStageState
 import ai.pebble.android.ui.desktop.StageStateOps
@@ -762,5 +770,158 @@ class PebbleCoreTest {
         assertEquals("pi", multi.source)
         assertEquals("Error: ENOENT", multi.summary)
         assertTrue(multi.hasDetails)
+    }
+
+    @Test
+    fun contextFillStateAndAutoCompactModelsWork() {
+        assertEquals(300_000, DEFAULT_CONTEXT_WINDOW_TOKENS)
+        assertEquals(null, computeContextFillState(null))
+        assertEquals(null, computeContextFillState(SessionRecord(lastContextTokens = null)))
+        assertEquals(null, computeContextFillState(SessionRecord(lastContextTokens = 0)))
+        assertEquals(null, computeContextFillState(SessionRecord(lastContextTokens = -50)))
+
+        val normal = computeContextFillState(SessionRecord(lastContextTokens = 128_000))!!
+        assertEquals(128_000, normal.usedTokens)
+        assertEquals(300_000, normal.windowTokens)
+        assertEquals(43, normal.pct)
+        assertEquals(128_000f / 300_000f, normal.fillRatio, 0.0001f)
+        assertEquals(ContextFillLevel.NORMAL, normal.level)
+        assertEquals("128K / 300K \u00b7 43%", formatContextFillText(normal))
+
+        val warn = computeContextFillState(
+            SessionRecord(lastContextTokens = 195_000, contextWindowTokens = 300_000),
+            fallbackWindowTokens = 500_000,
+        )!!
+        assertEquals(300_000, warn.windowTokens)
+        assertEquals(65, warn.pct)
+        assertEquals(ContextFillLevel.WARN, warn.level)
+
+        val fallbackWindow = computeContextFillState(
+            SessionRecord(lastContextTokens = 160_000, contextWindowTokens = 0),
+            fallbackWindowTokens = 200_000,
+        )!!
+        assertEquals(200_000, fallbackWindow.windowTokens)
+        assertEquals(80, fallbackWindow.pct)
+        assertEquals(ContextFillLevel.HIGH, fallbackWindow.level)
+
+        val defaultFallback = computeContextFillState(
+            SessionRecord(lastContextTokens = 240_000, contextWindowTokens = null),
+            fallbackWindowTokens = 0,
+        )!!
+        assertEquals(300_000, defaultFallback.windowTokens)
+        assertEquals(80, defaultFallback.pct)
+        assertEquals(ContextFillLevel.HIGH, defaultFallback.level)
+
+        val overflow = computeContextFillState(
+            SessionRecord(lastContextTokens = 360_000, contextWindowTokens = 300_000),
+        )!!
+        assertEquals(120, overflow.pct)
+        assertEquals(1f, overflow.fillRatio, 0.0001f)
+        assertEquals(ContextFillLevel.HIGH, overflow.level)
+
+        val decodedSettings = HubJson.decodeFromString<SettingsData>(
+            """
+            {
+              "sessionContext": {
+                "contextWindowTokens": 200000,
+                "autoCompact": true,
+                "autoCompactThresholdPct": 80,
+                "autoCompactHarnesses": []
+              }
+            }
+            """.trimIndent(),
+        )
+        val sc = decodedSettings.sessionContext!!
+        assertEquals(200_000, sc.contextWindowTokens)
+        assertEquals(true, sc.autoCompact)
+        assertEquals(80, sc.autoCompactThresholdPct)
+        assertEquals(emptyList<String>(), sc.autoCompactHarnesses)
+
+        // Encoding explicit empty list must preserve "autoCompactHarnesses":[]
+        val encoded = HubJson.encodeToString(SessionContextConfig(autoCompactHarnesses = emptyList()))
+        assertTrue(encoded.contains("\"autoCompactHarnesses\":[]"))
+        val mapEncoded = mapToJsonObject(mapOf("autoCompactHarnesses" to emptyList<String>())).toString()
+        assertEquals("{\"autoCompactHarnesses\":[]}", mapEncoded)
+
+        val bot = HubJson.decodeFromString<BotStatus>(
+            """
+            {
+              "id": "b1",
+              "busy": true,
+              "compacting": true,
+              "session": {
+                "lastContextTokens": 232000,
+                "lastContextWindowTokens": 200000,
+                "contextWindowTokens": 200000
+              }
+            }
+            """.trimIndent(),
+        )
+        assertTrue(bot.compacting)
+        assertEquals(200_000, bot.session?.lastContextWindowTokens)
+        assertEquals(200_000, bot.session?.contextWindowTokens)
+        assertFalse(HubJson.decodeFromString<BotStatus>("""{"id":"b2"}""").compacting)
+
+        // Preserving per-bot auto-compact overrides in applyBotSessionContextPatch
+        val existingSc = SessionContextConfig(
+            recentMessages = 12,
+            contextWindowTokens = 250_000,
+            autoCompact = true,
+            autoCompactThresholdPct = 70,
+            autoCompactHarnesses = emptyList(),
+        )
+        val clearedRecentPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(clearedRecentPayload, existing = existingSc, recentMessagesInput = "")
+        assertFalse(clearedRecentPayload.containsKey("clearSessionContext"))
+        @Suppress("UNCHECKED_CAST")
+        val keptSc = clearedRecentPayload["sessionContext"] as Map<String, Any?>
+        assertEquals(250_000, keptSc["contextWindowTokens"])
+        assertEquals(true, keptSc["autoCompact"])
+        assertEquals(70, keptSc["autoCompactThresholdPct"])
+        assertEquals(emptyList<String>(), keptSc["autoCompactHarnesses"])
+
+        val updatedRecentPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(updatedRecentPayload, existing = existingSc, recentMessagesInput = "20")
+        @Suppress("UNCHECKED_CAST")
+        val updatedSc = updatedRecentPayload["sessionContext"] as Map<String, Any?>
+        assertEquals(20, updatedSc["recentMessages"])
+        assertEquals(250_000, updatedSc["contextWindowTokens"])
+        assertEquals(true, updatedSc["autoCompact"])
+        assertEquals(70, updatedSc["autoCompactThresholdPct"])
+        assertEquals(emptyList<String>(), updatedSc["autoCompactHarnesses"])
+
+        // Auto-compact divider summary formatting
+        val fakeT: (String) -> String = { key ->
+            when (key) {
+                "ctxRotAutoCompacted" -> "Auto-compacted"
+                "ctxRotCleanStart" -> "Clean start"
+                "ctxRotReason_auto_compact" -> "Auto-compact"
+                else -> key
+            }
+        }
+        assertEquals("Auto-compact", localizedRotationReason(fakeT, "auto_compact"))
+        val compactCompleted = ContextRotationRecord(
+            reason = "auto_compact",
+            prevContextTokens = 232_000,
+            actualFirstTurnContextTokens = 48_000,
+            savedTokens = 184_000,
+        )
+        val sumCompleted = formatRotationSummary(fakeT, compactCompleted)
+        assertTrue(sumCompleted.isAutoCompact)
+        assertEquals("Auto-compacted \u00b7 232K \u2192 48K", sumCompleted.headline)
+        assertEquals("232K \u2192 48K", sumCompleted.deltaText)
+        assertEquals(184_000, sumCompleted.savedTokens)
+
+        val compactPending = ContextRotationRecord(
+            reason = "auto_compact",
+            prevContextTokens = 232_000,
+            actualFirstTurnContextTokens = 0,
+            savedTokens = 0,
+        )
+        val sumPending = formatRotationSummary(fakeT, compactPending)
+        assertTrue(sumPending.isAutoCompact)
+        assertEquals("Auto-compacted \u00b7 232K", sumPending.headline)
+        assertEquals("232K", sumPending.deltaText)
+        assertEquals(0, sumPending.savedTokens)
     }
 }

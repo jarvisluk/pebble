@@ -41,7 +41,11 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
                 activeBusyBots.add(st.id)
                 if (!wasBusy) botSteps[st.id] = 0
                 val tool = tools[st.id]
-                val statusLabel = if (!tool.isNullOrBlank()) L.t("callingTool", mapOf("tool" to tool)) else L.t("thinking")
+                val statusLabel = when {
+                    st.compacting -> L.t("ctxCompactingStatus")
+                    !tool.isNullOrBlank() -> L.t("callingTool", mapOf("tool" to tool))
+                    else -> L.t("thinking")
+                }
                 if (!inForeground) {
                     NotificationHelper.updateBotActivity(appContext, st.id, st.displayName, statusLabel, botSteps[st.id] ?: 0)
                 }

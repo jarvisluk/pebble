@@ -284,38 +284,43 @@ private fun ContextRotationRow(
     }
     val saved = rec.effectiveSavedTokens()
 
-    val metaParts = buildList {
-        val idle = formatCacheDurationSec(rec.idleSec)
-        val ttl = formatCacheDurationSec(rec.effectiveTtlSec)
-        if (idle.isNotEmpty() || ttl.isNotEmpty()) {
-            add(
-                store.t(
-                    "ctxRotIdleVsTtl",
-                    mapOf(
-                        "idle" to idle.ifEmpty { "0s" },
-                        "ttl" to ttl.ifEmpty { "\u2014" },
+    val isAutoCompact = rec.reason.trim().equals("auto_compact", ignoreCase = true)
+    val metaParts = if (isAutoCompact) {
+        emptyList()
+    } else {
+        buildList {
+            val idle = formatCacheDurationSec(rec.idleSec)
+            val ttl = formatCacheDurationSec(rec.effectiveTtlSec)
+            if (idle.isNotEmpty() || ttl.isNotEmpty()) {
+                add(
+                    store.t(
+                        "ctxRotIdleVsTtl",
+                        mapOf(
+                            "idle" to idle.ifEmpty { "0s" },
+                            "ttl" to ttl.ifEmpty { "\u2014" },
+                        ),
                     ),
-                ),
-            )
-        }
-        if (rec.seedMessages > 0 || rec.seedChars > 0) {
-            add(
-                store.t(
-                    "ctxRotSeedSummary",
-                    mapOf(
-                        "msgs" to rec.seedMessages,
-                        "chars" to formatCompactTokens(rec.seedChars),
+                )
+            }
+            if (rec.seedMessages > 0 || rec.seedChars > 0) {
+                add(
+                    store.t(
+                        "ctxRotSeedSummary",
+                        mapOf(
+                            "msgs" to rec.seedMessages,
+                            "chars" to formatCompactTokens(rec.seedChars),
+                        ),
                     ),
-                ),
-            )
-        }
-        if (rec.memorySnapshotChars > 0) {
-            add(
-                store.t(
-                    "ctxRotMemoryChars",
-                    mapOf("chars" to formatCompactTokens(rec.memorySnapshotChars)),
-                ),
-            )
+                )
+            }
+            if (rec.memorySnapshotChars > 0) {
+                add(
+                    store.t(
+                        "ctxRotMemoryChars",
+                        mapOf("chars" to formatCompactTokens(rec.memorySnapshotChars)),
+                    ),
+                )
+            }
         }
     }
 

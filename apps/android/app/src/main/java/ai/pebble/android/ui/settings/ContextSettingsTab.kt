@@ -1,11 +1,18 @@
 package ai.pebble.android.ui.settings
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,12 +25,20 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import ai.pebble.android.data.DEFAULT_AUTO_COMPACT_THRESHOLD_PCT
+import ai.pebble.android.data.DEFAULT_CONTEXT_WINDOW_TOKENS
+import ai.pebble.android.data.MAX_AUTO_COMPACT_THRESHOLD_PCT
+import ai.pebble.android.data.MAX_CONTEXT_WINDOW_TOKENS
+import ai.pebble.android.data.MIN_AUTO_COMPACT_THRESHOLD_PCT
+import ai.pebble.android.data.MIN_CONTEXT_WINDOW_TOKENS
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.errText
+import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.theme.CardDivider
 import ai.pebble.android.ui.theme.ConfirmItem
@@ -31,11 +46,14 @@ import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
 import ai.pebble.android.ui.theme.PebbleDimens
 import ai.pebble.android.ui.theme.PebbleFont
+import ai.pebble.android.ui.theme.PebbleIcons
 import ai.pebble.android.ui.theme.SectionCard
 import ai.pebble.android.ui.theme.SectionHeader
 import ai.pebble.android.ui.theme.pebbleFieldColors
 import kotlinx.coroutines.launch
+import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ContextSettingsTab(
     store: PebbleStore,
@@ -60,6 +78,18 @@ fun ContextSettingsTab(
     fun currentBaseMinRotateTokens(): Int = (store.settings?.sessionContext?.minRotateTokens ?: 24000).coerceAtLeast(0)
     fun currentBaseSeedMaxChars(): Int = (store.settings?.sessionContext?.seedMaxChars ?: 28000).coerceAtLeast(0)
     fun currentBaseFallbackTtlSec(): Int = (store.settings?.sessionContext?.fallbackTtlSec ?: 300).coerceAtLeast(0)
+    fun currentBaseContextWindowTokens(): Int =
+        store.settings?.sessionContext?.contextWindowTokens?.takeIf { it > 0 } ?: DEFAULT_CONTEXT_WINDOW_TOKENS
+    fun currentBaseAutoCompact(): Boolean = store.settings?.sessionContext?.autoCompact == true
+    fun currentBaseAutoCompactThresholdPct(): Int =
+        store.settings?.sessionContext?.autoCompactThresholdPct
+            ?.takeIf { it > 0 }
+            ?.coerceIn(MIN_AUTO_COMPACT_THRESHOLD_PCT, MAX_AUTO_COMPACT_THRESHOLD_PCT)
+            ?: DEFAULT_AUTO_COMPACT_THRESHOLD_PCT
+    fun currentBaseAutoCompactHarnesses(): List<String> {
+        val raw = store.settings?.sessionContext?.autoCompactHarnesses ?: return listOf("agy")
+        return raw.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct()
+    }
 
     var autoRotate by remember { mutableStateOf(currentBaseAutoRotate()) }
     var showContextStats by remember { mutableStateOf(currentBaseShowContextStats()) }
@@ -67,8 +97,29 @@ fun ContextSettingsTab(
     var minRotateTokensText by remember { mutableStateOf(currentBaseMinRotateTokens().toString()) }
     var seedMaxCharsText by remember { mutableStateOf(currentBaseSeedMaxChars().toString()) }
     var fallbackTtlSecText by remember { mutableStateOf(currentBaseFallbackTtlSec().toString()) }
+    var contextWindowTokensText by remember { mutableStateOf(currentBaseContextWindowTokens().toString()) }
+    var autoCompact by remember { mutableStateOf(currentBaseAutoCompact()) }
+    var autoCompactThresholdPctText by remember { mutableStateOf(currentBaseAutoCompactThresholdPct().toString()) }
+    var autoCompactHarnesses by remember { mutableStateOf(currentBaseAutoCompactHarnesses()) }
     var sessionCtxTouched by remember { mutableStateOf(false) }
     var loadingModelsFor by remember { mutableStateOf(setOf<String>()) }
+
+    val compactHarnessOptions = remember(harnesses, autoCompactHarnesses) {
+        val byId = linkedMapOf<String, String>()
+        harnesses.forEach { h ->
+            val id = h.id.trim().lowercase(Locale.US)
+            if (id.isNotEmpty()) {
+                byId[id] = h.title
+            }
+        }
+        autoCompactHarnesses.forEach { raw ->
+            val id = raw.trim().lowercase(Locale.US)
+            if (id.isNotEmpty() && !byId.containsKey(id)) {
+                byId[id] = id
+            }
+        }
+        byId.entries.map { it.key to it.value }
+    }
 
     fun sync() {
         if (store.settings == null) return
@@ -79,6 +130,10 @@ fun ContextSettingsTab(
             minRotateTokensText = currentBaseMinRotateTokens().toString()
             seedMaxCharsText = currentBaseSeedMaxChars().toString()
             fallbackTtlSecText = currentBaseFallbackTtlSec().toString()
+            contextWindowTokensText = currentBaseContextWindowTokens().toString()
+            autoCompact = currentBaseAutoCompact()
+            autoCompactThresholdPctText = currentBaseAutoCompactThresholdPct().toString()
+            autoCompactHarnesses = currentBaseAutoCompactHarnesses()
         }
     }
 
@@ -89,7 +144,11 @@ fun ContextSettingsTab(
             recentMessagesText.trim() != currentBaseRecentMessages().toString() ||
             minRotateTokensText.trim() != currentBaseMinRotateTokens().toString() ||
             seedMaxCharsText.trim() != currentBaseSeedMaxChars().toString() ||
-            fallbackTtlSecText.trim() != currentBaseFallbackTtlSec().toString()
+            fallbackTtlSecText.trim() != currentBaseFallbackTtlSec().toString() ||
+            contextWindowTokensText.trim() != currentBaseContextWindowTokens().toString() ||
+            autoCompact != currentBaseAutoCompact() ||
+            autoCompactThresholdPctText.trim() != currentBaseAutoCompactThresholdPct().toString() ||
+            autoCompactHarnesses.toSet() != currentBaseAutoCompactHarnesses().toSet()
     }
 
     fun loadCands(harnessId: String, force: Boolean = false) {
@@ -125,6 +184,26 @@ fun ContextSettingsTab(
             onError(store.t("sessionCtxInvalidNumber"))
             return false
         }
+        val parsedWindow = contextWindowTokensText.trim().ifEmpty { DEFAULT_CONTEXT_WINDOW_TOKENS.toString() }.toIntOrNull()
+        if (parsedWindow == null || parsedWindow !in MIN_CONTEXT_WINDOW_TOKENS..MAX_CONTEXT_WINDOW_TOKENS) {
+            onError(store.t("ctxWindowInvalid"))
+            return false
+        }
+        val rawThreshold = autoCompactThresholdPctText.trim().ifEmpty { DEFAULT_AUTO_COMPACT_THRESHOLD_PCT.toString() }.toIntOrNull()
+        val parsedThreshold = if (autoCompact) {
+            if (rawThreshold == null || rawThreshold !in MIN_AUTO_COMPACT_THRESHOLD_PCT..MAX_AUTO_COMPACT_THRESHOLD_PCT) {
+                onError(store.t("ctxAutoCompactThresholdInvalid"))
+                return false
+            }
+            rawThreshold
+        } else {
+            rawThreshold?.takeIf { it in MIN_AUTO_COMPACT_THRESHOLD_PCT..MAX_AUTO_COMPACT_THRESHOLD_PCT }
+                ?: currentBaseAutoCompactThresholdPct()
+        }
+        val normalizedHarnesses = autoCompactHarnesses
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+            .distinct()
         onSavingChange(true)
         return try {
             store.saveSessionContext(
@@ -134,6 +213,10 @@ fun ContextSettingsTab(
                 seedMaxChars = parsedSeedMax,
                 fallbackTtlSec = parsedFallbackTtl,
                 showContextStats = showContextStats,
+                contextWindowTokens = parsedWindow,
+                autoCompact = autoCompact,
+                autoCompactThresholdPct = parsedThreshold,
+                autoCompactHarnesses = normalizedHarnesses,
             )
             sessionCtxTouched = false
             sync()
@@ -188,6 +271,186 @@ fun ContextSettingsTab(
         store = store,
         onError = onError,
     )
+
+    // Context Window & Auto-Compact
+    SectionHeader(store.t("ctxAutoCompactSectionTitle"))
+    SectionCard {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = store.t("ctxWindowLabel"),
+                    color = p.text2,
+                    fontSize = PebbleFont.secondary,
+                    fontWeight = FontWeight.Medium,
+                )
+                OutlinedTextField(
+                    value = contextWindowTokensText,
+                    onValueChange = { next ->
+                        val filtered = next.filter { it.isDigit() }.take(7)
+                        if (filtered != contextWindowTokensText) {
+                            contextWindowTokensText = filtered
+                            sessionCtxTouched = true
+                            onSaved("")
+                        }
+                    },
+                    enabled = !saving,
+                    placeholder = { Text(DEFAULT_CONTEXT_WINDOW_TOKENS.toString(), fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
+                    shape = PebbleDimens.rowShape,
+                    colors = pebbleFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = store.t("ctxWindowHint"),
+                    color = p.mute,
+                    fontSize = PebbleFont.caption,
+                )
+            }
+
+            CardDivider()
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = store.t("ctxAutoCompactLabel"),
+                        color = p.text,
+                        fontSize = PebbleFont.body,
+                        modifier = Modifier.weight(1f),
+                    )
+                    PebbleSwitch(
+                        checked = autoCompact,
+                        enabled = !saving,
+                        onCheckedChange = { next ->
+                            autoCompact = next
+                            sessionCtxTouched = true
+                            onSaved("")
+                        },
+                    )
+                }
+                Text(
+                    text = store.t("ctxAutoCompactHint"),
+                    color = p.mute,
+                    fontSize = PebbleFont.caption,
+                )
+            }
+
+            AnimatedVisibility(visible = autoCompact) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CardDivider()
+
+                    val previewWindow = contextWindowTokensText.trim().toIntOrNull()
+                        ?.takeIf { it in MIN_CONTEXT_WINDOW_TOKENS..MAX_CONTEXT_WINDOW_TOKENS }
+                        ?: currentBaseContextWindowTokens()
+                    val previewPct = autoCompactThresholdPctText.trim().toIntOrNull()
+                        ?.takeIf { it in MIN_AUTO_COMPACT_THRESHOLD_PCT..MAX_AUTO_COMPACT_THRESHOLD_PCT }
+                        ?: currentBaseAutoCompactThresholdPct()
+                    val previewTokens = (previewWindow.toLong() * previewPct.toLong() / 100L).toInt()
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = store.t("ctxAutoCompactThresholdLabel"),
+                            color = p.text2,
+                            fontSize = PebbleFont.secondary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        OutlinedTextField(
+                            value = autoCompactThresholdPctText,
+                            onValueChange = { next ->
+                                val filtered = next.filter { it.isDigit() }.take(2)
+                                if (filtered != autoCompactThresholdPctText) {
+                                    autoCompactThresholdPctText = filtered
+                                    sessionCtxTouched = true
+                                    onSaved("")
+                                }
+                            },
+                            enabled = !saving,
+                            placeholder = { Text(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT.toString(), fontFamily = MonoFont, fontSize = PebbleFont.secondary) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            textStyle = TextStyle(fontFamily = MonoFont, fontSize = PebbleFont.secondary),
+                            shape = PebbleDimens.rowShape,
+                            colors = pebbleFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = store.t("ctxAutoCompactThresholdHint", mapOf("tokens" to formatCompactTokens(previewTokens))),
+                            color = p.mute,
+                            fontSize = PebbleFont.caption,
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = store.t("ctxAutoCompactHarnessesLabel"),
+                            color = p.text2,
+                            fontSize = PebbleFont.secondary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            compactHarnessOptions.forEach { (harnessId, harnessLabel) ->
+                                val selected = harnessId in autoCompactHarnesses
+                                FilterChip(
+                                    selected = selected,
+                                    enabled = !saving,
+                                    onClick = {
+                                        autoCompactHarnesses = if (selected) {
+                                            autoCompactHarnesses.filterNot { it == harnessId }
+                                        } else {
+                                            autoCompactHarnesses + harnessId
+                                        }
+                                        sessionCtxTouched = true
+                                        onSaved("")
+                                    },
+                                    label = {
+                                        Text(
+                                            text = harnessLabel,
+                                            fontSize = PebbleFont.secondary,
+                                        )
+                                    },
+                                    leadingIcon = if (selected) {
+                                        {
+                                            Icon(
+                                                painter = painterResource(PebbleIcons.Check),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(FilterChipDefaults.IconSize),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = p.s1,
+                                        labelColor = p.text2,
+                                        selectedContainerColor = p.accentSoft,
+                                        selectedLabelColor = p.text,
+                                        selectedLeadingIconColor = p.text,
+                                    ),
+                                )
+                            }
+                        }
+                        Text(
+                            text = store.t("ctxAutoCompactHarnessesHint"),
+                            color = p.mute,
+                            fontSize = PebbleFont.caption,
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     // Session Context Rotation
     SectionHeader(store.t("sessionCtxTitle"))

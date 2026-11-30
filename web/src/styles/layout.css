@@ -55,7 +55,7 @@ body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-s
 .chat-hd .av { width: 28px; height: 28px; }
 .chat-hd .who { flex: 1; min-width: 0; display: flex; align-items: center; }
 .chat-hd h1, .set-hd h1 { flex: 1; min-width: 0; font-size: var(--fs-md); font-weight: 700; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.hd-acts { display: flex; align-items: center; gap: 2px; margin-right: -4px; }
+.hd-acts { display: flex; align-items: center; gap: 2px; margin-right: -4px; flex: none; }
 .menu { display: none; margin-left: -4px; }
 .app.side-collapsed:not(.in-settings) .menu { display: grid; }
 .set-save { height: 32px; padding: 0 14px; font-size: var(--fs-sm); }
@@ -135,6 +135,10 @@ body.resizing-side, body.resizing-side * { cursor: col-resize !important; user-s
   .bubble { max-width: 92%; }
   .msg.me .bubble { max-width: 85%; }
   .composer-wrap { padding: 0; }
+}
+
+@media (max-width: 520px) {
+  .chat-hd { gap: 6px; padding: 0 8px; }
 }
 
 /* macOS desktop: traffic lights sit in the sidebar's top bar (12px from its top-left corner) */

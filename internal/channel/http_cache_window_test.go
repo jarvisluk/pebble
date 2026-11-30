@@ -95,6 +95,11 @@ func TestSettingsSessionContextBotPatchHistoryAndCacheWindowsEndpoints(t *testin
 		settingsResp.SessionContext.ShouldShowContextStats() ||
 		settingsResp.SessionContext.ShowContextStats == nil ||
 		settingsResp.ShowContextStats == nil || *settingsResp.ShowContextStats ||
+		settingsResp.SessionContext.IsAutoCompact() ||
+		settingsResp.SessionContext.EffectiveContextWindowTokens() != config.DefaultSessionContextWindowTokens ||
+		settingsResp.SessionContext.EffectiveAutoCompactThresholdPct() != config.DefaultSessionAutoCompactThreshold ||
+		len(settingsResp.SessionContext.EffectiveAutoCompactHarnesses()) != 1 ||
+		settingsResp.SessionContext.EffectiveAutoCompactHarnesses()[0] != "agy" ||
 		settingsResp.SessionContext.EffectiveRecentMessages() != 16 ||
 		settingsResp.SessionContext.EffectiveMinRotateTokens() != 24000 ||
 		settingsResp.SessionContext.EffectiveFallbackTTLSec() != 300 {
@@ -106,7 +111,15 @@ func TestSettingsSessionContextBotPatchHistoryAndCacheWindowsEndpoints(t *testin
 	if bad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for out-of-range recentMessages, got %d %s", bad.Code, bad.Body.String())
 	}
-	upd := doReq(http.MethodPut, "/api/settings", `{"sessionContext":{"autoRotate":true,"recentMessages":20,"minRotateTokens":32000,"fallbackTtlSec":600,"showContextStats":true}}`)
+	badWin := doReq(http.MethodPut, "/api/settings", `{"sessionContext":{"contextWindowTokens":1000}}`)
+	if badWin.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-range contextWindowTokens, got %d %s", badWin.Code, badWin.Body.String())
+	}
+	badPct := doReq(http.MethodPut, "/api/settings", `{"sessionContext":{"autoCompactThresholdPct":40}}`)
+	if badPct.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-range autoCompactThresholdPct, got %d %s", badPct.Code, badPct.Body.String())
+	}
+	upd := doReq(http.MethodPut, "/api/settings", `{"sessionContext":{"autoRotate":true,"recentMessages":20,"minRotateTokens":32000,"fallbackTtlSec":600,"showContextStats":true,"contextWindowTokens":250000,"autoCompact":true,"autoCompactThresholdPct":80,"autoCompactHarnesses":["agy","dsh"]}}`)
 	if upd.Code != http.StatusOK {
 		t.Fatalf("PUT /api/settings: %d %s", upd.Code, upd.Body.String())
 	}
@@ -115,9 +128,25 @@ func TestSettingsSessionContextBotPatchHistoryAndCacheWindowsEndpoints(t *testin
 	}
 	if !settingsResp.SessionContext.IsAutoRotate() || !settingsResp.SessionContext.ShouldShowContextStats() ||
 		settingsResp.ShowContextStats == nil || !*settingsResp.ShowContextStats ||
+		!settingsResp.SessionContext.IsAutoCompact() ||
+		settingsResp.SessionContext.EffectiveContextWindowTokens() != 250000 ||
+		settingsResp.SessionContext.EffectiveAutoCompactThresholdPct() != 80 ||
+		len(settingsResp.SessionContext.EffectiveAutoCompactHarnesses()) != 2 ||
 		settingsResp.SessionContext.EffectiveRecentMessages() != 20 ||
 		settingsResp.SessionContext.EffectiveMinRotateTokens() != 32000 || settingsResp.SessionContext.EffectiveFallbackTTLSec() != 600 {
 		t.Fatalf("unexpected updated sessionContext: %+v", settingsResp.SessionContext)
+	}
+	// Explicit empty autoCompactHarnesses must persist as [] rather than reverting to ["agy"].
+	updEmptyH := doReq(http.MethodPut, "/api/settings", `{"sessionContext":{"autoCompactHarnesses":[]}}`)
+	if updEmptyH.Code != http.StatusOK {
+		t.Fatalf("PUT empty autoCompactHarnesses: %d %s", updEmptyH.Code, updEmptyH.Body.String())
+	}
+	settingsResp.SessionContext = nil
+	if err := json.Unmarshal(updEmptyH.Body.Bytes(), &settingsResp); err != nil {
+		t.Fatal(err)
+	}
+	if settingsResp.SessionContext == nil || len(settingsResp.SessionContext.EffectiveAutoCompactHarnesses()) != 0 {
+		t.Fatalf("expected empty autoCompactHarnesses preserved, got %+v", settingsResp.SessionContext)
 	}
 	// Top-level showContextStats in PUT /api/settings also round-trips cleanly.
 	updTop := doReq(http.MethodPut, "/api/settings", `{"showContextStats":false}`)

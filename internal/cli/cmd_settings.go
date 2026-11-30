@@ -69,6 +69,10 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		seedMaxChars := fs.Int("seed-max-chars", 28000, "maximum seed characters carried into rotated sessions")
 		fallbackTTLSec := fs.Int("fallback-ttl-sec", 300, "fallback cache TTL in seconds before a profile is learned")
 		showContextStats := fs.Bool("show-context-stats", false, "show context cache hit rate and rotation stats in chat")
+		contextWindow := fs.Int("context-window", 300000, "working context window ceiling in tokens for fill-level and auto-compact (16000-4000000)")
+		autoCompact := fs.Bool("auto-compact", false, "automatically queue /compact after a turn when context usage crosses threshold")
+		autoCompactThreshold := fs.Int("auto-compact-threshold", 75, "auto-compact trigger threshold percentage (50-95)")
+		autoCompactHarnesses := fs.String("auto-compact-harnesses", "", "comma-separated target harnesses for auto-compact (e.g. agy,dsh; empty disables all)")
 		dryRun := fs.Bool("dry-run", false, "validate and preview impact without applying changes")
 		force := fs.Bool("force", false, "skip strict harness/model validation")
 		if err := fs.Parse(rest); err != nil {
@@ -180,6 +184,27 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		}
 		if visited["show-context-stats"] {
 			scPayload["showContextStats"] = *showContextStats
+		}
+		if visited["context-window"] {
+			scPayload["contextWindowTokens"] = *contextWindow
+		}
+		if visited["auto-compact"] {
+			scPayload["autoCompact"] = *autoCompact
+		}
+		if visited["auto-compact-threshold"] {
+			scPayload["autoCompactThresholdPct"] = *autoCompactThreshold
+		}
+		if visited["auto-compact-harnesses"] {
+			raw := strings.TrimSpace(*autoCompactHarnesses)
+			list := []string{}
+			if raw != "" {
+				for _, part := range strings.Split(raw, ",") {
+					if item := strings.TrimSpace(part); item != "" {
+						list = append(list, item)
+					}
+				}
+			}
+			scPayload["autoCompactHarnesses"] = list
 		}
 		if len(scPayload) > 0 {
 			payload["sessionContext"] = scPayload

@@ -151,7 +151,7 @@ fun ChatScreen(
     val timelineEntries = remember(messages, showContextStats) {
         val entries = mutableListOf<TimelineEntry>()
         for (m in messages) {
-            if (m.role == "context_rotation" && !showContextStats) continue
+            if (m.role == "context_rotation" && !showContextStats && m.rotation?.reason != "auto_compact") continue
             if (m.role == "bot_out" || m.role == "bot_in") {
                 val rawPeer = if (m.role == "bot_out") m.to.orEmpty() else m.from.orEmpty()
                 val peerId = rawPeer.removePrefix("bot:")

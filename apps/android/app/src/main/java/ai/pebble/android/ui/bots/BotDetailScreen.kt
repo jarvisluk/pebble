@@ -85,14 +85,14 @@ import ai.pebble.android.data.MemoryItem
 import ai.pebble.android.data.MemoryList
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.RoutineItem
+import ai.pebble.android.data.computeContextFillState
 import ai.pebble.android.data.errText
-import ai.pebble.android.data.formatCacheDurationSec
 import ai.pebble.android.data.resolveDefaultModel
 import ai.pebble.android.ui.settings.ModelInputWithMenu
 import ai.pebble.android.ui.settings.localizedMemoryKind
 import ai.pebble.android.ui.settings.settingsHarnessList
 import ai.pebble.android.ui.chat.BotTasksBlock
-import ai.pebble.android.ui.chat.formatThermalPillLabel
+import ai.pebble.android.ui.chat.ContextUsageDetailBlock
 import ai.pebble.android.ui.chat.rememberContextThermal
 import ai.pebble.android.ui.desktop.DesktopStreamHub
 import ai.pebble.android.ui.desktop.DesktopStreamMeta
@@ -104,7 +104,6 @@ import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.CardDivider
 import ai.pebble.android.ui.theme.ConfirmAlertDialog
 import ai.pebble.android.ui.theme.ConfirmItem
-import ai.pebble.android.ui.theme.ContextThermalPill
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
 import ai.pebble.android.ui.theme.PebbleDimens
@@ -315,6 +314,10 @@ fun BotDetailScreen(
             }
 
             val detailBot = store.bots.firstOrNull { it.id == botId }
+            val detailFill = computeContextFillState(
+                session = detailBot?.session,
+                fallbackWindowTokens = store.effectiveContextWindowTokensFor(botId, detailBot?.sessionContext),
+            )
             val detailThermal = if (store.showContextStatsInChatFor(botId, detailBot?.sessionContext)) {
                 rememberContextThermal(
                     session = detailBot?.session,
@@ -323,39 +326,14 @@ fun BotDetailScreen(
             } else {
                 null
             }
-            if (detailThermal != null) {
+            if (detailFill != null) {
                 SectionCard {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = store.t("ctxWaterlineLabel"),
-                                color = p.text,
-                                fontSize = PebbleFont.body,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            val ttlLabel = formatCacheDurationSec(detailThermal.ttlSec)
-                            if (ttlLabel.isNotEmpty()) {
-                                Text(
-                                    text = store.t("ctxWaterlineTtl", mapOf("ttl" to ttlLabel)),
-                                    color = p.mute,
-                                    fontSize = PebbleFont.caption,
-                                )
-                            }
-                        }
-                        ContextThermalPill(
-                            text = formatThermalPillLabel(store, detailThermal),
-                            hot = detailThermal.isHot,
-                        )
-                    }
+                    ContextUsageDetailBlock(
+                        store = store,
+                        fill = detailFill,
+                        thermal = detailThermal,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    )
                 }
             }
 

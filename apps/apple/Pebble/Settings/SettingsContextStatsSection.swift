@@ -183,29 +183,31 @@ extension SettingsContextTab {
                 }
             }
 
-            FlowLayout(spacing: 8) {
-                if rot.idleSec > 0 || rot.effectiveTtlSec > 0 {
-                    Text(hub.t("ctxStatsIdleTtl", [
-                        "idle": formatContextDurationSec(rot.idleSec),
-                        "ttl": formatContextDurationSec(rot.effectiveTtlSec),
-                    ]))
-                    .font(.system(size: AppFont.caption))
-                    .foregroundStyle(p.mute)
-                }
-                if rot.seedMessages > 0 || rot.seedChars > 0 {
-                    Text(hub.t("ctxStatsSeedSummary", [
-                        "msgs": rot.seedMessages,
-                        "chars": formatCompactChars(rot.seedChars),
-                    ]))
-                    .font(.system(size: AppFont.caption))
-                    .foregroundStyle(p.mute)
-                }
-                if rot.memorySnapshotChars > 0 {
-                    Text(hub.t("ctxStatsMemSummary", [
-                        "chars": formatCompactChars(rot.memorySnapshotChars),
-                    ]))
-                    .font(.system(size: AppFont.caption))
-                    .foregroundStyle(p.mute)
+            if rot.reason != "auto_compact" {
+                FlowLayout(spacing: 8) {
+                    if rot.idleSec > 0 || rot.effectiveTtlSec > 0 {
+                        Text(hub.t("ctxStatsIdleTtl", [
+                            "idle": formatContextDurationSec(rot.idleSec),
+                            "ttl": formatContextDurationSec(rot.effectiveTtlSec),
+                        ]))
+                        .font(.system(size: AppFont.caption))
+                        .foregroundStyle(p.mute)
+                    }
+                    if rot.seedMessages > 0 || rot.seedChars > 0 {
+                        Text(hub.t("ctxStatsSeedSummary", [
+                            "msgs": rot.seedMessages,
+                            "chars": formatCompactChars(rot.seedChars),
+                        ]))
+                        .font(.system(size: AppFont.caption))
+                        .foregroundStyle(p.mute)
+                    }
+                    if rot.memorySnapshotChars > 0 {
+                        Text(hub.t("ctxStatsMemSummary", [
+                            "chars": formatCompactChars(rot.memorySnapshotChars),
+                        ]))
+                        .font(.system(size: AppFont.caption))
+                        .foregroundStyle(p.mute)
+                    }
                 }
             }
         }

@@ -125,17 +125,29 @@ fun applyBotSessionContextPatch(
             existing.minRotateTokens != null ||
             existing.seedMaxChars != null ||
             existing.fallbackTtlSec != null ||
-            existing.showContextStats != null
+            existing.showContextStats != null ||
+            existing.contextWindowTokens != null ||
+            existing.autoCompact != null ||
+            existing.autoCompactThresholdPct != null ||
+            existing.autoCompactHarnesses != null
         )
+    fun copyOtherOverrides(dst: MutableMap<String, Any?>, src: SessionContextConfig?) {
+        if (src == null) return
+        src.autoRotate?.let { dst["autoRotate"] = it }
+        src.minRotateTokens?.let { dst["minRotateTokens"] = it }
+        src.seedMaxChars?.let { dst["seedMaxChars"] = it }
+        src.fallbackTtlSec?.let { dst["fallbackTtlSec"] = it }
+        src.showContextStats?.let { dst["showContextStats"] = it }
+        src.contextWindowTokens?.let { dst["contextWindowTokens"] = it }
+        src.autoCompact?.let { dst["autoCompact"] = it }
+        src.autoCompactThresholdPct?.let { dst["autoCompactThresholdPct"] = it }
+        src.autoCompactHarnesses?.let { dst["autoCompactHarnesses"] = it }
+    }
     if (trimmed.isEmpty()) {
         if (existing?.recentMessages != null) {
             if (hasOtherOverrides) {
                 val kept = mutableMapOf<String, Any?>()
-                existing.autoRotate?.let { kept["autoRotate"] = it }
-                existing.minRotateTokens?.let { kept["minRotateTokens"] = it }
-                existing.seedMaxChars?.let { kept["seedMaxChars"] = it }
-                existing.fallbackTtlSec?.let { kept["fallbackTtlSec"] = it }
-                existing.showContextStats?.let { kept["showContextStats"] = it }
+                copyOtherOverrides(kept, existing)
                 payload["sessionContext"] = kept
             } else {
                 payload["clearSessionContext"] = true
@@ -145,11 +157,7 @@ fun applyBotSessionContextPatch(
     }
     val parsed = trimmed.toIntOrNull()?.coerceIn(0, 100) ?: return
     val next = mutableMapOf<String, Any?>("recentMessages" to parsed)
-    existing?.autoRotate?.let { next["autoRotate"] = it }
-    existing?.minRotateTokens?.let { next["minRotateTokens"] = it }
-    existing?.seedMaxChars?.let { next["seedMaxChars"] = it }
-    existing?.fallbackTtlSec?.let { next["fallbackTtlSec"] = it }
-    existing?.showContextStats?.let { next["showContextStats"] = it }
+    copyOtherOverrides(next, existing)
     payload["sessionContext"] = next
 }
 

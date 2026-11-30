@@ -10,7 +10,7 @@ import (
 const sessionSelectCols = `
   id, bot_id, runtime_session_id, harness, provider, model, status, title,
   last_error, handoff_note, turn_count, total_cost_usd, last_input_tokens,
-  last_cache_read_tokens, last_cache_write_tokens, last_context_tokens, last_cache_touch_at,
+  last_cache_read_tokens, last_cache_write_tokens, last_context_tokens, last_context_window_tokens, last_cache_touch_at,
   created_at, last_active_at, ended_at
 `
 
@@ -257,6 +257,10 @@ func (s *Store) RecordTurnDetail(sessionID string, upd TurnRecordUpdate) (Sessio
 	nextCacheRead := existing.LastCacheReadTokens
 	nextCacheWrite := existing.LastCacheWriteTokens
 	nextContext := existing.LastContextTokens
+	nextContextWindow := existing.LastContextWindowTokens
+	if upd.ContextWindowTokens > 0 {
+		nextContextWindow = upd.ContextWindowTokens
+	}
 	nextCacheTouchAt := existing.LastCacheTouchAt
 	if upd.IncrementTurn {
 		nextTurns++
@@ -293,10 +297,10 @@ func (s *Store) RecordTurnDetail(sessionID string, upd TurnRecordUpdate) (Sessio
 		SET runtime_session_id = ?, harness = ?, provider = ?, model = ?, title = ?,
 		    last_active_at = ?, turn_count = ?, total_cost_usd = ?, last_input_tokens = ?,
 		    last_cache_read_tokens = ?, last_cache_write_tokens = ?, last_context_tokens = ?,
-		    last_cache_touch_at = ?
+		    last_context_window_tokens = ?, last_cache_touch_at = ?
 		WHERE id = ?
 	`, nextRuntime, nextHarness, nextProvider, nextModel, nextTitle, now, nextTurns, nextCost, nextInput,
-		nextCacheRead, nextCacheWrite, nextContext, nextCacheTouchAt, existing.ID); err != nil {
+		nextCacheRead, nextCacheWrite, nextContext, nextContextWindow, nextCacheTouchAt, existing.ID); err != nil {
 		return SessionRecord{}, err
 	}
 	if err := tx.Commit(); err != nil {

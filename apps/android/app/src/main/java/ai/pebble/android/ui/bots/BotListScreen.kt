@@ -606,7 +606,11 @@ private fun BotListRow(
         hasTakeover -> store.t("takeoverWaitingBadge")
         hasApproval -> store.t("approvalWaitingBadge")
         hasQuestion -> store.t("questionWaitingBadge")
-        bot.isBusy -> if (tool.isNotEmpty()) store.t("callingTool", mapOf("tool" to tool)) else store.t("thinking")
+        bot.isBusy -> when {
+            bot.compacting -> store.t("ctxCompactingStatus")
+            tool.isNotEmpty() -> store.t("callingTool", mapOf("tool" to tool))
+            else -> store.t("thinking")
+        }
         lastMsg != null -> {
             if (lastMsg.role == "stage") {
                 val st = lastMsg.stage

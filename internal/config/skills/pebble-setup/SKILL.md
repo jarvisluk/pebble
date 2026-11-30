@@ -151,7 +151,7 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
 - **Settings & Models**:
   - `pebble settings get [--fresh]`
   - `pebble settings models [--harness <h>]`
-  - `pebble settings set [--default-harness <h>] [--default-model <m> | --clear-default-model] [--harness-model <h>=<m>] [--clear-harness-model <h>] [--desktop-harness <h> | --clear-desktop-harness] [--desktop-model <m> | --clear-desktop-model] [--shared-user-md "..." | --shared-user-md-file <path>] [--auto-rotate=true|false] [--recent-messages N] [--min-rotate-tokens N] [--seed-max-chars N] [--fallback-ttl-sec N] [--show-context-stats=true|false] [--dry-run] [--force]`
+  - `pebble settings set [--default-harness <h>] [--default-model <m> | --clear-default-model] [--harness-model <h>=<m>] [--clear-harness-model <h>] [--desktop-harness <h> | --clear-desktop-harness] [--desktop-model <m> | --clear-desktop-model] [--shared-user-md "..." | --shared-user-md-file <path>] [--auto-rotate=true|false] [--recent-messages N] [--min-rotate-tokens N] [--seed-max-chars N] [--fallback-ttl-sec N] [--show-context-stats=true|false] [--context-window N] [--auto-compact=true|false] [--auto-compact-threshold N] [--auto-compact-harnesses a,b] [--dry-run] [--force]`
 - **Sessions & Prompt Cache**:
   - `pebble session list [--bot <id|*>] [--query <q>] [--limit N]`
   - `pebble session search <query> [--bot <id|*>] [--limit N] [--before <ts>] [--after <ts>] [--session <sid>] [--max-chars N]`

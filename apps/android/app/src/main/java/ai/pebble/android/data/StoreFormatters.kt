@@ -166,6 +166,48 @@ fun ContextRotationRecord.effectiveSavedTokens(): Int {
     return if (prevContextTokens > 0) prevContextTokens - actualFirstTurnContextTokens else 0
 }
 
+const val DEFAULT_CONTEXT_WINDOW_TOKENS = 300_000
+const val MIN_CONTEXT_WINDOW_TOKENS = 16_000
+const val MAX_CONTEXT_WINDOW_TOKENS = 4_000_000
+const val DEFAULT_AUTO_COMPACT_THRESHOLD_PCT = 75
+const val MIN_AUTO_COMPACT_THRESHOLD_PCT = 50
+const val MAX_AUTO_COMPACT_THRESHOLD_PCT = 95
+
+enum class ContextFillLevel { NORMAL, WARN, HIGH }
+
+data class ContextFillState(
+    val usedTokens: Int,
+    val windowTokens: Int,
+    val pct: Int,
+    val fillRatio: Float,
+    val level: ContextFillLevel,
+)
+
+fun computeContextFillState(
+    session: SessionRecord?,
+    fallbackWindowTokens: Int = DEFAULT_CONTEXT_WINDOW_TOKENS,
+): ContextFillState? {
+    val used = session?.lastContextTokens ?: 0
+    if (used <= 0) return null
+    val window = session?.contextWindowTokens?.takeIf { it > 0 }
+        ?: fallbackWindowTokens.takeIf { it > 0 }
+        ?: DEFAULT_CONTEXT_WINDOW_TOKENS
+    val pct = ((used.toDouble() / window.toDouble()) * 100.0).roundToInt()
+    val fillRatio = (used.toFloat() / window.toFloat()).coerceIn(0f, 1f)
+    val level = when {
+        pct >= 80 -> ContextFillLevel.HIGH
+        pct >= 65 -> ContextFillLevel.WARN
+        else -> ContextFillLevel.NORMAL
+    }
+    return ContextFillState(
+        usedTokens = used,
+        windowTokens = window,
+        pct = pct,
+        fillRatio = fillRatio,
+        level = level,
+    )
+}
+
 data class ContextThermalInfo(
     val contextTokens: Int,
     val isHot: Boolean,
@@ -202,6 +244,7 @@ fun localizedRotationReason(t: (String) -> String, reason: String): String {
         "cache_expired", "ttl_expired", "cold_cache" -> t("ctxRotReason_cache_expired")
         "low_hit_prob", "cost_optimal_uncertain_zone", "cost_saving" -> t("ctxRotReason_low_hit_prob")
         "context_limit", "context_full", "max_tokens" -> t("ctxRotReason_context_limit")
+        "auto_compact" -> t("ctxRotReason_auto_compact")
         "manual" -> t("ctxRotReason_manual")
         "auto" -> t("ctxRotReason_auto")
         "" -> t("ctxRotCleanStart")

@@ -263,7 +263,7 @@ internal fun ChatMessageList(
             }
         }
 
-        if (bot?.isBusy == true) {
+        if (bot?.isBusy == true || bot?.compacting == true) {
             item(key = "busy_indicator") {
                 Row(
                     modifier = Modifier
@@ -283,7 +283,11 @@ internal fun ChatMessageList(
                     )
                     val tool = store.tools[botId].orEmpty()
                     Text(
-                        text = if (tool.isNotEmpty()) store.t("callingTool", mapOf("tool" to tool)) else store.t("processing"),
+                        text = when {
+                            bot.compacting -> store.t("ctxCompactingStatus")
+                            tool.isNotEmpty() -> store.t("callingTool", mapOf("tool" to tool))
+                            else -> store.t("processing")
+                        },
                         color = p.busy,
                         fontSize = PebbleFont.body,
                     )

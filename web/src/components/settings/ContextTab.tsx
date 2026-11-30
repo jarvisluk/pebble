@@ -6,6 +6,7 @@ import type {
   SettingsData,
 } from '../../types';
 import { api } from '../../lib/api';
+import { DEFAULT_CONTEXT_WINDOW_TOKENS, formatTokenCount } from '../../lib/contextStats';
 import { translate } from '../../lib/i18n';
 import { CacheWindowsCard, type CacheProbeEvent } from './CacheWindowsCard';
 import { ContextStatsCard } from './ContextStatsCard';
@@ -30,6 +31,38 @@ const DEFAULT_RECENT_MESSAGES = 16;
 const DEFAULT_MIN_ROTATE_TOKENS = 24000;
 const DEFAULT_SEED_MAX_CHARS = 28000;
 const DEFAULT_FALLBACK_TTL_SEC = 300;
+const MIN_CONTEXT_WINDOW_TOKENS = 16_000;
+const MAX_CONTEXT_WINDOW_TOKENS = 4_000_000;
+const DEFAULT_AUTO_COMPACT_THRESHOLD_PCT = 75;
+const MIN_AUTO_COMPACT_THRESHOLD_PCT = 50;
+const MAX_AUTO_COMPACT_THRESHOLD_PCT = 95;
+const DEFAULT_AUTO_COMPACT_HARNESSES = ['agy'];
+
+function normalizeHarnessList(list?: string[]): string[] {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of list) {
+    const norm = item.trim().toLowerCase();
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+  }
+  return out;
+}
+
+function sameHarnessList(a: string[], b: string[]): boolean {
+  const na = normalizeHarnessList(a);
+  const nb = normalizeHarnessList(b);
+  if (na.length !== nb.length) return false;
+  const setB = new Set(nb);
+  return na.every((item) => setB.has(item));
+}
+
+function parseStrictInt(raw: string): number {
+  if (!/^-?\d+$/.test(raw)) return NaN;
+  return Number.parseInt(raw, 10);
+}
 
 export const ContextTab: React.FC<ContextTabProps> = ({
   active,
@@ -57,6 +90,16 @@ export const ContextTab: React.FC<ContextTabProps> = ({
   const [scMinRotateTokens, setScMinRotateTokens] = useState(String(DEFAULT_MIN_ROTATE_TOKENS));
   const [scSeedMaxChars, setScSeedMaxChars] = useState(String(DEFAULT_SEED_MAX_CHARS));
   const [scFallbackTtlSec, setScFallbackTtlSec] = useState(String(DEFAULT_FALLBACK_TTL_SEC));
+  const [scContextWindowTokens, setScContextWindowTokens] = useState(
+    String(DEFAULT_CONTEXT_WINDOW_TOKENS)
+  );
+  const [scAutoCompact, setScAutoCompact] = useState(false);
+  const [scAutoCompactThresholdPct, setScAutoCompactThresholdPct] = useState(
+    String(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT)
+  );
+  const [scAutoCompactHarnesses, setScAutoCompactHarnesses] = useState<string[]>([
+    ...DEFAULT_AUTO_COMPACT_HARNESSES,
+  ]);
   const [touchedFields, setTouchedFields] = useState({
     scAutoRotate: false,
     scShowContextStats: false,
@@ -64,6 +107,10 @@ export const ContextTab: React.FC<ContextTabProps> = ({
     scMinRotateTokens: false,
     scSeedMaxChars: false,
     scFallbackTtlSec: false,
+    scContextWindowTokens: false,
+    scAutoCompact: false,
+    scAutoCompactThresholdPct: false,
+    scAutoCompactHarnesses: false,
   });
   const [err, setErr] = useState('');
 
@@ -88,8 +135,59 @@ export const ContextTab: React.FC<ContextTabProps> = ({
         typeof sc?.fallbackTtlSec === 'number' && sc.fallbackTtlSec > 0
           ? String(sc.fallbackTtlSec)
           : String(DEFAULT_FALLBACK_TTL_SEC),
+      scContextWindowTokens:
+        typeof sc?.contextWindowTokens === 'number' && sc.contextWindowTokens > 0
+          ? String(sc.contextWindowTokens)
+          : String(DEFAULT_CONTEXT_WINDOW_TOKENS),
+      scAutoCompact: sc?.autoCompact === true,
+      scAutoCompactThresholdPct:
+        typeof sc?.autoCompactThresholdPct === 'number' && sc.autoCompactThresholdPct > 0
+          ? String(sc.autoCompactThresholdPct)
+          : String(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT),
+      scAutoCompactHarnesses: Array.isArray(sc?.autoCompactHarnesses)
+        ? normalizeHarnessList(sc.autoCompactHarnesses)
+        : [...DEFAULT_AUTO_COMPACT_HARNESSES],
     };
   }, [settings]);
+
+  const harnessOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const opts: Array<{ id: string; label: string }> = [];
+    for (const h of settings?.harnesses || []) {
+      const id = h.id.trim().toLowerCase();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      opts.push({ id, label: h.label || h.id });
+    }
+    for (const id of [...baseline.scAutoCompactHarnesses, ...scAutoCompactHarnesses]) {
+      const norm = id.trim().toLowerCase();
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      opts.push({ id: norm, label: norm });
+    }
+    if (opts.length === 0) {
+      opts.push({ id: 'agy', label: 'agy' });
+    }
+    return opts;
+  }, [settings?.harnesses, baseline.scAutoCompactHarnesses, scAutoCompactHarnesses]);
+
+  const previewThresholdTokens = useMemo(() => {
+    const parsedWin = parseStrictInt(scContextWindowTokens.trim());
+    const win =
+      Number.isFinite(parsedWin) &&
+      parsedWin >= MIN_CONTEXT_WINDOW_TOKENS &&
+      parsedWin <= MAX_CONTEXT_WINDOW_TOKENS
+        ? parsedWin
+        : DEFAULT_CONTEXT_WINDOW_TOKENS;
+    const parsedPct = parseStrictInt(scAutoCompactThresholdPct.trim());
+    const pct =
+      Number.isFinite(parsedPct) &&
+      parsedPct >= MIN_AUTO_COMPACT_THRESHOLD_PCT &&
+      parsedPct <= MAX_AUTO_COMPACT_THRESHOLD_PCT
+        ? parsedPct
+        : DEFAULT_AUTO_COMPACT_THRESHOLD_PCT;
+    return Math.round((win * pct) / 100);
+  }, [scContextWindowTokens, scAutoCompactThresholdPct]);
 
   const isDirty = useMemo(() => {
     if (!settings) return false;
@@ -99,6 +197,25 @@ export const ContextTab: React.FC<ContextTabProps> = ({
     if (touchedFields.scMinRotateTokens && scMinRotateTokens.trim() !== baseline.scMinRotateTokens) return true;
     if (touchedFields.scSeedMaxChars && scSeedMaxChars.trim() !== baseline.scSeedMaxChars) return true;
     if (touchedFields.scFallbackTtlSec && scFallbackTtlSec.trim() !== baseline.scFallbackTtlSec) return true;
+    if (
+      touchedFields.scContextWindowTokens &&
+      scContextWindowTokens.trim() !== baseline.scContextWindowTokens
+    ) {
+      return true;
+    }
+    if (touchedFields.scAutoCompact && scAutoCompact !== baseline.scAutoCompact) return true;
+    if (
+      touchedFields.scAutoCompactThresholdPct &&
+      scAutoCompactThresholdPct.trim() !== baseline.scAutoCompactThresholdPct
+    ) {
+      return true;
+    }
+    if (
+      touchedFields.scAutoCompactHarnesses &&
+      !sameHarnessList(scAutoCompactHarnesses, baseline.scAutoCompactHarnesses)
+    ) {
+      return true;
+    }
     return false;
   }, [
     settings,
@@ -109,6 +226,10 @@ export const ContextTab: React.FC<ContextTabProps> = ({
     scMinRotateTokens,
     scSeedMaxChars,
     scFallbackTtlSec,
+    scContextWindowTokens,
+    scAutoCompact,
+    scAutoCompactThresholdPct,
+    scAutoCompactHarnesses,
     baseline,
   ]);
 
@@ -131,6 +252,10 @@ export const ContextTab: React.FC<ContextTabProps> = ({
       scMinRotateTokens: false,
       scSeedMaxChars: false,
       scFallbackTtlSec: false,
+      scContextWindowTokens: false,
+      scAutoCompact: false,
+      scAutoCompactThresholdPct: false,
+      scAutoCompactHarnesses: false,
     });
     setScAutoRotate(baseline.scAutoRotate);
     setScShowContextStats(baseline.scShowContextStats);
@@ -138,6 +263,10 @@ export const ContextTab: React.FC<ContextTabProps> = ({
     setScMinRotateTokens(baseline.scMinRotateTokens);
     setScSeedMaxChars(baseline.scSeedMaxChars);
     setScFallbackTtlSec(baseline.scFallbackTtlSec);
+    setScContextWindowTokens(baseline.scContextWindowTokens);
+    setScAutoCompact(baseline.scAutoCompact);
+    setScAutoCompactThresholdPct(baseline.scAutoCompactThresholdPct);
+    setScAutoCompactHarnesses(baseline.scAutoCompactHarnesses);
     setErr('');
   }, [baseline]);
 
@@ -149,12 +278,34 @@ export const ContextTab: React.FC<ContextTabProps> = ({
     if (!touchedFields.scMinRotateTokens) setScMinRotateTokens(baseline.scMinRotateTokens);
     if (!touchedFields.scSeedMaxChars) setScSeedMaxChars(baseline.scSeedMaxChars);
     if (!touchedFields.scFallbackTtlSec) setScFallbackTtlSec(baseline.scFallbackTtlSec);
+    if (!touchedFields.scContextWindowTokens) {
+      setScContextWindowTokens(baseline.scContextWindowTokens);
+    }
+    if (!touchedFields.scAutoCompact) setScAutoCompact(baseline.scAutoCompact);
+    if (!touchedFields.scAutoCompactThresholdPct) {
+      setScAutoCompactThresholdPct(baseline.scAutoCompactThresholdPct);
+    }
+    if (!touchedFields.scAutoCompactHarnesses) {
+      setScAutoCompactHarnesses(baseline.scAutoCompactHarnesses);
+    }
   }, [settings, baseline, touchedFields]);
 
   useEffect(() => {
     if (!active) return;
     onPreloadAllModels(settings?.harnesses);
   }, [active, settings?.harnesses, onPreloadAllModels]);
+
+  const toggleCompactHarness = useCallback((id: string) => {
+    const norm = id.trim().toLowerCase();
+    if (!norm) return;
+    setTouchedFields((prev) => ({ ...prev, scAutoCompactHarnesses: true }));
+    setScAutoCompactHarnesses((prev) => {
+      const normalized = normalizeHarnessList(prev);
+      return normalized.includes(norm)
+        ? normalized.filter((item) => item !== norm)
+        : [...normalized, norm];
+    });
+  }, []);
 
   const saveAll = useCallback(async (): Promise<boolean> => {
     onSavingChange(true);
@@ -166,13 +317,39 @@ export const ContextTab: React.FC<ContextTabProps> = ({
         scRecentMessages.trim() !== baseline.scRecentMessages ||
         scMinRotateTokens.trim() !== baseline.scMinRotateTokens ||
         scSeedMaxChars.trim() !== baseline.scSeedMaxChars ||
-        scFallbackTtlSec.trim() !== baseline.scFallbackTtlSec;
+        scFallbackTtlSec.trim() !== baseline.scFallbackTtlSec ||
+        scContextWindowTokens.trim() !== baseline.scContextWindowTokens ||
+        scAutoCompact !== baseline.scAutoCompact ||
+        scAutoCompactThresholdPct.trim() !== baseline.scAutoCompactThresholdPct ||
+        !sameHarnessList(scAutoCompactHarnesses, baseline.scAutoCompactHarnesses);
 
       if (scChanged) {
         const rawRecent = scRecentMessages.trim();
-        const parsedRecent = rawRecent === '' ? DEFAULT_RECENT_MESSAGES : Number.parseInt(rawRecent, 10);
+        const parsedRecent = rawRecent === '' ? DEFAULT_RECENT_MESSAGES : parseStrictInt(rawRecent);
         if (!Number.isFinite(parsedRecent) || parsedRecent < 0 || parsedRecent > 100) {
           setErr(t('sessionContextRecentRangeErr'));
+          return false;
+        }
+        const rawWindow = scContextWindowTokens.trim();
+        const parsedWindow =
+          rawWindow === '' ? DEFAULT_CONTEXT_WINDOW_TOKENS : parseStrictInt(rawWindow);
+        if (
+          !Number.isFinite(parsedWindow) ||
+          parsedWindow < MIN_CONTEXT_WINDOW_TOKENS ||
+          parsedWindow > MAX_CONTEXT_WINDOW_TOKENS
+        ) {
+          setErr(t('ctxWindowRangeErr'));
+          return false;
+        }
+        const rawThreshold = scAutoCompactThresholdPct.trim();
+        const parsedThreshold =
+          rawThreshold === '' ? DEFAULT_AUTO_COMPACT_THRESHOLD_PCT : parseStrictInt(rawThreshold);
+        if (
+          !Number.isFinite(parsedThreshold) ||
+          parsedThreshold < MIN_AUTO_COMPACT_THRESHOLD_PCT ||
+          parsedThreshold > MAX_AUTO_COMPACT_THRESHOLD_PCT
+        ) {
+          setErr(t('ctxAutoCompactThresholdRangeErr'));
           return false;
         }
         const parsedMinTok = Number.parseInt(scMinRotateTokens.trim(), 10);
@@ -188,6 +365,10 @@ export const ContextTab: React.FC<ContextTabProps> = ({
             Number.isFinite(parsedSeedMax) && parsedSeedMax > 0 ? parsedSeedMax : DEFAULT_SEED_MAX_CHARS,
           fallbackTtlSec:
             Number.isFinite(parsedFallback) && parsedFallback > 0 ? parsedFallback : DEFAULT_FALLBACK_TTL_SEC,
+          contextWindowTokens: parsedWindow,
+          autoCompact: scAutoCompact,
+          autoCompactThresholdPct: parsedThreshold,
+          autoCompactHarnesses: normalizeHarnessList(scAutoCompactHarnesses),
         };
         const next = await api<SettingsData>('/api/settings', {
           method: 'PUT',
@@ -203,6 +384,10 @@ export const ContextTab: React.FC<ContextTabProps> = ({
         scMinRotateTokens: false,
         scSeedMaxChars: false,
         scFallbackTtlSec: false,
+        scContextWindowTokens: false,
+        scAutoCompact: false,
+        scAutoCompactThresholdPct: false,
+        scAutoCompactHarnesses: false,
       });
       onToast(t('saved'));
       return true;
@@ -220,6 +405,10 @@ export const ContextTab: React.FC<ContextTabProps> = ({
     scMinRotateTokens,
     scSeedMaxChars,
     scFallbackTtlSec,
+    scContextWindowTokens,
+    scAutoCompact,
+    scAutoCompactThresholdPct,
+    scAutoCompactHarnesses,
     baseline,
     onSettingsUpdated,
     onToast,
@@ -237,10 +426,99 @@ export const ContextTab: React.FC<ContextTabProps> = ({
 
   return (
     <div id="sTabContext" className="tab-pane tab-anim">
-      {/* Card 1: Context Statistics */}
+      {/* Section 1: Context Statistics */}
       <ContextStatsCard active={active} lang={lang} />
 
-      {/* Card 2: Session Context Rotation */}
+      {/* Section 2: Context Window & Auto-Compact */}
+      <section id="sAutoCompactCard" className="set-card">
+        <div className="set-card-hd">
+          <h2>{t('ctxWindowAutoCompactTitle')}</h2>
+        </div>
+        <p className="set-card-desc">{t('ctxWindowAutoCompactDesc')}</p>
+        <div className="fld">
+          <label htmlFor="sCtxWindowTokens">{t('ctxWindowTokensLabel')}</label>
+          <input
+            id="sCtxWindowTokens"
+            type="number"
+            min={MIN_CONTEXT_WINDOW_TOKENS}
+            max={MAX_CONTEXT_WINDOW_TOKENS}
+            step={10000}
+            className="mono"
+            placeholder={String(DEFAULT_CONTEXT_WINDOW_TOKENS)}
+            value={scContextWindowTokens}
+            onChange={(e) => {
+              setTouchedFields((prev) => ({ ...prev, scContextWindowTokens: true }));
+              setScContextWindowTokens(e.target.value);
+            }}
+          />
+        </div>
+        <div className="hint">{t('ctxWindowHint')}</div>
+
+        <div className="mem-toggle-row">
+          <label htmlFor="sCtxAutoCompact">{t('ctxAutoCompactLabel')}</label>
+          <button
+            type="button"
+            id="sCtxAutoCompact"
+            role="switch"
+            aria-checked={scAutoCompact}
+            className={`sw${scAutoCompact ? ' on' : ''}`}
+            onClick={() => {
+              setTouchedFields((prev) => ({ ...prev, scAutoCompact: true }));
+              setScAutoCompact((v) => !v);
+            }}
+          />
+        </div>
+        <div className="hint">{t('ctxAutoCompactHint')}</div>
+
+        {scAutoCompact && (
+          <div className="set-stack">
+            <div className="fld">
+              <label htmlFor="sCtxAutoCompactPct">{t('ctxAutoCompactThresholdLabel')}</label>
+              <input
+                id="sCtxAutoCompactPct"
+                type="number"
+                min={MIN_AUTO_COMPACT_THRESHOLD_PCT}
+                max={MAX_AUTO_COMPACT_THRESHOLD_PCT}
+                step={1}
+                className="mono"
+                placeholder={String(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT)}
+                value={scAutoCompactThresholdPct}
+                onChange={(e) => {
+                  setTouchedFields((prev) => ({ ...prev, scAutoCompactThresholdPct: true }));
+                  setScAutoCompactThresholdPct(e.target.value);
+                }}
+              />
+            </div>
+            <div className="hint">
+              {t('ctxAutoCompactThresholdHint', {
+                tokens: formatTokenCount(previewThresholdTokens),
+              })}
+            </div>
+
+            <div className="fld">
+              <label>{t('ctxAutoCompactHarnessesLabel')}</label>
+              <div id="sCtxAutoCompactHarnesses" className="perms">
+                {harnessOptions.map((opt) => {
+                  const checked = scAutoCompactHarnesses.includes(opt.id);
+                  return (
+                    <label key={opt.id} className="perm">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleCompactHarness(opt.id)}
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="hint">{t('ctxAutoCompactHarnessesHint')}</div>
+          </div>
+        )}
+      </section>
+
+      {/* Section 3: Session Context Rotation */}
       <section id="sSessionContextCard" className="set-card">
         <div className="set-card-hd">
           <h2>{t('sessionContextTitle')}</h2>
@@ -344,7 +622,7 @@ export const ContextTab: React.FC<ContextTabProps> = ({
         <div className="hint">{t('sessionContextHint')}</div>
       </section>
 
-      {/* Card 2: Prompt Cache Windows */}
+      {/* Section 4: Prompt Cache Windows */}
       <CacheWindowsCard
         active={active}
         settings={settings}

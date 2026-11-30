@@ -80,9 +80,10 @@ import androidx.compose.ui.unit.dp
 import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.applyBotSessionContextPatch
+import ai.pebble.android.data.computeContextFillState
 import ai.pebble.android.data.errText
 import ai.pebble.android.data.resolveDefaultModel
-import ai.pebble.android.ui.chat.formatThermalPillLabel
+import ai.pebble.android.ui.chat.ContextUsageDetailBlock
 import ai.pebble.android.ui.chat.rememberContextThermal
 import ai.pebble.android.ui.settings.settingsHarnessList
 import ai.pebble.android.ui.desktop.H264SurfaceView
@@ -92,7 +93,6 @@ import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.CardDivider
 import ai.pebble.android.ui.theme.ConfirmAlertDialog
 import ai.pebble.android.ui.theme.ConfirmItem
-import ai.pebble.android.ui.theme.ContextThermalPill
 import ai.pebble.android.ui.theme.LoadingContent
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
@@ -428,6 +428,10 @@ fun BotInfoSheet(
                     DetailRow(store.t("statTurns"), "${active?.session?.turnCount ?: 0}")
                     CardDivider()
                     DetailRow(store.t("statCost"), String.format(Locale.US, "$%.4f", active?.session?.totalCostUsd ?: 0.0))
+                    val infoFill = computeContextFillState(
+                        session = active?.session,
+                        fallbackWindowTokens = store.effectiveContextWindowTokensFor(botId, active?.sessionContext),
+                    )
                     val infoThermal = if (store.showContextStatsInChatFor(botId, active?.sessionContext)) {
                         rememberContextThermal(
                             session = active?.session,
@@ -436,24 +440,13 @@ fun BotInfoSheet(
                     } else {
                         null
                     }
-                    if (infoThermal != null) {
+                    if (infoFill != null) {
                         CardDivider()
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = store.t("ctxWaterlineLabel"),
-                                color = p.text2,
-                                fontSize = PebbleFont.secondary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            ContextThermalPill(
-                                text = formatThermalPillLabel(store, infoThermal),
-                                hot = infoThermal.isHot,
-                            )
-                        }
+                        ContextUsageDetailBlock(
+                            store = store,
+                            fill = infoFill,
+                            thermal = infoThermal,
+                        )
                     }
                 }
             }

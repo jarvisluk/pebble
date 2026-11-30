@@ -21,6 +21,23 @@ struct SessionContextConfig: Codable, Equatable, Hashable {
     var seedMaxChars: Int?
     var fallbackTtlSec: Int?
     var showContextStats: Bool?
+    var contextWindowTokens: Int?
+    var autoCompact: Bool?
+    var autoCompactThresholdPct: Int?
+    var autoCompactHarnesses: [String]?
+
+    var hasAnyField: Bool {
+        autoRotate != nil
+            || recentMessages != nil
+            || minRotateTokens != nil
+            || seedMaxChars != nil
+            || fallbackTtlSec != nil
+            || showContextStats != nil
+            || contextWindowTokens != nil
+            || autoCompact != nil
+            || autoCompactThresholdPct != nil
+            || autoCompactHarnesses != nil
+    }
 }
 
 struct SessionRecord: Codable, Hashable {
@@ -30,6 +47,8 @@ struct SessionRecord: Codable, Hashable {
     var lastCacheReadTokens: Int?
     var lastCacheWriteTokens: Int?
     var lastContextTokens: Int?
+    var lastContextWindowTokens: Int?
+    var contextWindowTokens: Int?
     var lastCacheTouchAt: String?
     var effectiveTtlSec: Int?
     var provider: String?
@@ -229,6 +248,7 @@ struct BotStatus: Codable, Identifiable, Hashable {
     var permissionMode: String?
     var archivedSessions: Int?
     var busy: Bool?
+    var compacting: Bool?
     var queued: Int?
     var session: SessionRecord?
     var sessionContext: SessionContextConfig?
@@ -237,6 +257,7 @@ struct BotStatus: Codable, Identifiable, Hashable {
 
     var displayName: String { (name ?? "").isEmpty ? id : name! }
     var isBusy: Bool { busy ?? false }
+    var isCompacting: Bool { compacting == true }
 }
 
 struct MessageMedia: Codable, Identifiable, Hashable {

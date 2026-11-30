@@ -6,7 +6,9 @@ import type {
   TakeoverRequest,
 } from '../../types';
 import {
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
   computeCacheThermalState,
+  computeContextFillState,
   formatDurationSec,
   formatTokenCount,
 } from '../../lib/contextStats';
@@ -24,6 +26,7 @@ interface ChatHeaderProps {
   hasUnreadLatestStage?: boolean;
   showContextStats?: boolean;
   fallbackCacheTtlSec?: number;
+  contextWindowTokens?: number;
   lang: ResolvedLang;
   onOpenMenu: () => void;
   onToggleDesktop: () => void;
@@ -46,6 +49,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   hasUnreadLatestStage = false,
   showContextStats = false,
   fallbackCacheTtlSec = 300,
+  contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
   lang,
   onOpenMenu,
   onToggleDesktop,
@@ -62,11 +66,12 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const latestTitle = activeBot?.latestStage?.title || activeBot?.latestStage?.path || '';
   const stageLabel = latestTitle ? t('stageLatestTab', { title: latestTitle }) : t('stageOpenWorkspace');
 
-  const hasContext = showContextStats && (activeBot?.session?.lastContextTokens || 0) > 0;
+  const fill = computeContextFillState(activeBot?.session, contextWindowTokens);
+  const trackThermal = showContextStats && Boolean(fill);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!hasContext) return;
+    if (!trackThermal) return;
     setNowMs(Date.now());
     const tick = () => {
       if (!document.hidden) setNowMs(Date.now());
@@ -77,9 +82,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', tick);
     };
-  }, [hasContext, activeBot?.id, activeBot?.session?.lastCacheTouchAt, activeBot?.session?.lastContextTokens]);
+  }, [trackThermal, activeBot?.id, activeBot?.session?.lastCacheTouchAt, activeBot?.session?.lastContextTokens]);
 
-  const thermal = hasContext
+  const thermal = trackThermal
     ? computeCacheThermalState(activeBot?.session, fallbackCacheTtlSec, nowMs)
     : null;
 
@@ -121,29 +126,44 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           </div>
         </>
       )}
-      {thermal && (
+      {fill && (
         <span
           id={inDesktopSidebar ? undefined : 'hdCtxPill'}
-          className={`ctx-pill ${thermal.isHot ? 'hot' : 'cold'}`}
+          className={`ctx-pill ctx-fill-${fill.level}`}
           title={
-            thermal.isHot
-              ? t('ctxThermalHotTitle', {
-                  tokens: formatTokenCount(thermal.contextTokens),
-                  rem: formatDurationSec(thermal.remainingSec),
-                  ttl: formatDurationSec(thermal.ttlSec),
-                })
-              : t('ctxThermalColdTitle', {
-                  tokens: formatTokenCount(thermal.contextTokens),
-                  ttl: formatDurationSec(thermal.ttlSec),
+            thermal
+              ? thermal.isHot
+                ? t('ctxFillThermalHotTitle', {
+                    used: formatTokenCount(fill.usedTokens),
+                    window: formatTokenCount(fill.windowTokens),
+                    pct: fill.pct,
+                    rem: formatDurationSec(thermal.remainingSec),
+                    ttl: formatDurationSec(thermal.ttlSec),
+                  })
+                : t('ctxFillThermalColdTitle', {
+                    used: formatTokenCount(fill.usedTokens),
+                    window: formatTokenCount(fill.windowTokens),
+                    pct: fill.pct,
+                    ttl: formatDurationSec(thermal.ttlSec),
+                  })
+              : t('ctxFillTitle', {
+                  used: formatTokenCount(fill.usedTokens),
+                  window: formatTokenCount(fill.windowTokens),
+                  pct: fill.pct,
                 })
           }
         >
           <span className="ctx-pill-dot" aria-hidden="true" />
-          <span>
-            {thermal.isHot
-              ? t('ctxThermalHot', { tokens: formatTokenCount(thermal.contextTokens) })
-              : t('ctxThermalCold', { tokens: formatTokenCount(thermal.contextTokens) })}
+          <span className="ctx-fill-txt">
+            {formatTokenCount(fill.usedTokens)}
+            <span className="ctx-fill-sp"> </span>/<span className="ctx-fill-sp"> </span>
+            {formatTokenCount(fill.windowTokens)} · {fill.pct}%
           </span>
+          {thermal && (
+            <span className={`ctx-pill-therm ${thermal.isHot ? 'hot' : 'cold'}`}>
+              · {thermal.isHot ? t('ctxCacheHotLabel') : t('ctxCacheColdLabel')}
+            </span>
+          )}
         </span>
       )}
       <div className="hd-acts">

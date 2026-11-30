@@ -16,6 +16,7 @@ import type {
   TakeoverRequest,
 } from '../types';
 import { uploadBotAttachment } from '../lib/api';
+import { DEFAULT_CONTEXT_WINDOW_TOKENS } from '../lib/contextStats';
 import { translate } from '../lib/i18n';
 import { botColor, contrastText } from '../lib/theme';
 import type { ViewDir, ViewState } from '../lib/useViewTransition';
@@ -49,6 +50,7 @@ interface ChatViewProps {
   harnesses?: HarnessInfo[];
   showContextStats?: boolean;
   fallbackCacheTtlSec?: number;
+  contextWindowTokens?: number;
   deskOpen: boolean;
   hasUnreadLatestStage?: boolean;
   inDesktopSidebar?: boolean;
@@ -101,6 +103,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   harnesses,
   showContextStats = false,
   fallbackCacheTtlSec = 300,
+  contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
   deskOpen,
   hasUnreadLatestStage = false,
   inDesktopSidebar = false,
@@ -276,7 +279,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
       sc.scrollTop = sc.scrollHeight;
     }
     messages.forEach((m) => seenIds.add(m.id));
-  }, [messages, approvals.length, questions.length, activeBot?.id, activeBot?.busy, toolName, seenIds]);
+  }, [
+    messages,
+    approvals.length,
+    questions.length,
+    activeBot?.id,
+    activeBot?.busy,
+    activeBot?.compacting,
+    toolName,
+    seenIds,
+  ]);
 
   const availableModes = useMemo<PermissionMode[]>(() => {
     const hInfo = harnesses?.find((h) => h.id === activeBot?.harness);
@@ -364,7 +376,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const readyMediaIds = attachments.filter((a) => a.media?.id && !a.uploading && !a.error).map((a) => a.media!.id);
   const hasUploading = attachments.some((a) => a.uploading);
   const hasContent = Boolean(draft.trim()) || readyMediaIds.length > 0;
-  const stopMode = Boolean(activeBot?.busy) && !hasContent;
+  const stopMode = Boolean(activeBot?.busy || activeBot?.compacting) && !hasContent;
   const canSend = stopMode || (hasContent && !hasUploading && Boolean(activeBot));
 
   const handleSend = async () => {
@@ -405,6 +417,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
     activeBot?.sessionContext?.fallbackTtlSec && activeBot.sessionContext.fallbackTtlSec > 0
       ? activeBot.sessionContext.fallbackTtlSec
       : fallbackCacheTtlSec;
+  const effectiveContextWindowTokens =
+    activeBot?.sessionContext?.contextWindowTokens &&
+    activeBot.sessionContext.contextWindowTokens > 0
+      ? activeBot.sessionContext.contextWindowTokens
+      : contextWindowTokens;
 
   return (
     <div
@@ -427,6 +444,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         hasUnreadLatestStage={hasUnreadLatestStage}
         showContextStats={effectiveShowContextStats}
         fallbackCacheTtlSec={effectiveFallbackCacheTtlSec}
+        contextWindowTokens={effectiveContextWindowTokens}
         lang={lang}
         onOpenMenu={onOpenMenu}
         onToggleDesktop={onToggleDesktop}

@@ -32,6 +32,7 @@ type BotStatus struct {
 	SessionContext        *config.SessionContextConfig `json:"sessionContext,omitempty"`
 	ArchivedSessions      int                          `json:"archivedSessions,omitempty"`
 	Busy             bool                 `json:"busy"`
+	Compacting       bool                 `json:"compacting,omitempty"`
 	Queued           int64                `json:"queued"`
 	Session          *state.SessionRecord `json:"session,omitempty"`
 	LatestStage      *state.StageRef      `json:"latestStage,omitempty"`
@@ -146,6 +147,7 @@ func (h *Hub) statusOfLocked(lane *botLane) BotStatus {
 				prof = stateProfileToCacheWindow(sp)
 			}
 			recCopy.EffectiveTTLSec = cachewindow.EffectiveTTL(prof, fallbackTTL)
+			recCopy.ContextWindowTokens = effectiveContextWindowTokens(sc, recCopy.LastContextWindowTokens)
 			sessPtr = &recCopy
 		}
 		archivedCount = h.store.ArchivedCount(lane.bot.ID)
@@ -168,6 +170,7 @@ func (h *Hub) statusOfLocked(lane *botLane) BotStatus {
 		SessionContext:        cloneSessionContextConfig(lane.bot.SessionContext),
 		ArchivedSessions:      archivedCount,
 		Busy:             lane.busy.Load(),
+		Compacting:       lane.compacting.Load(),
 		Queued:           lane.queued.Load(),
 		Session:          sessPtr,
 		LatestStage:      h.getBotLatestStage(lane.bot.ID),
@@ -711,7 +714,9 @@ func cloneSessionContextConfig(sc *config.SessionContextConfig) *config.SessionC
 		return nil
 	}
 	if sc.AutoRotate == nil && sc.RecentMessages == nil && sc.ShowContextStats == nil &&
-		sc.MinRotateTokens == 0 && sc.SeedMaxChars == 0 && sc.FallbackTTLSec == 0 {
+		sc.AutoCompact == nil && sc.AutoCompactHarnesses == nil &&
+		sc.MinRotateTokens == 0 && sc.SeedMaxChars == 0 && sc.FallbackTTLSec == 0 &&
+		sc.ContextWindowTokens == 0 && sc.AutoCompactThresholdPct == 0 {
 		return nil
 	}
 	cp := *sc
@@ -726,6 +731,15 @@ func cloneSessionContextConfig(sc *config.SessionContextConfig) *config.SessionC
 	if sc.ShowContextStats != nil {
 		v := *sc.ShowContextStats
 		cp.ShowContextStats = &v
+	}
+	if sc.AutoCompact != nil {
+		v := *sc.AutoCompact
+		cp.AutoCompact = &v
+	}
+	if sc.AutoCompactHarnesses != nil {
+		cloned := make([]string, len(sc.AutoCompactHarnesses))
+		copy(cloned, sc.AutoCompactHarnesses)
+		cp.AutoCompactHarnesses = cloned
 	}
 	return &cp
 }

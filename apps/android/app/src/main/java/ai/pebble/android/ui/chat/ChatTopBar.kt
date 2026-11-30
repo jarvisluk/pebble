@@ -87,6 +87,7 @@ import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.PendingAttachment
 import ai.pebble.android.data.SessionRecord
 import ai.pebble.android.data.SlashCommandItem
+import ai.pebble.android.data.computeContextFillState
 import ai.pebble.android.data.computeContextThermal
 import ai.pebble.android.data.errText
 import ai.pebble.android.data.formatCompactTokens
@@ -95,7 +96,6 @@ import ai.pebble.android.data.parseIsoInstant
 import ai.pebble.android.ui.theme.BotAccent
 import ai.pebble.android.ui.desktop.StageBotDropdownMenu
 import ai.pebble.android.ui.theme.BotAvatar
-import ai.pebble.android.ui.theme.ContextThermalPill
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
@@ -185,6 +185,8 @@ internal fun ChatTopBar(
     val p = LocalPalette.current
     var botSwitcherOpen by remember { mutableStateOf(false) }
     val fallbackTtl = store.effectiveFallbackTtlSecFor(botId, bot?.sessionContext)
+    val fallbackWindow = store.effectiveContextWindowTokensFor(botId, bot?.sessionContext)
+    val fillState = computeContextFillState(session = bot?.session, fallbackWindowTokens = fallbackWindow)
     val thermal = if (store.showContextStatsInChatFor(botId, bot?.sessionContext)) {
         rememberContextThermal(session = bot?.session, fallbackTtlSec = fallbackTtl)
     } else {
@@ -229,10 +231,10 @@ internal fun ChatTopBar(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (thermal != null) {
-                            ContextThermalPill(
-                                text = formatThermalPillLabel(store, thermal),
-                                hot = thermal.isHot,
+                        if (fillState != null) {
+                            ContextFillPill(
+                                fill = fillState,
+                                thermalHot = thermal?.isHot,
                             )
                         }
                     }
@@ -287,7 +289,7 @@ internal fun ChatTopBar(
                         busy = bot?.isBusy == true,
                         interactive = true,
                     )
-                    if (compact && thermal != null) {
+                    if (compact && fillState != null) {
                         Column(
                             modifier = Modifier.weight(1f, fill = false),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -299,9 +301,9 @@ internal fun ChatTopBar(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            ContextThermalPill(
-                                text = formatThermalPillLabel(store, thermal),
-                                hot = thermal.isHot,
+                            ContextFillPill(
+                                fill = fillState,
+                                thermalHot = thermal?.isHot,
                             )
                         }
                     } else {
@@ -313,10 +315,10 @@ internal fun ChatTopBar(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (thermal != null) {
-                            ContextThermalPill(
-                                text = formatThermalPillLabel(store, thermal),
-                                hot = thermal.isHot,
+                        if (fillState != null) {
+                            ContextFillPill(
+                                fill = fillState,
+                                thermalHot = thermal?.isHot,
                             )
                         }
                     }

@@ -714,6 +714,8 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 	promptText := AppendAttachmentContext(opts.Prompt, opts.Attachments)
 	var textBuf strings.Builder
 	var tools []string
+	var acpContextUsed int
+	var acpContextSize int
 
 	rawRes, err := p.call(ctx, "session/prompt", map[string]any{
 		"sessionId": p.sessionID,
@@ -734,6 +736,8 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 				Kind              string          `json:"kind"`
 				ToolName          string          `json:"toolName"`
 				Content           json.RawMessage `json:"content"`
+				Used              int             `json:"used"`
+				Size              int             `json:"size"`
 				AvailableCommands []struct {
 					Name        string `json:"name"`
 					Description string `json:"description"`
@@ -749,6 +753,13 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 		switch params.Update.SessionUpdate {
 		case "available_commands_update":
 			h.handleAvailableCommands(bot.ID, params.Update.AvailableCommands)
+		case "usage_update":
+			if params.Update.Used > 0 {
+				acpContextUsed = params.Update.Used
+			}
+			if params.Update.Size > 0 {
+				acpContextSize = params.Update.Size
+			}
 		case "agent_message_chunk":
 			chunk := extractACPChunkText(params.Update.Content)
 			if chunk != "" {
@@ -814,6 +825,12 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 			usage.CacheReadTokens,
 			usage.CacheWriteTokens,
 		)
+	}
+	if acpContextUsed > 0 {
+		usage.ContextUsedTokens = acpContextUsed
+	}
+	if acpContextSize > 0 {
+		usage.ContextWindowTokens = acpContextSize
 	}
 	if len(tools) > 0 && usage.FirstStep == nil {
 		usage.AggregatedOnly = true

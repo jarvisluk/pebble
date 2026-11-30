@@ -57,7 +57,7 @@ func isUserDirectSource(opts SendOptions) bool {
 		return false
 	}
 	src := strings.TrimSpace(opts.Source)
-	if src == "webhook" ||
+	if src == "webhook" || src == "auto_compact" ||
 		strings.HasPrefix(src, "routine:") ||
 		strings.HasPrefix(src, "schedule:") ||
 		strings.HasPrefix(src, "bot:") {
@@ -71,7 +71,7 @@ func isInteractiveQuestionSource(opts SendOptions) bool {
 		return false
 	}
 	src := strings.TrimSpace(opts.Source)
-	if src == "webhook" || src == "desktop_task" || src == "cli" ||
+	if src == "webhook" || src == "desktop_task" || src == "cli" || src == "auto_compact" ||
 		strings.HasPrefix(src, "routine:") ||
 		strings.HasPrefix(src, "schedule:") ||
 		strings.HasPrefix(src, "bot:") {

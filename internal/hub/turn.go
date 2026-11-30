@@ -20,13 +20,14 @@ import (
 )
 
 type turnJob struct {
-	ctx             context.Context
-	prompt          string
-	attachments     []harness.Attachment
-	opts            SendOptions
-	userMsgID       string
-	queuedSessionID string
-	respCh          chan turnResponse
+	ctx                     context.Context
+	prompt                  string
+	attachments             []harness.Attachment
+	opts                    SendOptions
+	userMsgID               string
+	queuedSessionID         string
+	autoCompactBeforeTokens int
+	respCh                  chan turnResponse
 }
 
 type turnResponse struct {
@@ -35,13 +36,15 @@ type turnResponse struct {
 }
 
 type botLane struct {
-	bot      config.BotConfig
-	ch       chan turnJob
-	busy     atomic.Bool
-	queued   atomic.Int64
-	stopCh   chan struct{}
-	stopped  chan struct{}
-	stopOnce sync.Once
+	bot               config.BotConfig
+	ch                chan turnJob
+	busy              atomic.Bool
+	compacting        atomic.Bool
+	autoCompactQueued atomic.Bool
+	queued            atomic.Int64
+	stopCh            chan struct{}
+	stopped           chan struct{}
+	stopOnce          sync.Once
 
 	sessionGen atomic.Uint64
 
@@ -54,6 +57,18 @@ type botLane struct {
 	rotateMu       sync.Mutex
 	pendingRotate  bool
 	pendingHandoff string
+
+	compactMu               sync.Mutex
+	lastCompactSessionID    string
+	lastCompactTurn         int
+	lastCompactAt           time.Time
+	lastCompactAfterTokens  int
+	compactFailures         int
+	compactLowGain          bool
+	pendingCompactDividerID string
+	pendingCompactSessionID string
+	pendingCompactBeforeTok int
+	pendingCompactRecord    state.ContextRotationRecord
 
 	cancelMu sync.Mutex
 	cancel   context.CancelFunc // interrupts the running turn
@@ -95,6 +110,11 @@ func (h *Hub) runLane(lane *botLane) {
 			return
 		case job := <-lane.ch:
 			lane.queued.Add(-1)
+			isAutoCompact := isAutoCompactSource(job.opts)
+			if isAutoCompact {
+				lane.autoCompactQueued.Store(false)
+				lane.compacting.Store(true)
+			}
 			lane.busy.Store(true)
 			h.emitStatus(lane)
 			ctx, cancel := context.WithCancel(job.ctx)
@@ -104,12 +124,15 @@ func (h *Hub) runLane(lane *botLane) {
 			h.lanesMu.RLock()
 			bot := lane.bot
 			h.lanesMu.RUnlock()
-			res, err := h.executeTurn(ctx, lane, bot, job.prompt, job.attachments, job.opts, job.userMsgID, job.queuedSessionID)
+			res, err := h.executeTurn(ctx, lane, bot, job.prompt, job.attachments, job.opts, job.userMsgID, job.queuedSessionID, job.autoCompactBeforeTokens)
 			lane.cancelMu.Lock()
 			lane.cancel = nil
 			lane.cancelMu.Unlock()
 			cancel()
 			lane.busy.Store(false)
+			if isAutoCompact {
+				lane.compacting.Store(false)
+			}
 			h.flushPendingReload(bot.Harness)
 			h.emitStatus(lane)
 			job.respCh <- turnResponse{res: res, err: err}
@@ -523,7 +546,7 @@ func firstLineSummary(s string, max int) string {
 	return string(r[:max-1]) + "…"
 }
 
-func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConfig, prompt string, attachments []harness.Attachment, opts SendOptions, userMsgID, queuedSessionID string) (*harness.TurnResult, error) {
+func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConfig, prompt string, attachments []harness.Attachment, opts SendOptions, userMsgID, queuedSessionID string, autoCompactBeforeTokens int) (*harness.TurnResult, error) {
 	runner, err := h.registry.Get(bot.Harness)
 	if err != nil {
 		return nil, err
@@ -580,6 +603,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		mcpEnv["PEBBLE_COORDINATOR_CAN_APPROVE"] = "1"
 	}
 
+	isAutoCompact := isAutoCompactSource(opts)
 	for attempt := 0; attempt < 2; attempt++ {
 		gen := lane.sessionGen.Load()
 		isSlashCmd := strings.HasPrefix(strings.TrimSpace(prompt), "/")
@@ -590,10 +614,17 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 			if sErr != nil {
 				return nil, sErr
 			}
+			if isAutoCompact {
+				if sess.ID == "" || (queuedSessionID != "" && sess.ID != queuedSessionID) || sess.RuntimeSessionID == "" {
+					return &harness.TurnResult{BotID: bot.ID, SessionID: sess.RuntimeSessionID}, nil
+				}
+			}
 			if userMsgID != "" && sess.ID != queuedSessionID {
 				_ = h.store.ReassignMessageSession(userMsgID, sess.ID, sess.TurnCount+1)
 				queuedSessionID = sess.ID
 			}
+		} else if isAutoCompact {
+			return &harness.TurnResult{BotID: bot.ID}, nil
 		}
 
 		turnStart := h.now()
@@ -604,7 +635,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 
 		var pendingReceipts []state.RoutineRun
 		var pendingTasks []state.BotTask
-		if h.store != nil {
+		if h.store != nil && !isAutoCompact {
 			pendingReceipts, _ = h.store.ListPendingReceipts(bot.ID, 5)
 			pendingTasks, _ = h.store.ListPendingTaskReceipts(bot.ID, 5)
 		}
@@ -782,6 +813,18 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		toolMu.Unlock()
 
 		if err != nil {
+			if isAutoCompact {
+				if !errors.Is(ctx.Err(), context.Canceled) && gen == lane.sessionGen.Load() {
+					h.recordAutoCompactFailure(lane, sess.ID, sess.TurnCount)
+					if res != nil && strings.TrimSpace(res.Text) != "" {
+						h.appendInternalMessage(state.ChatMessage{
+							BotID: bot.ID, SessionID: sess.ID, Turn: sess.TurnCount, Tools: tools,
+							From: "bot:" + bot.ID, Text: res.Text,
+						})
+					}
+				}
+				return nil, err
+			}
 			resetMidFlight := gen != lane.sessionGen.Load()
 			if resetMidFlight {
 				if res != nil && res.SessionID != "" && h.store != nil {
@@ -878,22 +921,46 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		}
 		if h.store != nil && sess.ID != "" {
 			if _, saveErr := h.store.RecordTurnDetail(sess.ID, state.TurnRecordUpdate{
-				RuntimeSessionID: res.SessionID,
-				Harness:          bot.Harness,
-				Provider:         target.Provider,
-				Model:            modelToSave,
-				PromptTitle:      prompt,
-				CostUSD:          res.Usage.CostUSD,
-				InputTokens:      res.Usage.InputTokens,
-				CacheReadTokens:  res.Usage.CacheReadTokens,
-				CacheWriteTokens: res.Usage.CacheWriteTokens,
-				ContextTokens:    actualContextTokens,
-				ContextUnknown:   contextUnknown,
-				TouchAt:          h.now().UTC().Format(time.RFC3339),
-				IncrementTurn:    true,
+				RuntimeSessionID:    res.SessionID,
+				Harness:             bot.Harness,
+				Provider:            target.Provider,
+				Model:               modelToSave,
+				PromptTitle:         prompt,
+				CostUSD:             res.Usage.CostUSD,
+				InputTokens:         res.Usage.InputTokens,
+				CacheReadTokens:     res.Usage.CacheReadTokens,
+				CacheWriteTokens:    res.Usage.CacheWriteTokens,
+				ContextTokens:       actualContextTokens,
+				ContextWindowTokens: res.Usage.ContextWindowTokens,
+				ContextUnknown:      contextUnknown,
+				TouchAt:             h.now().UTC().Format(time.RFC3339),
+				IncrementTurn:       !isAutoCompact,
 			}); saveErr != nil {
 				return res, fmt.Errorf("turn succeeded but failed to persist session: %w", saveErr)
 			}
+		}
+
+		if isAutoCompact {
+			res.Tools = tools
+			if strings.TrimSpace(res.Text) != "" {
+				h.appendInternalMessage(state.ChatMessage{
+					BotID:            bot.ID,
+					SessionID:        sess.ID,
+					Turn:             sess.TurnCount,
+					From:             "bot:" + bot.ID,
+					Text:             res.Text,
+					Tools:            tools,
+					DurationMs:       res.DurationMs,
+					CostUSD:          res.Usage.CostUSD,
+					InputTokens:      res.Usage.InputTokens,
+					OutputTokens:     res.Usage.OutputTokens,
+					CacheReadTokens:  res.Usage.CacheReadTokens,
+					CacheWriteTokens: res.Usage.CacheWriteTokens,
+					ContextTokens:    actualContextTokens,
+				})
+			}
+			h.finishAutoCompact(lane, bot, sess, target, modelToSave, autoCompactBeforeTokens, actualContextTokens)
+			return res, nil
 		}
 
 		// Only run an asynchronous memory flush for cache_rotate after Turn 0 succeeds
@@ -920,6 +987,10 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				}
 			}
 		}
+
+		// Backfill post-compact context tokens on the preceding auto-compact divider if /compact
+		// itself did not report a post-compaction token reading.
+		h.backfillPendingAutoCompact(lane, bot.ID, sess.ID, firstExact, firstTotal, actualContextTokens)
 
 		// Step-1 telemetry for passive online learning and per-turn cache hit rate.
 		telemetryPresent := firstCacheRead > 0 || firstCacheWrite > 0 ||
@@ -1062,6 +1133,19 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 					h.triggerSessionFlushAsync(bot.ID, sess.ID, "session_rotate")
 				}
 			}
+		} else if gen == lane.sessionGen.Load() {
+			effectiveRuntimeID := strings.TrimSpace(res.SessionID)
+			if effectiveRuntimeID == "" {
+				effectiveRuntimeID = sess.RuntimeSessionID
+			}
+			reportedWindow := res.Usage.ContextWindowTokens
+			if reportedWindow <= 0 {
+				reportedWindow = sess.LastContextWindowTokens
+			}
+			h.maybeEnqueueAutoCompact(
+				lane, bot, sc, sess.ID, effectiveRuntimeID, turnNum,
+				actualContextTokens, reportedWindow, doRotate, isSlashCmd,
+			)
 		}
 		return res, nil
 	}

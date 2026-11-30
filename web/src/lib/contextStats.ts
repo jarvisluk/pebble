@@ -1,5 +1,53 @@
 import type { BotSessionInfo } from '../types';
 
+export const DEFAULT_CONTEXT_WINDOW_TOKENS = 300_000;
+
+export type ContextFillLevel = 'normal' | 'warn' | 'high';
+
+export interface ContextFillState {
+  usedTokens: number;
+  windowTokens: number;
+  pct: number;
+  fillRatio: number;
+  level: ContextFillLevel;
+}
+
+export function computeContextFillState(
+  session?: BotSessionInfo,
+  fallbackWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS
+): ContextFillState | null {
+  if (
+    !session ||
+    typeof session.lastContextTokens !== 'number' ||
+    !Number.isFinite(session.lastContextTokens) ||
+    !(session.lastContextTokens > 0)
+  ) {
+    return null;
+  }
+  const windowTokens =
+    typeof session.contextWindowTokens === 'number' &&
+    Number.isFinite(session.contextWindowTokens) &&
+    session.contextWindowTokens > 0
+      ? session.contextWindowTokens
+      : typeof fallbackWindowTokens === 'number' &&
+          Number.isFinite(fallbackWindowTokens) &&
+          fallbackWindowTokens > 0
+        ? fallbackWindowTokens
+        : DEFAULT_CONTEXT_WINDOW_TOKENS;
+  const usedTokens = session.lastContextTokens;
+  const ratio = usedTokens / windowTokens;
+  const pct = Math.round(ratio * 100);
+  const fillRatio = Math.max(0, Math.min(1, ratio));
+  const level: ContextFillLevel = pct >= 80 ? 'high' : pct >= 65 ? 'warn' : 'normal';
+  return {
+    usedTokens,
+    windowTokens,
+    pct,
+    fillRatio,
+    level,
+  };
+}
+
 function trimTrailingZero(s: string): string {
   return s.endsWith('.0') ? s.slice(0, -2) : s;
 }
@@ -96,6 +144,8 @@ export function rotationReasonKey(reason?: string): string | null {
       return 'ctxReasonCostOptimal';
     case 'manual':
       return 'ctxReasonManual';
+    case 'auto_compact':
+      return 'ctxReasonAutoCompact';
     default:
       return null;
   }
