@@ -65,7 +65,7 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 		priv := fs.Bool("private-sessions", false, "enable private sessions")
 		deskTarget := fs.String("desktop-target", "", "bound desktop screen target (e.g. local, virtual:<slot>, <nodeId>, <nodeId>:virtual:<slot>)")
 		browserMode := fs.String("browser-mode", "", "browser isolation mode (auto|isolated|attach)")
-		permMode := fs.String("permission-mode", "", "permission mode (auto|edit|ask|plan)")
+		permMode := fs.String("permission-mode", "", "permission mode (auto|ask|plan)")
 		force := fs.Bool("force", false, "skip strict harness/model validation")
 		if err := fs.Parse(rest); err != nil {
 			return err
@@ -138,7 +138,7 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 		priv := fs.Bool("private-sessions", false, "enable private sessions")
 		deskTarget := fs.String("desktop-target", "", "bound desktop screen target (empty string follows default)")
 		browserMode := fs.String("browser-mode", "", "browser isolation mode (auto|isolated|attach)")
-		permMode := fs.String("permission-mode", "", "permission mode (auto|edit|ask|plan)")
+		permMode := fs.String("permission-mode", "", "permission mode (auto|ask|plan)")
 		dryRun := fs.Bool("dry-run", false, "validate and preview update without applying changes")
 		force := fs.Bool("force", false, "skip strict harness/model validation")
 		if err := fs.Parse(rest); err != nil {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"bot-hub/internal/config"
 	"bot-hub/internal/harness"
 	"bot-hub/internal/protocol"
 )
@@ -423,6 +424,11 @@ func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn) (string, *w
 	e.ws = wsc
 	e.transport = "ws"
 
+	maxPerm := strings.TrimSpace(hello.MaxPermissionMode)
+	if norm, err := config.NormalizePermissionMode(maxPerm); err == nil {
+		maxPerm = norm
+	}
+
 	changed := !ok || !wasConnected || wasInGrace ||
 		e.info.Name != name ||
 		e.info.OS != hello.OS ||
@@ -431,7 +437,7 @@ func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn) (string, *w
 		e.info.HomeDir != hello.HomeDir ||
 		e.info.ProtocolVersion != proto ||
 		e.info.Version != ver ||
-		e.info.MaxPermissionMode != strings.TrimSpace(hello.MaxPermissionMode) ||
+		e.info.MaxPermissionMode != maxPerm ||
 		!slices.Equal(e.info.Capabilities, caps) ||
 		!slices.Equal(e.info.Permissions, perms) ||
 		len(e.info.Harnesses) != len(hello.Harnesses) ||
@@ -450,7 +456,7 @@ func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn) (string, *w
 		Version:           ver,
 		Harnesses:         append([]NodeHarnessInfo(nil), hello.Harnesses...),
 		Workspaces:        append([]NodeWorkspace(nil), hello.Workspaces...),
-		MaxPermissionMode: strings.TrimSpace(hello.MaxPermissionMode),
+		MaxPermissionMode: maxPerm,
 		ActiveTaskIDs:     append([]string(nil), hello.ActiveTaskIDs...),
 	}
 	e.connected = true

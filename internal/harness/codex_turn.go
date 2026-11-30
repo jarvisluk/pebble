@@ -399,8 +399,6 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 
 func codexExecModeArgs(mode string) []string {
 	switch mode {
-	case config.PermissionModeEdit:
-		return []string{"--sandbox", "workspace-write", "--approve-for-me"}
 	case config.PermissionModeAsk:
 		return []string{"--sandbox", "workspace-write"}
 	case config.PermissionModePlan:

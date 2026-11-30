@@ -626,6 +626,7 @@ class PebbleStore(context: Context) {
     fun harnessInfo(id: String?) : HarnessInfo? = harnessInfoImpl(id)
     fun supportedPermissionModes(harnessId: String?) : List<String> = supportedPermissionModesImpl(harnessId)
     fun clampPermissionMode(raw: String?, harnessId: String?) : String = clampPermissionModeImpl(raw, harnessId)
+    fun permissionModeLabel(raw: String?) : String? = permissionModeLabelImpl(raw)
     suspend fun replyApproval(id: String, decision: String, optionId: String? = null, reason: String? = null) = replyApprovalImpl(id, decision, optionId, reason)
     suspend fun listWorkspaceFiles(
         botId: String,

@@ -287,7 +287,7 @@ To reach a `pebble` hub running at home or in the office from your laptop:
 - `GET  /api/sessions`, `GET /api/bots/{id}/sessions` — List or search archived and active sessions (`?query=&limit=`)
 - `GET  /api/sessions/{sessionId}`, `GET /api/bots/{id}/sessions/{sessionId}` — Sliced session transcript recall (`previous` supported)
 - `GET  /api/memory`, `POST /api/memory`, `DELETE /api/memory/{id}` — Optional Magpie Memory pass-through (global & bot-scoped, gracefully disabled if absent)
-- `GET  /api/settings`, `PUT /api/settings` — Read or update default harness, permission mode, and default models
+- `GET  /api/settings`, `PUT /api/settings` — Read or update default harness, permission mode (`auto`, `ask`, or `plan`), and default models
 - `GET  /api/models` — List available native model IDs for `?harness=`
 - `POST /api/login` — Exchange `http.apiToken` for an `HttpOnly` session cookie (used by Web UI)
 - `GET  /api/tailcat`, `GET /api/tailcat/qr.png` — Tailcat tunnel status, link, and QR code

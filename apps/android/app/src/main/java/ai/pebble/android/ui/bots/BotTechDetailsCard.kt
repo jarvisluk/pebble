@@ -183,6 +183,7 @@ internal fun BotTechDetailsCard(
                         store = store,
                     )
                     val permModes = store.supportedPermissionModes(editHarness)
+                    val activePermMode = store.clampPermissionMode(editPermMode, editHarness)
                     if (permModes.size <= 1) {
                         val onlyMode = permModes.firstOrNull() ?: "auto"
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -207,7 +208,7 @@ internal fun BotTechDetailsCard(
                                 ) {
                                     Text(store.t("permMode"), color = p.text, fontSize = PebbleFont.body, modifier = Modifier.weight(1f))
                                     Text(
-                                        text = store.t("permMode_$editPermMode"),
+                                        text = store.t("permMode_$activePermMode"),
                                         color = p.text2,
                                         fontSize = PebbleFont.secondary,
                                         maxLines = 1,
@@ -224,7 +225,7 @@ internal fun BotTechDetailsCard(
                                         DropdownMenuItem(
                                             text = { Text(store.t("permMode_$m"), color = p.text, fontSize = PebbleFont.body) },
                                             trailingIcon = {
-                                                if (editPermMode == m) {
+                                                if (activePermMode == m) {
                                                     Icon(painterResource(PebbleIcons.Check), contentDescription = null, tint = pal.accent, modifier = Modifier.size(16.dp))
                                                 }
                                             },
@@ -236,7 +237,7 @@ internal fun BotTechDetailsCard(
                                     }
                                 }
                             }
-                            Text(store.t("permDesc_$editPermMode"), color = p.mute, fontSize = PebbleFont.caption)
+                            Text(store.t("permDesc_$activePermMode"), color = p.mute, fontSize = PebbleFont.caption)
                         }
                     }
                     val archivedText = store.t("archivedCount", mapOf("n" to (active?.archivedSessions ?: 0))) +

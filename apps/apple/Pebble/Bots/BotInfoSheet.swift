@@ -47,6 +47,7 @@ struct BotInfoSheet: View {
     private var dirty: Bool {
         guard let a = active else { return false }
         let activePerm = hub.clampPermissionMode(a.permissionMode, harnessId: a.harness)
+        let currentEditPerm = hub.clampPermissionMode(editPermMode, harnessId: editHarness)
         let baseModel = (a.modelInherited == true ? "" : (a.model ?? "")).trimmingCharacters(in: .whitespaces)
         let baseRecentMessages = a.sessionContext?.recentMessages.map(String.init) ?? ""
         return editName != (a.name ?? botId) || editDesc != (a.description ?? "")
@@ -56,7 +57,7 @@ struct BotInfoSheet: View {
             || editPrivate != (a.privateSessions ?? false)
             || (canBindDesktop && editDesktopTarget != (a.desktopTarget ?? ""))
             || (canIsolateBrowser && editBrowserMode != (a.browserMode ?? ""))
-            || editPermMode != activePerm
+            || currentEditPerm != activePerm
             || editRecentMessages.trimmingCharacters(in: .whitespacesAndNewlines) != baseRecentMessages
             || editInst != (detail?.instructions ?? "")
     }
@@ -207,13 +208,17 @@ struct BotInfoSheet: View {
                                     .foregroundStyle(p.mute)
                             }
                         } else {
+                            let activeEditPerm = hub.clampPermissionMode(editPermMode, harnessId: editHarness)
                             VStack(alignment: .leading, spacing: 3) {
                                 HubMenuPicker(
                                     title: hub.t("permMode"),
-                                    selection: $editPermMode,
+                                    selection: Binding(
+                                        get: { activeEditPerm },
+                                        set: { editPermMode = $0 }
+                                    ),
                                     options: permModes.map { ($0, hub.t("permMode_\($0)")) }
                                 )
-                                Text(hub.t("permDesc_\(editPermMode)"))
+                                Text(hub.t("permDesc_\(activeEditPerm)"))
                                     .font(.system(size: AppFont.caption))
                                     .foregroundStyle(p.mute)
                             }
@@ -374,7 +379,7 @@ struct BotInfoSheet: View {
                     "model": editModel.trimmingCharacters(in: .whitespaces),
                     "instructions": editInst,
                     "privateSessions": editPrivate,
-                    "permissionMode": editPermMode,
+                    "permissionMode": hub.clampPermissionMode(editPermMode, harnessId: editHarness),
                 ]
                 if canBindDesktop { body["desktopTarget"] = editDesktopTarget }
                 if canIsolateBrowser { body["browserMode"] = editBrowserMode }

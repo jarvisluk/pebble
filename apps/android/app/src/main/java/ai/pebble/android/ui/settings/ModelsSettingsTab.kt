@@ -43,9 +43,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.pebble.android.data.BotStatus
+import ai.pebble.android.data.CANONICAL_PERMISSION_MODES
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.SetupTaskStatus
 import ai.pebble.android.data.errText
+import ai.pebble.android.data.normalizePermissionMode
 import ai.pebble.android.data.resolveDefaultModel
 import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.theme.BotAvatar
@@ -86,7 +88,8 @@ fun ModelsSettingsTab(
     val baseDefaultHarness = store.settings?.defaultHarness?.takeIf { it.isNotEmpty() } ?: primaryHarness
     val baseDefaultModel = store.settings?.defaultModels?.get(baseDefaultHarness)?.trim()?.takeIf { it.isNotEmpty() }
         ?: store.settings?.defaultModel.orEmpty().trim()
-    val baseDefaultPermMode = store.settings?.defaultPermissionMode?.takeIf { it.isNotEmpty() } ?: "auto"
+    val baseDefaultPermMode = normalizePermissionMode(store.settings?.defaultPermissionMode)
+        .takeIf { it in CANONICAL_PERMISSION_MODES } ?: "auto"
 
     var defaultHarness by remember { mutableStateOf(baseDefaultHarness) }
     var defaultHarnessTouched by remember { mutableStateOf(false) }
@@ -396,7 +399,7 @@ fun ModelsSettingsTab(
             }
 
             var defPermOpen by remember { mutableStateOf(false) }
-            val permChoices = listOf("auto", "edit", "ask", "plan")
+            val permChoices = CANONICAL_PERMISSION_MODES
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Box {
                     Row(

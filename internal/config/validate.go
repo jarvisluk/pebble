@@ -250,14 +250,21 @@ func NormalizeBrowserMode(v string) (string, error) {
 }
 
 // NormalizePermissionMode validates and normalizes a permission mode.
-// Empty string is preserved (meaning inherit / default).
+// Empty string is preserved (meaning inherit / default). Legacy "edit" is
+// normalized to "ask" for backward compatibility.
 func NormalizePermissionMode(v string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(v))
 	switch s {
-	case "", PermissionModeAuto, PermissionModeEdit, PermissionModeAsk, PermissionModePlan:
-		return s, nil
+	case "":
+		return "", nil
+	case PermissionModeAuto:
+		return PermissionModeAuto, nil
+	case PermissionModeAsk, "edit":
+		return PermissionModeAsk, nil
+	case PermissionModePlan:
+		return PermissionModePlan, nil
 	default:
-		return "", fmt.Errorf("invalid permissionMode %q (expected auto, edit, ask, or plan)", v)
+		return "", fmt.Errorf("invalid permissionMode %q (expected auto, ask, or plan)", v)
 	}
 }
 

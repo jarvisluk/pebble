@@ -166,8 +166,9 @@ fun BotInfoSheet(
         store.t("botRecentMessagesPh", mapOf("n" to globalN))
     }
 
-    val dirty = remember(active, detail, editName, editDesc, editAvatar, editColor, editHarness, editModel, editPrivate, editRecentMessages, editDesktopTarget, editBrowserMode, editPermMode, editInst, canBindDesktop, canIsolateBrowser) {
+    val dirty = remember(active, detail, store.settings, editName, editDesc, editAvatar, editColor, editHarness, editModel, editPrivate, editRecentMessages, editDesktopTarget, editBrowserMode, editPermMode, editInst, canBindDesktop, canIsolateBrowser) {
         val activePerm = store.clampPermissionMode(active?.permissionMode, active?.harness)
+        val effectiveEditPerm = store.clampPermissionMode(editPermMode, editHarness)
         val baseModel = (if (active?.modelInherited == true) "" else active?.model.orEmpty()).trim()
         val baseRecent = active?.sessionContext?.recentMessages?.toString().orEmpty()
         active != null && (
@@ -181,7 +182,7 @@ fun BotInfoSheet(
                 editRecentMessages.trim() != baseRecent ||
                 (canBindDesktop && editDesktopTarget != active.desktopTarget.orEmpty()) ||
                 (canIsolateBrowser && editBrowserMode != active.browserMode.orEmpty()) ||
-                editPermMode != activePerm ||
+                effectiveEditPerm != activePerm ||
                 editInst != detail?.instructions.orEmpty()
             )
     }
@@ -284,7 +285,7 @@ fun BotInfoSheet(
                     "model" to editModel.trim(),
                     "instructions" to editInst,
                     "privateSessions" to editPrivate,
-                    "permissionMode" to editPermMode,
+                    "permissionMode" to store.clampPermissionMode(editPermMode, editHarness),
                 )
                 if (canBindDesktop) payload["desktopTarget"] = editDesktopTarget
                 if (canIsolateBrowser) payload["browserMode"] = editBrowserMode

@@ -19,7 +19,6 @@ const (
 	RoutineOfflineRunLocal = "run_local"
 
 	PermissionModeAuto = "auto"
-	PermissionModeEdit = "edit"
 	PermissionModeAsk  = "ask"
 	PermissionModePlan = "plan"
 
@@ -135,7 +134,7 @@ type BotConfig struct {
 	ModelInherited  bool              `json:"-"`
 	Agent           string            `json:"agent,omitempty"`
 	AutoApprove     *bool             `json:"autoApprove,omitempty"`    // legacy fallback: false -> "ask"
-	PermissionMode  string            `json:"permissionMode,omitempty"` // "auto" (default) | "edit" | "ask" | "plan"
+	PermissionMode  string            `json:"permissionMode,omitempty"` // "auto" (default) | "ask" | "plan" (legacy "edit" -> "ask")
 	TimeoutSec      int               `json:"timeoutSec,omitempty"`     // default: 300
 	PrivateSessions bool              `json:"privateSessions,omitempty"`
 	DesktopTarget         string                `json:"desktopTarget,omitempty"`
@@ -167,7 +166,7 @@ func (b BotConfig) CanCoordinatorApprove(hubCfg *HubConfig) bool {
 	return false
 }
 
-// EffectivePermissionMode returns the normalized permission mode ("auto", "edit", "ask", or "plan").
+// EffectivePermissionMode returns the normalized permission mode ("auto", "ask", or "plan"; legacy "edit" maps to "ask").
 func (b BotConfig) EffectivePermissionMode() string {
 	if pm, err := NormalizePermissionMode(b.PermissionMode); err == nil && pm != "" {
 		return pm

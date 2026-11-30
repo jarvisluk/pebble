@@ -65,7 +65,8 @@ internal suspend fun PebbleStore.saveModelsSettingsImpl(
             body["defaultModelsPatch"] = defaultModelsPatch
         }
         if (!defaultPermissionMode.isNullOrEmpty()) {
-            body["defaultPermissionMode"] = defaultPermissionMode
+            val normalized = normalizePermissionMode(defaultPermissionMode)
+            body["defaultPermissionMode"] = normalized.ifEmpty { defaultPermissionMode }
         }
         if (sessionContext != null) {
             body["sessionContext"] = sessionContext

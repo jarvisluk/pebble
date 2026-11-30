@@ -86,7 +86,7 @@ struct CreateBotView: View {
                     }
                 }
                 let supportedModes = hub.supportedPermissionModes(for: harness)
-                let activePerm = supportedModes.contains(permMode) ? permMode : hub.clampPermissionMode(permMode, harnessId: harness)
+                let activePerm = hub.clampPermissionMode(permMode, harnessId: harness)
                 if supportedModes.count <= 1 {
                     let onlyMode = supportedModes.first ?? "auto"
                     VStack(alignment: .leading, spacing: 3) {
@@ -170,8 +170,7 @@ struct CreateBotView: View {
             return
         }
         var body: [String: Any] = ["id": id, "name": n, "harness": harness]
-        let supportedModes = hub.supportedPermissionModes(for: harness)
-        body["permissionMode"] = supportedModes.contains(permMode) ? permMode : hub.clampPermissionMode(permMode, harnessId: harness)
+        body["permissionMode"] = hub.clampPermissionMode(permMode, harnessId: harness)
         let d = desc.trimmingCharacters(in: .whitespaces), m = model.trimmingCharacters(in: .whitespaces)
         let ins = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if !d.isEmpty { body["description"] = d }

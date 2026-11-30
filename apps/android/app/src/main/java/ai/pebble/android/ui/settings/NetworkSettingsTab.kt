@@ -796,9 +796,7 @@ fun NetworkSettingsTab(
                         }
                         val host = node.hostname?.takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
                         Text("${node.os.orEmpty()}/${node.arch.orEmpty()}$host", color = p.text2, fontSize = PebbleFont.secondary, fontFamily = MonoFont)
-                        node.maxPermissionMode?.takeIf { it.isNotEmpty() }?.let { maxMode ->
-                            val modeKey = "permMode_$maxMode"
-                            val modeLabel = store.t(modeKey).let { if (it == modeKey) maxMode else it }
+                        store.permissionModeLabel(node.maxPermissionMode)?.let { modeLabel ->
                             Text(store.t("nodeMaxPermMode", mapOf("mode" to modeLabel)), color = p.mute, fontSize = PebbleFont.caption)
                         }
                         if (outdated) {

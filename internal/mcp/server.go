@@ -596,7 +596,7 @@ func toolDefinitions() []map[string]any {
 					},
 					"permissionMode": map[string]any{
 						"type":        "string",
-						"enum":        []string{"auto", "edit", "ask", "plan"},
+						"enum":        []string{"auto", "ask", "plan"},
 						"description": "Optional permission mode override.",
 					},
 					"workdir": map[string]any{

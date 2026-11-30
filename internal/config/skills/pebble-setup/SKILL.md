@@ -178,7 +178,7 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
 - **Tasks (Background Workers & Approvals)**:
   - `pebble task list [--bot <id>] [--kind worker|routine|desktop] [--status <s>] [--limit N]`
   - `pebble task get --id <taskId>`
-  - `pebble task spawn [--bot <id>] [--title <t>] --prompt "..." [--prompt-file <p>] [--kind worker|desktop] [--device <id>] [--workspace-id <wid>] [--isolation current|worktree|temp_dir] [--harness <h>] [--model <m>] [--permission-mode auto|edit|ask|plan] [--workdir <dir>] [--delivery wake|receipt|silent] [--depends-on <tid>] [--parent-task <tid>] [--timeout N]`
+  - `pebble task spawn [--bot <id>] [--title <t>] --prompt "..." [--prompt-file <p>] [--kind worker|desktop] [--device <id>] [--workspace-id <wid>] [--isolation current|worktree|temp_dir] [--harness <h>] [--model <m>] [--permission-mode auto|ask|plan] [--workdir <dir>] [--delivery wake|receipt|silent] [--depends-on <tid>] [--parent-task <tid>] [--timeout N]`
   - `pebble task read --id <taskId> [--after-seq N] [--limit N]`
   - `pebble task send --id <taskId> --message "..."`
   - `pebble task cancel --id <taskId>`

@@ -256,7 +256,7 @@ struct ChatComposerView: View {
         let effectiveHarness = botHarness.isEmpty
             ? (hub.settings?.defaultHarness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             : botHarness
-        let botPerm = hub.clampPermissionMode(bot?.permissionMode, harnessId: bot?.harness)
+        let botPerm = hub.clampPermissionMode(bot?.permissionMode, harnessId: effectiveHarness)
 
         VStack(spacing: 6) {
             TextField(hub.t("msgBotPh", ["name": name]), text: $input, axis: .vertical)

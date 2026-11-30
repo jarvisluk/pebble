@@ -178,7 +178,7 @@ func TestPermissionModeApprovalLifecycleAndSessionAllow(t *testing.T) {
 	fullHarness := &permCapHarness{
 		kind: "capfull",
 		caps: harness.PermissionCapabilities{
-			Modes:               []string{config.PermissionModeAuto, config.PermissionModeEdit, config.PermissionModeAsk, config.PermissionModePlan},
+			Modes:               []string{config.PermissionModeAuto, config.PermissionModeAsk, config.PermissionModePlan},
 			InteractiveApproval: true,
 			SupportsAllowAlways: true,
 		},
@@ -244,10 +244,14 @@ func TestPermissionModeApprovalLifecycleAndSessionAllow(t *testing.T) {
 	h := New(cfg, store, msgStore, reg)
 	defer h.Close()
 
-	// 1. /mode command queries & updates mode.
+	// 1. /mode command queries & updates mode (including legacy "edit" -> "ask").
 	resQ, err := h.HandleInput(context.Background(), "dev", "/mode", SendOptions{Source: "web"})
-	if err != nil || !strings.Contains(resQ.Text, "Current permission mode: ask") {
+	if err != nil || !strings.Contains(resQ.Text, "Current permission mode: ask") || strings.Contains(resQ.Text, "edit") {
 		t.Fatalf("/mode query failed: res=%+v err=%v", resQ, err)
+	}
+	resLegacy, err := h.HandleInput(context.Background(), "dev", "/mode edit", SendOptions{Source: "web"})
+	if err != nil || !strings.Contains(resLegacy.Text, "permission mode to ask") {
+		t.Fatalf("/mode edit should normalize to ask: res=%+v err=%v", resLegacy, err)
 	}
 	if _, err := h.HandleInput(context.Background(), "dev", "/mode invalid", SendOptions{Source: "web"}); err == nil {
 		t.Fatal("expected /mode invalid to fail")

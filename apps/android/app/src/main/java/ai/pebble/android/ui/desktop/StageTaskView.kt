@@ -313,7 +313,7 @@ internal fun StageTaskView(
                         val branch = diff?.branch?.takeIf { it.isNotEmpty() } ?: task.branch?.takeIf { it.isNotEmpty() }
                         val details = listOfNotNull(
                             task.model?.takeIf { it.isNotEmpty() },
-                            task.permissionMode?.takeIf { it.isNotEmpty() },
+                            store.permissionModeLabel(task.permissionMode),
                             task.isolation?.takeIf { it.isNotEmpty() },
                             branch,
                             dur.ifEmpty { null },

@@ -32,8 +32,6 @@ func (h *AgyHarness) proc(bin string, opts RunOptions) (*agyProc, func(), error)
 
 func agyStreamModeArgs(mode string) []string {
 	switch mode {
-	case config.PermissionModeEdit:
-		return []string{"--mode", "accept-edits"}
 	case config.PermissionModePlan:
 		return []string{"--mode", "plan"}
 	case config.PermissionModeAsk:

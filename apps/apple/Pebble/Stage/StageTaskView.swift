@@ -221,7 +221,7 @@ struct StageTaskView: View {
         let dur = formatDurationMs(t.durationMs)
         let details = [
             (t.model ?? "").isEmpty ? nil : t.model!,
-            (t.permissionMode ?? "").isEmpty ? nil : t.permissionMode!,
+            hub.permissionModeLabel(t.permissionMode),
             (t.isolation ?? "").isEmpty ? nil : t.isolation!,
             (diff?.branch ?? t.branch ?? "").isEmpty ? nil : (diff?.branch ?? t.branch!),
             dur.isEmpty ? nil : dur,

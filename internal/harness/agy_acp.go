@@ -344,8 +344,6 @@ func agyTargetACPMode(available map[string]bool, permMode string) string {
 		return target
 	}
 	switch permMode {
-	case config.PermissionModeEdit:
-		return "accept-edits"
 	case config.PermissionModeAsk:
 		return "default"
 	case config.PermissionModePlan:

@@ -66,7 +66,8 @@ extension HubStore {
                 body["defaultModelsPatch"] = defaultModelsPatch
             }
             if let defaultPermissionMode, !defaultPermissionMode.isEmpty {
-                body["defaultPermissionMode"] = defaultPermissionMode
+                let normalized = PermissionModes.normalize(defaultPermissionMode)
+                body["defaultPermissionMode"] = normalized.isEmpty ? defaultPermissionMode : normalized
             }
             settings = try await callAPI("/api/settings", method: "PUT", body: body)
         }
@@ -169,14 +170,27 @@ extension HubStore {
     }
 
     func supportedPermissionModes(for harnessId: String?) -> [String] {
-        harnessInfo(harnessId)?.supportedModes ?? ["auto"]
+        guard let info = harnessInfo(harnessId) else {
+            return PermissionModes.canonical
+        }
+        return info.supportedModes
     }
 
     func clampPermissionMode(_ raw: String?, harnessId: String?) -> String {
         let modes = supportedPermissionModes(for: harnessId)
-        let cur = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cur = PermissionModes.normalize(raw)
         if !cur.isEmpty && modes.contains(cur) { return cur }
         return modes.contains("auto") ? "auto" : (modes.first ?? "auto")
+    }
+
+    func permissionModeLabel(_ raw: String?) -> String? {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = PermissionModes.normalize(trimmed)
+        let mode = normalized.isEmpty ? trimmed : normalized
+        let key = "permMode_\(mode)"
+        let localized = t(key)
+        return localized == key ? mode : localized
     }
 
     // MARK: 更新检测

@@ -121,16 +121,20 @@ done
 		t.Fatal("expected plan mode to auto-deny Edit without invoking OnPermission")
 	}
 
-	// 6. edit mode: workspace Write auto-allowed without prompting.
+	// 6. legacy "edit" mode normalizes to "ask": prompts OnPermission and uses default CLI mode.
+	var promptedLegacyEdit bool
 	if _, err := h.RunTurn(context.Background(), RunOptions{
-		Bot:    config.BotConfig{ID: "c1", Workspace: ws, PermissionMode: config.PermissionModeEdit},
+		Bot:    config.BotConfig{ID: "c1", Workspace: ws, PermissionMode: "edit"},
 		Prompt: "case_edit_inside",
 		OnPermission: func(_ context.Context, req PermissionRequest) (PermissionResponse, error) {
-			t.Fatal("edit mode should auto-allow workspace write")
-			return PermissionResponse{}, nil
+			promptedLegacyEdit = true
+			return PermissionResponse{Decision: "allow_once"}, nil
 		},
 	}); err != nil {
-		t.Fatalf("edit RunTurn failed: %v", err)
+		t.Fatalf("legacy edit RunTurn failed: %v", err)
+	}
+	if !promptedLegacyEdit {
+		t.Fatal("expected legacy edit mode normalized to ask to invoke OnPermission")
 	}
 
 	rawArgs, _ := os.ReadFile(argsLog)
@@ -139,11 +143,13 @@ done
 		"--permission-mode bypassPermissions",
 		"--permission-mode default --permission-prompt-tool stdio",
 		"--permission-mode plan --permission-prompt-tool stdio",
-		"--permission-mode acceptEdits --permission-prompt-tool stdio",
 	} {
 		if !strings.Contains(sArgs, want) {
 			t.Fatalf("expected args to contain %q:\n%s", want, sArgs)
 		}
+	}
+	if strings.Contains(sArgs, "acceptEdits") {
+		t.Fatalf("unexpected acceptEdits flag in unified 3-tier mode:\n%s", sArgs)
 	}
 
 	rawResp, _ := os.ReadFile(respLog)

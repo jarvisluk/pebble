@@ -77,7 +77,7 @@ func runTaskCmd(ctx context.Context, args []string, cwd string, stdout, stderr i
 		isolation := fs.String("isolation", "", "optional code isolation mode (current|worktree|temp_dir)")
 		harnessName := fs.String("harness", "", "optional harness override")
 		model := fs.String("model", "", "optional model override")
-		permMode := fs.String("permission-mode", "", "optional permission mode (auto|edit|ask|plan)")
+		permMode := fs.String("permission-mode", "", "optional permission mode (auto|ask|plan)")
 		workdir := fs.String("workdir", "", "optional working directory")
 		delivery := fs.String("delivery", "", "delivery mode (wake|receipt|silent)")
 		var dependsOn multiStringFlag

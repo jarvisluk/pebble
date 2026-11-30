@@ -410,7 +410,7 @@ data class HarnessInfo(
 ) {
     val title: String get() = if (label.isNullOrEmpty()) id else label
     val supportedModes: List<String>
-        get() = permissions?.modes?.filter { it.isNotEmpty() }?.ifEmpty { listOf("auto") } ?: listOf("auto")
+        get() = normalizeSupportedPermissionModes(permissions?.modes)
 }
 
 @Serializable

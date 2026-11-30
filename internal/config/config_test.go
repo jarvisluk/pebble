@@ -501,7 +501,8 @@ func TestPermissionModeValidationAndCompatibility(t *testing.T) {
 	}{
 		{"", ""},
 		{" AUTO ", "auto"},
-		{"Edit", "edit"},
+		{"Edit", "ask"},
+		{"edit", "ask"},
 		{"ASK", "ask"},
 		{"plan", "plan"},
 	} {
@@ -528,8 +529,11 @@ func TestPermissionModeValidationAndCompatibility(t *testing.T) {
 	if (BotConfig{AutoApprove: &falseVal, PermissionMode: PermissionModePlan}).EffectivePermissionMode() != PermissionModePlan {
 		t.Fatal("explicit permissionMode must override legacy autoApprove")
 	}
-	if (BotConfig{PermissionMode: PermissionModeEdit}).ShouldAutoApprove() {
-		t.Fatal("edit mode must not return ShouldAutoApprove() == true")
+	if got := (BotConfig{PermissionMode: "edit"}).EffectivePermissionMode(); got != PermissionModeAsk {
+		t.Fatalf("legacy edit EffectivePermissionMode = %q, want ask", got)
+	}
+	if (BotConfig{PermissionMode: "edit"}).ShouldAutoApprove() {
+		t.Fatal("legacy edit mode must not return ShouldAutoApprove() == true")
 	}
 
 	if _, err := NormalizeRoutinePermissionMode("ask"); err == nil {
@@ -553,8 +557,11 @@ func TestPermissionModeValidationAndCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfgPerm.Bots[0].EffectivePermissionMode() != PermissionModeEdit {
-		t.Fatalf("bot a should inherit defaultPermissionMode=edit, got %q", cfgPerm.Bots[0].EffectivePermissionMode())
+	if cfgPerm.DefaultPermissionMode != PermissionModeAsk {
+		t.Fatalf("legacy defaultPermissionMode=edit should normalize to ask, got %q", cfgPerm.DefaultPermissionMode)
+	}
+	if cfgPerm.Bots[0].EffectivePermissionMode() != PermissionModeAsk {
+		t.Fatalf("bot a should inherit normalized defaultPermissionMode=ask, got %q", cfgPerm.Bots[0].EffectivePermissionMode())
 	}
 	if cfgPerm.Bots[1].EffectivePermissionMode() != PermissionModeAsk {
 		t.Fatalf("bot b with legacy autoApprove=false should resolve to ask, got %q", cfgPerm.Bots[1].EffectivePermissionMode())
@@ -756,8 +763,8 @@ func TestDeviceTokensAndNodeConfigLoad(t *testing.T) {
 	if len(cfg.HTTP.DeviceTokens) != 1 || cfg.HTTP.DeviceTokens[0].Token != "expanded-dev-tok" {
 		t.Fatalf("unexpected deviceTokens: %+v", cfg.HTTP.DeviceTokens)
 	}
-	if cfg.Node == nil || cfg.Node.MaxPermissionMode != PermissionModeEdit {
-		t.Fatalf("unexpected node config: %+v", cfg.Node)
+	if cfg.Node == nil || cfg.Node.MaxPermissionMode != PermissionModeAsk {
+		t.Fatalf("unexpected node config (expected legacy EDIT -> ask): %+v", cfg.Node)
 	}
 	wantPath := filepath.Join(root, "repos", "app")
 	if len(cfg.Node.Workspaces) != 1 || cfg.Node.Workspaces[0].Path != wantPath {

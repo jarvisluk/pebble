@@ -517,6 +517,35 @@ struct MemoryImportResp: Codable {
     var error: String?
 }
 
+enum PermissionModes {
+    static let canonical: [String] = ["auto", "ask", "plan"]
+
+    static func normalize(_ raw: String?) -> String {
+        let cur = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch cur {
+        case "auto", "ask", "plan":
+            return cur
+        case "edit":
+            return "ask"
+        default:
+            return ""
+        }
+    }
+
+    static func sanitizeList(_ raw: [String]?) -> [String] {
+        guard let raw, !raw.isEmpty else { return canonical }
+        var seen: Set<String> = []
+        for item in raw {
+            let mode = normalize(item)
+            if !mode.isEmpty {
+                seen.insert(mode)
+            }
+        }
+        guard !seen.isEmpty else { return canonical }
+        return canonical.filter { seen.contains($0) }
+    }
+}
+
 struct PermissionCapabilities: Codable, Hashable {
     var modes: [String]?
     var interactiveApproval: Bool?
@@ -545,8 +574,7 @@ struct HarnessInfo: Codable, Identifiable, Hashable {
 
     var title: String { (label ?? "").isEmpty ? id : label! }
     var supportedModes: [String] {
-        let list = (permissions?.modes ?? []).filter { !$0.isEmpty }
-        return list.isEmpty ? ["auto"] : list
+        PermissionModes.sanitizeList(permissions?.modes)
     }
 }
 

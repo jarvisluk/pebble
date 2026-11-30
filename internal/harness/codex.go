@@ -50,7 +50,6 @@ func (h *CodexHarness) PermissionCapabilities() PermissionCapabilities {
 	return PermissionCapabilities{
 		Modes: []string{
 			config.PermissionModeAuto,
-			config.PermissionModeEdit,
 			config.PermissionModeAsk,
 			config.PermissionModePlan,
 		},
@@ -146,8 +145,6 @@ func (h *CodexHarness) setAppServerSupported(bin string, supported bool) {
 
 func codexPolicies(mode string) (approvalPolicy, sandboxMode, sandboxPolicyType string) {
 	switch mode {
-	case config.PermissionModeEdit:
-		return "on-request", "workspace-write", "workspaceWrite"
 	case config.PermissionModeAsk:
 		return "untrusted", "workspace-write", "workspaceWrite"
 	case config.PermissionModePlan:

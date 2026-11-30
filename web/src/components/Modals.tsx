@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import type { BotStatus, ConfirmOptions, PermissionMode, ResolvedLang, SettingsData } from '../types';
 import { api } from '../lib/api';
+import { clampPermissionMode, resolveHarnessPermissionModes } from '../lib/composerModel';
 import { installedHarnesses } from '../lib/harnesses';
 import { translate } from '../lib/i18n';
 import { BotAppearancePicker } from './BotAppearancePicker';
@@ -56,9 +57,8 @@ export const CreateBotModal: React.FC<CreateBotModalProps> = ({
     setColor('');
     setHarness(defaultH);
     setModel('');
-    const hModes = installed.find((h) => h.id === defaultH)?.permissions?.modes;
-    const defPerm = (settings?.defaultPermissionMode || 'auto') as PermissionMode;
-    setPermMode(hModes && hModes.length > 0 && !hModes.includes(defPerm) ? hModes[0] : defPerm);
+    const defaultModes = resolveHarnessPermissionModes(defaultH, installed);
+    setPermMode(clampPermissionMode(settings?.defaultPermissionMode || 'auto', defaultModes));
     setInst('');
     setPriv(false);
     setErr('');
@@ -68,13 +68,8 @@ export const CreateBotModal: React.FC<CreateBotModalProps> = ({
   const selectedHarness = installed.find((h) => h.id === harness);
   const defModel = settings?.defaultModels?.[harness]?.trim() || selectedHarness?.defaultModel || '';
   const modelList = models[harness] || [];
-  const supportedModes: PermissionMode[] =
-    selectedHarness?.permissions?.modes && selectedHarness.permissions.modes.length > 0
-      ? selectedHarness.permissions.modes
-      : ['auto', 'edit', 'ask', 'plan'];
-  const effectivePermMode: PermissionMode = supportedModes.includes(permMode)
-    ? permMode
-    : supportedModes[0] || 'auto';
+  const supportedModes = resolveHarnessPermissionModes(harness, installed);
+  const effectivePermMode = clampPermissionMode(permMode, supportedModes);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

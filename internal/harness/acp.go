@@ -125,7 +125,6 @@ func (h *ACPHarness) PermissionCapabilities() PermissionCapabilities {
 	return PermissionCapabilities{
 		Modes: []string{
 			config.PermissionModeAuto,
-			config.PermissionModeEdit,
 			config.PermissionModeAsk,
 			config.PermissionModePlan,
 		},
@@ -644,8 +643,6 @@ func pickACPMode(available map[string]bool, permMode string) string {
 	switch permMode {
 	case config.PermissionModeAuto:
 		candidates = []string{"bypassPermissions", "bypass", "yolo", "auto"}
-	case config.PermissionModeEdit:
-		candidates = []string{"accept-edits", "acceptEdits", "edit"}
 	case config.PermissionModeAsk:
 		candidates = []string{"default", "ask", "manual"}
 	case config.PermissionModePlan:

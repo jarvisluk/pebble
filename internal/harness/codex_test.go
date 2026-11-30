@@ -242,10 +242,10 @@ done
 		t.Fatalf("unexpected Turn 1 usage: %+v", res1.Usage)
 	}
 
-	// Turn 2: edit mode (reuses same pooled process!) with fileChange grantRoot outside workspace -> MUST prompt user!
+	// Turn 2: legacy "edit" mode normalizes to "ask" (reuses same pooled process!) with fileChange grantRoot outside workspace -> MUST prompt user!
 	var promptedOutside bool
 	res2, err := h.RunTurn(context.Background(), RunOptions{
-		Bot:       config.BotConfig{ID: "cx1", Workspace: ws, PermissionMode: config.PermissionModeEdit},
+		Bot:       config.BotConfig{ID: "cx1", Workspace: ws, PermissionMode: "edit"},
 		SessionID: res1.SessionID,
 		Prompt:    "file_outside",
 		OnPermission: func(_ context.Context, req PermissionRequest) (PermissionResponse, error) {
@@ -257,7 +257,7 @@ done
 		t.Fatalf("Turn 2 error: %v", err)
 	}
 	if !promptedOutside {
-		t.Fatal("expected edit mode file_change with outside grantRoot to prompt user")
+		t.Fatal("expected legacy edit mode (normalized to ask) file_change with outside grantRoot to prompt user")
 	}
 	if res2.SessionID != "th-app-1" {
 		t.Fatalf("unexpected Turn 2 session: %+v", res2)
@@ -274,7 +274,7 @@ done
 
 	pidRaw, _ := os.ReadFile(pidLog)
 	if lines := strings.Split(strings.TrimSpace(string(pidRaw)), "\n"); len(lines) != 1 {
-		t.Fatalf("expected 1 pooled codex app-server across ask->edit->plan, got %d:\n%s", len(lines), pidRaw)
+		t.Fatalf("expected 1 pooled codex app-server across ask->legacy edit->plan, got %d:\n%s", len(lines), pidRaw)
 	}
 
 	// Turn 4: interrupt during approval sends turn/interrupt.
@@ -306,7 +306,7 @@ done
 		`"scope":"session"`,
 		`"answers":{"q1":{"answers":["prod"]}}`,
 		`FC_DECISION:{"id":"srv-fc","jsonrpc":"2.0","result":{"decision":"decline"}}`,
-		`"approvalPolicy":"on-request"`,
+		`"approvalPolicy":"untrusted"`,
 		`"sandboxPolicy":{"type":"workspaceWrite"}`,
 		`"approvalPolicy":"never"`,
 		`"sandboxPolicy":{"type":"readOnly"}`,
@@ -315,6 +315,9 @@ done
 		if !strings.Contains(sLog, want) {
 			t.Fatalf("app-server log missing %q:\n%s", want, sLog)
 		}
+	}
+	if strings.Contains(sLog, `"approvalPolicy":"on-request"`) {
+		t.Fatalf("unexpected legacy on-request approvalPolicy in log:\n%s", sLog)
 	}
 }
 
@@ -343,7 +346,7 @@ echo '{"type":"turn.completed"}'
 
 	for _, mode := range []string{
 		config.PermissionModeAuto,
-		config.PermissionModeEdit,
+		"edit",
 		config.PermissionModeAsk,
 		config.PermissionModePlan,
 	} {
@@ -359,12 +362,17 @@ echo '{"type":"turn.completed"}'
 	s := string(raw)
 	for _, want := range []string{
 		"exec --json --full-auto -",
-		"exec --json --sandbox workspace-write --approve-for-me -",
 		"exec --json --sandbox workspace-write -",
 		"exec --json --sandbox read-only -",
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("exec fallback args missing %q:\n%s", want, s)
 		}
+	}
+	if strings.Contains(s, "--approve-for-me") {
+		t.Fatalf("unexpected legacy --approve-for-me flag:\n%s", s)
+	}
+	if count := strings.Count(s, "exec --json --sandbox workspace-write -"); count != 2 {
+		t.Fatalf("expected legacy edit and ask to both emit workspace-write (count=2), got %d:\n%s", count, s)
 	}
 }

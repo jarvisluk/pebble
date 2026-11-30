@@ -109,10 +109,14 @@ struct ChatSettingsSheet: View {
             }
 
             if supportedPermModes.count > 1 {
+                let activePerm = hub.clampPermissionMode(draftPermMode, harnessId: draftHarness)
                 Section(hub.t("chatSettingsOptions")) {
                     HubMenuPicker(
                         title: hub.t("permMode"),
-                        selection: $draftPermMode,
+                        selection: Binding(
+                            get: { activePerm },
+                            set: { draftPermMode = $0 }
+                        ),
                         options: supportedPermModes.map { ($0, hub.t("permMode_\($0)")) }
                     )
                 }

@@ -19,6 +19,7 @@ import {
   rollbackTask,
   sendToTask,
 } from '../../lib/api';
+import { normalizePermissionMode } from '../../lib/composerModel';
 import { translate } from '../../lib/i18n';
 import { renderMarkdownHtml } from '../../lib/markdown';
 import { botColor, contrastText, formatClockTime, formatDurationMs } from '../../lib/theme';
@@ -534,17 +535,15 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
                       <dd>{task.model}</dd>
                     </div>
                   )}
-                  {task.permissionMode && (
-                    <div>
-                      <dt>{t('taskMetaMode')}</dt>
-                      <dd>
-                        {translate(lang, `permMode_${task.permissionMode}`) ===
-                        `permMode_${task.permissionMode}`
-                          ? task.permissionMode
-                          : t(`permMode_${task.permissionMode}`)}
-                      </dd>
-                    </div>
-                  )}
+                  {task.permissionMode && (() => {
+                    const mode = normalizePermissionMode(task.permissionMode);
+                    return (
+                      <div>
+                        <dt>{t('taskMetaMode')}</dt>
+                        <dd>{mode ? t(`permMode_${mode}`) : task.permissionMode}</dd>
+                      </div>
+                    );
+                  })()}
                   {task.isolation && (
                     <div>
                       <dt>{t('taskMetaIsolation')}</dt>

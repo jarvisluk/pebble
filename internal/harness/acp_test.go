@@ -232,6 +232,8 @@ while IFS= read -r line; do
         IFS= read -r resp
         echo "RESP:$resp" >> "` + logFile + `"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      elif printf '%s' "$line" | grep -q "plan_only"; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       else
         printf '{"jsonrpc":"2.0","id":"str-hang","method":"session/request_permission","params":{"sessionId":"acp-p1","options":[{"optionId":"opt-once","kind":"allow_once","name":"Allow"}],"toolCall":{"toolCallId":"tc-2","name":"Bash","args":{"command":"sleep 10"}}}}\n'
         while IFS= read -r extra; do
@@ -255,10 +257,10 @@ done
 	h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_TEST"})
 	defer h.Close()
 
-	// Synthetic session_allow option chosen by user -> must map back to real protocol optionId "opt-once".
+	// Legacy "edit" normalizes to "ask" ("default" ACP mode). Synthetic session_allow option chosen by user -> must map back to real protocol optionId "opt-once".
 	var sawSynthetic bool
 	if _, err := h.RunTurn(context.Background(), RunOptions{
-		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeEdit},
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: "edit"},
 		Prompt: "allow_always_syn",
 		OnPermission: func(_ context.Context, req PermissionRequest) (PermissionResponse, error) {
 			for _, o := range req.Options {
@@ -277,7 +279,15 @@ done
 		t.Fatal("did not see synthetic session_allow")
 	}
 
-	// Cancel turn -> sends session/cancel and cancels OnPermission.
+	// Switch to plan mode via session/set_mode without restarting process.
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModePlan},
+		Prompt: "plan_only",
+	}); err != nil {
+		t.Fatalf("plan RunTurn error: %v", err)
+	}
+
+	// Cancel turn in ask mode -> switches back to "default", sends session/cancel and cancels OnPermission.
 	ctx, cancel := context.WithCancel(context.Background())
 	entered := make(chan struct{})
 	go func() {
@@ -300,15 +310,18 @@ done
 	raw, _ := os.ReadFile(logFile)
 	s := string(raw)
 	for _, want := range []string{
-		`"modeId":"accept-edits"`,
+		`"modeId":"default"`,
 		`"id":"str-1"`,
 		`"optionId":"opt-once"`,
-		`"modeId":"default"`,
+		`"modeId":"plan"`,
 		`CANCEL:`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("ACP log missing %q:\n%s", want, s)
 		}
+	}
+	if strings.Contains(s, `"modeId":"accept-edits"`) {
+		t.Fatalf("unexpected legacy accept-edits modeId in ACP log:\n%s", s)
 	}
 }
 

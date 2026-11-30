@@ -48,7 +48,7 @@ struct SettingsModelsTab: View {
     }
 
     private var baseDefaultPermMode: String {
-        let m = (hub.settings?.defaultPermissionMode ?? "").trimmingCharacters(in: .whitespaces)
+        let m = PermissionModes.normalize(hub.settings?.defaultPermissionMode)
         return m.isEmpty ? "auto" : m
     }
 
@@ -175,7 +175,7 @@ struct SettingsModelsTab: View {
                             saved = ""
                         }
                     ),
-                    options: ["auto", "edit", "ask", "plan"].map { ($0, hub.t("permMode_\($0)")) }
+                    options: PermissionModes.canonical.map { ($0, hub.t("permMode_\($0)")) }
                 )
                 Text(hub.t("permDefaultModeDesc"))
                     .font(.system(size: AppFont.caption))

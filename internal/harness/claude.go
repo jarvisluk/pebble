@@ -97,7 +97,6 @@ func (h *ClaudeHarness) PermissionCapabilities() PermissionCapabilities {
 	return PermissionCapabilities{
 		Modes: []string{
 			config.PermissionModeAuto,
-			config.PermissionModeEdit,
 			config.PermissionModeAsk,
 			config.PermissionModePlan,
 		},
@@ -108,8 +107,6 @@ func (h *ClaudeHarness) PermissionCapabilities() PermissionCapabilities {
 
 func claudeCLIPermMode(mode string) string {
 	switch mode {
-	case config.PermissionModeEdit:
-		return "acceptEdits"
 	case config.PermissionModeAsk:
 		return "default"
 	case config.PermissionModePlan:

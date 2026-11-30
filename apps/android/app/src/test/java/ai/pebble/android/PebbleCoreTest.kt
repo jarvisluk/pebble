@@ -4,6 +4,7 @@ import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.BotTask
 import ai.pebble.android.data.BotTaskEvent
 import ai.pebble.android.data.BotsResp
+import ai.pebble.android.data.CANONICAL_PERMISSION_MODES
 import ai.pebble.android.data.CLIENT_PROTOCOL
 import ai.pebble.android.data.CacheProbeCancelResp
 import ai.pebble.android.data.CacheProbeJob
@@ -22,6 +23,7 @@ import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.PendingApproval
 import ai.pebble.android.data.PendingChatInsert
 import ai.pebble.android.data.PendingQuestion
+import ai.pebble.android.data.PermissionCapabilities
 import ai.pebble.android.data.ServerInfo
 import ai.pebble.android.data.SessionContextConfig
 import ai.pebble.android.data.SessionRecord
@@ -33,6 +35,7 @@ import ai.pebble.android.data.TakeoverRequest
 import ai.pebble.android.data.TaskDiffResult
 import ai.pebble.android.data.applyBotSessionContextPatch
 import ai.pebble.android.data.buildPairingLink
+import ai.pebble.android.data.clampPermissionModeFor
 import ai.pebble.android.data.computeContextFillState
 import ai.pebble.android.data.computeContextThermal
 import ai.pebble.android.data.countToolCalls
@@ -51,11 +54,14 @@ import ai.pebble.android.data.localizedRotationReason
 import ai.pebble.android.data.mapToJsonObject
 import ai.pebble.android.data.maskedPairingLink
 import ai.pebble.android.data.normalizeAddress
+import ai.pebble.android.data.normalizePermissionMode
+import ai.pebble.android.data.normalizeSupportedPermissionModes
 import ai.pebble.android.data.pickLastPreviewMessage
 import ai.pebble.android.data.resolveDefaultModel
 import ai.pebble.android.data.resolveEffectiveBotModel
 import ai.pebble.android.data.shouldSuppressAgentReplyPreview
 import ai.pebble.android.data.stripLinkFragment
+import ai.pebble.android.data.supportedPermissionModesFor
 import ai.pebble.android.ui.chat.buildChatSettingsPatch
 import ai.pebble.android.ui.chat.formatAgentReplyPillMeta
 import ai.pebble.android.ui.chat.formatContextFillText
@@ -1103,5 +1109,82 @@ class PebbleCoreTest {
                 nextPermMode = "plan",
             ),
         )
+    }
+
+    @Test
+    fun permissionModeNormalizationAndClampingUseThreeCanonicalTiers() {
+        assertEquals(listOf("auto", "ask", "plan"), CANONICAL_PERMISSION_MODES)
+
+        // Legacy "edit" normalizes to "ask"; canonical tiers stay intact.
+        assertEquals("ask", normalizePermissionMode("edit"))
+        assertEquals("ask", normalizePermissionMode("  edit  "))
+        assertEquals("ask", normalizePermissionMode("EDIT"))
+        assertEquals("auto", normalizePermissionMode("auto"))
+        assertEquals("ask", normalizePermissionMode("ask"))
+        assertEquals("plan", normalizePermissionMode("plan"))
+        assertEquals("", normalizePermissionMode(null))
+        assertEquals("", normalizePermissionMode("   "))
+
+        // Supported modes normalize legacy "edit" -> "ask", deduplicate preserving order, and default to 3 canonical tiers.
+        assertEquals(listOf("auto", "ask", "plan"), normalizeSupportedPermissionModes(null))
+        assertEquals(listOf("auto", "ask", "plan"), normalizeSupportedPermissionModes(emptyList()))
+        assertEquals(listOf("auto", "ask", "plan"), normalizeSupportedPermissionModes(listOf("", "  ")))
+        assertEquals(
+            listOf("auto", "ask", "plan"),
+            normalizeSupportedPermissionModes(listOf("auto", "edit", "ask", "plan")),
+        )
+        assertEquals(
+            listOf("auto", "ask", "plan"),
+            normalizeSupportedPermissionModes(listOf("auto", "edit", "plan")),
+        )
+        assertEquals(
+            listOf("ask", "auto"),
+            normalizeSupportedPermissionModes(listOf("edit", "ask", "auto")),
+        )
+        assertEquals(listOf("auto"), normalizeSupportedPermissionModes(listOf("auto")))
+
+        val settings = SettingsData(
+            harnesses = listOf(
+                HarnessInfo(
+                    id = "claude",
+                    permissions = PermissionCapabilities(modes = listOf("auto", "edit", "ask", "plan")),
+                ),
+                HarnessInfo(
+                    id = "codex",
+                    permissions = PermissionCapabilities(modes = listOf("auto", "edit")),
+                ),
+                HarnessInfo(
+                    id = "auto-only",
+                    permissions = PermissionCapabilities(modes = listOf("auto")),
+                ),
+                HarnessInfo(
+                    id = "plan-only",
+                    permissions = PermissionCapabilities(modes = listOf("plan")),
+                ),
+                HarnessInfo(id = "no-perms"),
+            ),
+        )
+
+        assertEquals(listOf("auto", "ask", "plan"), supportedPermissionModesFor(null, "claude"))
+        assertEquals(listOf("auto", "ask", "plan"), supportedPermissionModesFor(settings, null))
+        assertEquals(listOf("auto", "ask", "plan"), supportedPermissionModesFor(settings, "unknown"))
+        assertEquals(listOf("auto", "ask", "plan"), supportedPermissionModesFor(settings, "no-perms"))
+        assertEquals(listOf("auto", "ask", "plan"), supportedPermissionModesFor(settings, "claude"))
+        assertEquals(listOf("auto", "ask"), supportedPermissionModesFor(settings, "codex"))
+        assertEquals(listOf("auto"), supportedPermissionModesFor(settings, "auto-only"))
+        assertEquals(listOf("plan"), supportedPermissionModesFor(settings, "plan-only"))
+
+        // Clamping normalizes legacy "edit" -> "ask" before checking harness membership.
+        assertEquals("ask", clampPermissionModeFor("edit", settings, "claude"))
+        assertEquals("ask", clampPermissionModeFor(" edit ", settings, "claude"))
+        assertEquals("ask", clampPermissionModeFor("edit", settings, "codex"))
+        assertEquals("ask", clampPermissionModeFor("edit", null, "claude"))
+        assertEquals("plan", clampPermissionModeFor("plan", settings, "claude"))
+        assertEquals("auto", clampPermissionModeFor("plan", settings, "codex"))
+        assertEquals("auto", clampPermissionModeFor("edit", settings, "auto-only"))
+        assertEquals("plan", clampPermissionModeFor("edit", settings, "plan-only"))
+        assertEquals("auto", clampPermissionModeFor(null, settings, "claude"))
+        assertEquals("auto", clampPermissionModeFor("unknown", settings, "claude"))
+        assertEquals("plan", clampPermissionModeFor(null, settings, "plan-only"))
     }
 }

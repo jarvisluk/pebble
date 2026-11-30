@@ -2,7 +2,7 @@ export type LangPref = 'system' | 'zh-CN' | 'en';
 export type ResolvedLang = 'zh-CN' | 'en';
 export type ThemePref = 'system' | 'light' | 'dark';
 export type SettingsTab = 'general' | 'models' | 'context' | 'memory' | 'desktop' | 'remote';
-export type PermissionMode = 'auto' | 'edit' | 'ask' | 'plan';
+export type PermissionMode = 'auto' | 'ask' | 'plan';
 
 export interface PermissionCapabilities {
   modes?: PermissionMode[];

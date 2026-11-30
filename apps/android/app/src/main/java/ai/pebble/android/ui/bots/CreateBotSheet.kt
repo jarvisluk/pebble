@@ -149,9 +149,7 @@ fun CreateBotSheet(
             return
         }
         val body = mutableMapOf<String, Any?>("id" to id, "name" to n, "harness" to harness)
-        val supportedModes = store.supportedPermissionModes(harness)
-        val effectivePerm = if (permMode in supportedModes) permMode else store.clampPermissionMode(permMode, harness)
-        body["permissionMode"] = effectivePerm
+        body["permissionMode"] = store.clampPermissionMode(permMode, harness)
         val d = desc.trim()
         val m = model.trim()
         val ins = instructions.trim()
@@ -343,7 +341,7 @@ fun CreateBotSheet(
                         }
 
                         val supportedModes = store.supportedPermissionModes(harness)
-                        val activePerm = if (permMode in supportedModes) permMode else store.clampPermissionMode(permMode, harness)
+                        val activePerm = store.clampPermissionMode(permMode, harness)
                         if (supportedModes.size <= 1) {
                             val onlyMode = supportedModes.firstOrNull() ?: "auto"
                             Column(

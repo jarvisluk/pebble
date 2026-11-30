@@ -202,11 +202,21 @@ func TestApprovalsAndDefaultPermissionModeHTTPRoutes(t *testing.T) {
 	if putBad := doReq(http.MethodPut, "/api/settings", `{"defaultPermissionMode":"bogus"}`, "Bearer secret-token"); putBad.Code != http.StatusBadRequest {
 		t.Fatalf("invalid defaultPermissionMode status = %d, want 400", putBad.Code)
 	}
-	if putOK := doReq(http.MethodPut, "/api/settings", `{"defaultPermissionMode":"edit"}`, "Bearer secret-token"); putOK.Code != http.StatusOK {
-		t.Fatalf("PUT /api/settings status = %d body=%s", putOK.Code, putOK.Body.String())
+	// Legacy "edit" should succeed and persist normalized "ask".
+	if putLegacy := doReq(http.MethodPut, "/api/settings", `{"defaultPermissionMode":"edit"}`, "Bearer secret-token"); putLegacy.Code != http.StatusOK {
+		t.Fatalf("PUT /api/settings legacy edit status = %d body=%s", putLegacy.Code, putLegacy.Body.String())
 	}
 	getSettings := doReq(http.MethodGet, "/api/settings", "", "Bearer secret-token")
-	if !strings.Contains(getSettings.Body.String(), `"defaultPermissionMode":"edit"`) {
-		t.Fatalf("GET /api/settings missing defaultPermissionMode: %s", getSettings.Body.String())
+	if !strings.Contains(getSettings.Body.String(), `"defaultPermissionMode":"ask"`) {
+		t.Fatalf("GET /api/settings expected normalized defaultPermissionMode ask, got: %s", getSettings.Body.String())
+	}
+	for _, mode := range []string{config.PermissionModePlan, config.PermissionModeAuto, config.PermissionModeAsk} {
+		if putOK := doReq(http.MethodPut, "/api/settings", `{"defaultPermissionMode":"`+mode+`"}`, "Bearer secret-token"); putOK.Code != http.StatusOK {
+			t.Fatalf("PUT /api/settings %s status = %d body=%s", mode, putOK.Code, putOK.Body.String())
+		}
+		getMode := doReq(http.MethodGet, "/api/settings", "", "Bearer secret-token")
+		if !strings.Contains(getMode.Body.String(), `"defaultPermissionMode":"`+mode+`"`) {
+			t.Fatalf("GET /api/settings missing defaultPermissionMode %q: %s", mode, getMode.Body.String())
+		}
 	}
 }

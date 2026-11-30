@@ -8,6 +8,7 @@ import type {
   TailscaleStatus,
 } from '../../types';
 import { api, CLIENT_PROTOCOL } from '../../lib/api';
+import { normalizePermissionMode } from '../../lib/composerModel';
 import { translate } from '../../lib/i18n';
 import { buildPairingLink, maskedPairingLink, stripLinkFragment } from '../../lib/pairing';
 import { DevicesMatrixCard } from './DevicesMatrixCard';
@@ -836,17 +837,16 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
                         {(hasAgentPerm || n.maxPermissionMode || activeCount > 0 || n.reconnecting) && (
                           <div className="node-tags-row">
                             {hasAgentPerm && <span className="task-pill device">{t('nodeCapAgent')}</span>}
-                            {n.maxPermissionMode && (
-                              <span className="mp">
-                                {t('nodeMaxPerm', {
-                                  mode:
-                                    translate(lang, `permMode_${n.maxPermissionMode}`) ===
-                                    `permMode_${n.maxPermissionMode}`
-                                      ? n.maxPermissionMode
-                                      : t(`permMode_${n.maxPermissionMode}`),
-                                })}
-                              </span>
-                            )}
+                            {n.maxPermissionMode && (() => {
+                              const mode = normalizePermissionMode(n.maxPermissionMode);
+                              return (
+                                <span className="mp">
+                                  {t('nodeMaxPerm', {
+                                    mode: mode ? t(`permMode_${mode}`) : n.maxPermissionMode,
+                                  })}
+                                </span>
+                              );
+                            })()}
                             {activeCount > 0 && (
                               <span className="mp ok">{t('nodeActiveTasks', { n: activeCount })}</span>
                             )}

@@ -89,12 +89,10 @@ func permissionRank(mode string) (int, bool) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case config.PermissionModePlan:
 		return 0, true
-	case config.PermissionModeAsk:
+	case config.PermissionModeAsk, "edit":
 		return 1, true
-	case config.PermissionModeEdit:
-		return 2, true
 	case config.PermissionModeAuto:
-		return 3, true
+		return 2, true
 	default:
 		return 0, false
 	}
@@ -102,14 +100,19 @@ func permissionRank(mode string) (int, bool) {
 
 // IntersectPermissionMode returns the stricter (less permissive) of requested
 // and ceiling, enforcing downward-only permission mode intersection.
+// Legacy "edit" is normalized to "ask".
 func IntersectPermissionMode(requested, ceiling string) string {
 	req := strings.ToLower(strings.TrimSpace(requested))
 	if req == "" {
 		req = config.PermissionModeAuto
+	} else if req == "edit" {
+		req = config.PermissionModeAsk
 	}
 	ceil := strings.ToLower(strings.TrimSpace(ceiling))
 	if ceil == "" {
 		ceil = config.PermissionModeAuto
+	} else if ceil == "edit" {
+		ceil = config.PermissionModeAsk
 	}
 	rRank, rOK := permissionRank(req)
 	if !rOK {
@@ -400,6 +403,10 @@ func (r *Registry) Poll(ctx context.Context, req PollRequest, wait time.Duration
 		e = &nodeEntry{cmdCh: make(chan Command, 8), activeTasks: make(map[string]struct{})}
 		r.nodes[id] = e
 	}
+	maxPerm := strings.TrimSpace(req.MaxPermissionMode)
+	if norm, err := config.NormalizePermissionMode(maxPerm); err == nil {
+		maxPerm = norm
+	}
 	wasConnected := isConnectedLocked(e, now)
 	changed := !ok || !wasConnected ||
 		e.info.Name != name ||
@@ -409,7 +416,7 @@ func (r *Registry) Poll(ctx context.Context, req PollRequest, wait time.Duration
 		e.info.HomeDir != req.HomeDir ||
 		e.info.ProtocolVersion != proto ||
 		e.info.Version != ver ||
-		e.info.MaxPermissionMode != req.MaxPermissionMode ||
+		e.info.MaxPermissionMode != maxPerm ||
 		!slices.Equal(e.info.Capabilities, caps) ||
 		!slices.Equal(e.info.Permissions, perms)
 
@@ -436,7 +443,7 @@ func (r *Registry) Poll(ctx context.Context, req PollRequest, wait time.Duration
 		Version:           ver,
 		Harnesses:         append([]NodeHarnessInfo(nil), req.Harnesses...),
 		Workspaces:        append([]NodeWorkspace(nil), req.Workspaces...),
-		MaxPermissionMode: strings.TrimSpace(req.MaxPermissionMode),
+		MaxPermissionMode: maxPerm,
 	}
 	e.connected = true
 	e.lastSeen = now

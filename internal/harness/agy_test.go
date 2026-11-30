@@ -297,7 +297,7 @@ done
 	defer h.Close()
 
 	caps := h.PermissionCapabilities()
-	if !caps.InteractiveApproval || !caps.SupportsAllowAlways || len(caps.Modes) != 4 {
+	if !caps.InteractiveApproval || !caps.SupportsAllowAlways || len(caps.Modes) != 3 {
 		t.Fatalf("unexpected PermissionCapabilities: %+v", caps)
 	}
 
@@ -307,13 +307,13 @@ done
 		t.Fatal(err)
 	}
 
-	// Turn 1: edit mode
+	// Turn 1: legacy "edit" mode normalizes to "ask" (stays on initial "default" ACP mode, never sends "accept-edits").
 	res1, err := h.RunTurn(context.Background(), RunOptions{
 		Bot: config.BotConfig{
 			ID:             "dev",
 			Workspace:      ws,
 			Model:          "gemini-4-neon-medium",
-			PermissionMode: config.PermissionModeEdit,
+			PermissionMode: "edit",
 		},
 		Prompt:      "first",
 		Attachments: []Attachment{{ID: "img1", Kind: "image", Name: "tiny.png", MimeType: "image/png", Path: imgPath}},
@@ -325,9 +325,23 @@ done
 		t.Fatalf("unexpected turn 1 result: %+v", res1)
 	}
 
-	// Turn 2: switch to ask mode (hot set_mode without restarting process) and trigger permission.
+	// Turn 2: switch to plan mode (hot set_mode without restarting process).
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot: config.BotConfig{
+			ID:             "dev",
+			Workspace:      ws,
+			Model:          "gemini-4-neon-medium",
+			PermissionMode: config.PermissionModePlan,
+		},
+		SessionID: res1.SessionID,
+		Prompt:    "plan step",
+	}); err != nil {
+		t.Fatalf("turn 2 error: %v", err)
+	}
+
+	// Turn 3: switch back to ask mode ("default") on the same pooled process and trigger permission.
 	var gotReq PermissionRequest
-	res2, err := h.RunTurn(context.Background(), RunOptions{
+	res3, err := h.RunTurn(context.Background(), RunOptions{
 		Bot: config.BotConfig{
 			ID:             "dev",
 			Workspace:      ws,
@@ -342,24 +356,10 @@ done
 		},
 	})
 	if err != nil {
-		t.Fatalf("turn 2 error: %v", err)
-	}
-	if res2.Text != "acp ok" || gotReq.Kind != "shell" || gotReq.RawInput["api_key"] != "[REDACTED]" {
-		t.Fatalf("unexpected turn 2 result/perm: res=%+v req=%+v", res2, gotReq)
-	}
-
-	// Turn 3: switch to plan mode (still reusing same pooled ACP process).
-	if _, err := h.RunTurn(context.Background(), RunOptions{
-		Bot: config.BotConfig{
-			ID:             "dev",
-			Workspace:      ws,
-			Model:          "gemini-4-neon-medium",
-			PermissionMode: config.PermissionModePlan,
-		},
-		SessionID: res1.SessionID,
-		Prompt:    "plan step",
-	}); err != nil {
 		t.Fatalf("turn 3 error: %v", err)
+	}
+	if res3.Text != "acp ok" || gotReq.Kind != "shell" || gotReq.RawInput["api_key"] != "[REDACTED]" {
+		t.Fatalf("unexpected turn 3 result/perm: res=%+v req=%+v", res3, gotReq)
 	}
 
 	// Verify available_commands_update cached into ListCommands.
@@ -375,7 +375,7 @@ done
 	}
 	pidLines := strings.Split(strings.TrimSpace(string(pidRaw)), "\n")
 	if len(pidLines) != 1 {
-		t.Fatalf("expected 1 pooled ACP process across edit->ask->plan switches, got %d:\n%s", len(pidLines), pidRaw)
+		t.Fatalf("expected 1 pooled ACP process across legacy edit->plan->ask switches, got %d:\n%s", len(pidLines), pidRaw)
 	}
 	if strings.Contains(pidLines[0], "--dangerously-skip-permissions") {
 		t.Fatalf("non-auto ACP launch must not pass --dangerously-skip-permissions: %s", pidLines[0])
@@ -385,7 +385,6 @@ done
 	evtStr := string(evtRaw)
 	for _, want := range []string{
 		`"type":"image"`,
-		`"modeId":"accept-edits"`,
 		`"modeId":"default"`,
 		`"modeId":"plan"`,
 		`"id":"perm-str-1"`,
@@ -394,6 +393,9 @@ done
 		if !strings.Contains(evtStr, want) {
 			t.Fatalf("expected %q in ACP log, got:\n%s", want, evtStr)
 		}
+	}
+	if strings.Contains(evtStr, `"modeId":"accept-edits"`) {
+		t.Fatalf("unexpected legacy accept-edits modeId in ACP log:\n%s", evtStr)
 	}
 
 	// Turn 4: Interrupt during pending permission sends session/cancel and returns interrupted.
@@ -546,7 +548,7 @@ done
 		Bot: config.BotConfig{
 			ID:             "dev",
 			Workspace:      ws,
-			PermissionMode: config.PermissionModeEdit,
+			PermissionMode: "edit",
 		},
 		Prompt: "hi",
 	})
@@ -557,7 +559,10 @@ done
 		t.Fatalf("unexpected fallback result: %+v", res)
 	}
 	raw, _ := os.ReadFile(argsLog)
-	if !strings.Contains(string(raw), "--mode accept-edits") {
-		t.Fatalf("expected fallback stream-json to pass --mode accept-edits, got:\n%s", raw)
+	if !strings.Contains(string(raw), "--mode auto") {
+		t.Fatalf("expected fallback stream-json for legacy edit (-> ask) to pass --mode auto, got:\n%s", raw)
+	}
+	if strings.Contains(string(raw), "accept-edits") {
+		t.Fatalf("unexpected legacy accept-edits flag:\n%s", raw)
 	}
 }

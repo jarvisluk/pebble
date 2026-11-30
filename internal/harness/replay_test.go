@@ -116,8 +116,8 @@ func TestHarnessCapabilitiesOf(t *testing.T) {
 	if !cCaps.Streaming || !cCaps.Interrupt || !cCaps.SessionResume || !cCaps.UsageLimitAware {
 		t.Fatalf("unexpected Claude capabilities: %+v", cCaps)
 	}
-	if len(cCaps.PermissionModes) < 4 {
-		t.Fatalf("expected all 4 permission modes for Claude, got %v", cCaps.PermissionModes)
+	if len(cCaps.PermissionModes) != 3 {
+		t.Fatalf("expected all 3 permission modes for Claude, got %v", cCaps.PermissionModes)
 	}
 
 	acp := NewCodeBuddyHarness()

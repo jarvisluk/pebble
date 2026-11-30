@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ALL_PERMISSION_MODES,
   clampPermissionMode,
   formatCompactModelName,
+  normalizePermissionMode,
   resolveDefaultModel,
   resolveEffectiveBotModel,
   resolveExplicitBotModel,
@@ -155,17 +157,40 @@ test('formatCompactModelName strips provider prefix, 8-digit date suffix, and fa
   assert.equal(formatCompactModelName('openai/', 'OpenCode'), 'openai/');
 });
 
-test('resolveHarnessPermissionModes and clampPermissionMode respect harness capabilities', () => {
+test('resolveHarnessPermissionModes and clampPermissionMode respect canonical tiers and legacy edit fallback', () => {
+  assert.deepEqual(ALL_PERMISSION_MODES, ['auto', 'ask', 'plan']);
+
+  assert.equal(normalizePermissionMode('auto'), 'auto');
+  assert.equal(normalizePermissionMode('ask'), 'ask');
+  assert.equal(normalizePermissionMode('plan'), 'plan');
+  assert.equal(normalizePermissionMode('edit'), 'ask');
+  assert.equal(normalizePermissionMode('  EDIT '), 'ask');
+  assert.equal(normalizePermissionMode('unknown'), undefined);
+  assert.equal(normalizePermissionMode(null), undefined);
+
   const harnesses = [
-    { id: 'claude', label: 'Claude', permissions: { modes: ['auto', 'edit', 'ask', 'plan'] } },
+    { id: 'claude', label: 'Claude', permissions: { modes: ['auto', 'ask', 'plan'] } },
+    { id: 'legacy', label: 'Legacy', permissions: { modes: ['auto', 'edit', 'ask', 'plan'] } },
+    { id: 'legacyEditOnly', label: 'LegacyEdit', permissions: { modes: ['auto', 'edit'] } },
     { id: 'codex', label: 'Codex', permissions: { modes: ['auto', 'plan'] } },
     { id: 'grok', label: 'Grok', permissions: { modes: ['auto'] } },
+    { id: 'invalid', label: 'Invalid', permissions: { modes: ['bogus'] } },
   ];
 
+  assert.deepEqual(resolveHarnessPermissionModes('claude', harnesses), ['auto', 'ask', 'plan']);
+  assert.deepEqual(resolveHarnessPermissionModes('legacy', harnesses), ['auto', 'ask', 'plan']);
+  assert.deepEqual(resolveHarnessPermissionModes('legacyEditOnly', harnesses), ['auto', 'ask']);
   assert.deepEqual(resolveHarnessPermissionModes('codex', harnesses), ['auto', 'plan']);
-  assert.deepEqual(resolveHarnessPermissionModes('unknown', harnesses), ['auto', 'edit', 'ask', 'plan']);
+  assert.deepEqual(resolveHarnessPermissionModes('grok', harnesses), ['auto']);
+  assert.deepEqual(resolveHarnessPermissionModes('invalid', harnesses), ['auto', 'ask', 'plan']);
+  assert.deepEqual(resolveHarnessPermissionModes('unknown', harnesses), ['auto', 'ask', 'plan']);
 
   assert.equal(clampPermissionMode('plan', ['auto', 'plan']), 'plan');
+  assert.equal(clampPermissionMode('edit', ['auto', 'ask', 'plan']), 'ask');
   assert.equal(clampPermissionMode('edit', ['auto', 'plan']), 'auto');
-  assert.equal(clampPermissionMode(undefined, ['edit', 'ask']), 'edit');
+  assert.equal(clampPermissionMode('ask', ['auto', 'plan']), 'auto');
+  assert.equal(clampPermissionMode(undefined, ['ask', 'plan']), 'ask');
+  assert.equal(clampPermissionMode(null, ['auto', 'ask', 'plan']), 'auto');
+  assert.equal(clampPermissionMode('edit', ['auto', 'edit']), 'ask');
+  assert.equal(clampPermissionMode('edit', []), 'ask');
 });

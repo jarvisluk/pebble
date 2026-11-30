@@ -8,7 +8,7 @@ import type {
   SetupTaskStatus,
 } from '../../types';
 import { api } from '../../lib/api';
-import { resolveDefaultModel } from '../../lib/composerModel';
+import { ALL_PERMISSION_MODES, clampPermissionMode, resolveDefaultModel } from '../../lib/composerModel';
 import { harnessSelectionLabel, installedHarnesses as getInstalledHarnesses } from '../../lib/harnesses';
 import { translate } from '../../lib/i18n';
 import { BotAvatar } from '../BotAvatar';
@@ -106,7 +106,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
     }
     return {
       defaultHarness: dh,
-      defaultPermMode: (settings?.defaultPermissionMode || 'auto') as PermissionMode,
+      defaultPermMode: clampPermissionMode(settings?.defaultPermissionMode || 'auto', ALL_PERMISSION_MODES),
       defaultModel: dm,
       bots: botMap,
     };
@@ -626,7 +626,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
               setDefaultPermMode(nextVal);
             }}
           >
-            {(['auto', 'edit', 'ask', 'plan'] as PermissionMode[]).map((m) => (
+            {ALL_PERMISSION_MODES.map((m) => (
               <option key={m} value={m}>
                 {t(`permMode_${m}`)}
               </option>

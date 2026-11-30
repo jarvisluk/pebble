@@ -109,7 +109,9 @@ internal fun BoxScope.ChatComposer(
     val hasContent = input.trim().isNotEmpty() || pendingAttachments.isNotEmpty()
     val hasUploading = pendingAttachments.any { it.uploading }
 
-    val activePermMode = store.clampPermissionMode(bot?.permissionMode, bot?.harness)
+    val effectiveHarness = bot?.harness.orEmpty().trim()
+        .ifEmpty { store.settings?.defaultHarness.orEmpty().trim() }
+    val activePermMode = store.clampPermissionMode(bot?.permissionMode, effectiveHarness)
     val rawEffectiveModel = resolveEffectiveBotModel(bot, store.settings)
     val fallbackModelLabel = store.harnessInfo(bot?.harness)?.title?.takeIf { it.isNotBlank() }
         ?: bot?.harness?.trim()?.takeIf { it.isNotEmpty() }
@@ -407,8 +409,6 @@ internal fun BoxScope.ChatComposer(
                                 colors = ButtonDefaults.textButtonColors(contentColor = p.text),
                                 modifier = Modifier.heightIn(min = 34.dp),
                             ) {
-                                val effectiveHarness = bot?.harness.orEmpty().trim()
-                                    .ifEmpty { store.settings?.defaultHarness.orEmpty().trim() }
                                 if (effectiveHarness.isNotEmpty()) {
                                     HarnessIcon(
                                         id = effectiveHarness,

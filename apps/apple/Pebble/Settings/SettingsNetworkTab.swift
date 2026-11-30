@@ -620,9 +620,7 @@ struct SettingsNetworkTab: View {
                         Text("\(node.os ?? "")/\(node.arch ?? "")\((node.hostname ?? "").isEmpty ? "" : " · \(node.hostname!)")")
                             .font(.system(size: AppFont.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
-                        if let maxMode = node.maxPermissionMode, !maxMode.isEmpty {
-                            let modeKey = "permMode_\(maxMode)"
-                            let modeLabel = hub.t(modeKey) == modeKey ? maxMode : hub.t(modeKey)
+                        if let modeLabel = hub.permissionModeLabel(node.maxPermissionMode) {
                             Text(hub.t("nodeMaxPermMode", ["mode": modeLabel]))
                                 .font(.system(size: AppFont.caption))
                                 .foregroundStyle(.secondary)

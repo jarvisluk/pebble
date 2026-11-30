@@ -12,6 +12,11 @@ import type {
 } from '../types';
 import { api } from '../lib/api';
 import {
+  ALL_PERMISSION_MODES,
+  clampPermissionMode,
+  resolveHarnessPermissionModes,
+} from '../lib/composerModel';
+import {
   DEFAULT_CONTEXT_WINDOW_TOKENS,
   computeCacheThermalState,
   computeContextFillState,
@@ -160,7 +165,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
     setEditModel((detail.modelInherited ? '' : detail.model || '').trim());
     setEditDesktopTarget(detail.desktopTarget || '');
     setEditBrowserMode(detail.browserMode || '');
-    setEditPermissionMode((detail.permissionMode as PermissionMode) || 'auto');
+    setEditPermissionMode(clampPermissionMode(detail.permissionMode || 'auto', ALL_PERMISSION_MODES));
     setEditRecentMessages(
       typeof detail.sessionContext?.recentMessages === 'number'
         ? String(detail.sessionContext.recentMessages)
@@ -204,6 +209,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
 
   const origModel = detail ? (detail.modelInherited ? '' : detail.model || '').trim() : '';
   const origHarness = detail?.harness || settings?.defaultHarness || 'opencode';
+  const origPermissionMode = clampPermissionMode(detail?.permissionMode || 'auto', ALL_PERMISSION_MODES);
   const origRecentMessages =
     typeof detail?.sessionContext?.recentMessages === 'number'
       ? String(detail.sessionContext.recentMessages)
@@ -220,7 +226,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
         editModel.trim() !== origModel ||
         (canBindDesktop && editDesktopTarget !== (detail.desktopTarget || '')) ||
         (canIsolateBrowser && editBrowserMode !== (detail.browserMode || '')) ||
-        editPermissionMode !== ((detail.permissionMode as PermissionMode) || 'auto') ||
+        editPermissionMode !== origPermissionMode ||
         editRecentMessages.trim() !== origRecentMessages ||
         editInst !== (detail.instructions || ''))
   );
@@ -259,7 +265,8 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
       };
       if (canBindDesktop) body.desktopTarget = editDesktopTarget;
       if (canIsolateBrowser) body.browserMode = editBrowserMode;
-      body.permissionMode = editPermissionMode;
+      const supportedModes = resolveHarnessPermissionModes(editHarness, settings?.harnesses);
+      body.permissionMode = clampPermissionMode(editPermissionMode, supportedModes);
       if (recentChanged) {
         const existing = detail.sessionContext;
         const kept: Record<string, unknown> = {};

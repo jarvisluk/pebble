@@ -223,16 +223,25 @@ func TestIntersectPermissionMode(t *testing.T) {
 		want string
 	}{
 		{"auto", "auto", "auto"},
-		{"auto", "edit", "edit"},
 		{"auto", "ask", "ask"},
 		{"auto", "plan", "plan"},
+		{"ask", "auto", "ask"},
+		{"ask", "plan", "plan"},
+		{"plan", "auto", "plan"},
+		{"plan", "ask", "plan"},
+		// Legacy "edit" backward compatibility -> normalized to "ask".
+		{"auto", "edit", "ask"},
+		{"edit", "auto", "ask"},
 		{"edit", "ask", "ask"},
 		{"ask", "edit", "ask"},
-		{"plan", "auto", "plan"},
+		{"edit", "edit", "ask"},
 		{"edit", "plan", "plan"},
+		{"plan", "edit", "plan"},
 		{"", "ask", "ask"},
+		{"", "edit", "ask"},
 		{"auto", "", "auto"},
 		{"auto", "invalid", "plan"},
+		{"invalid", "auto", "ask"},
 	}
 	for _, tc := range cases {
 		if got := IntersectPermissionMode(tc.req, tc.ceil); got != tc.want {
@@ -259,7 +268,7 @@ func TestWSHandshakeStreamingApprovalsAndCancel(t *testing.T) {
 	fake := &fakeRemoteHarness{
 		kind: "opencode",
 		caps: harness.PermissionCapabilities{
-			Modes:               []string{config.PermissionModeAuto, config.PermissionModeEdit, config.PermissionModeAsk, config.PermissionModePlan},
+			Modes:               []string{config.PermissionModeAuto, config.PermissionModeAsk, config.PermissionModePlan},
 			InteractiveApproval: true,
 			SupportsAllowAlways: true,
 		},

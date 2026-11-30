@@ -272,14 +272,49 @@ internal fun PebbleStore.harnessInfoImpl(id: String?): HarnessInfo? {
     return settings?.harnesses?.firstOrNull { it.id == id }
 }
 
-internal fun PebbleStore.supportedPermissionModesImpl(harnessId: String?): List<String> =
-    harnessInfo(harnessId)?.supportedModes ?: listOf("auto")
+internal val CANONICAL_PERMISSION_MODES: List<String> = listOf("auto", "ask", "plan")
 
-internal fun PebbleStore.clampPermissionModeImpl(raw: String?, harnessId: String?): String {
-    val modes = supportedPermissionModes(harnessId)
-    val cur = raw?.trim().orEmpty()
+internal fun normalizePermissionMode(raw: String?): String {
+    val cur = raw?.trim()?.lowercase().orEmpty()
+    return if (cur == "edit") "ask" else cur
+}
+
+internal fun normalizeSupportedPermissionModes(rawModes: List<String>?): List<String> {
+    if (rawModes.isNullOrEmpty()) return CANONICAL_PERMISSION_MODES
+    val seen = LinkedHashSet<String>()
+    for (raw in rawModes) {
+        val m = normalizePermissionMode(raw)
+        if (m.isNotEmpty()) seen.add(m)
+    }
+    return if (seen.isEmpty()) CANONICAL_PERMISSION_MODES else seen.toList()
+}
+
+internal fun supportedPermissionModesFor(settings: SettingsData?, harnessId: String?): List<String> {
+    if (harnessId.isNullOrEmpty()) return CANONICAL_PERMISSION_MODES
+    val info = settings?.harnesses?.firstOrNull { it.id == harnessId } ?: return CANONICAL_PERMISSION_MODES
+    return info.supportedModes
+}
+
+internal fun clampPermissionModeFor(raw: String?, settings: SettingsData?, harnessId: String?): String {
+    val modes = supportedPermissionModesFor(settings, harnessId)
+    val cur = normalizePermissionMode(raw)
     if (cur.isNotEmpty() && cur in modes) return cur
     return if ("auto" in modes) "auto" else modes.firstOrNull() ?: "auto"
+}
+
+internal fun PebbleStore.supportedPermissionModesImpl(harnessId: String?): List<String> =
+    supportedPermissionModesFor(settings, harnessId)
+
+internal fun PebbleStore.clampPermissionModeImpl(raw: String?, harnessId: String?): String =
+    clampPermissionModeFor(raw, settings, harnessId)
+
+internal fun PebbleStore.permissionModeLabelImpl(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val mode = normalizePermissionMode(trimmed)
+    val key = "permMode_$mode"
+    val localized = t(key)
+    return if (localized == key) trimmed else localized
 }
 
 internal suspend fun PebbleStore.replyApprovalImpl(id: String, decision: String, optionId: String? = null, reason: String? = null) {
