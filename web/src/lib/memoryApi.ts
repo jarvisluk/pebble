@@ -11,7 +11,7 @@ import type {
   MemoryStatusFilter,
   MemoryReindexResponse,
 } from '../types';
-import { api } from './api';
+import { api } from './api.ts';
 
 export const MEMORY_KINDS: readonly [MemoryKind, string][] = [
   ['fact', 'kindFact'],

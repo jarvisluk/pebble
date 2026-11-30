@@ -1,4 +1,4 @@
-import { hashStr, normalizeBotAvatar } from './theme';
+import { hashStr, normalizeBotAvatar } from './theme.ts';
 
 const PEBBLE_VARIANT_SEEDS: Record<string, string> = {
   'pebble-1': 'pebble-v6',
