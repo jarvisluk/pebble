@@ -215,11 +215,19 @@ func (h *PiHarness) proc(opts RunOptions, sessionID string) (*piProc, func(), er
 
 func (h *PiHarness) startProc(opts RunOptions, sessionID string, ephemeral bool) (*piProc, error) {
 	bot := opts.Bot
-	if err := h.writePiMCPConfig(bot.Workspace, opts); err != nil {
-		return nil, err
+	if !opts.ProbeMode {
+		if err := h.writePiMCPConfig(bot.Workspace, opts); err != nil {
+			return nil, err
+		}
 	}
 	// --approve trusts the workspace's .pi/mcp.json for this run.
-	args := []string{"--mode", "rpc", "--approve"}
+	args := []string{"--mode", "rpc"}
+	if opts.ProbeMode {
+		// Isolate probe turns from tools, MCP servers, and ~/.pi/agent/sessions/.
+		args = append(args, "--no-tools", "--no-mcp", "--session-dir", filepath.Join(bot.Workspace, ".pi-sessions"))
+	} else {
+		args = append(args, "--approve")
+	}
 	if ephemeral {
 		args = append(args, "--no-session")
 	} else {
@@ -228,7 +236,7 @@ func (h *PiHarness) startProc(opts RunOptions, sessionID string, ephemeral bool)
 	if bot.Model != "" {
 		args = append(args, "--model", bot.Model)
 	}
-	if opts.PlatformInstructionsPath != "" {
+	if !opts.ProbeMode && opts.PlatformInstructionsPath != "" {
 		if info, err := os.Stat(opts.PlatformInstructionsPath); err == nil && !info.IsDir() {
 			args = append(args, "--append-system-prompt", opts.PlatformInstructionsPath)
 		}
@@ -442,8 +450,12 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 					partial.Model = mod
 				}
 				if u := m.Usage; u != nil {
-					usage.RecordStep(u.Input, u.Output, u.CacheRead, u.CacheWrite)
-					usage.CostUSD += u.Cost.Total
+					if m.Stop != "error" && m.Stop != "aborted" && (u.Input > 0 || u.Output > 0 || u.CacheRead > 0 || u.CacheWrite > 0) {
+						usage.RecordStep(u.Input, u.Output, u.CacheRead, u.CacheWrite)
+					}
+					if u.Cost.Total > 0 {
+						usage.CostUSD += u.Cost.Total
+					}
 				}
 			case "extension_ui_request":
 				switch evt.Method {

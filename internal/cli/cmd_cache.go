@@ -144,6 +144,9 @@ func runCacheCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 			path += "?" + enc
 		}
 		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapCacheRead, "cache stats"); err != nil {
+			return err
+		}
 		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
 		if err != nil {
 			return err

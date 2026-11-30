@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
@@ -82,10 +83,16 @@ func (u Usage) TotalInputTokens() int {
 }
 
 // ContextTokens returns the true single-step prompt size at the end of the turn
-// (LastStep when per-step usage was captured, falling back to TotalInputTokens).
+// (LastStep when per-step usage was captured, falling back to TotalInputTokens
+// only when the usage is NOT a multi-step aggregated sum). Returning 0 for
+// AggregatedOnly turns without per-step usage prevents multi-step cumulative
+// sums from inflating context size by 2x-15x and triggering false rotations.
 func (u Usage) ContextTokens() int {
 	if u.LastStep != nil {
 		return u.LastStep.totalInputTokens(u.InputIncludesCache)
+	}
+	if u.AggregatedOnly {
+		return 0
 	}
 	return u.TotalInputTokens()
 }
@@ -177,7 +184,11 @@ type RunOptions struct {
 	// turn returns) while still honoring SessionID persistence/resume. Used by
 	// multi-turn isolated probes so they never leak idle processes or pollute a
 	// real bot's process pool.
-	NoPool                   bool
+	NoPool bool
+	// ProbeMode marks an isolated active prompt-cache probe turn. Harnesses use
+	// this to disable built-in tools/MCP servers, skip workspace skill bridging,
+	// and isolate temporary session storage so probes stay minimal and clean.
+	ProbeMode bool
 	PermissionMode           string
 	PlatformInstructionsPath string
 	// MCPCommand/MCPEnv describe the bot-hub MCP server for harnesses that
@@ -288,16 +299,11 @@ func splitProviderModel(raw string) (provider, model string) {
 // host (including port if specified) so proxies/relays map to distinct cache
 // profiles; otherwise it returns defaultProvider.
 func providerFromBaseURL(envKey, defaultProvider, defaultDomain string, envMaps ...map[string]string) string {
-	var raw string
-	for _, m := range envMaps {
-		if m == nil {
-			continue
-		}
-		if v := strings.TrimSpace(m[envKey]); v != "" {
-			raw = v
-			break
-		}
-	}
+	return providerFromURLValue(lookupEnvMaps(envKey, envMaps...), defaultProvider, defaultDomain)
+}
+
+func providerFromURLValue(raw, defaultProvider, defaultDomain string) string {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return defaultProvider
 	}
@@ -310,6 +316,178 @@ func providerFromBaseURL(envKey, defaultProvider, defaultDomain string, envMaps 
 		return defaultProvider
 	}
 	return host
+}
+
+func lookupEnvMaps(key string, envMaps ...map[string]string) string {
+	for _, m := range envMaps {
+		if m == nil {
+			continue
+		}
+		if v := strings.TrimSpace(m[key]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isTruthyEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// ProviderFromEnv derives the canonical upstream provider for a harness using
+// bot/extra env vars and (when unset) CLI config files (~/.claude/settings.json
+// or ~/.codex/config.toml), ensuring custom gateways, Bedrock, and Vertex never
+// collide with official provider cache profiles.
+func ProviderFromEnv(harnessKind string, envMaps ...map[string]string) string {
+	switch strings.ToLower(strings.TrimSpace(harnessKind)) {
+	case "claude":
+		return claudeProviderFromEnv(envMaps...)
+	case "codex":
+		return codexProviderFromEnv(envMaps...)
+	default:
+		return ""
+	}
+}
+
+func claudeConfigDir(envMaps ...map[string]string) string {
+	if dir := lookupEnvMaps("CLAUDE_CONFIG_DIR", envMaps...); dir != "" {
+		return dir
+	}
+	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
+		return dir
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".claude")
+	}
+	return ""
+}
+
+func claudeProviderFromEnv(envMaps ...map[string]string) string {
+	if isTruthyEnv(lookupEnvMaps("CLAUDE_CODE_USE_BEDROCK", envMaps...)) {
+		return "bedrock"
+	}
+	if isTruthyEnv(lookupEnvMaps("CLAUDE_CODE_USE_VERTEX", envMaps...)) {
+		return "vertex"
+	}
+	if raw := lookupEnvMaps("ANTHROPIC_BASE_URL", envMaps...); raw != "" {
+		return providerFromURLValue(raw, "anthropic", "anthropic.com")
+	}
+	// Fall back to ~/.claude/settings.json (or $CLAUDE_CONFIG_DIR/settings.json) env overrides.
+	if cfgDir := claudeConfigDir(envMaps...); cfgDir != "" {
+		if raw, err := os.ReadFile(filepath.Join(cfgDir, "settings.json")); err == nil {
+			var doc struct {
+				Env map[string]string `json:"env"`
+			}
+			if json.Unmarshal(raw, &doc) == nil && len(doc.Env) > 0 {
+				if isTruthyEnv(doc.Env["CLAUDE_CODE_USE_BEDROCK"]) {
+					return "bedrock"
+				}
+				if isTruthyEnv(doc.Env["CLAUDE_CODE_USE_VERTEX"]) {
+					return "vertex"
+				}
+				if base := strings.TrimSpace(doc.Env["ANTHROPIC_BASE_URL"]); base != "" {
+					return providerFromURLValue(base, "anthropic", "anthropic.com")
+				}
+			}
+		}
+	}
+	return "anthropic"
+}
+
+func codexConfigDir(envMaps ...map[string]string) string {
+	if dir := lookupEnvMaps("CODEX_HOME", envMaps...); dir != "" {
+		return dir
+	}
+	if dir := strings.TrimSpace(os.Getenv("CODEX_HOME")); dir != "" {
+		return dir
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".codex")
+	}
+	return ""
+}
+
+func codexProviderFromEnv(envMaps ...map[string]string) string {
+	if raw := lookupEnvMaps("OPENAI_BASE_URL", envMaps...); raw != "" {
+		return providerFromURLValue(raw, "openai", "openai.com")
+	}
+	// Fall back to ~/.codex/config.toml (or $CODEX_HOME/config.toml) model_provider/base_url.
+	if cfgDir := codexConfigDir(envMaps...); cfgDir != "" {
+		if raw, err := os.ReadFile(filepath.Join(cfgDir, "config.toml")); err == nil {
+			if prov := parseCodexConfigProvider(string(raw)); prov != "" {
+				return prov
+			}
+		}
+	}
+	return "openai"
+}
+
+// parseCodexConfigProvider inspects Codex's config.toml for a non-default
+// model_provider or [model_providers.<id>] base_url.
+func parseCodexConfigProvider(content string) string {
+	var (
+		section       string
+		modelProvider string
+		baseURLs      = make(map[string]string)
+	)
+	for _, rawLine := range strings.Split(strings.TrimPrefix(content, "\ufeff"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.TrimSpace(line[1 : len(line)-1])
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		if idx := strings.Index(val, "#"); idx >= 0 && !strings.HasPrefix(val, `"`) && !strings.HasPrefix(val, `'`) {
+			val = strings.TrimSpace(val[:idx])
+		}
+		val = strings.Trim(val, `"'`)
+		if section == "" && key == "model_provider" && val != "" {
+			modelProvider = val
+		} else if strings.HasPrefix(section, "model_providers.") && key == "base_url" && val != "" {
+			provID := strings.TrimPrefix(section, "model_providers.")
+			provID = strings.Trim(provID, `"'`)
+			baseURLs[provID] = val
+		}
+	}
+	if modelProvider == "" {
+		return ""
+	}
+	if base := baseURLs[modelProvider]; base != "" {
+		return providerFromURLValue(base, strings.ToLower(modelProvider), "openai.com")
+	}
+	return strings.ToLower(modelProvider)
+}
+
+// acpInputIncludesCache infers whether an ACP usage payload's inputTokens already
+// includes cachedReadTokens by comparing totalTokens against inclusive vs exclusive sums.
+func acpInputIncludesCache(totalTokens, inputTokens, outputTokens, cachedRead, cachedWrite int) bool {
+	if totalTokens <= 0 || cachedRead <= 0 {
+		return false
+	}
+	incl := inputTokens + outputTokens
+	excl := inputTokens + cachedRead + cachedWrite + outputTokens
+	diffIncl := totalTokens - incl
+	if diffIncl < 0 {
+		diffIncl = -diffIncl
+	}
+	diffExcl := totalTokens - excl
+	if diffExcl < 0 {
+		diffExcl = -diffExcl
+	}
+	return diffIncl < diffExcl
 }
 
 // ParseSlashCommand extracts a leading "/<name> [args]" from the first line of prompt.

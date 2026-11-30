@@ -72,7 +72,9 @@ export const ContextStatsCard: React.FC<ContextStatsCardProps> = ({ active, lang
   const kpiSaved = stats
     ? stats.totalSavedTokens > 0
       ? formatTokenCount(stats.totalSavedTokens)
-      : '0'
+      : stats.totalSavedTokens < 0
+        ? `-${formatTokenCount(Math.abs(stats.totalSavedTokens))}`
+        : '0'
     : '—';
 
   const rotations: ContextRotationRecord[] = Array.isArray(stats?.recentRotations)

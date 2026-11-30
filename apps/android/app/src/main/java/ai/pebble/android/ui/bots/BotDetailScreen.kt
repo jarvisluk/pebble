@@ -315,10 +315,10 @@ fun BotDetailScreen(
             }
 
             val detailBot = store.bots.firstOrNull { it.id == botId }
-            val detailThermal = if (store.showContextStatsInChat) {
+            val detailThermal = if (store.showContextStatsInChatFor(botId, detailBot?.sessionContext)) {
                 rememberContextThermal(
                     session = detailBot?.session,
-                    fallbackTtlSec = store.settings?.sessionContext?.fallbackTtlSec ?: 300,
+                    fallbackTtlSec = store.effectiveFallbackTtlSecFor(botId, detailBot?.sessionContext),
                 )
             } else {
                 null

@@ -333,14 +333,14 @@ func ValidateSessionContextConfig(sc *SessionContextConfig) error {
 	if sc.RecentMessages != nil && (*sc.RecentMessages < 0 || *sc.RecentMessages > MaxSessionRecentMessages) {
 		return fmt.Errorf("sessionContext recentMessages must be between 0 and %d", MaxSessionRecentMessages)
 	}
-	if sc.MinRotateTokens < 0 {
-		return errors.New("sessionContext minRotateTokens must be >= 0")
+	if sc.MinRotateTokens < 0 || sc.MinRotateTokens > MaxSessionMinRotateTokens {
+		return fmt.Errorf("sessionContext minRotateTokens must be between 0 and %d", MaxSessionMinRotateTokens)
 	}
-	if sc.SeedMaxChars < 0 {
-		return errors.New("sessionContext seedMaxChars must be >= 0")
+	if sc.SeedMaxChars < 0 || sc.SeedMaxChars > MaxSessionSeedMaxChars {
+		return fmt.Errorf("sessionContext seedMaxChars must be between 0 and %d", MaxSessionSeedMaxChars)
 	}
-	if sc.FallbackTTLSec < 0 {
-		return errors.New("sessionContext fallbackTtlSec must be >= 0")
+	if sc.FallbackTTLSec < 0 || sc.FallbackTTLSec > MaxSessionFallbackTTLSec {
+		return fmt.Errorf("sessionContext fallbackTtlSec must be between 0 and %d", MaxSessionFallbackTTLSec)
 	}
 	return nil
 }

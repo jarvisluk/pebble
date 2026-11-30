@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 )
@@ -151,10 +152,9 @@ func (s *Store) CompleteContextRotationByNewSession(newSessionID string, actualF
 		return nil, err
 	}
 
+	// Record honest net delta (negative if a rotation unexpectedly increased Turn-1 context)
+	// so losing rotations are never masked as zero.
 	saved := rec.PrevContextTokens - actualFirstTurnContextTokens
-	if saved < 0 {
-		saved = 0
-	}
 	completedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.Exec(`
 		UPDATE context_rotations
@@ -171,6 +171,57 @@ func (s *Store) CompleteContextRotationByNewSession(newSessionID string, actualF
 	rec.SavedTokens = saved
 	rec.CompletedAt = completedAt
 	return &rec, nil
+}
+
+// EmpiricalColdStartBaseTokens estimates a bot's (or harness's) real cold-start
+// baseline tokens (harness system prompt + built-in tools + PEBBLE.md + MCP
+// schemas + AGENTS.md + user global config) from recent completed rotations by
+// subtracting the estimated variable seed+memory portion from actual Turn-1 context.
+// Returns 0 when no completed rotations exist yet.
+func (s *Store) EmpiricalColdStartBaseTokens(botID, harnessKind string) int {
+	query := func(where string, arg string) []int {
+		rows, err := s.db.Query(`
+			SELECT actual_first_turn_context_tokens, seed_chars, memory_snapshot_chars
+			FROM context_rotations
+			WHERE completed_at != '' AND actual_first_turn_context_tokens > 0 AND `+where+`
+			ORDER BY created_at DESC
+			LIMIT 7
+		`, arg)
+		if err != nil {
+			return nil
+		}
+		defer rows.Close()
+		var vals []int
+		for rows.Next() {
+			var actual, seedChars, memChars int
+			if rows.Scan(&actual, &seedChars, &memChars) == nil && actual > 0 {
+				varEst := (seedChars + memChars) / 3
+				base := actual - varEst
+				if base < 1000 {
+					base = actual / 2
+				}
+				if base > 0 {
+					vals = append(vals, base)
+				}
+			}
+		}
+		return vals
+	}
+
+	var samples []int
+	if b := strings.TrimSpace(botID); b != "" {
+		samples = query(`bot_id = ?`, b)
+	}
+	if len(samples) == 0 {
+		if h := strings.ToLower(strings.TrimSpace(harnessKind)); h != "" {
+			samples = query(`LOWER(harness) = ?`, h)
+		}
+	}
+	if len(samples) == 0 {
+		return 0
+	}
+	sort.Ints(samples)
+	return samples[len(samples)/2]
 }
 
 // GetContextStats aggregates passive prompt-cache hit rates and session rotation
@@ -194,11 +245,16 @@ func (s *Store) GetContextStats(botID string, days, limit int) (*ContextStatsSum
 		RecentRotations: []ContextRotationRecord{},
 	}
 
+	obsWhere := `source = 'passive' AND created_at >= ?`
+	obsArgs := []any{cutoff}
+	if botID != "" {
+		obsWhere += ` AND bot_id = ?`
+		obsArgs = append(obsArgs, botID)
+	}
 	if err := s.db.QueryRow(`
 		SELECT COUNT(*), COALESCE(SUM(CASE WHEN hit != 0 THEN 1 ELSE 0 END), 0)
 		FROM cache_window_observations
-		WHERE source = 'passive' AND created_at >= ?
-	`, cutoff).Scan(&summary.CacheEvalCount, &summary.CacheHitCount); err != nil {
+		WHERE `+obsWhere, obsArgs...).Scan(&summary.CacheEvalCount, &summary.CacheHitCount); err != nil {
 		return nil, err
 	}
 	if summary.CacheEvalCount > 0 {

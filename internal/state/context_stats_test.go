@@ -154,7 +154,7 @@ func TestContextRotationsStatsAndMessageFields(t *testing.T) {
 		t.Fatalf("missing expected messages in ListMessages: m0=%v divider=%v", foundM0, foundDivider)
 	}
 
-	// Insert second rotation (different bot, actual >= prev -> saved clamped to 0) + passive/probe obs.
+	// Insert second rotation (different bot, actual > prev -> honest negative saved_tokens) + passive/probe obs.
 	rot2 := ContextRotationRecord{
 		BotID:             "helper",
 		OldSessionID:      "ses_h1",
@@ -166,21 +166,32 @@ func TestContextRotationsStatsAndMessageFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	comp2, err := store.CompleteContextRotationByNewSession("ses_h2", 22000)
-	if err != nil || comp2 == nil || comp2.SavedTokens != 0 {
-		t.Fatalf("expected saved_tokens clamped to 0 when actual > prev, got %+v err=%v", comp2, err)
+	if err != nil || comp2 == nil || comp2.SavedTokens != -2000 {
+		t.Fatalf("expected honest negative saved_tokens=-2000 when actual > prev, got %+v err=%v", comp2, err)
 	}
 
-	// Add passive observations (3 hits, 1 miss -> 0.75) and 1 probe observation (must be ignored by stats).
+	// Add passive observations (coder: 2 hits, 0 miss -> 1.0; helper: 1 hit, 1 miss -> 0.5; all: 3/4 -> 0.75)
+	// plus 1 probe observation (must be ignored by stats).
 	now := time.Now().UTC()
-	for i, hit := range []bool{true, true, true, false} {
+	obsSpecs := []struct {
+		botID string
+		hit   bool
+	}{
+		{"coder", true},
+		{"coder", true},
+		{"helper", true},
+		{"helper", false},
+	}
+	for i, sp := range obsSpecs {
 		if _, err := store.AppendCacheWindowObservation(CacheWindowObservation{
 			ProfileKey: "claude::anthropic::claude-sonnet-4-5",
+			BotID:      sp.botID,
 			Harness:    "claude",
 			Provider:   "anthropic",
 			Model:      "claude-sonnet-4-5",
 			Source:     "passive",
 			IdleSec:    60 * (i + 1),
-			Hit:        hit,
+			Hit:        sp.hit,
 			CreatedAt:  now.Add(-time.Duration(i) * time.Minute).Format(time.RFC3339Nano),
 		}); err != nil {
 			t.Fatal(err)
@@ -206,7 +217,7 @@ func TestContextRotationsStatsAndMessageFields(t *testing.T) {
 	if allStats.CacheEvalCount != 4 || allStats.CacheHitCount != 3 || allStats.TotalCacheHitRate != 0.75 {
 		t.Fatalf("unexpected cache hit rate stats: %+v", allStats)
 	}
-	if allStats.RotationCount != 2 || allStats.CompletedRotationCount != 2 || allStats.TotalSavedTokens != 35500 || allStats.AvgFirstTurnContextTokens != 18250 {
+	if allStats.RotationCount != 2 || allStats.CompletedRotationCount != 2 || allStats.TotalSavedTokens != 33500 || allStats.AvgFirstTurnContextTokens != 18250 {
 		t.Fatalf("unexpected rotation aggregate stats: %+v", allStats)
 	}
 	if len(allStats.RecentRotations) != 2 || allStats.RecentRotations[0].BotID != "helper" || allStats.RecentRotations[1].BotID != "coder" {
@@ -217,7 +228,52 @@ func TestContextRotationsStatsAndMessageFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if coderStats.RotationCount != 1 || coderStats.TotalSavedTokens != 35500 || len(coderStats.RecentRotations) != 1 {
+	if coderStats.RotationCount != 1 || coderStats.TotalSavedTokens != 35500 || len(coderStats.RecentRotations) != 1 ||
+		coderStats.CacheEvalCount != 2 || coderStats.CacheHitCount != 2 || coderStats.TotalCacheHitRate != 1.0 {
 		t.Fatalf("unexpected bot-filtered stats: %+v", coderStats)
+	}
+
+	if base := store.EmpiricalColdStartBaseTokens("coder", "claude"); base != 11500 {
+		t.Fatalf("EmpiricalColdStartBaseTokens(coder) = %d, want 11500 (14500 - (6000+3000)/3)", base)
+	}
+}
+
+func TestRecentContextMessagesBeforeAndDividerOrdering(t *testing.T) {
+	store, err := NewStore(filepath.Join(t.TempDir(), "pebble.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	_, _ = store.AppendMessage(ChatMessage{BotID: "b1", SessionID: "s1", Turn: 1, Role: "user", From: "user", Text: "msg 1"})
+	_, _ = store.AppendMessage(ChatMessage{BotID: "b1", SessionID: "s1", Turn: 1, Role: "assistant", From: "routine:daily", Text: "routine output"})
+	_, _ = store.AppendMessage(ChatMessage{BotID: "b1", SessionID: "s1", Turn: 1, Role: "assistant", From: "bot:b1", Text: "reply 1"})
+	userA, _ := store.AppendMessage(ChatMessage{BotID: "b1", SessionID: "s2", Turn: 1, Role: "user", From: "user", Text: "msg A"})
+	_, _ = store.AppendMessage(ChatMessage{BotID: "b1", SessionID: "s2", Turn: 2, Role: "user", From: "user", Text: "queued future msg B"})
+	divider, _ := store.AppendMessage(ChatMessage{BotID: "b1", SessionID: "s2", Turn: 0, Role: "context_rotation", From: "system", Text: ""})
+
+	seedMsgs, err := store.RecentContextMessagesBefore("b1", 10, userA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seedMsgs) != 2 || seedMsgs[0].Text != "msg 1" || seedMsgs[1].Text != "reply 1" {
+		t.Fatalf("expected only [msg 1, reply 1] (excluding routine and future msg B), got %+v", seedMsgs)
+	}
+
+	listed, err := store.ListMessages("b1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	divIdx, userAIdx := -1, -1
+	for i, m := range listed {
+		if m.ID == divider.ID {
+			divIdx = i
+		}
+		if m.ID == userA.ID {
+			userAIdx = i
+		}
+	}
+	if divIdx < 0 || userAIdx < 0 || divIdx >= userAIdx {
+		t.Fatalf("expected rotation divider (idx=%d) before userA (idx=%d)", divIdx, userAIdx)
 	}
 }

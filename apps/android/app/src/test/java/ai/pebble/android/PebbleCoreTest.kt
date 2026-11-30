@@ -643,7 +643,8 @@ class PebbleCoreTest {
         assertEquals(131400, rot.effectiveSavedTokens())
         val pendingRot = rot.copy(actualFirstTurnContextTokens = 0, savedTokens = 0)
         assertEquals(9800, pendingRot.effectiveNewContextTokens())
-        assertEquals(132200, pendingRot.effectiveSavedTokens())
+        // Pending Turn-0 rotations must NOT claim savings until actualFirstTurnContextTokens > 0.
+        assertEquals(0, pendingRot.effectiveSavedTokens())
 
         val rotMsg = HubJson.decodeFromString<ChatMessage>(
             """
@@ -686,6 +687,8 @@ class PebbleCoreTest {
         }
         assertEquals(listOf("18.4K ctx", "91% cached"), formatReplyContextMeta(fakeT, replyMsg))
         assertEquals(listOf("18.4K ctx", "cold"), formatReplyContextMeta(fakeT, replyMsg.copy(cacheHitRate = 0.0)))
+        // AggregatedOnly turns clear cacheHitRate on the server; client must NOT fabricate hit% from cacheReadTokens.
+        assertEquals(listOf("18.4K ctx"), formatReplyContextMeta(fakeT, replyMsg.copy(cacheHitRate = null)))
 
         assertEquals("0", formatCompactTokens(0))
         assertEquals("950", formatCompactTokens(950))

@@ -19,10 +19,11 @@ import (
 // stream-json over stdin/stdout. The process is restarted (resuming the
 // session) when the model changes, the session is reset, or it dies.
 type ClaudeHarness struct {
-	binary   string
-	mu       sync.Mutex
-	pool     procPool[*claudeProc]
-	cmdCache map[string][]SlashCommand
+	binary        string
+	mu            sync.Mutex
+	pool          procPool[*claudeProc]
+	cmdCache      map[string][]SlashCommand
+	probeSessions map[string]string // sessionID -> probe workspace dir (only populated for ProbeMode)
 }
 
 type claudeProc struct {
@@ -41,11 +42,13 @@ type claudeUsage struct {
 }
 
 type claudeEvent struct {
-	Type          string   `json:"type"`
-	Subtype       string   `json:"subtype"`
-	SessionID     string   `json:"session_id"`
-	Model         string   `json:"model"`
-	SlashCommands []string `json:"slash_commands"`
+	Type            string   `json:"type"`
+	Subtype         string   `json:"subtype"`
+	SessionID       string   `json:"session_id"`
+	Model           string   `json:"model"`
+	ParentToolUseID string   `json:"parent_tool_use_id"`
+	IsSidechain     bool     `json:"isSidechain"`
+	SlashCommands   []string `json:"slash_commands"`
 	Skills        []string `json:"skills"`
 	RequestID     string   `json:"request_id"`
 	Request       *struct {
@@ -208,22 +211,57 @@ func (h *ClaudeHarness) proc(opts RunOptions) (*claudeProc, func(), error) {
 	)
 }
 
+// CleanupSession removes temporary session JSONL artifacts for isolated probe sessions.
+// Only sessions explicitly recorded under ProbeMode (in pebble-cache-probe-* temp dirs)
+// are eligible, so user workspaces are never touched.
+func (h *ClaudeHarness) CleanupSession(_ context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	h.mu.Lock()
+	workDir := ""
+	if h.probeSessions != nil {
+		workDir = h.probeSessions[sessionID]
+		delete(h.probeSessions, sessionID)
+	}
+	h.mu.Unlock()
+	if workDir == "" || !strings.Contains(filepath.Base(workDir), "pebble-cache-probe-") {
+		return nil
+	}
+	cfgDir := claudeConfigDir()
+	if cfgDir == "" {
+		return nil
+	}
+	// Claude Code encodes workspace paths under ~/.claude/projects/<path-with-slashes-replaced-by-dashes>.
+	encoded := strings.NewReplacer("/", "-", "\\", "-", ".", "-").Replace(filepath.Clean(workDir))
+	if encoded == "" {
+		return nil
+	}
+	projDir := filepath.Join(cfgDir, "projects", encoded)
+	_ = os.Remove(filepath.Join(projDir, sessionID+".jsonl"))
+	_ = os.Remove(projDir) // removes only if empty
+	return nil
+}
+
 func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc, error) {
 	bot := opts.Bot
 	mode := EffectivePermissionMode(opts)
-	needPromptTool := mode != config.PermissionModeAuto
+	needPromptTool := mode != config.PermissionModeAuto && !opts.ProbeMode
 
-	// Claude Code reads CLAUDE.md; bridge _shared/PEBBLE.md and @AGENTS.md
-	// unless the user already customized CLAUDE.md (auto-migrating legacy BOT_HUB.md bridge).
-	claudeMD := filepath.Join(bot.Workspace, "CLAUDE.md")
-	const (
-		wantClaudeMD   = "@_shared/" + config.PlatformInstructionsFilename + "\n@AGENTS.md\n"
-		legacyClaudeMD = "@_shared/" + config.LegacyPlatformInstructionsFilename + "\n@AGENTS.md\n"
-	)
-	if cur, err := os.ReadFile(claudeMD); os.IsNotExist(err) || (err == nil && (string(cur) == "@AGENTS.md\n" || string(cur) == legacyClaudeMD)) {
-		_ = os.WriteFile(claudeMD, []byte(wantClaudeMD), 0o644)
+	if !opts.ProbeMode {
+		// Claude Code reads CLAUDE.md; bridge _shared/PEBBLE.md and @AGENTS.md
+		// unless the user already customized CLAUDE.md (auto-migrating legacy BOT_HUB.md bridge).
+		claudeMD := filepath.Join(bot.Workspace, "CLAUDE.md")
+		const (
+			wantClaudeMD   = "@_shared/" + config.PlatformInstructionsFilename + "\n@AGENTS.md\n"
+			legacyClaudeMD = "@_shared/" + config.LegacyPlatformInstructionsFilename + "\n@AGENTS.md\n"
+		)
+		if cur, err := os.ReadFile(claudeMD); os.IsNotExist(err) || (err == nil && (string(cur) == "@AGENTS.md\n" || string(cur) == legacyClaudeMD)) {
+			_ = os.WriteFile(claudeMD, []byte(wantClaudeMD), 0o644)
+		}
+		_ = config.EnsureClaudeWorkspaceSkill(bot.Workspace)
 	}
-	_ = config.EnsureClaudeWorkspaceSkill(bot.Workspace)
 
 	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"}
 	if bot.Model != "" {
@@ -238,7 +276,11 @@ func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc,
 	if needPromptTool {
 		args = append(args, "--permission-prompt-tool", "stdio")
 	}
-	if len(opts.MCPCommand) > 0 {
+	if opts.ProbeMode {
+		// Isolate probe turns from user global MCP servers and built-in tools so
+		// probes stay minimal (~5k tokens) and cannot invoke multi-step tool calls.
+		args = append(args, "--mcp-config", `{"mcpServers":{}}`, "--strict-mcp-config", "--tools", "")
+	} else if len(opts.MCPCommand) > 0 {
 		mcp, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
 			config.MCPServerName: map[string]any{"command": opts.MCPCommand[0], "args": opts.MCPCommand[1:], "env": opts.MCPEnv},
 		}})
@@ -340,7 +382,7 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 	partial := &TurnResult{
 		BotID:     bot.ID,
 		SessionID: opts.SessionID,
-		Provider:  providerFromBaseURL("ANTHROPIC_BASE_URL", "anthropic", "anthropic.com", opts.ExtraEnv, bot.Env),
+		Provider:  claudeProviderFromEnv(opts.ExtraEnv, bot.Env),
 		Model:     strings.TrimSpace(bot.Model),
 	}
 	var runtimeModel string
@@ -383,6 +425,14 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 			if evt.SessionID != "" {
 				partial.SessionID = evt.SessionID
 				p.sessionID = evt.SessionID
+				if opts.ProbeMode && bot.Workspace != "" {
+					h.mu.Lock()
+					if h.probeSessions == nil {
+						h.probeSessions = make(map[string]string)
+					}
+					h.probeSessions[evt.SessionID] = bot.Workspace
+					h.mu.Unlock()
+				}
 			}
 			switch evt.Type {
 			case "control_request":
@@ -503,23 +553,29 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 				if evt.Message == nil {
 					continue
 				}
-				if m := strings.TrimSpace(evt.Message.Model); m != "" {
-					runtimeModel = m
-					partial.Model = m
-				}
-				if u := evt.Message.Usage; u != nil {
-					key := strings.TrimSpace(evt.Message.ID)
-					if key == "" {
-						key = fmt.Sprintf("__anon_%d", len(stepOrder))
+				// Ignore subagent / sidechain assistant events so spawned helper agents
+				// (e.g. Haiku subagents inside an Opus session) do not overwrite the main
+				// session model or corrupt FirstStep/LastStep context telemetry.
+				isSubagent := strings.TrimSpace(evt.ParentToolUseID) != "" || evt.IsSidechain
+				if !isSubagent {
+					if m := strings.TrimSpace(evt.Message.Model); m != "" {
+						runtimeModel = m
+						partial.Model = m
 					}
-					if _, exists := stepUsages[key]; !exists {
-						stepOrder = append(stepOrder, key)
-					}
-					stepUsages[key] = StepUsage{
-						InputTokens:      u.InputTokens,
-						OutputTokens:     u.OutputTokens,
-						CacheReadTokens:  u.CacheRead,
-						CacheWriteTokens: u.CacheWrite,
+					if u := evt.Message.Usage; u != nil {
+						key := strings.TrimSpace(evt.Message.ID)
+						if key == "" {
+							key = fmt.Sprintf("__anon_%d", len(stepOrder))
+						}
+						if _, exists := stepUsages[key]; !exists {
+							stepOrder = append(stepOrder, key)
+						}
+						stepUsages[key] = StepUsage{
+							InputTokens:      u.InputTokens,
+							OutputTokens:     u.OutputTokens,
+							CacheReadTokens:  u.CacheRead,
+							CacheWriteTokens: u.CacheWrite,
+						}
 					}
 				}
 				for _, c := range evt.Message.Content {

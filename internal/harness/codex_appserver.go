@@ -22,10 +22,14 @@ type codexAppProc struct {
 	binary       string
 	workspace    string
 	threadID     string
-	model        string
-	appliedModel string
-	provider     string
-	nextID       atomic.Int64
+	model              string
+	appliedModel       string
+	provider           string
+	hasTotalBaseline   bool
+	prevTotalInput     int
+	prevTotalOutput    int
+	prevTotalCacheRead int
+	nextID             atomic.Int64
 	turnMu      sync.Mutex
 	turnCtx     context.Context
 	turnOpts    RunOptions

@@ -141,6 +141,7 @@ type Hub struct {
 	probeRunner       *hubProbeRunner
 	probeJobsMu       sync.Mutex
 	probeJobs         map[string]CacheProbeJob
+	probeRuns         map[string]*activeHubProbe
 	probeOptsOverride func() cachewindow.ProbeOptions
 	nowFunc           func() time.Time
 }
@@ -204,6 +205,7 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		inboundAtts:        make(map[string]inboundAttEntry),
 		latestStages:       make(map[string]*state.StageRef),
 		probeJobs:          make(map[string]CacheProbeJob),
+		probeRuns:          make(map[string]*activeHubProbe),
 		push:               push.NewManager(cfg, store),
 	}
 	h.probeRunner = newHubProbeRunner(h)

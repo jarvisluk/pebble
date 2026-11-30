@@ -109,6 +109,8 @@ type TurnRecordUpdate struct {
 	CacheReadTokens  int
 	CacheWriteTokens int
 	ContextTokens    int
+	ContextUnknown   bool
+	TouchAt          string
 	IncrementTurn    bool
 }
 

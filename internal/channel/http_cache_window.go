@@ -64,6 +64,8 @@ func (s *HTTPServer) handleStartCacheProbe(w http.ResponseWriter, r *http.Reques
 		switch {
 		case errors.Is(err, cachewindow.ErrProbeAlreadyRunning):
 			status = http.StatusConflict
+		case errors.Is(err, hub.ErrTooManyActiveProbes):
+			status = http.StatusTooManyRequests
 		case errors.Is(err, hub.ErrBotNotFound):
 			status = http.StatusNotFound
 		}

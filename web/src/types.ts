@@ -164,6 +164,8 @@ export interface MessageMedia {
 export interface ChatMessage {
   id: string;
   botId: string;
+  sessionId?: string;
+  turn?: number;
   role: 'user' | 'assistant' | 'bot_out' | 'bot_in' | 'stage' | 'system' | 'context_rotation' | string;
   from?: string;
   to?: string;

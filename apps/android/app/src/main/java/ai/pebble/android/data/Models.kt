@@ -141,6 +141,8 @@ data class MessageMedia(
 data class ChatMessage(
     val id: String,
     val botId: String? = null,
+    val sessionId: String? = null,
+    val turn: Int? = null,
     val role: String,
     val from: String? = null,
     val to: String? = null,

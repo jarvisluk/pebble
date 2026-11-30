@@ -2,10 +2,10 @@ package state
 
 import (
 	"database/sql"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOpenSQLiteMigratesLegacySessionsAndMessagesCacheColumns(t *testing.T) {
@@ -496,8 +496,11 @@ func TestCacheWindowProfileAndObservationCRUDAndPruning(t *testing.T) {
 		t.Fatalf("expected profiles ordered by updated_at DESC, got %+v", list)
 	}
 
-	// Append 215 observations for keyA and 2 for keyB; verify keyA prunes to 200 newest while keyB stays untouched.
-	for i := 1; i <= 215; i++ {
+	// Append MaxCacheWindowObservationsPerProfile+15 observations for keyA and 2 for keyB;
+	// verify keyA prunes to the newest MaxCacheWindowObservationsPerProfile while keyB stays untouched.
+	totalInsert := MaxCacheWindowObservationsPerProfile + 15
+	obsBaseTime := time.Date(2026, 11, 28, 20, 0, 0, 0, time.UTC)
+	for i := 1; i <= totalInsert; i++ {
 		_, err := store.AppendCacheWindowObservation(CacheWindowObservation{
 			ProfileKey:       keyA,
 			Harness:          "pi",
@@ -509,7 +512,7 @@ func TestCacheWindowProfileAndObservationCRUDAndPruning(t *testing.T) {
 			ContextTokens:    10000 + i,
 			CacheReadTokens:  8000,
 			CacheWriteTokens: 500,
-			CreatedAt:        fmt.Sprintf("2026-11-28T20:%02d:%02dZ", i/60, i%60),
+			CreatedAt:        obsBaseTime.Add(time.Duration(i) * time.Second).Format(time.RFC3339),
 		})
 		if err != nil {
 			t.Fatalf("AppendCacheWindowObservation %d: %v", i, err)
@@ -536,8 +539,8 @@ func TestCacheWindowProfileAndObservationCRUDAndPruning(t *testing.T) {
 	if len(obsA) != MaxCacheWindowObservationsPerProfile {
 		t.Fatalf("expected %d pruned observations for keyA, got %d", MaxCacheWindowObservationsPerProfile, len(obsA))
 	}
-	if obsA[0].IdleSec != 215 || obsA[len(obsA)-1].IdleSec != 16 {
-		t.Fatalf("expected newest 200 observations (215..16), got first=%d last=%d", obsA[0].IdleSec, obsA[len(obsA)-1].IdleSec)
+	if obsA[0].IdleSec != totalInsert || obsA[len(obsA)-1].IdleSec != 16 {
+		t.Fatalf("expected newest %d observations (%d..16), got first=%d last=%d", MaxCacheWindowObservationsPerProfile, totalInsert, obsA[0].IdleSec, obsA[len(obsA)-1].IdleSec)
 	}
 
 	obsB, err := store.ListCacheWindowObservations(keyB, 10)

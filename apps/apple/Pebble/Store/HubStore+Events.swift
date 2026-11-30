@@ -40,7 +40,12 @@ extension HubStore {
     func pushIncoming(_ botId: String, _ msg: ChatMessage) {
         var list = msgs[botId] ?? []
         if list.contains(where: { $0.id == msg.id }) { return }
-        list.append(msg)
+        if msg.role == "context_rotation", let sid = msg.sessionId, !sid.isEmpty, (msg.turn ?? 0) == 0,
+           let insertAt = list.firstIndex(where: { $0.sessionId == sid && $0.role != "context_rotation" }) {
+            list.insert(msg, at: insertAt)
+        } else {
+            list.append(msg)
+        }
         msgs[botId] = list
         if msg.role != "system" && msg.role != "context_rotation" {
             last[botId] = msg

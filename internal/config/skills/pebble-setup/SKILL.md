@@ -151,14 +151,15 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
 - **Settings & Models**:
   - `pebble settings get [--fresh]`
   - `pebble settings models [--harness <h>]`
-  - `pebble settings set [--default-harness <h>] [--default-model <m> | --clear-default-model] [--harness-model <h>=<m>] [--clear-harness-model <h>] [--desktop-harness <h> | --clear-desktop-harness] [--desktop-model <m> | --clear-desktop-model] [--shared-user-md "..." | --shared-user-md-file <path>] [--auto-rotate=true|false] [--recent-messages N] [--min-rotate-tokens N] [--fallback-ttl-sec N] [--dry-run] [--force]`
+  - `pebble settings set [--default-harness <h>] [--default-model <m> | --clear-default-model] [--harness-model <h>=<m>] [--clear-harness-model <h>] [--desktop-harness <h> | --clear-desktop-harness] [--desktop-model <m> | --clear-desktop-model] [--shared-user-md "..." | --shared-user-md-file <path>] [--auto-rotate=true|false] [--recent-messages N] [--min-rotate-tokens N] [--seed-max-chars N] [--fallback-ttl-sec N] [--show-context-stats=true|false] [--dry-run] [--force]`
 - **Sessions & Prompt Cache**:
   - `pebble session list [--bot <id|*>] [--query <q>] [--limit N]`
   - `pebble session search <query> [--bot <id|*>] [--limit N] [--before <ts>] [--after <ts>] [--session <sid>] [--max-chars N]`
   - `pebble session recall [--id previous|active|<sid>] [--bot <id>] [--tail N] [--offset N] [--limit N] [--query <q>] [--max-chars N] [--message-id <mid>]`
   - `pebble session rotate [--bot <id>] [--handoff "..."] [--defer=true|false]` (rotate regularly on harnesses without native large-context compression such as `agy` or `dsh`)
   - `pebble cache list`
-  - `pebble cache probe [--harness <h>] [--provider <p>] [--model <m>] [--bot <id>]`
+  - `pebble cache stats [--bot <id>] [--days N] [--limit N]`
+  - `pebble cache probe [--harness <h>] [--provider <p>] [--model <m>] [--bot <id>]` (**manual-only; spends real LLM tokens — NEVER invoke autonomously unless the user explicitly requests a cache probe**)
   - `pebble cache cancel <profileKey>`
   - `pebble cache delete <profileKey>`
 - **Memory**:

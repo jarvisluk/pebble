@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 type turnJob struct {
@@ -150,12 +151,18 @@ func (h *Hub) buildTurnPromptForSession(bot config.BotConfig, prompt string, isF
 			h.lanesMu.RUnlock()
 
 			recentLimit := sc.EffectiveRecentMessages()
+			prev, hasPrev := h.store.LatestArchivedSession(bot.ID)
+			// Only carry recent conversation messages into the fresh session on
+			// automatic cache rotation or cross-host handoff. Explicit /reset and
+			// error-overflow recovery intentionally start clean without re-seeding
+			// up to 28K of prior history.
+			allowRecentSeed := !hasPrev || prev.Status == "cache_rotated"
 			var recentMsgs []state.ChatMessage
-			if recentLimit > 0 {
+			if recentLimit > 0 && allowRecentSeed {
 				recentMsgs = h.loadRecentSeedMessages(bot.ID, recentLimit, excludeMsgID)
 			}
 
-			if prev, ok := h.store.LatestArchivedSession(bot.ID); ok {
+			if hasPrev {
 				details := []string{fmt.Sprintf("%d turns", prev.TurnCount), "status=" + prev.Status}
 				if prev.LastError != "" {
 					details = append(details, fmt.Sprintf("lastError=%q", firstLineSummary(prev.LastError, 120)))
@@ -208,11 +215,7 @@ func (h *Hub) loadRecentSeedMessages(botID string, limit int, excludeMsgID strin
 	if h.store == nil || limit <= 0 {
 		return nil
 	}
-	fetchLimit := limit
-	if excludeMsgID != "" {
-		fetchLimit = limit + 1
-	}
-	raw, err := h.store.RecentContextMessages(botID, fetchLimit)
+	raw, err := h.store.RecentContextMessagesBefore(botID, limit, excludeMsgID)
 	if err != nil || len(raw) == 0 {
 		return nil
 	}
@@ -269,17 +272,18 @@ func formatRecentSeedMessagesWithCount(msgs []state.ChatMessage, maxChars int) (
 		maxChars = config.DefaultSessionSeedMaxChars
 	}
 	header := "[Recent conversation window]"
-	budget := maxChars - len(header) - 1
+	budget := maxChars - utf8.RuneCountInString(header) - 1
 	if budget <= 0 {
 		return "", 0
 	}
 
-	// Keep the newest messages that fit within maxChars, then emit chronologically.
+	// Keep the newest messages that fit within maxChars (measured consistently in runes),
+	// then emit chronologically.
 	var keptRev []string
 	used := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
 		line := formatSeedMessageLine(msgs[i])
-		need := len(line)
+		need := utf8.RuneCountInString(line)
 		if len(keptRev) > 0 {
 			need++ // newline
 		}
@@ -303,22 +307,89 @@ func formatRecentSeedMessagesWithCount(msgs []state.ChatMessage, maxChars int) (
 	return strings.Join(lines, "\n"), len(keptRev)
 }
 
+// estimateTextTokens approximates BPE token counts for mixed ASCII/CJK text.
+// ASCII text averages ~3.6 chars/token while CJK/non-ASCII runes average ~1.3 tokens/rune.
+func estimateTextTokens(s string) int {
+	if s == "" {
+		return 0
+	}
+	var asciiCount, nonASCIICount int
+	for _, r := range s {
+		if r < 0x80 {
+			asciiCount++
+		} else {
+			nonASCIICount++
+		}
+	}
+	est := float64(asciiCount)/3.6 + float64(nonASCIICount)*1.3
+	return int(math.Ceil(est))
+}
+
+// harnessColdStartTokens provides realistic fallback baselines (system prompt +
+// built-in tools + _shared/PEBBLE.md + 10 core pebble MCP tool schemas) when no
+// empirical Turn-1 measurements exist yet for a bot/harness.
 func harnessColdStartTokens(harnessKind string) int {
 	switch strings.ToLower(strings.TrimSpace(harnessKind)) {
-	case "pi", "opencode", "dsh":
-		return 4500
-	case "claude", "codex", "agy", "codebuddy", "qoder", "grok", "trae":
-		return 10000
+	case "pi", "dsh":
+		return 7500
+	case "opencode":
+		return 9500
+	case "claude":
+		return 18000
+	case "codex":
+		return 12000
+	case "agy":
+		return 14000
+	case "codebuddy", "qoder", "grok", "trae":
+		return 12000
 	default:
-		return 6000
+		return 10000
 	}
 }
 
-func (h *Hub) estimateSeedTokens(bot config.BotConfig, sc *config.SessionContextConfig, memorySnapshot string, excludeMsgID string) (estTokens, seedMsgs, seedChars, memChars int) {
-	estTokens = harnessColdStartTokens(bot.Harness)
+func (h *Hub) estimateSeedTokens(
+	bot config.BotConfig,
+	sc *config.SessionContextConfig,
+	memorySnapshot string,
+	excludeMsgID string,
+	currentPrompt string,
+	platPath string,
+	pendingReceipts []state.RoutineRun,
+	pendingTasks []state.BotTask,
+) (estTokens, seedMsgs, seedChars, memChars int) {
+	base := 0
+	if h.store != nil {
+		base = h.store.EmpiricalColdStartBaseTokens(bot.ID, bot.Harness)
+	}
+	if base < 3000 {
+		base = harnessColdStartTokens(bot.Harness)
+		// Include bot's AGENTS.md when no empirical baseline has absorbed it yet.
+		if bot.Workspace != "" {
+			if raw, err := os.ReadFile(filepath.Join(bot.Workspace, "AGENTS.md")); err == nil && len(raw) > 0 {
+				if len(raw) > 65536 {
+					raw = raw[:65536]
+				}
+				base += estimateTextTokens(string(raw))
+			}
+		}
+		if bot.Harness == "dsh" && platPath != "" {
+			if raw, err := os.ReadFile(platPath); err == nil && len(raw) > 0 {
+				base += estimateTextTokens(string(raw))
+			}
+		}
+	}
+	estTokens = base
+
 	trimmedMem := strings.TrimSpace(memorySnapshot)
-	memChars = len(trimmedMem)
-	estTokens += memChars / 3
+	memChars = utf8.RuneCountInString(trimmedMem)
+	estTokens += estimateTextTokens(trimmedMem)
+	estTokens += estimateTextTokens(currentPrompt)
+	if len(pendingReceipts) > 0 {
+		estTokens += estimateTextTokens(formatRoutineReceiptsPrefix(pendingReceipts))
+	}
+	if len(pendingTasks) > 0 {
+		estTokens += estimateTextTokens(formatTaskReceiptsPrefix(pendingTasks))
+	}
 
 	if h.store == nil || sc == nil {
 		return estTokens, 0, 0, memChars
@@ -333,8 +404,8 @@ func (h *Hub) estimateSeedTokens(bot config.BotConfig, sc *config.SessionContext
 	}
 	preview, keptCount := formatRecentSeedMessagesWithCount(msgs, sc.EffectiveSeedMaxChars())
 	seedMsgs = keptCount
-	seedChars = len(preview)
-	estTokens += seedChars / 3
+	seedChars = utf8.RuneCountInString(preview)
+	estTokens += estimateTextTokens(preview)
 	return estTokens, seedMsgs, seedChars, memChars
 }
 
@@ -528,6 +599,15 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		turnStart := h.now()
 		var prebuiltMemSnapshot string
 		var hasPrebuiltMemSnapshot bool
+		var rotatedPrevSessionID string
+		var rotatedPrevTurns int
+
+		var pendingReceipts []state.RoutineRun
+		var pendingTasks []state.BotTask
+		if h.store != nil {
+			pendingReceipts, _ = h.store.ListPendingReceipts(bot.ID, 5)
+			pendingTasks, _ = h.store.ListPendingTaskReceipts(bot.ID, 5)
+		}
 
 		// Dynamic cache-aware session rotation before calling the harness runtime.
 		if attempt == 0 && !isSlashCmd && h.store != nil &&
@@ -543,15 +623,16 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				if sp, found, err := h.store.GetCacheWindowProfile(target.Key()); err == nil && found {
 					prof = stateProfileToCacheWindow(sp)
 				}
+				// Use only verified single-step LastContextTokens (never raw LastInputTokens,
+				// which may hold a 2x-15x inflated multi-step aggregated sum).
 				curCtx := sess.LastContextTokens
-				if curCtx <= 0 {
-					curCtx = sess.LastInputTokens
-				}
 				if sc.IsAutoRotate() && curCtx >= sc.EffectiveMinRotateTokens() {
 					prebuiltMemSnapshot = h.buildMemorySnapshot(ctx, bot, 0)
 					hasPrebuiltMemSnapshot = true
 				}
-				estSeedTokens, seedMsgs, seedChars, memChars := h.estimateSeedTokens(bot, sc, prebuiltMemSnapshot, userMsgID)
+				estSeedTokens, seedMsgs, seedChars, memChars := h.estimateSeedTokens(
+					bot, sc, prebuiltMemSnapshot, userMsgID, prompt, platPath, pendingReceipts, pendingTasks,
+				)
 				dec := cachewindow.DecideRotation(cachewindow.RotationInput{
 					Profile:              prof,
 					IdleSec:              idleSec,
@@ -564,9 +645,8 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				if dec.ShouldRotate {
 					prevSess := sess
 					if _, archived, _ := h.store.ArchiveSessionByID(prevSess.ID, "cache_rotated", "", ""); archived {
-						if prevSess.TurnCount >= 3 {
-							h.triggerSessionFlushAsync(bot.ID, prevSess.ID, "cache_rotate")
-						}
+						rotatedPrevSessionID = prevSess.ID
+						rotatedPrevTurns = prevSess.TurnCount
 						h.clearSessionAllow(bot.ID)
 						newSess, sErr := h.store.EnsureActiveSession(bot.ID, bot.Harness, bot.Model)
 						if sErr != nil {
@@ -615,27 +695,23 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 
 		prevTurnCount := sess.TurnCount
 		prevContextTokens := sess.LastContextTokens
-		if prevContextTokens <= 0 {
-			prevContextTokens = sess.LastInputTokens
-		}
 		prevCacheTouchAt := sess.LastCacheTouchAt
+		prevTarget := cachewindow.NormalizeTarget(bot.Harness, sess.Provider, sess.Model, bot.Model)
 
 		turnNum := sess.TurnCount + 1
-		var pendingReceipts []state.RoutineRun
-		var pendingTasks []state.BotTask
-		if h.store != nil {
-			pendingReceipts, _ = h.store.ListPendingReceipts(bot.ID, 5)
-			pendingTasks, _ = h.store.ListPendingTaskReceipts(bot.ID, 5)
-		}
+		// Only inject Turn-0 Frozen Memory Snapshot + Recent Seed when the underlying
+		// runtime session has not yet been created (prevents double-seeding if Turn 0
+		// failed/cancelled after obtaining a RuntimeSessionID).
+		isFreshSession := sess.TurnCount == 0 && sess.RuntimeSessionID == ""
 		var memSnapshot string
-		if sess.TurnCount == 0 && !isSlashCmd {
+		if isFreshSession && !isSlashCmd {
 			if hasPrebuiltMemSnapshot {
 				memSnapshot = prebuiltMemSnapshot
 			} else {
 				memSnapshot = h.buildMemorySnapshot(ctx, bot, 0)
 			}
 		}
-		effectivePrompt := h.buildTurnPromptForSession(bot, prompt, sess.TurnCount == 0, userMsgID, platPath, pendingReceipts, pendingTasks, memSnapshot)
+		effectivePrompt := h.buildTurnPromptForSession(bot, prompt, isFreshSession, userMsgID, platPath, pendingReceipts, pendingTasks, memSnapshot)
 
 		var toolMu sync.Mutex
 		var toolOrder []string
@@ -793,6 +869,8 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 
 		target := cachewindow.NormalizeTarget(bot.Harness, res.Provider, res.Model, bot.Model)
 		actualContextTokens := res.Usage.ContextTokens()
+		firstTotal, firstCacheRead, firstCacheWrite, firstExact := res.Usage.FirstStepTelemetry()
+		contextUnknown := !firstExact && actualContextTokens == 0
 		modelToSave := strings.TrimSpace(res.Model)
 		if modelToSave == "" {
 			modelToSave = bot.Model
@@ -809,15 +887,29 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				CacheReadTokens:  res.Usage.CacheReadTokens,
 				CacheWriteTokens: res.Usage.CacheWriteTokens,
 				ContextTokens:    actualContextTokens,
+				ContextUnknown:   contextUnknown,
+				TouchAt:          h.now().UTC().Format(time.RFC3339),
 				IncrementTurn:    true,
 			}); saveErr != nil {
 				return res, fmt.Errorf("turn succeeded but failed to persist session: %w", saveErr)
 			}
 		}
 
-		// Backfill actual Turn-1 context tokens and saved tokens for a freshly rotated session.
-		if h.store != nil && prevTurnCount == 0 && sess.ID != "" && actualContextTokens > 0 {
-			if completed, cErr := h.store.CompleteContextRotationByNewSession(sess.ID, actualContextTokens); cErr == nil && completed != nil && completed.DividerMsgUID != "" {
+		// Only run an asynchronous memory flush for cache_rotate after Turn 0 succeeds
+		// AND only when an explicit low-cost dreamModel is configured (zero hidden
+		// main-model cold-start LLM spend in default configuration).
+		if rotatedPrevSessionID != "" && rotatedPrevTurns >= 3 {
+			h.lanesMu.RLock()
+			hasDreamModel := h.cfg != nil && h.cfg.Memory.EffectiveDreamModel() != ""
+			h.lanesMu.RUnlock()
+			if hasDreamModel {
+				h.triggerSessionFlushAsync(bot.ID, rotatedPrevSessionID, "cache_rotate")
+			}
+		}
+
+		// Backfill actual Turn-1 Step-1 context tokens and honest net saved tokens for a freshly rotated session.
+		if h.store != nil && prevTurnCount == 0 && sess.ID != "" && firstExact && firstTotal > 0 {
+			if completed, cErr := h.store.CompleteContextRotationByNewSession(sess.ID, firstTotal); cErr == nil && completed != nil && completed.DividerMsgUID != "" {
 				if updatedMsg, ok, uErr := h.store.UpdateMessageRotation(completed.DividerMsgUID, *completed); uErr == nil && ok {
 					h.broadcast(Event{
 						Type:    "message_updated",
@@ -829,7 +921,6 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		}
 
 		// Step-1 telemetry for passive online learning and per-turn cache hit rate.
-		firstTotal, firstCacheRead, firstCacheWrite, firstExact := res.Usage.FirstStepTelemetry()
 		telemetryPresent := firstCacheRead > 0 || firstCacheWrite > 0 ||
 			(firstTotal > 0 && harnessSupportsCacheTelemetry(bot.Harness))
 		var cacheHitRate *float64
@@ -846,12 +937,15 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 		}
 
 		// Passive online learning: zero extra cost observation from warm multi-turn traffic.
-		if firstExact && h.store != nil && prevTurnCount >= 1 && prevContextTokens >= cachewindow.MinClassifyContextTokens && prevCacheTouchAt != "" {
+		// Skip when model/provider switched mid-session so the forced cross-model cache MISS
+		// does not poison the new model's TTL profile.
+		sameTarget := prevTarget.Key() == target.Key()
+		if firstExact && sameTarget && h.store != nil && prevTurnCount >= 1 && prevContextTokens >= cachewindow.MinClassifyContextTokens && prevCacheTouchAt != "" {
 			if lastTouch, ok := parseTimestamp(prevCacheTouchAt); ok {
 				idleSec := int(turnStart.Sub(lastTouch).Seconds())
 				if idleSec >= 0 {
 					if usable, hit, _ := cachewindow.ClassifyHit(prevContextTokens, firstTotal, firstCacheRead, firstCacheWrite, telemetryPresent); usable {
-						h.recordPassiveCacheObservation(target, idleSec, hit, firstTotal, firstCacheRead, firstCacheWrite)
+						h.recordPassiveCacheObservation(bot.ID, target, idleSec, hit, firstTotal, firstCacheRead, firstCacheWrite)
 					}
 				}
 			}

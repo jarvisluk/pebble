@@ -132,6 +132,16 @@ export function useHubEvents(opts: UseHubEventsOpts) {
       setMsgsMap((prev) => {
         const list = prev[m.botId] || [];
         if (m.id && list.some((x) => x.id === m.id)) return prev;
+        if (m.role === 'context_rotation' && m.sessionId && m.turn === 0) {
+          const insertAt = list.findIndex(
+            (x) => x.sessionId === m.sessionId && x.role !== 'context_rotation'
+          );
+          if (insertAt >= 0) {
+            const next = [...list];
+            next.splice(insertAt, 0, m);
+            return { ...prev, [m.botId]: next };
+          }
+        }
         return { ...prev, [m.botId]: [...list, m] };
       });
       if (m.role !== 'system' && m.role !== 'context_rotation') {

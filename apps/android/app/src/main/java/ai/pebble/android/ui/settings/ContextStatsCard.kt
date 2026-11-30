@@ -145,7 +145,11 @@ internal fun ContextStatsCard(
                 val avgFirstVal = if (avgFirst > 0) formatCompactTokens(avgFirst) else "\u2014"
 
                 val savedTok = stats?.totalSavedTokens ?: 0
-                val savedVal = if (savedTok > 0) formatCompactTokens(savedTok) else "0"
+                val savedVal = when {
+                    savedTok > 0 -> formatCompactTokens(savedTok)
+                    savedTok < 0 -> "-${formatCompactTokens(-savedTok)}"
+                    else -> "0"
+                }
 
                 // 2x2 KPI Grid
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

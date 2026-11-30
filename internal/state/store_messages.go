@@ -264,24 +264,60 @@ func (s *Store) UpdateMessageRotation(msgUID string, rec ContextRotationRecord) 
 
 // RecentContextMessages returns up to limit recent conversational messages
 // across sessions for botID in chronological order, filtering to non-empty
-// user/assistant/bot_in/bot_out entries for new-session context seeding.
+// user/assistant/bot_in/bot_out entries (excluding routine receipts) for
+// new-session context seeding.
 func (s *Store) RecentContextMessages(botID string, limit int) ([]ChatMessage, error) {
+	return s.RecentContextMessagesBefore(botID, limit, "")
+}
+
+// RecentContextMessagesBefore returns up to limit recent conversational messages
+// strictly preceding beforeMsgUID (preventing queued future user messages from
+// leaking into an earlier turn's seed) and excluding background routine receipts.
+func (s *Store) RecentContextMessagesBefore(botID string, limit int, beforeMsgUID string) ([]ChatMessage, error) {
 	if limit <= 0 {
 		return []ChatMessage{}, nil
 	}
-	rows, err := s.db.Query(`
-		SELECT `+messageSelectCols+`
-		FROM (
-			SELECT `+messageSelectCols+`, id AS _row_id
-			FROM messages
-			WHERE bot_id = ?
-			  AND role IN ('user', 'assistant', 'bot_in', 'bot_out')
-			  AND TRIM(text) != ''
-			ORDER BY id DESC
-			LIMIT ?
-		) sub
-		ORDER BY _row_id ASC
-	`, botID, limit)
+	var beforeRowID int64
+	if beforeMsgUID != "" {
+		_ = s.db.QueryRow(`SELECT id FROM messages WHERE msg_uid = ? LIMIT 1`, beforeMsgUID).Scan(&beforeRowID)
+	}
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if beforeRowID > 0 {
+		rows, err = s.db.Query(`
+			SELECT `+messageSelectCols+`
+			FROM (
+				SELECT `+messageSelectCols+`, id AS _row_id
+				FROM messages
+				WHERE bot_id = ?
+				  AND id < ?
+				  AND role IN ('user', 'assistant', 'bot_in', 'bot_out')
+				  AND sender NOT LIKE 'routine:%'
+				  AND TRIM(text) != ''
+				ORDER BY id DESC
+				LIMIT ?
+			) sub
+			ORDER BY _row_id ASC
+		`, botID, beforeRowID, limit)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT `+messageSelectCols+`
+			FROM (
+				SELECT `+messageSelectCols+`, id AS _row_id
+				FROM messages
+				WHERE bot_id = ?
+				  AND role IN ('user', 'assistant', 'bot_in', 'bot_out')
+				  AND sender NOT LIKE 'routine:%'
+				  AND TRIM(text) != ''
+				ORDER BY id DESC
+				LIMIT ?
+			) sub
+			ORDER BY _row_id ASC
+		`, botID, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +362,34 @@ func (s *Store) ListMessages(botID string, limit int) ([]ChatMessage, error) {
 		}
 		out = append(out, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return reorderRotationDividers(out), nil
+}
+
+// reorderRotationDividers places each context_rotation divider (turn=0 for newSessionID)
+// immediately before the first message belonging to newSessionID, since user messages
+// are inserted when enqueued before executeTurn performs cache-aware rotation.
+func reorderRotationDividers(msgs []ChatMessage) []ChatMessage {
+	for i := 0; i < len(msgs); i++ {
+		m := msgs[i]
+		if m.Role != "context_rotation" || m.SessionID == "" || m.Turn != 0 {
+			continue
+		}
+		target := i
+		for j := 0; j < i; j++ {
+			if msgs[j].SessionID == m.SessionID && msgs[j].Role != "context_rotation" {
+				target = j
+				break
+			}
+		}
+		if target < i {
+			copy(msgs[target+1:i+1], msgs[target:i])
+			msgs[target] = m
+		}
+	}
+	return msgs
 }
 
 func (s *Store) ListCollabMessages(botID, peerID string, limit int) ([]ChatMessage, error) {

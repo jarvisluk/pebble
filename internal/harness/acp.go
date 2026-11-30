@@ -789,6 +789,7 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 
 	var promptOut struct {
 		Usage *struct {
+			TotalTokens         int `json:"totalTokens"`
 			InputTokens         int `json:"inputTokens"`
 			OutputTokens        int `json:"outputTokens"`
 			CachedReadTokens    int `json:"cachedReadTokens"`
@@ -806,6 +807,16 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 		if usage.CacheWriteTokens == 0 && promptOut.Usage.CacheCreationTokens > 0 {
 			usage.CacheWriteTokens = promptOut.Usage.CacheCreationTokens
 		}
+		usage.InputIncludesCache = acpInputIncludesCache(
+			promptOut.Usage.TotalTokens,
+			usage.InputTokens,
+			usage.OutputTokens,
+			usage.CacheReadTokens,
+			usage.CacheWriteTokens,
+		)
+	}
+	if len(tools) > 0 && usage.FirstStep == nil {
+		usage.AggregatedOnly = true
 	}
 	prov, mod := splitProviderModel(bot.Model)
 	res := finish(&TurnResult{

@@ -147,7 +147,7 @@ fun ChatScreen(
     val botQuestions = store.questions.filter { it.botId == botId }
     val showStop = (bot?.isBusy == true) && input.trim().isEmpty()
 
-    val showContextStats = store.showContextStatsInChat
+    val showContextStats = store.showContextStatsInChatFor(botId, bot?.sessionContext)
     val timelineEntries = remember(messages, showContextStats) {
         val entries = mutableListOf<TimelineEntry>()
         for (m in messages) {

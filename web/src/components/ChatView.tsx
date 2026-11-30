@@ -399,6 +399,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
   }, [pendingInsert?.seq, activeBot?.id]);
 
 
+  const effectiveShowContextStats =
+    activeBot?.sessionContext?.showContextStats ?? showContextStats;
+  const effectiveFallbackCacheTtlSec =
+    activeBot?.sessionContext?.fallbackTtlSec && activeBot.sessionContext.fallbackTtlSec > 0
+      ? activeBot.sessionContext.fallbackTtlSec
+      : fallbackCacheTtlSec;
+
   return (
     <div
       id={inDesktopSidebar ? 'deskChatView' : 'chatView'}
@@ -418,8 +425,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         activeDeskTarget={activeDeskTarget}
         deskOpen={deskOpen}
         hasUnreadLatestStage={hasUnreadLatestStage}
-        showContextStats={showContextStats}
-        fallbackCacheTtlSec={fallbackCacheTtlSec}
+        showContextStats={effectiveShowContextStats}
+        fallbackCacheTtlSec={effectiveFallbackCacheTtlSec}
         lang={lang}
         onOpenMenu={onOpenMenu}
         onToggleDesktop={onToggleDesktop}
@@ -444,7 +451,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             seenIds={seenIds}
             approvals={approvals}
             questions={questions}
-            showContextStats={showContextStats}
+            showContextStats={effectiveShowContextStats}
             lang={lang}
             onOpenCreate={onOpenCreate}
             onOpenCollab={onOpenCollab}

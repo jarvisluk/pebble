@@ -428,10 +428,10 @@ fun BotInfoSheet(
                     DetailRow(store.t("statTurns"), "${active?.session?.turnCount ?: 0}")
                     CardDivider()
                     DetailRow(store.t("statCost"), String.format(Locale.US, "$%.4f", active?.session?.totalCostUsd ?: 0.0))
-                    val infoThermal = if (store.showContextStatsInChat) {
+                    val infoThermal = if (store.showContextStatsInChatFor(botId, active?.sessionContext)) {
                         rememberContextThermal(
                             session = active?.session,
-                            fallbackTtlSec = store.settings?.sessionContext?.fallbackTtlSec ?: 300,
+                            fallbackTtlSec = store.effectiveFallbackTtlSecFor(botId, active?.sessionContext),
                         )
                     } else {
                         null

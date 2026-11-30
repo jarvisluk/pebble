@@ -98,8 +98,14 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
   const [editSaving, setEditSaving] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const showContextStats = Boolean(settings?.sessionContext?.showContextStats);
   const liveBot = detail ? bots.find((b) => b.id === detail.id) : undefined;
+  const botSC = detail?.sessionContext ?? liveBot?.sessionContext;
+  const showContextStats =
+    botSC?.showContextStats ?? Boolean(settings?.sessionContext?.showContextStats);
+  const fallbackTtlSec =
+    botSC?.fallbackTtlSec && botSC.fallbackTtlSec > 0
+      ? botSC.fallbackTtlSec
+      : settings?.sessionContext?.fallbackTtlSec || 300;
   const liveSession = pickLatestSession(liveBot?.session, detail?.session);
   const hasDetailContext = open && showContextStats && (liveSession?.lastContextTokens || 0) > 0;
 
@@ -118,7 +124,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
   }, [hasDetailContext, detail?.id, liveSession?.lastCacheTouchAt, liveSession?.lastContextTokens]);
 
   const thermal = hasDetailContext
-    ? computeCacheThermalState(liveSession, settings?.sessionContext?.fallbackTtlSec || 300, nowMs)
+    ? computeCacheThermalState(liveSession, fallbackTtlSec, nowMs)
     : null;
 
   const loadDesktopTargets = async () => {

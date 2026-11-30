@@ -147,9 +147,10 @@ struct ContextRotationRecord: Codable, Equatable, Hashable, Identifiable {
     }
 
     var effectiveSavedTokens: Int {
-        if savedTokens > 0 { return savedTokens }
-        if prevContextTokens > 0 && effectiveNewTokens > 0 {
-            return max(0, prevContextTokens - effectiveNewTokens)
+        guard actualFirstTurnContextTokens > 0 else { return 0 }
+        if savedTokens != 0 { return savedTokens }
+        if prevContextTokens > 0 {
+            return prevContextTokens - actualFirstTurnContextTokens
         }
         return 0
     }
@@ -257,6 +258,8 @@ struct MessageMedia: Codable, Identifiable, Hashable {
 struct ChatMessage: Codable, Identifiable, Hashable {
     var id: String
     var botId: String?
+    var sessionId: String?
+    var turn: Int?
     var role: String
     var from: String?
     var to: String?
