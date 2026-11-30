@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import type React from 'react';
 import type {
   ActiveDesktopTarget,
@@ -76,12 +76,18 @@ export function useHubData(opts: UseHubDataOpts) {
     setPanelOpen,
   } = opts;
 
+  const msgLoadSeqRef = useRef<Record<string, number>>({});
+  const taskLoadSeqRef = useRef<Record<string, number>>({});
+
   const loadMessages = useCallback(
     async (id: string, initial = false) => {
+      const seq = (msgLoadSeqRef.current[id] || 0) + 1;
+      msgLoadSeqRef.current[id] = seq;
       try {
         const data = await api<{ messages?: ChatMessage[] }>(
           `/api/bots/${encodeURIComponent(id)}/messages?limit=200`
         );
+        if (msgLoadSeqRef.current[id] !== seq) return;
         const list = data.messages || [];
         setMsgsMap((prev) => ({ ...prev, [id]: list }));
         const lastVisible = [...list].reverse().find((m) => m.role !== 'context_rotation');
@@ -92,6 +98,7 @@ export function useHubData(opts: UseHubDataOpts) {
           list.forEach((m) => seenIdsRef.current.add(m.id));
         }
       } catch (e) {
+        if (msgLoadSeqRef.current[id] !== seq) return;
         if (e instanceof Error && e.message !== 'unauthorized') showToast(e.message);
       }
     },
@@ -100,8 +107,11 @@ export function useHubData(opts: UseHubDataOpts) {
 
   const loadBotTasks = useCallback(async (id: string) => {
     if (!id) return;
+    const seq = (taskLoadSeqRef.current[id] || 0) + 1;
+    taskLoadSeqRef.current[id] = seq;
     try {
       const list = await fetchBotTasks(id, { limit: 50 });
+      if (taskLoadSeqRef.current[id] !== seq) return;
       setTasksMap((prev) => ({ ...prev, [id]: list }));
     } catch {}
   }, []);

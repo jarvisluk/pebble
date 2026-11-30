@@ -1,14 +1,16 @@
 import React from 'react';
-import type { ResolvedLang, StageTab, TakeoverRequest } from '../../types';
+import type { BotStatus, ResolvedLang, StageTab, TakeoverRequest } from '../../types';
 import { translate } from '../../lib/i18n';
 import type { GridLayoutMode } from '../desktop/DesktopGridPane';
+import { StageBotSwitcher } from './StageBotSwitcher';
 import { StageIcon } from './StageIcon';
 
 interface StageTabBarProps {
   tabs: StageTab[];
   activeTabId: string;
   chatOpen: boolean;
-  botName?: string;
+  bots: BotStatus[];
+  activeBotId: string;
   lang: ResolvedLang;
   takeovers?: TakeoverRequest[];
   showGridLayout?: boolean;
@@ -16,6 +18,7 @@ interface StageTabBarProps {
   onChangeGridLayout?: (mode: GridLayoutMode) => void;
   onBack: () => void;
   onToggleChat: () => void;
+  onSelectBot: (id: string) => void;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onNewTab: () => void;
@@ -25,6 +28,8 @@ export const StageTabBar: React.FC<StageTabBarProps> = ({
   tabs,
   activeTabId,
   chatOpen,
+  bots,
+  activeBotId,
   lang,
   takeovers = [],
   showGridLayout = false,
@@ -32,6 +37,7 @@ export const StageTabBar: React.FC<StageTabBarProps> = ({
   onChangeGridLayout,
   onBack,
   onToggleChat,
+  onSelectBot,
   onSelectTab,
   onCloseTab,
   onNewTab,
@@ -65,6 +71,15 @@ export const StageTabBar: React.FC<StageTabBarProps> = ({
             <path d="M9 4v16" />
           </svg>
         </button>
+
+        {bots.length > 0 && (
+          <StageBotSwitcher
+            bots={bots}
+            activeBotId={activeBotId}
+            lang={lang}
+            onSelectBot={onSelectBot}
+          />
+        )}
 
         <span className="stage-topbar-sep" aria-hidden="true" />
 

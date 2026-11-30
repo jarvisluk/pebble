@@ -128,26 +128,6 @@
 .desk-chat-pane .thread { padding: 12px 16px calc(var(--composer-h, 66px) + 12px); }
 .desk-chat-pane .composer-wrap { padding: 0 12px 12px; }
 .desk-chat-pane .hello { padding: 24px 16px; }
-.desk-chat-bot-sel {
-  height: 32px;
-  max-width: 100%;
-  background-color: transparent;
-  font-size: var(--fs-md);
-  font-weight: 700;
-  color: var(--text);
-  padding: 0 22px 0 4px;
-  border-radius: 8px;
-  cursor: pointer;
-  -webkit-appearance: none;
-  appearance: none;
-  background-image: linear-gradient(45deg, transparent 50%, var(--mute) 50%), linear-gradient(135deg, var(--mute) 50%, transparent 50%);
-  background-position: calc(100% - 11px) 50%, calc(100% - 7px) 50%;
-  background-size: 4px 4px;
-  background-repeat: no-repeat;
-  outline: none;
-}
-.desk-chat-bot-sel:hover { background-color: var(--s1); }
-.desk-chat-bot-sel option { background: var(--card); color: var(--text); }
 .d-tl-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .d-status-btn { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--stage-text); white-space: nowrap; }
 .d-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--stage-mute); }

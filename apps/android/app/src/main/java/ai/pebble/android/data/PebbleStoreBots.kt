@@ -14,7 +14,10 @@ internal suspend fun PebbleStore.refreshBotsImpl() {
 
 internal suspend fun PebbleStore.loadMessagesImpl(botId: String) {
     if (baseURL.isEmpty()) return
+    val seq = (messageLoadSeq[botId] ?: 0) + 1
+    messageLoadSeq[botId] = seq
     val list = api.call<MessagesResp>("/api/bots/${encodeURIComponent(botId)}/messages?limit=200").messages.orEmpty()
+    if (messageLoadSeq[botId] != seq) return
     msgs[botId] = list
     list.lastOrNull { it.role != "context_rotation" }?.let { last[botId] = it }
 }
@@ -207,13 +210,21 @@ internal suspend fun PebbleStore.fetchBotTasksImpl(
     status: String? = null,
     limit: Int = 50,
 ): List<BotTask> {
+    val isUnfiltered = kind.isNullOrBlank() && status.isNullOrBlank()
+    val seq = if (isUnfiltered) {
+        val next = (taskLoadSeq[botId] ?: 0) + 1
+        taskLoadSeq[botId] = next
+        next
+    } else {
+        0
+    }
     val params = mutableListOf("limit=$limit")
     if (!kind.isNullOrBlank()) params.add("kind=${encodeURIComponent(kind)}")
     if (!status.isNullOrBlank()) params.add("status=${encodeURIComponent(status)}")
     val list = api.call<TasksResp>(
         "/api/bots/${encodeURIComponent(botId)}/tasks?${params.joinToString("&")}"
     ).tasks.orEmpty()
-    if (kind.isNullOrBlank() && status.isNullOrBlank()) {
+    if (isUnfiltered && taskLoadSeq[botId] == seq) {
         tasks[botId] = list
     }
     return list

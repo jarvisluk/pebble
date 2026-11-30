@@ -63,7 +63,7 @@ interface StageShellProps {
   fallbackCacheTtlSec?: number;
   lang: ResolvedLang;
   deskInputRef: React.RefObject<HTMLTextAreaElement | null>;
-  stageInsert: { seq: number; text: string } | null;
+  stageInsert: { seq: number; botId: string; text: string } | null;
   deskTarget: string;
   activeDeskTarget: ActiveDesktopTarget;
   screenSeq: number;
@@ -80,7 +80,7 @@ interface StageShellProps {
   onOpenStageRef: (ref: StageRef) => void;
   setCollabPeerId: React.Dispatch<React.SetStateAction<string | null>>;
   setCreateOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  setStageInsert: React.Dispatch<React.SetStateAction<{ seq: number; text: string } | null>>;
+  setStageInsert: React.Dispatch<React.SetStateAction<{ seq: number; botId: string; text: string } | null>>;
   setTakeovers: React.Dispatch<React.SetStateAction<TakeoverRequest[]>>;
   onConfirm: React.Dispatch<React.SetStateAction<ConfirmOptions | null>>;
   onTaskUpdated: (task: BotTask) => void;
@@ -279,6 +279,9 @@ export const StageShell: React.FC<StageShellProps> = ({
             lang={lang}
             inputRef={deskInputRef}
             pendingInsert={stageInsert}
+            onConsumePendingInsert={(seq) =>
+              setStageInsert((cur) => (cur?.seq === seq ? null : cur))
+            }
             onReplyApproval={handleReplyApproval}
             onReplyQuestion={handleReplyQuestion}
             onChangePermissionMode={handleChangePermissionMode}
@@ -314,7 +317,8 @@ export const StageShell: React.FC<StageShellProps> = ({
           tabs={stageState.tabs}
           activeTabId={activeTab.id}
           chatOpen={deskChatOpen}
-          botName={activeBot?.name}
+          bots={bots}
+          activeBotId={activeBotId || ''}
           lang={lang}
           takeovers={takeovers}
           showGridLayout={activeTab.kind === 'desktop_grid'}
@@ -322,6 +326,7 @@ export const StageShell: React.FC<StageShellProps> = ({
           onChangeGridLayout={setGridLayout}
           onBack={() => setDeskOpen(false)}
           onToggleChat={() => setDeskChatOpen((v) => !v)}
+          onSelectBot={(id) => void selectBot(id)}
           onSelectTab={onSelectStageTab}
           onCloseTab={onCloseStageTab}
           onNewTab={() => onOpenStageTab(createNewTab(t), false)}
@@ -414,7 +419,7 @@ export const StageShell: React.FC<StageShellProps> = ({
                   lang={lang}
                   onQuotePath={(relPath) => {
                     setDeskChatOpen(true);
-                    setStageInsert({ seq: Date.now(), text: `@${relPath} ` });
+                    setStageInsert({ seq: Date.now(), botId: activeBotId || '', text: `@${relPath} ` });
                   }}
                   onToast={showToast}
                 />

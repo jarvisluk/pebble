@@ -313,9 +313,15 @@ internal suspend fun PebbleStore.workspaceFileImageURLImpl(botId: String, path: 
 internal suspend fun PebbleStore.downloadWorkspaceFileToTempImpl(botId: String, path: String, fileName: String): java.io.File =
     api.downloadWorkspaceFileToTemp(appContext.cacheDir, botId, path, fileName)
 
-internal fun PebbleStore.insertIntoChatImpl(text: String) {
+internal fun PebbleStore.insertIntoChatImpl(text: String, botId: String? = null) {
     val nextSeq = (pendingChatInsert?.seq ?: 0) + 1
-    pendingChatInsert = PendingChatInsert(seq = nextSeq, text = text)
+    pendingChatInsert = PendingChatInsert(seq = nextSeq, text = text, botId = botId)
+}
+
+internal fun PebbleStore.consumePendingChatInsertImpl(seq: Int) {
+    if (pendingChatInsert?.seq == seq) {
+        pendingChatInsert = null
+    }
 }
 
 internal fun PebbleStore.consumePendingStageOpenImpl() {

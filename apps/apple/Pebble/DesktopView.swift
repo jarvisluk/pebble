@@ -80,6 +80,12 @@ struct DesktopView: View {
         }
     }
 
+    private func switchBot(_ nextId: String) {
+        guard !nextId.isEmpty, nextId != resolvedBotId else { return }
+        chatBotId = nextId
+        router.openBot(nextId)
+    }
+
     var body: some View {
         NavigationStack {
             HStack(spacing: 0) {
@@ -138,14 +144,16 @@ struct DesktopView: View {
                 didInitSidebar = true
                 showChatSidebar = !compact
             }
-            if router.botStages[resolvedBotId]?.tabs.isEmpty ?? true {
-                let tab = StageStateOps.newTab(title: hub.t("stageNewTab"))
-                router.openStage(botId: resolvedBotId, tab: tab, replaceNew: false)
-            }
+            router.ensureStageTab(botId: resolvedBotId, newTabTitle: hub.t("stageNewTab"))
             if let t = activeTab.target, !t.isEmpty {
                 target = t
             }
             router.clearUnreadLatestStage(botId: resolvedBotId)
+        }
+        .onChange(of: router.desktop?.botId) { _, nextId in
+            if let nextId, !nextId.isEmpty, nextId != chatBotId {
+                chatBotId = nextId
+            }
         }
         .onChange(of: activeTab.id) { _, _ in
             if activeTab.kind == .desktop, let t = activeTab.target, !t.isEmpty, target != t {
@@ -153,11 +161,15 @@ struct DesktopView: View {
             }
         }
         .onChange(of: resolvedBotId) { _, nextBotId in
-            if router.botStages[nextBotId]?.tabs.isEmpty ?? true {
-                let tab = StageStateOps.newTab(title: hub.t("stageNewTab"))
-                router.openStage(botId: nextBotId, tab: tab, replaceNew: false)
+            router.ensureStageTab(botId: nextBotId, newTabTitle: hub.t("stageNewTab"))
+            if activeTab.kind == .desktop, let t = activeTab.target, !t.isEmpty, target != t {
+                target = t
             }
             router.clearUnreadLatestStage(botId: nextBotId)
+        }
+        .task(id: resolvedBotId) {
+            guard !resolvedBotId.isEmpty else { return }
+            _ = try? await hub.fetchBotTasks(resolvedBotId)
         }
         .onChange(of: hub.supports("stage.files")) { _, canFiles in
             if !canFiles {
@@ -268,13 +280,14 @@ struct DesktopView: View {
                         router.openStage(botId: resolvedBotId, tab: tab, replaceNew: false)
                     }
                 )
+                .id("files:\(resolvedBotId):\(activeTab.id)")
             } else if activeTab.kind == .file, hub.supports("stage.files") {
                 StageFilePreviewView(
                     botId: resolvedBotId,
                     filePath: activeTab.path ?? "",
                     inWideStage: isWide,
                     onQuotePath: { relPath in
-                        hub.insertIntoChat("@\(relPath) ")
+                        hub.insertIntoChat("@\(relPath) ", botId: resolvedBotId)
                         if isWide {
                             setChatSidebar(true)
                         } else {
@@ -282,6 +295,7 @@ struct DesktopView: View {
                         }
                     }
                 )
+                .id("file:\(resolvedBotId):\(activeTab.id)")
             } else if activeTab.kind == .task {
                 let tid = activeTab.taskId ?? (activeTab.id.hasPrefix("task:") ? String(activeTab.id.dropFirst(5)) : activeTab.id)
                 StageTaskView(
@@ -289,6 +303,7 @@ struct DesktopView: View {
                     taskId: tid,
                     inWideStage: isWide
                 )
+                .id("task:\(resolvedBotId):\(tid)")
             } else if activeTab.kind != .desktop {
                 ContentUnavailableView(
                     activeTab.title,
@@ -329,6 +344,12 @@ struct DesktopView: View {
             }
             .help(hub.t("deskChatSidebar"))
             .accessibilityLabel(hub.t("deskChatSidebar"))
+        } third: {
+            if !resolvedBotId.isEmpty {
+                StageBotSwitcher(selectedBotId: resolvedBotId) { nextId in
+                    switchBot(nextId)
+                }
+            }
         }
 
         ToolbarItemGroup(placement: .hubTrailing) {
@@ -427,8 +448,7 @@ struct DesktopView: View {
                 botId: resolvedBotId,
                 inDesktopSidebar: true,
                 onSelectBot: { nextId in
-                    chatBotId = nextId
-                    router.openBot(nextId)
+                    switchBot(nextId)
                 },
                 onCloseSidebar: closable ? {
                     if isWide {

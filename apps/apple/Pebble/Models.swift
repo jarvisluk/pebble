@@ -1241,6 +1241,7 @@ struct StageOpenEvent: Decodable, Equatable {
 struct PendingChatInsert: Equatable {
     var seq: Int
     var text: String
+    var botId: String? = nil
 }
 
 struct UpdateConfig: Codable, Equatable {

@@ -54,7 +54,8 @@ interface ChatViewProps {
   inDesktopSidebar?: boolean;
   lang: ResolvedLang;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
-  pendingInsert?: { seq: number; text: string } | null;
+  pendingInsert?: { seq: number; botId?: string; text: string } | null;
+  onConsumePendingInsert?: (seq: number) => void;
   onOpenMenu: () => void;
   onToggleDesktop: () => void;
   onOpenStage?: () => void;
@@ -106,6 +107,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   lang,
   inputRef,
   pendingInsert,
+  onConsumePendingInsert,
   onOpenMenu,
   onToggleDesktop,
   onOpenStage,
@@ -159,6 +161,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const acListLen = acContext?.kind === 'slash' ? filteredCommands.length : mentionItems.length;
 
   useEffect(() => {
+    setDraft('');
+    setCursorPos(0);
+    setAcDismissed(false);
     setPreviewImg(null);
     setAttachments((prev) => {
       prev.forEach((a) => {
@@ -384,12 +389,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   useEffect(() => {
     if (!pendingInsert || !pendingInsert.text) return;
+    if (pendingInsert.botId && pendingInsert.botId !== activeBot?.id) return;
     setDraft((prev) => {
       const needsSpace = prev.length > 0 && !/\s$/.test(prev);
       return prev + (needsSpace ? ' ' : '') + pendingInsert.text;
     });
+    onConsumePendingInsert?.(pendingInsert.seq);
     window.requestAnimationFrame(() => inputRef.current?.focus());
-  }, [pendingInsert?.seq]);
+  }, [pendingInsert?.seq, activeBot?.id]);
 
 
   return (

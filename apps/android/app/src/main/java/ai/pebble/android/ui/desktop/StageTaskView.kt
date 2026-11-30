@@ -66,6 +66,7 @@ import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.StatusTextBanner
 import ai.pebble.android.ui.theme.TagPill
 import ai.pebble.android.ui.theme.pebbleFieldColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import java.util.Locale
@@ -95,18 +96,18 @@ internal fun StageTaskView(
     val bot = if (botIndex >= 0) store.bots[botIndex] else null
     val pal = p.bot(botId, botIndex.coerceAtLeast(0), bot?.color)
 
-    var fallbackTask by remember(taskId) { mutableStateOf<BotTask?>(null) }
-    var followUp by remember(taskId) { mutableStateOf("") }
-    var sending by remember(taskId) { mutableStateOf(false) }
-    var cancelling by remember(taskId) { mutableStateOf(false) }
-    var resolvingTakeover by remember(taskId) { mutableStateOf(false) }
-    var diff by remember(taskId) { mutableStateOf<TaskDiffResult?>(null) }
-    var diffLoading by remember(taskId) { mutableStateOf(false) }
-    var diffErr by remember(taskId) { mutableStateOf("") }
-    var rollingBack by remember(taskId) { mutableStateOf(false) }
-    var patchOpen by remember(taskId) { mutableStateOf(false) }
-    var confirm by remember(taskId) { mutableStateOf<ConfirmItem?>(null) }
-    var err by remember(taskId) { mutableStateOf("") }
+    var fallbackTask by remember(botId, taskId) { mutableStateOf<BotTask?>(null) }
+    var followUp by remember(botId, taskId) { mutableStateOf("") }
+    var sending by remember(botId, taskId) { mutableStateOf(false) }
+    var cancelling by remember(botId, taskId) { mutableStateOf(false) }
+    var resolvingTakeover by remember(botId, taskId) { mutableStateOf(false) }
+    var diff by remember(botId, taskId) { mutableStateOf<TaskDiffResult?>(null) }
+    var diffLoading by remember(botId, taskId) { mutableStateOf(false) }
+    var diffErr by remember(botId, taskId) { mutableStateOf("") }
+    var rollingBack by remember(botId, taskId) { mutableStateOf(false) }
+    var patchOpen by remember(botId, taskId) { mutableStateOf(false) }
+    var confirm by remember(botId, taskId) { mutableStateOf<ConfirmItem?>(null) }
+    var err by remember(botId, taskId) { mutableStateOf("") }
 
     val task = store.tasks[botId]?.firstOrNull { it.id == taskId } ?: fallbackTask
     val resolvedBotId = botId.ifEmpty { task?.botId.orEmpty() }
@@ -137,30 +138,48 @@ internal fun StageTaskView(
     }
 
     suspend fun loadDiff() {
+        val targetTaskId = taskId
+        if (targetTaskId.isBlank()) return
         diffLoading = true
-        runCatching { store.fetchTaskDiff(taskId) }
-            .onSuccess {
-                diff = it
-                diffErr = ""
+        try {
+            val fetched = store.fetchTaskDiff(targetTaskId)
+            if (taskId != targetTaskId) return
+            diff = fetched
+            diffErr = ""
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (taskId != targetTaskId) return
+            diffErr = errText(e, store.t("opFailed"))
+        } finally {
+            if (taskId == targetTaskId) {
+                diffLoading = false
             }
-            .onFailure {
-                diffErr = errText(it, store.t("opFailed"))
-            }
-        diffLoading = false
+        }
     }
 
-    LaunchedEffect(taskId) {
+    LaunchedEffect(botId, taskId) {
         if (taskId.isBlank()) return@LaunchedEffect
         diff = null
         diffErr = ""
         patchOpen = false
         err = ""
-        val loadedTask = task ?: runCatching { store.api.call<BotTask>("/api/tasks/$taskId") }
-            .getOrNull()?.also {
+        val loadedTask = task ?: try {
+            store.api.call<BotTask>("/api/tasks/$taskId").also {
                 fallbackTask = it
                 store.upsertBotTask(it)
             }
-        runCatching { store.fetchTaskEvents(taskId) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        try {
+            store.fetchTaskEvents(taskId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
         val wt = loadedTask?.let {
             it.isolation == "worktree" || !it.checkpointRef.isNullOrEmpty() || !it.worktreePath.isNullOrEmpty()
         } ?: false

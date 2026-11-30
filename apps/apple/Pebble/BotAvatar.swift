@@ -371,6 +371,41 @@ struct BotAvatar: View {
     }
 }
 
+private let botAvatarMenuImageCache: NSCache<NSString, PlatformImage> = {
+    let c = NSCache<NSString, PlatformImage>()
+    c.countLimit = 128
+    return c
+}()
+
+@MainActor
+func botAvatarMenuImage(
+    id: String,
+    size: CGFloat = 18,
+    index: Int = -1,
+    avatar: String? = nil,
+    color: String? = nil,
+    eye: Color = Color(hex: "#1c1917")
+) -> PlatformImage? {
+    let hex = botColorHex(id, index, custom: color)
+    let kind = normalizeBotAvatar(avatar)
+    let key = "\(id)|\(index)|\(kind)|\(hex)|\(Int(size.rounded()))" as NSString
+    if let cached = botAvatarMenuImageCache.object(forKey: key) {
+        return cached
+    }
+    let blob = Color(hex: hex)
+    let seed = resolvePebbleSeed(id: id, avatar: avatar)
+    let params = pebbleParams(for: seed)
+    let rendered = platformRenderAvatarMenuImage(size: size) {
+        Canvas { ctx, sz in
+            drawPebble(in: &ctx, size: sz, params: params, color: blob, eye: eye, t: 0, busy: false, fx: nil)
+        }
+    }
+    if let rendered {
+        botAvatarMenuImageCache.setObject(rendered, forKey: key)
+    }
+    return rendered
+}
+
 struct BotAppearancePicker: View {
     @Environment(HubStore.self) private var hub
     @Environment(\.palette) private var p

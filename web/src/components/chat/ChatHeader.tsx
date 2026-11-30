@@ -12,6 +12,7 @@ import {
 } from '../../lib/contextStats';
 import { translate } from '../../lib/i18n';
 import { BotAvatar } from '../BotAvatar';
+import { StageBotSwitcher } from '../stage/StageBotSwitcher';
 
 interface ChatHeaderProps {
   inDesktopSidebar: boolean;
@@ -99,30 +100,27 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           </svg>
         </button>
       )}
-      <div id={inDesktopSidebar ? undefined : 'hdAv'}>
-        {activeBot ? <BotAvatar id={activeBot.id} bots={bots} /> : null}
-      </div>
-      <div className="who">
-        {inDesktopSidebar && bots.length > 0 ? (
-          <select
-            id="deskChatBotSel"
-            className="desk-chat-bot-sel"
-            aria-label={t('deskSwitchBot')}
-            value={activeBot?.id || ''}
-            onChange={(e) => {
-              if (e.target.value) onSelectBot?.(e.target.value);
-            }}
-          >
-            {bots.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.name}
-              </option>
-            ))}
-          </select>
-        ) : (
-          <h1 id={inDesktopSidebar ? undefined : 'hdName'}>{activeBot ? activeBot.name : 'Pebble'}</h1>
-        )}
-      </div>
+      {inDesktopSidebar && bots.length > 0 && onSelectBot ? (
+        <div className="who">
+          <StageBotSwitcher
+            bots={bots}
+            activeBotId={activeBot?.id || ''}
+            lang={lang}
+            onSelectBot={onSelectBot}
+            variant="sidebar"
+            buttonId="deskChatBotSel"
+          />
+        </div>
+      ) : (
+        <>
+          <div id={inDesktopSidebar ? undefined : 'hdAv'}>
+            {activeBot ? <BotAvatar id={activeBot.id} bots={bots} /> : null}
+          </div>
+          <div className="who">
+            <h1 id={inDesktopSidebar ? undefined : 'hdName'}>{activeBot ? activeBot.name : 'Pebble'}</h1>
+          </div>
+        </>
+      )}
       {thermal && (
         <span
           id={inDesktopSidebar ? undefined : 'hdCtxPill'}

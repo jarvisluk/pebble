@@ -60,8 +60,16 @@ export const StageFilePreviewPane: React.FC<StageFilePreviewPaneProps> = ({
     setPreview(null);
     setErr('');
     setImageUrl('');
+    if (!botId || !filePath) {
+      seqRef.current += 1;
+      setLoading(false);
+      return;
+    }
     void loadFile();
-  }, [loadFile]);
+    return () => {
+      seqRef.current += 1;
+    };
+  }, [botId, filePath, loadFile]);
 
   const handleDownload = async () => {
     try {

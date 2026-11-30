@@ -8,6 +8,12 @@ extension HubStore {
         if let botId { unread[botId] = nil }
     }
 
+    func clearActiveChat(ifMatching botId: String) {
+        if activeChat == botId {
+            activeChat = nil
+        }
+    }
+
     func toggleUnread(_ id: String) {
         if (unread[id] ?? 0) > 0 {
             unread[id] = nil

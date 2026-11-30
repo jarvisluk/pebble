@@ -21,6 +21,24 @@ extension Image {
     }
 }
 
+@MainActor
+func platformRenderAvatarMenuImage<V: View>(size: CGFloat, @ViewBuilder content: () -> V) -> PlatformImage? {
+    let renderer = ImageRenderer(
+        content: content()
+            .frame(width: size, height: size)
+    )
+    #if canImport(UIKit)
+    renderer.scale = 3.0
+    return renderer.uiImage?.withRenderingMode(.alwaysOriginal)
+    #elseif canImport(AppKit)
+    renderer.scale = 2.0
+    guard let img = renderer.nsImage else { return nil }
+    img.size = NSSize(width: size, height: size)
+    img.isTemplate = false
+    return img
+    #endif
+}
+
 enum AppFont {
     #if os(macOS)
     static let caption: CGFloat = 12
@@ -524,9 +542,29 @@ extension ToolbarItemPlacement {
     }
 }
 
-struct HubSplitLeadingToolbar<First: View, Second: View>: ToolbarContent {
+struct HubSplitLeadingToolbar<First: View, Second: View, Third: View>: ToolbarContent {
     @ViewBuilder var first: () -> First
     @ViewBuilder var second: () -> Second
+    @ViewBuilder var third: () -> Third
+
+    init(
+        @ViewBuilder first: @escaping () -> First,
+        @ViewBuilder second: @escaping () -> Second,
+        @ViewBuilder third: @escaping () -> Third
+    ) {
+        self.first = first
+        self.second = second
+        self.third = third
+    }
+
+    init(
+        @ViewBuilder first: @escaping () -> First,
+        @ViewBuilder second: @escaping () -> Second
+    ) where Third == EmptyView {
+        self.first = first
+        self.second = second
+        self.third = { EmptyView() }
+    }
 
     var body: some ToolbarContent {
         #if os(iOS)
@@ -539,6 +577,14 @@ struct HubSplitLeadingToolbar<First: View, Second: View>: ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             second()
         }
+        if Third.self != EmptyView.self {
+            if #available(iOS 26.0, *) {
+                ToolbarSpacer(.fixed, placement: .topBarLeading)
+            }
+            ToolbarItem(placement: .topBarLeading) {
+                third()
+            }
+        }
         #elseif os(macOS)
         // 与右侧工具栏按钮一致：使用系统工具栏玻璃样式，不自定义 `.glass` 圆形按钮。
         ToolbarItem(placement: .navigation) {
@@ -550,6 +596,72 @@ struct HubSplitLeadingToolbar<First: View, Second: View>: ToolbarContent {
         ToolbarItem(placement: .navigation) {
             second()
         }
+        if Third.self != EmptyView.self {
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.fixed, placement: .navigation)
+            }
+            ToolbarItem(placement: .navigation) {
+                third()
+            }
+        }
+        #endif
+    }
+}
+
+/// Toolbar-safe dropdown menu trigger that displays a rasterized avatar + title reliably on both macOS and iOS.
+/// On macOS, SwiftUI toolbar `Menu` converts its label into an `NSToolbarItem` and ignores custom `Canvas` views,
+/// so passing a pre-rendered `PlatformImage` via `Label` + `.titleAndIcon` keeps the colored avatar intact.
+struct HubToolbarImageMenu<MenuContent: View>: View {
+    let title: String
+    let image: PlatformImage?
+    let fallbackSystemImage: String
+    let helpText: String
+    @ViewBuilder var content: () -> MenuContent
+
+    var body: some View {
+        #if os(macOS)
+        Menu {
+            content()
+        } label: {
+            Label {
+                Text(title)
+            } icon: {
+                if let image {
+                    Image(platform: image)
+                        .renderingMode(.original)
+                } else {
+                    Image(systemName: fallbackSystemImage)
+                }
+            }
+            .labelStyle(.titleAndIcon)
+        }
+        .menuIndicator(.visible)
+        .help(helpText)
+        .accessibilityLabel(helpText)
+        .accessibilityValue(title)
+        #else
+        Menu {
+            content()
+        } label: {
+            HStack(spacing: 5) {
+                if let image {
+                    Image(platform: image)
+                        .renderingMode(.original)
+                } else {
+                    Image(systemName: fallbackSystemImage)
+                }
+                Text(title)
+                    .font(.system(size: AppFont.secondary, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: AppFont.caption, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 4)
+        }
+        .accessibilityLabel(helpText)
+        .accessibilityValue(title)
         #endif
     }
 }

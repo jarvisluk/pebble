@@ -175,16 +175,18 @@ fun ChatScreen(
         commands = runCatching { store.fetchCommands(botId) }.getOrDefault(emptyList())
     }
 
-    LaunchedEffect(store.pendingChatInsert?.seq) {
+    LaunchedEffect(botId, store.pendingChatInsert?.seq) {
         val insert = store.pendingChatInsert ?: return@LaunchedEffect
         if (insert.text.isEmpty()) return@LaunchedEffect
+        if (!insert.botId.isNullOrEmpty() && insert.botId != botId) return@LaunchedEffect
         val needsSpace = input.isNotEmpty() && !input.last().isWhitespace()
         input += (if (needsSpace) " " else "") + insert.text
+        store.consumePendingChatInsert(insert.seq)
     }
 
     DisposableEffect(botId) {
         onDispose {
-            store.setActiveChat(null)
+            store.clearActiveChatIf(botId)
         }
     }
 

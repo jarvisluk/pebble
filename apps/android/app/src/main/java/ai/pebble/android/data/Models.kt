@@ -1157,6 +1157,7 @@ data class StageOpenEvent(
 data class PendingChatInsert(
     val seq: Int,
     val text: String,
+    val botId: String? = null,
 )
 
 @Serializable

@@ -72,6 +72,7 @@ import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.PebbleIcons
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -148,6 +149,17 @@ fun DesktopScreen(
     var keyMenuOpen by remember { mutableStateOf(false) }
     var settingsMenuOpen by remember { mutableStateOf(false) }
     val viewerClientId = remember { "android-stage-${java.util.UUID.randomUUID().toString().take(8)}" }
+
+    LaunchedEffect(resolvedBotId) {
+        val bid = resolvedBotId ?: return@LaunchedEffect
+        router.clearUnreadLatestStage(bid)
+        try {
+            store.fetchBotTasks(bid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
 
     LaunchedEffect(activeTab?.id, activeTab?.target) {
         if (activeKind == StageKind.DESKTOP) {
@@ -383,9 +395,11 @@ fun DesktopScreen(
                             botId = resolvedBotId,
                             compact = true,
                             inDesktopSidebar = true,
-                            onSelectBot = {
-                                chatBotId = it
-                                router.openBot(it)
+                            onSelectBot = { nextId ->
+                                if (nextId != resolvedBotId) {
+                                    chatBotId = nextId
+                                    router.openBot(nextId)
+                                }
                             },
                             onOpenStageRef = { bid, ref ->
                                 router.openStageRef(bid, ref)
@@ -430,13 +444,15 @@ fun DesktopScreen(
                         }
                     },
                     title = {
-                        Text(
-                            text = currentBot?.displayName ?: store.t("stageLatestTab"),
-                            color = p.text,
-                            fontSize = PebbleFont.cardTitle,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        StageBotSwitcher(
+                            store = store,
+                            selectedBotId = resolvedBotId,
+                            onSelectBot = { nextId ->
+                                if (nextId != resolvedBotId) {
+                                    chatBotId = nextId
+                                    router.openBot(nextId)
+                                }
+                            },
                         )
                     },
                     actions = {
@@ -613,10 +629,7 @@ fun DesktopScreen(
                                 botId = resolvedBotId,
                                 compact = false,
                                 inDesktopSidebar = true,
-                                onSelectBot = {
-                                    chatBotId = it
-                                    router.openBot(it)
-                                },
+                                onSelectBot = null,
                                 onOpenStageRef = { bid, ref ->
                                     router.openStageRef(bid, ref)
                                 },
@@ -714,7 +727,7 @@ fun DesktopScreen(
                                     refreshTrigger = filesRefreshSeq,
                                     inWideStage = isWide,
                                     onQuotePath = { relPath ->
-                                        store.insertIntoChat("@$relPath ")
+                                        store.insertIntoChat("@$relPath ", botId = resolvedBotId)
                                         if (isWide) showChatSidebarWide = true else showChatSidebarCompact = true
                                     },
                                     onCloseTab = {

@@ -15,6 +15,8 @@ export interface UseHubActionsOpts {
   t: (k: string, vars?: Record<string, string | number>) => string;
   showToast: (msg: string) => void;
   activeBotId: string | null;
+  activeBotIdRef: React.MutableRefObject<string | null>;
+  deskOpenRef: React.MutableRefObject<boolean>;
   viewRef: React.MutableRefObject<'chat' | 'settings'>;
   settingsDirtyRef: React.MutableRefObject<boolean>;
   panelDetailRef: React.MutableRefObject<BotDetail | null>;
@@ -43,6 +45,8 @@ export function useHubActions(opts: UseHubActionsOpts) {
     t,
     showToast,
     activeBotId,
+    activeBotIdRef,
+    deskOpenRef,
     viewRef,
     settingsDirtyRef,
     panelDetailRef,
@@ -76,7 +80,9 @@ export function useHubActions(opts: UseHubActionsOpts) {
       closeAllOverlays();
       if (viewRef.current === 'settings') setView('chat');
       await Promise.all([loadMessages(id, true), loadBotTasks(id)]);
-      if (matchMedia('(min-width: 821px)').matches) inputRef.current?.focus();
+      if (!deskOpenRef.current && activeBotIdRef.current === id && matchMedia('(min-width: 821px)').matches) {
+        inputRef.current?.focus();
+      }
     };
     if (viewRef.current === 'settings' && settingsDirtyRef.current) {
       confirmLeaveSettingsThen(() => void go(), false);
