@@ -1,17 +1,18 @@
-import React, { useState } from 'react';
+import React from 'react';
 import type { LangPref, ResolvedLang, ServerInfo, ThemePref, UpdateStatus } from '../../types';
 import { CLIENT_PROTOCOL } from '../../lib/api';
 import { translate } from '../../lib/i18n';
-import { applyThemePref, getThemePref } from '../../lib/theme';
 
 interface GeneralTabProps {
   lang: ResolvedLang;
   langPref: LangPref;
+  themePref: ThemePref;
   serverInfo: ServerInfo | null;
   updateStatus: UpdateStatus | null;
   updateChecking: boolean;
   canCheckUpdate: boolean;
   canApplyUpdate: boolean;
+  onThemeChange: (pref: ThemePref) => void;
   onLangChange: (pref: LangPref) => void;
   onCheckUpdates: () => Promise<void>;
   onApplyUpdate: () => Promise<void>;
@@ -39,11 +40,13 @@ function formatCheckedAt(iso: string | undefined, lang: ResolvedLang): string {
 export const GeneralTab: React.FC<GeneralTabProps> = ({
   lang,
   langPref,
+  themePref,
   serverInfo,
   updateStatus,
   updateChecking,
   canCheckUpdate,
   canApplyUpdate,
+  onThemeChange,
   onLangChange,
   onCheckUpdates,
   onApplyUpdate,
@@ -52,7 +55,6 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
   onReopenUnbox,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
-  const [themePref, setThemePref] = useState<ThemePref>(() => getThemePref());
 
   const state = updateStatus?.state || 'idle';
   const isChecking = updateChecking || state === 'checking';
@@ -139,11 +141,7 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
           <select
             id="sTheme"
             value={themePref}
-            onChange={(e) => {
-              const next = e.target.value as ThemePref;
-              setThemePref(next);
-              applyThemePref(next);
-            }}
+            onChange={(e) => onThemeChange(e.target.value as ThemePref)}
           >
             <option value="system">{t('followSystem')}</option>
             <option value="light">{t('themeLight')}</option>
