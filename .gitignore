@@ -9,16 +9,6 @@ apps/apple/.build/
 apps/apple/.swiftpm/
 apps/apple/Config/Signing.local.xcconfig
 build/mobile/
-apps/mobile/node_modules/
-apps/mobile/.expo/
-apps/mobile/dist/
-apps/mobile/ios/
-apps/mobile/android/
-apps/mobile/modules/bothub-tunnel/ios/Frameworks/
-apps/mobile/modules/bothub-tunnel/android/src/main/jniLibs/
-apps/mobile/modules/bothub-tunnel/android/build/
-apps/mobile/modules/bothub-tunnel/android/.gradle/
-apps/mobile/.claude/
 apps/android/.gradle/
 apps/android/.kotlin/
 apps/android/build/

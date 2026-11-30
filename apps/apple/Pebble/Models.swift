@@ -1,6 +1,6 @@
 import Foundation
 
-// 与 apps/mobile/src/types.ts 对齐；服务端字段可能缺省，统一用可选值宽松解码。
+// 与 web/src/types.ts 对齐；服务端字段可能缺省，统一用可选值宽松解码。
 
 enum ClientProtocol {
     static let current = 2
