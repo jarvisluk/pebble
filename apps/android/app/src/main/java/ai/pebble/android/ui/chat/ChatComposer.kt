@@ -64,6 +64,7 @@ import ai.pebble.android.data.SlashCommandItem
 import ai.pebble.android.data.formatCompactModelName
 import ai.pebble.android.data.resolveEffectiveBotModel
 import ai.pebble.android.ui.theme.BotAccent
+import ai.pebble.android.ui.theme.HarnessIcon
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
 import ai.pebble.android.ui.theme.PebbleDimens
@@ -406,6 +407,15 @@ internal fun BoxScope.ChatComposer(
                                 colors = ButtonDefaults.textButtonColors(contentColor = p.text),
                                 modifier = Modifier.heightIn(min = 34.dp),
                             ) {
+                                val effectiveHarness = bot?.harness.orEmpty().trim()
+                                    .ifEmpty { store.settings?.defaultHarness.orEmpty().trim() }
+                                if (effectiveHarness.isNotEmpty()) {
+                                    HarnessIcon(
+                                        id = effectiveHarness,
+                                        size = 16.dp,
+                                        modifier = Modifier.padding(end = 6.dp),
+                                    )
+                                }
                                 Text(
                                     text = compactModelLabel,
                                     color = p.text,

@@ -74,16 +74,18 @@ struct ChatSettingsSheet: View {
             actionTitle: hub.t("done"),
             actionDisabled: false,
             loading: saving,
-            onAction: { Task { await saveAndClose() } }
+            onAction: { Task { await saveAndClose() } },
+            searchText: $searchQuery,
+            searchPrompt: hub.t("findModelPh")
         ) {
-            sheetBody
+            formBody
         }
         .hubClearInitialFocus()
         .frame(
             minWidth: compact ? nil : 340,
             idealWidth: compact ? nil : 370,
-            minHeight: compact ? nil : 400,
-            idealHeight: compact ? nil : 480
+            minHeight: compact ? nil : 420,
+            idealHeight: compact ? nil : 500
         )
         .onAppear {
             seedDraftIfNeeded()
@@ -93,58 +95,38 @@ struct ChatSettingsSheet: View {
         }
     }
 
-    private var sheetBody: some View {
+    private var formBody: some View {
         let harnesses = orderedHarnesses
-        return VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !err.isEmpty {
-                        StatusText(text: err, error: true)
-                            .padding(.horizontal, 4)
-                    }
+        return Form {
+            if !err.isEmpty {
+                Section {
+                    StatusText(text: err, error: true)
+                }
+            }
 
-                    if let primary = harnesses.first {
-                        primaryHarnessSection(primary)
-                    }
+            if let primary = harnesses.first {
+                primaryHarnessSection(primary)
+            }
 
-                    if harnesses.count > 1 {
-                        VStack(spacing: 10) {
-                            ForEach(Array(harnesses.dropFirst())) { harness in
-                                collapsibleHarnessCard(harness)
-                            }
-                        }
+            if supportedPermModes.count > 1 {
+                Section(hub.t("chatSettingsOptions")) {
+                    HubMenuPicker(
+                        title: hub.t("permMode"),
+                        selection: $draftPermMode,
+                        options: supportedPermModes.map { ($0, hub.t("permMode_\($0)")) }
+                    )
+                }
+            }
+
+            if harnesses.count > 1 {
+                Section {
+                    ForEach(Array(harnesses.dropFirst())) { harness in
+                        secondaryHarnessDisclosure(harness)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                .padding(.bottom, 16)
             }
-            .scrollDismissesKeyboard(.interactively)
-
-            VStack(spacing: 0) {
-                Rectangle()
-                    .fill(p.s2)
-                    .frame(height: 0.5)
-                VStack(spacing: 10) {
-                    if supportedPermModes.count > 1 {
-                        HubMenuPicker(
-                            title: hub.t("permMode"),
-                            selection: $draftPermMode,
-                            options: supportedPermModes.map { ($0, hub.t("permMode_\($0)")) }
-                        )
-                        .labeledContentStyle(HubLabeledContentStyle())
-                        .font(.system(size: AppFont.body))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(p.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    HubSearchBar(text: $searchQuery, placeholder: hub.t("findModelPh"))
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-            }
-            .background(p.page)
         }
+        .hubForm()
     }
 
     @ViewBuilder
@@ -152,15 +134,15 @@ struct ChatSettingsSheet: View {
         let catalog = catalogModels(for: harness.id)
         let isLoading = loadingHarnesses.contains(harness.id)
 
-        VStack(alignment: .leading, spacing: 6) {
+        Section {
+            harnessModelRows(for: harness, isPrimary: true)
+        } header: {
             HStack(spacing: 6) {
+                HarnessIconView(id: harness.id, size: 16)
                 Text(harness.title)
-                    .font(.system(size: AppFont.secondary, weight: .semibold))
-                    .foregroundStyle(p.text2)
                 if !catalog.isEmpty {
                     Text("\(catalog.count)")
                         .font(.system(size: AppFont.caption))
-                        .foregroundStyle(p.mute)
                 }
                 Spacer(minLength: 6)
                 if isLoading {
@@ -174,100 +156,72 @@ struct ChatSettingsSheet: View {
                             .font(.system(size: AppFont.caption, weight: .medium))
                             .foregroundStyle(p.mute)
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
                     .accessibilityLabel(hub.t("refresh"))
                 }
             }
-            .padding(.horizontal, 4)
-
-            harnessModelRows(for: harness, isPrimary: true)
-                .background(p.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
     }
 
     @ViewBuilder
-    private func collapsibleHarnessCard(_ harness: HarnessInfo) -> some View {
+    private func secondaryHarnessDisclosure(_ harness: HarnessInfo) -> some View {
         let catalog = catalogModels(for: harness.id)
         let filtered = filteredModels(from: catalog)
         let isLoading = loadingHarnesses.contains(harness.id)
-        let isManuallyExpanded = expandedHarnesses.contains(harness.id)
         let autoExpandForSearch = !trimmedQuery.isEmpty && !filtered.isEmpty
-        let isExpanded = isManuallyExpanded || autoExpandForSearch
         let isSelectedHarness = draftHarness == harness.id
 
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        if expandedHarnesses.contains(harness.id) {
-                            expandedHarnesses.remove(harness.id)
-                        } else {
-                            expandedHarnesses.insert(harness.id)
-                        }
-                    }
-                    if expandedHarnesses.contains(harness.id), (hub.models[harness.id] ?? []).isEmpty {
+        let expandedBinding = Binding<Bool>(
+            get: { expandedHarnesses.contains(harness.id) || autoExpandForSearch },
+            set: { next in
+                if next {
+                    expandedHarnesses.insert(harness.id)
+                    if (hub.models[harness.id] ?? []).isEmpty {
                         Task { await loadModels(for: harness.id, force: false) }
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(harness.title)
-                            .font(.system(size: AppFont.body, weight: .medium))
-                            .foregroundStyle(p.text)
-                            .lineLimit(1)
-                        if isSelectedHarness {
-                            Circle()
-                                .fill(pal.accent)
-                                .frame(width: 6, height: 6)
-                        }
-                        if !catalog.isEmpty {
-                            Text("\(catalog.count)")
-                                .font(.system(size: AppFont.caption))
-                                .foregroundStyle(p.mute)
-                        }
-                        Spacer(minLength: 6)
-                        if isLoading {
-                            ProgressView()
-                                .controlSize(.mini)
-                        }
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: AppFont.caption, weight: .semibold))
-                            .foregroundStyle(p.mute)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(ChatSettingsRowButtonStyle())
-
-                if isExpanded && !isLoading {
-                    Button {
-                        Task { await loadModels(for: harness.id, force: true) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: AppFont.caption, weight: .medium))
-                            .foregroundStyle(p.mute)
-                    }
-                    .buttonStyle(.borderless)
-                    .padding(.trailing, 12)
-                    .accessibilityLabel(hub.t("refresh"))
+                } else {
+                    expandedHarnesses.remove(harness.id)
                 }
             }
+        )
 
-            if isExpanded {
-                Rectangle()
-                    .fill(p.s2)
-                    .frame(height: 0.5)
-                harnessModelRows(for: harness, isPrimary: false)
+        DisclosureGroup(isExpanded: expandedBinding) {
+            VStack(alignment: .leading, spacing: 0) {
+                harnessModelRows(for: harness, isPrimary: false, insideDisclosure: true)
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack(spacing: 8) {
+                HarnessIconView(id: harness.id, size: 18)
+                Text(harness.title)
+                    .font(.system(size: AppFont.body, weight: isSelectedHarness ? .semibold : .regular))
+                    .foregroundStyle(p.text)
+                    .lineLimit(1)
+                if isSelectedHarness {
+                    Circle()
+                        .fill(pal.accent)
+                        .frame(width: 6, height: 6)
+                }
+                if !catalog.isEmpty {
+                    Text("\(catalog.count)")
+                        .font(.system(size: AppFont.caption))
+                        .foregroundStyle(p.mute)
+                }
+                Spacer(minLength: 6)
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
             }
         }
-        .background(p.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     @ViewBuilder
-    private func harnessModelRows(for harness: HarnessInfo, isPrimary: Bool) -> some View {
+    private func harnessModelRows(
+        for harness: HarnessInfo,
+        isPrimary: Bool,
+        insideDisclosure: Bool = false
+    ) -> some View {
         let catalog = catalogModels(for: harness.id)
         let filtered = filteredModels(from: catalog)
         let isLoading = loadingHarnesses.contains(harness.id)
@@ -288,142 +242,123 @@ struct ChatSettingsSheet: View {
             && !catalog.contains(trimmedQuery)
             && savedCustomModel != trimmedQuery
 
-        let hasCustomSaved = savedCustomModel != nil
         let hasLoadingRow = isLoading && catalog.isEmpty
-        let hasNoMatchRow = !hasLoadingRow && filtered.isEmpty && !trimmedQuery.isEmpty && !showDefaultRow && !hasCustomSaved
+        let hasNoMatchRow = !hasLoadingRow && filtered.isEmpty && !trimmedQuery.isEmpty && !showDefaultRow && savedCustomModel == nil
         let hasEmptyCatalogRow = !hasLoadingRow && catalog.isEmpty && trimmedQuery.isEmpty
-        let hasCatalogRows = !hasLoadingRow && !hasNoMatchRow && !hasEmptyCatalogRow && !filtered.isEmpty
-        let hasTopRows = showDefaultRow || hasCustomSaved
-        let hasAnyBeforeCustomQuery = hasTopRows || hasLoadingRow || hasNoMatchRow || hasEmptyCatalogRow || hasCatalogRows
 
-        LazyVStack(spacing: 0) {
-            if showDefaultRow {
-                let isSelected = draftHarness == harness.id && draftModel.isEmpty
-                Button {
-                    selectModel(harnessId: harness.id, model: "")
-                } label: {
-                    HStack(spacing: 8) {
-                        Text(hub.t("defaultModelLabel"))
-                            .font(.system(size: AppFont.body, weight: isSelected ? .semibold : .regular))
-                            .foregroundStyle(p.text)
-                            .lineLimit(1)
-                        if !resolvedDefault.isEmpty {
-                            Text(formatCompactModelName(resolvedDefault, fallback: resolvedDefault))
-                                .font(.system(size: AppFont.caption, design: .monospaced))
-                                .foregroundStyle(p.mute)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        Spacer(minLength: 8)
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: AppFont.secondary, weight: .semibold))
-                                .foregroundStyle(pal.accent)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(ChatSettingsRowButtonStyle())
-            }
-
-            if let custom = savedCustomModel {
-                let isSelected = draftHarness == harness.id && draftModel == custom
-                if showDefaultRow {
-                    rowDivider
-                }
-                modelOptionRow(model: custom, isSelected: isSelected) {
-                    selectModel(harnessId: harness.id, model: custom)
-                }
-            }
-
-            if hasLoadingRow {
-                if hasTopRows {
-                    rowDivider
-                }
+        if showDefaultRow {
+            let isSelected = draftHarness == harness.id && draftModel.isEmpty
+            Button {
+                selectModel(harnessId: harness.id, model: "")
+            } label: {
                 HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(hub.t("loading"))
-                        .font(.system(size: AppFont.secondary))
-                        .foregroundStyle(p.mute)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-            } else if hasNoMatchRow {
-                if hasTopRows {
-                    rowDivider
-                }
-                HStack {
-                    Text(hub.t("noMatchingModels"))
-                        .font(.system(size: AppFont.secondary))
-                        .foregroundStyle(p.mute)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-            } else if hasEmptyCatalogRow {
-                if hasTopRows {
-                    rowDivider
-                }
-                HStack {
-                    Text(hub.t("noModels"))
-                        .font(.system(size: AppFont.secondary))
-                        .foregroundStyle(p.mute)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-            } else if hasCatalogRows {
-                ForEach(Array(filtered.enumerated()), id: \.element) { idx, model in
-                    let isSelected = draftHarness == harness.id && draftModel == model
-                    if hasTopRows || idx > 0 {
-                        rowDivider
+                    Text(hub.t("defaultModelLabel"))
+                        .font(.system(size: AppFont.body, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(p.text)
+                        .lineLimit(1)
+                    if !resolvedDefault.isEmpty {
+                        Text(formatCompactModelName(resolvedDefault, fallback: resolvedDefault))
+                            .font(.system(size: AppFont.caption, design: .monospaced))
+                            .foregroundStyle(p.mute)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                    modelOptionRow(model: model, isSelected: isSelected) {
-                        selectModel(harnessId: harness.id, model: model)
+                    Spacer(minLength: 8)
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: AppFont.secondary, weight: .semibold))
+                            .foregroundStyle(pal.accent)
                     }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, insideDisclosure ? 6 : 0)
+            }
+        }
+
+        if let customModel = savedCustomModel {
+            modelOptionRow(
+                model: customModel,
+                isSelected: draftHarness == harness.id && draftModel == customModel,
+                insideDisclosure: insideDisclosure
+            ) {
+                selectModel(harnessId: harness.id, model: customModel)
+            }
+        }
+
+        if hasLoadingRow {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(hub.t("loading"))
+                    .font(.system(size: AppFont.secondary))
+                    .foregroundStyle(p.mute)
+            }
+            .padding(.vertical, insideDisclosure ? 6 : 0)
+        } else if hasNoMatchRow {
+            Text(hub.t("noMatchingModels"))
+                .font(.system(size: AppFont.secondary))
+                .foregroundStyle(p.mute)
+                .padding(.vertical, insideDisclosure ? 6 : 0)
+        } else if hasEmptyCatalogRow {
+            HStack(spacing: 8) {
+                Text(hub.t("noModels"))
+                    .font(.system(size: AppFont.secondary))
+                    .foregroundStyle(p.mute)
+                Spacer(minLength: 8)
+                Button {
+                    Task { await loadModels(for: harness.id, force: true) }
+                } label: {
+                    Label(hub.t("refresh"), systemImage: "arrow.clockwise")
+                        .font(.system(size: AppFont.caption, weight: .medium))
+                        .foregroundStyle(p.text2)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.vertical, insideDisclosure ? 6 : 0)
+        } else {
+            ForEach(filtered, id: \.self) { model in
+                modelOptionRow(
+                    model: model,
+                    isSelected: draftHarness == harness.id && draftModel == model,
+                    insideDisclosure: insideDisclosure
+                ) {
+                    selectModel(harnessId: harness.id, model: model)
                 }
             }
+        }
 
-            if showCustomQueryRow {
-                let isSelected = draftHarness == harness.id && draftModel == trimmedQuery
-                if hasAnyBeforeCustomQuery {
-                    rowDivider
-                }
-                Button {
-                    selectModel(harnessId: harness.id, model: trimmedQuery)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "plus.circle")
-                            .font(.system(size: AppFont.secondary))
+        if showCustomQueryRow {
+            let isSelected = draftHarness == harness.id && draftModel == trimmedQuery
+            Button {
+                selectModel(harnessId: harness.id, model: trimmedQuery)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: AppFont.secondary))
+                        .foregroundStyle(pal.accent)
+                    Text(hub.t("useCustomModel", ["model": trimmedQuery]))
+                        .font(.system(size: AppFont.secondary, weight: .medium))
+                        .foregroundStyle(p.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: AppFont.secondary, weight: .semibold))
                             .foregroundStyle(pal.accent)
-                        Text(hub.t("useCustomModel", ["model": trimmedQuery]))
-                            .font(.system(size: AppFont.secondary, weight: isSelected ? .semibold : .regular))
-                            .foregroundStyle(p.text)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer(minLength: 8)
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: AppFont.secondary, weight: .semibold))
-                                .foregroundStyle(pal.accent)
-                        }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(ChatSettingsRowButtonStyle())
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, insideDisclosure ? 6 : 0)
             }
         }
     }
 
-    private func modelOptionRow(model: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+    private func modelOptionRow(
+        model: String,
+        isSelected: Bool,
+        insideDisclosure: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Text(model)
@@ -438,19 +373,9 @@ struct ChatSettingsSheet: View {
                         .foregroundStyle(pal.accent)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+            .padding(.vertical, insideDisclosure ? 6 : 0)
         }
-        .buttonStyle(ChatSettingsRowButtonStyle())
-    }
-
-    private var rowDivider: some View {
-        Rectangle()
-            .fill(p.s2)
-            .frame(height: 0.5)
-            .padding(.leading, 14)
     }
 
     private func catalogModels(for harnessId: String) -> [String] {
@@ -583,22 +508,5 @@ struct ChatSettingsSheet: View {
             err = errText(error, hub.t("updateFailed"))
             saving = false
         }
-    }
-}
-
-private struct ChatSettingsRowButtonStyle: ButtonStyle {
-    @State private var hovering = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(
-                Rectangle()
-                    .fill(
-                        configuration.isPressed
-                            ? Color.primary.opacity(0.08)
-                            : (hovering ? Color.primary.opacity(0.04) : .clear)
-                    )
-            )
-            .onHover { hovering = $0 }
     }
 }

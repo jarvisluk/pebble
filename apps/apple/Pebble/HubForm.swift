@@ -96,20 +96,18 @@ struct HubRowButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let fg: Color = configuration.role == .destructive ? p.danger : (isEnabled ? p.text : p.mute)
-        HStack(spacing: 8) {
-            configuration.label
-            Spacer(minLength: 8)
-        }
-        .foregroundStyle(fg)
-        .padding(.vertical, 2)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(configuration.isPressed ? Color.primary.opacity(0.08) : (hovering ? Color.primary.opacity(0.04) : .clear))
-                .padding(.horizontal, -8)
-                .padding(.vertical, -4)
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+        configuration.label
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .foregroundStyle(fg)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(configuration.isPressed ? Color.primary.opacity(0.08) : (hovering ? Color.primary.opacity(0.04) : .clear))
+                    .padding(.horizontal, -8)
+                    .padding(.vertical, -4)
+            )
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
     }
 }
 

@@ -181,12 +181,14 @@ struct HubSheetScaffold<Content: View>: View {
     var actionDisabled = false
     var loading = false
     var onAction: (() -> Void)? = nil
+    var searchText: Binding<String>? = nil
+    var searchPrompt: String = ""
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         #if os(iOS)
         NavigationStack {
-            content()
+            let root = content()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(p.page.ignoresSafeArea())
                 .navigationTitle(title)
@@ -211,6 +213,11 @@ struct HubSheetScaffold<Content: View>: View {
                         }
                     }
                 }
+            if let searchText {
+                root.searchable(text: searchText, prompt: searchPrompt)
+            } else {
+                root
+            }
         }
         #else
         VStack(spacing: 0) {
@@ -252,6 +259,12 @@ struct HubSheetScaffold<Content: View>: View {
             .padding(.horizontal, 16)
             .padding(.top, 14)
             .padding(.bottom, 10)
+
+            if let searchText {
+                HubSearchBar(text: searchText, placeholder: searchPrompt)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
 
             content()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

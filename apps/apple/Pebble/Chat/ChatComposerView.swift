@@ -252,6 +252,10 @@ struct ChatComposerView: View {
     @ViewBuilder
     private func composerInputBar(hasContent: Bool, hasUploading: Bool) -> some View {
         let bot = currentBot
+        let botHarness = (bot?.harness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveHarness = botHarness.isEmpty
+            ? (hub.settings?.defaultHarness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            : botHarness
         let botPerm = hub.clampPermissionMode(bot?.permissionMode, harnessId: bot?.harness)
 
         VStack(spacing: 6) {
@@ -320,7 +324,10 @@ struct ChatComposerView: View {
                 Button {
                     showChatSettings = true
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
+                        if !effectiveHarness.isEmpty {
+                            HarnessIconView(id: effectiveHarness, size: 16)
+                        }
                         Text(compactModelLabel)
                             .font(.system(size: AppFont.secondary, weight: .medium))
                             .foregroundStyle(p.text)

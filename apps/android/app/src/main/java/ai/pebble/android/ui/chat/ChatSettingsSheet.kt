@@ -54,6 +54,7 @@ import ai.pebble.android.data.errText
 import ai.pebble.android.data.resolveHarnessDefaultModel
 import ai.pebble.android.ui.settings.installedHarnessList
 import ai.pebble.android.ui.theme.BotAccent
+import ai.pebble.android.ui.theme.HarnessIcon
 import ai.pebble.android.ui.theme.LoadingContent
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
@@ -376,6 +377,7 @@ internal fun ChatSettingsSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
+                                HarnessIcon(id = harnessInfo.id, size = 18.dp)
                                 Text(
                                     text = harnessInfo.title,
                                     color = if (isActiveHarness) p.text else p.text2,
