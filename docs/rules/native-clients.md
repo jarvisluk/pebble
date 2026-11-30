@@ -8,7 +8,6 @@
 
 - 对 Apple 原生客户端（`apps/apple`）或 Android 原生客户端（`apps/android`）的页面结构、顶栏/按钮样式、导航入口、设置页或字号/间距变更，**严禁单端提交**，必须在同一次任务中对照另一端同步更新。
 - 原生端必须同时覆盖**手机窄屏**（iPhone / Android 手机竖屏）与**平板宽屏**（iPad / Android 平板横屏）两种布局，只按视口尺寸 / `horizontalSizeClass` 分支，不按设备类型硬编码分支。
-- `apps/mobile` 为历史 Expo/React Native 归档目录，**不纳入**多端同步范围。
 
 ## 2. 6 档字号规范
 
