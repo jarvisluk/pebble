@@ -3,6 +3,7 @@ package update
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -55,6 +56,8 @@ type Options struct {
 	StateDir       string
 	CurrentVersion string
 	Repo           string
+	ManifestURL    string
+	WebBase        string
 	APIBase        string
 	InitialDelay   time.Duration
 	OnChange       func(Status)
@@ -121,6 +124,13 @@ func ValidateConfig(cfg Config) (Config, error) {
 	}, nil
 }
 
+type inflightCheck struct {
+	key    string
+	done   chan struct{}
+	result Status
+	err    error
+}
+
 // Manager coordinates manual & periodic GitHub Releases update checks and persists state.
 type Manager struct {
 	statePath      string
@@ -129,16 +139,16 @@ type Manager struct {
 	initialDelay   time.Duration
 	onChange       func(Status)
 
-	checkMu sync.Mutex
-	mu      sync.Mutex
-	cfg     Config
-	etag    string
-	etagCh  string
-	latest  *ReleaseInfo
-	checked string
-	state   string
-	errMsg  string
-	errCode string
+	mu       sync.Mutex
+	inFlight *inflightCheck
+	cfg      Config
+	etag     string
+	etagCh   string
+	latest   *ReleaseInfo
+	checked  string
+	state    string
+	errMsg   string
+	errCode  string
 
 	wakeCh chan struct{}
 	wg     sync.WaitGroup
@@ -163,6 +173,8 @@ func NewManager(opts Options) *Manager {
 		currentVersion: ver,
 		checker: &Checker{
 			Repo:           opts.Repo,
+			ManifestURL:    opts.ManifestURL,
+			WebBase:        opts.WebBase,
 			APIBase:        opts.APIBase,
 			CurrentVersion: ver,
 		},
@@ -338,33 +350,69 @@ func (m *Manager) UpdateConfig(patch ConfigPatch) (Status, error) {
 	return snap, nil
 }
 
-// CheckNow immediately queries GitHub Releases, updating cached state and notifying listeners.
+// CheckNow immediately queries release sources, updating cached state and notifying listeners.
+// Concurrent calls targeting the same (channel, proxy) coalesce onto a single in-flight check.
 func (m *Manager) CheckNow(ctx context.Context, overrideChannel, overrideProxy string) Status {
-	m.checkMu.Lock()
-	defer m.checkMu.Unlock()
-
-	m.mu.Lock()
-	ch := m.cfg.Channel
-	if s := strings.ToLower(strings.TrimSpace(overrideChannel)); s != "" {
-		ch = s
-	}
-	proxy := m.cfg.Proxy
-	if s := strings.TrimSpace(overrideProxy); s != "" {
-		proxy = s
-	}
+	var ch, proxy, key string
 	var cachedETag string
 	var cachedLatest *ReleaseInfo
-	if m.etagCh == ch && m.latest != nil {
-		cachedETag = m.etag
-		cp := *m.latest
-		cachedLatest = &cp
+	var call *inflightCheck
+
+	for {
+		m.mu.Lock()
+		ch = m.cfg.Channel
+		if s := strings.ToLower(strings.TrimSpace(overrideChannel)); s != "" {
+			ch = s
+		}
+		proxy = m.cfg.Proxy
+		if s := strings.TrimSpace(overrideProxy); s != "" {
+			proxy = s
+		}
+		key = ch + "\x00" + proxy
+
+		if existing := m.inFlight; existing != nil {
+			m.mu.Unlock()
+			select {
+			case <-existing.done:
+				if existing.key == key && !(errors.Is(existing.err, context.Canceled) && ctx.Err() == nil) {
+					return existing.result
+				}
+				continue
+			case <-ctx.Done():
+				return m.Status()
+			}
+		}
+
+		call = &inflightCheck{key: key, done: make(chan struct{})}
+		m.inFlight = call
+		cachedETag = ""
+		cachedLatest = nil
+		if m.etagCh == ch && m.latest != nil {
+			cachedETag = m.etag
+			cp := *m.latest
+			cachedLatest = &cp
+		}
+		m.state = StateChecking
+		m.errMsg = ""
+		m.errCode = ""
+		checkingSnap := m.snapshotLocked()
+		m.mu.Unlock()
+		m.emit(checkingSnap)
+		break
 	}
-	m.state = StateChecking
-	m.errMsg = ""
-	m.errCode = ""
-	checkingSnap := m.snapshotLocked()
-	m.mu.Unlock()
-	m.emit(checkingSnap)
+
+	var completed bool
+	defer func() {
+		if !completed {
+			m.mu.Lock()
+			if m.inFlight == call {
+				m.inFlight = nil
+			}
+			call.result = m.snapshotLocked()
+			close(call.done)
+			m.mu.Unlock()
+		}
+	}()
 
 	info, etag, err := m.checker.Check(ctx, ch, proxy, cachedETag, cachedLatest)
 
@@ -396,6 +444,13 @@ func (m *Manager) CheckNow(ctx context.Context, overrideChannel, overrideProxy s
 		_ = m.saveLocked()
 	}
 	snap := m.snapshotLocked()
+	call.result = snap
+	call.err = err
+	if m.inFlight == call {
+		m.inFlight = nil
+	}
+	completed = true
+	close(call.done)
 	m.mu.Unlock()
 	m.emit(snap)
 	return snap

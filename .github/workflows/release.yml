@@ -302,3 +302,9 @@ jobs:
           else
             gh release create "${ARGS[@]}" "${ASSETS[@]}"
           fi
+
+      - name: Publish static update manifest
+        if: ${{ inputs.draft != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/release/publish-manifest.sh --repo "${{ github.repository }}"

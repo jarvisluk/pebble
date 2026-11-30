@@ -71,7 +71,7 @@ make release-prepare BUMP=build
 
 `prepare.sh` 会自动完成：工作区洁净检查 → `version.py check` → 更新 `version.json` 与所有目标文件 → 基于 Conventional Commits 更新 `CHANGELOG.md` → 创建 `chore(release): vX.Y.Z` 提交 → 创建附注 tag `vX.Y.Z`。
 
-确认无误后推送分支与 tag，即可触发 `.github/workflows/release.yml` 自动构建并发布 GitHub Release：
+确认无误后推送分支与 tag，即可触发 `.github/workflows/release.yml` 自动构建并发布 GitHub Release，同时将静态更新清单 `update.json` 推送到独立 orphan 分支 `update-manifest`（供客户端免 API 限流检查更新；在 GitHub UI 中将草稿发布、编辑或删除 Release 时也会由 `.github/workflows/update-manifest.yml` 自动同步）：
 
 ```bash
 git push origin main v0.2.0
