@@ -55,7 +55,6 @@ func waitForHubCondition(t *testing.T, timeout time.Duration, fn func() bool, de
 }
 
 func TestRemoteBotTaskLifecycleApprovalsFollowUpAndCancel(t *testing.T) {
-	t.Parallel()
 	mainWakeCh := make(chan string, 4)
 	localHarness := &taskTestHarness{
 		kind: "remotefake",
@@ -206,6 +205,8 @@ func TestRemoteBotTaskLifecycleApprovalsFollowUpAndCancel(t *testing.T) {
 		info, ok := h.Nodes().Get("mac-studio")
 		return ok && info.Connected && info.Transport == "ws"
 	}, "mac-studio ws connected")
+	// Let the initial WS connect's asynchronous onNodeReconnect settle before spawning tasks.
+	time.Sleep(25 * time.Millisecond)
 
 	// 3. Spawn remote task with WorkspaceID + Delivery="wake".
 	tk, err := h.SpawnTask(context.Background(), TaskSpawnRequest{
@@ -364,7 +365,6 @@ drainSSE:
 }
 
 func TestRemoteBotTaskOfflineSettlementAndReconnect(t *testing.T) {
-	t.Parallel()
 	wakeCh := make(chan string, 4)
 	localHarness := &taskTestHarness{
 		kind: "offlinefake",
