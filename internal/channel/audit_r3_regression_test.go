@@ -429,15 +429,51 @@ func TestFleetOwnershipHeartbeatAndYieldRecovery(t *testing.T) {
 		t.Fatalf("expected RoleHandingBack after yield, got %q", roleY)
 	}
 	// Expire yield window and re-evaluate -> no longer stuck in RoleHandingBack.
-	srv.fleetObsMu.Lock()
-	srv.fleetYieldUntil = time.Now().Add(-time.Second)
-	srv.fleetObsMu.Unlock()
+	srv.fleetRuntime().Yield(time.Second, time.Now().Add(-2*time.Second))
 	srv.evaluateFleetOwnership(context.Background())
 	roleAfter, _, _, _ := srv.fleetRuntime().Snapshot()
 	if roleAfter == cluster.RoleHandingBack {
 		t.Fatalf("expected fleet state to recover from RoleHandingBack after yield expiry, still %q", roleAfter)
 	}
 	_ = config.SyncPeerConfig{}
+}
+
+func TestFleetOwnershipThreeHostPartialPartitionWitness(t *testing.T) {
+	// Self is host-3 (priority 30). host-1 (priority 10) is unreachable from self,
+	// while reachable peer host-2 (priority 40, lower than self) directly observes
+	// host-1 online as activeHostId. Self must stay RoleStandby(host-1).
+	deadPeer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	deadPeer.Close()
+
+	witnessPeer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"selfHostId":   "host-2",
+			"activeHostId": "host-1",
+			"roleState":    cluster.RoleStandby,
+			"hosts": []map[string]any{
+				{"hostId": "host-1", "online": true},
+				{"hostId": "host-2", "online": true},
+			},
+		})
+	}))
+	defer witnessPeer.Close()
+
+	srv, _ := newTestServer(t, `{
+		"http":{"apiToken":"tok"},
+		"sync":{"priority":30,"peers":[
+			{"id":"host-1","label":"Host 1","url":"`+deadPeer.URL+`","priority":10},
+			{"id":"host-2","label":"Host 2","url":"`+witnessPeer.URL+`","priority":40}
+		]},
+		"bots":[{"id":"ops","name":"Ops"}]
+	}`)
+
+	srv.evaluateFleetOwnership(context.Background())
+	role, active, _, _ := srv.fleetRuntime().Snapshot()
+	if role != cluster.RoleStandby || active != "host-1" {
+		t.Fatalf("expected 3-host partial-partition witness to hold standby/host-1, got role=%q active=%q", role, active)
+	}
 }
 
 type stalledSSEWriter struct {

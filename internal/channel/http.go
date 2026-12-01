@@ -57,11 +57,10 @@ type HTTPServer struct {
 	fallbackEngine   *desktop.EnginePool
 	syncOnce         sync.Once
 	syncSvc          *syncer.Syncer
-	fleetOnce       sync.Once
-	fleetRt         *cluster.FleetRuntime
-	fleetObsMu      sync.Mutex
-	fleetPeerObs    map[string]cluster.PeerObservation
-	fleetYieldUntil time.Time
+	fleetOnce    sync.Once
+	fleetRt      *cluster.FleetRuntime
+	fleetObsMu   sync.Mutex
+	fleetPeerObs map[string]cluster.PeerObservation
 
 	mediaTicketsMu sync.Mutex
 	mediaTickets   map[string]mediaTicket

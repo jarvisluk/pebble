@@ -196,6 +196,7 @@ type LocalLlamaManager struct {
 	// Testability hooks (zero-cost defaults in production)
 	httpClient          *http.Client
 	maxDownloadBytes    int64
+	allowPrivateHosts   bool
 	platformKeyOverride string
 	runtimeURLsFor      func(asset llamaRuntimeAsset, mirrorURL string) []string
 	modelURLsFor        func(preset LocalEmbedPreset, mirrorURL string) []string
@@ -639,15 +640,16 @@ func (m *LocalLlamaManager) downloadMaxBytes(expectedSize int64) int64 {
 
 func (m *LocalLlamaManager) downloadFile(ctx context.Context, rawURL, destPath string, expectedSize int64, expectedSHA string) error {
 	_, err := fetchutil.DownloadToFile(ctx, fetchutil.DownloadOptions{
-		Client:         m.httpClient,
-		URL:            rawURL,
-		DestPath:       destPath,
-		UserAgent:      "Pebble-LocalEmbed/1.0",
-		ExpectedSize:   expectedSize,
-		ExpectedSHA256: expectedSHA,
-		MaxBytes:       m.downloadMaxBytes(expectedSize),
-		FileMode:       0o644,
-		OnProgress:     m.setInstallProgress,
+		Client:            m.httpClient,
+		URL:               rawURL,
+		DestPath:          destPath,
+		UserAgent:         "Pebble-LocalEmbed/1.0",
+		ExpectedSize:      expectedSize,
+		ExpectedSHA256:    expectedSHA,
+		MaxBytes:          m.downloadMaxBytes(expectedSize),
+		AllowPrivateHosts: m.allowPrivateHosts,
+		FileMode:          0o644,
+		OnProgress:        m.setInstallProgress,
 	})
 	return err
 }

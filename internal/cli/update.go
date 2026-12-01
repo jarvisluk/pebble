@@ -95,10 +95,13 @@ func resolveUpdateStateDir(co connOpts, cwd string) string {
 	return filepath.Join(cwd, "state")
 }
 
+var cliUpdateAllowPrivateHostsForTest bool
+
 func newCLIUpdateManager(co connOpts, cwd string) *update.Manager {
 	return update.NewManager(update.Options{
-		StateDir:       resolveUpdateStateDir(co, cwd),
-		CurrentVersion: protocol.AppVersion,
+		StateDir:          resolveUpdateStateDir(co, cwd),
+		CurrentVersion:    protocol.AppVersion,
+		AllowPrivateHosts: cliUpdateAllowPrivateHostsForTest,
 	})
 }
 

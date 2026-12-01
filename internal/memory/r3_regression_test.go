@@ -247,6 +247,7 @@ func TestLocalLlamaManagerMaxBytesAndPromptCloseDuringStartup(t *testing.T) {
 	defer bigSrv.Close()
 
 	mgr.maxDownloadBytes = 512
+	mgr.allowPrivateHosts = true
 	dest := filepath.Join(dir, "test.bin")
 	err := mgr.downloadFile(context.Background(), bigSrv.URL, dest, 100, "")
 	if !errors.Is(err, fetchutil.ErrSizeExceeded) {

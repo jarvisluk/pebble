@@ -220,6 +220,7 @@ func TestLocalLlamaInstallLazyStartEmbedIdleUnloadAndUninstall(t *testing.T) {
 		t.Fatal("expected non-nil LocalLlamaManager")
 	}
 	mgr.platformKeyOverride = "darwin/arm64"
+	mgr.allowPrivateHosts = true
 	mgr.skipRuntimeSHA = true
 	mgr.skipModelSHA = true
 	mgr.runtimeURLsFor = func(_ llamaRuntimeAsset, _ string) []string {
@@ -342,6 +343,7 @@ func TestLocalLlamaDownloadVerifiesSHA256AndRejectsMismatch(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	mgr := NewLocalLlamaManager(root)
+	mgr.allowPrivateHosts = true
 	defer mgr.Close()
 
 	payload := []byte("valid-gguf-payload")

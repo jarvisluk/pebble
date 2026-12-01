@@ -144,6 +144,10 @@ func TestCLIUpdateApplyAndStatusOffline(t *testing.T) {
 	t.Setenv("PEBBLE_UPDATE_WEB_URL", srv.URL)
 	t.Setenv("PEBBLE_SELF_UPDATE_TARGET", targetBin)
 
+	prevAllowPrivate := cliUpdateAllowPrivateHostsForTest
+	cliUpdateAllowPrivateHostsForTest = true
+	t.Cleanup(func() { cliUpdateAllowPrivateHostsForTest = prevAllowPrivate })
+
 	oldVer := protocol.AppVersion
 	protocol.AppVersion = "0.1.0"
 	defer func() { protocol.AppVersion = oldVer }()
