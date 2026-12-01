@@ -28,8 +28,14 @@ type lineProc struct {
 	stdin  io.WriteCloser
 	lines  chan []byte
 	done   chan struct{}
+	stop   chan struct{}
 	stderr *tailWriter
 	wmu    sync.Mutex
+
+	killMu  sync.Mutex
+	stopped bool
+	killed  bool
+	reaped  bool
 }
 
 func startLineProc(cmd *exec.Cmd) (*lineProc, error) {
@@ -39,9 +45,17 @@ func startLineProc(cmd *exec.Cmd) (*lineProc, error) {
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, err
 	}
-	p := &lineProc{cmd: cmd, stdin: stdin, lines: make(chan []byte, 1024), done: make(chan struct{}), stderr: &tailWriter{}}
+	p := &lineProc{
+		cmd:    cmd,
+		stdin:  stdin,
+		lines:  make(chan []byte, 1024),
+		done:   make(chan struct{}),
+		stop:   make(chan struct{}),
+		stderr: &tailWriter{},
+	}
 	cmd.Stderr = p.stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -50,16 +64,35 @@ func startLineProc(cmd *exec.Cmd) (*lineProc, error) {
 	go func() {
 		r := bufio.NewReaderSize(stdout, 64*1024)
 		for {
+			select {
+			case <-p.stop:
+				goto finish
+			default:
+			}
 			// Split on LF only: JSON strings may contain U+2028/U+2029.
 			line, err := r.ReadBytes('\n')
 			if len(bytes.TrimSpace(line)) > 0 {
-				p.lines <- line
+				select {
+				case <-p.stop:
+					goto finish
+				default:
+				}
+				select {
+				case p.lines <- line:
+				case <-p.stop:
+					goto finish
+				}
 			}
 			if err != nil {
 				break
 			}
 		}
+	finish:
+		_ = stdout.Close()
 		_ = cmd.Wait()
+		p.killMu.Lock()
+		p.reaped = true
+		p.killMu.Unlock()
 		close(p.lines)
 		close(p.done)
 	}()
@@ -87,9 +120,21 @@ func (p *lineProc) alive() bool {
 }
 
 func (p *lineProc) kill() {
-	_ = p.stdin.Close()
-	if p.cmd.Process != nil {
+	p.killMu.Lock()
+	firstStop := !p.stopped
+	if firstStop {
+		p.stopped = true
+		if p.stop != nil {
+			close(p.stop)
+		}
+	}
+	if !p.reaped && !p.killed && p.cmd != nil && p.cmd.Process != nil {
+		p.killed = true
 		_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+	}
+	p.killMu.Unlock()
+	if firstStop && p.stdin != nil {
+		_ = p.stdin.Close()
 	}
 }
 
@@ -307,6 +352,7 @@ type procEntry[P poolProc] struct {
 type procPool[P poolProc] struct {
 	mu           sync.Mutex
 	entries      map[string]*procEntry[P]
+	unpooled     map[P]struct{}
 	idleTTL      *time.Duration // nil = read configuredProcIdleTTL()
 	reapInterval time.Duration  // 0 = defaultProcReapInterval
 	stopReaper   chan struct{}
@@ -352,9 +398,29 @@ func (p *procPool[P]) ensureReaperLocked() {
 	}()
 }
 
+func (p *procPool[P]) trackUnpooledLocked(proc P) {
+	if p.unpooled == nil {
+		p.unpooled = make(map[P]struct{})
+	}
+	p.unpooled[proc] = struct{}{}
+}
+
+func (p *procPool[P]) unpooledReleaseFunc(proc P) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			delete(p.unpooled, proc)
+			p.mu.Unlock()
+			proc.kill()
+		})
+	}
+}
+
 func (p *procPool[P]) acquire(botID string, reusable func(P) bool, start func() (P, error)) (P, func(), error) {
 	var old P
 	var hasOld bool
+	var forceUnpooled bool
 
 	p.mu.Lock()
 	if p.closed {
@@ -363,15 +429,19 @@ func (p *procPool[P]) acquire(botID string, reusable func(P) bool, start func() 
 		return zero, nil, errors.New("harness closed")
 	}
 	if e := p.entries[botID]; e != nil {
-		if e.proc.alive() && (reusable == nil || reusable(e.proc)) {
+		if e.inUse > 0 {
+			// Never evict, kill, or share an active single-stream process.
+			forceUnpooled = true
+		} else if e.proc.alive() && (reusable == nil || reusable(e.proc)) {
 			e.inUse++
 			proc := e.proc
 			p.mu.Unlock()
 			return proc, p.releaseFunc(botID, e), nil
+		} else {
+			old = e.proc
+			hasOld = true
+			delete(p.entries, botID)
 		}
-		old = e.proc
-		hasOld = true
-		delete(p.entries, botID)
 	}
 	p.mu.Unlock()
 
@@ -395,10 +465,22 @@ func (p *procPool[P]) acquire(botID string, reusable func(P) bool, start func() 
 		var zero P
 		return zero, nil, errors.New("harness closed")
 	}
+	if forceUnpooled {
+		p.trackUnpooledLocked(proc)
+		p.mu.Unlock()
+		return proc, p.unpooledReleaseFunc(proc), nil
+	}
 	if p.entries == nil {
 		p.entries = make(map[string]*procEntry[P])
 	}
 	if prev := p.entries[botID]; prev != nil {
+		if prev.inUse > 0 {
+			// Another concurrent miss published an active entry while we were starting;
+			// keep our proc isolated and kill it on release rather than killing prev.
+			p.trackUnpooledLocked(proc)
+			p.mu.Unlock()
+			return proc, p.unpooledReleaseFunc(proc), nil
+		}
 		replaced = prev.proc
 		hasReplaced = true
 	}
@@ -457,6 +539,7 @@ func (p *procPool[P]) drop(botID string, target P) {
 	if e := p.entries[botID]; e != nil && e.proc == target {
 		delete(p.entries, botID)
 	}
+	delete(p.unpooled, target)
 	p.mu.Unlock()
 	target.kill()
 }
@@ -483,6 +566,10 @@ func (p *procPool[P]) close() {
 	for id, e := range p.entries {
 		toKill = append(toKill, e.proc)
 		delete(p.entries, id)
+	}
+	for proc := range p.unpooled {
+		toKill = append(toKill, proc)
+		delete(p.unpooled, proc)
 	}
 	p.mu.Unlock()
 	if stop != nil {

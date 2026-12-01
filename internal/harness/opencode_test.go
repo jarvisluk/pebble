@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -700,4 +702,307 @@ func TestOpenCodeIsolatesDBEnvInModelsAndServe(t *testing.T) {
 	if got, _ := envLookup(overrideEnv, "OPENCODE_DISABLE_CHANNEL_DB"); got != "0" {
 		t.Fatalf("explicit OPENCODE_DISABLE_CHANNEL_DB overridden to %q, want 0", got)
 	}
+}
+
+func TestOpenCodeCloseAndReloadWakeActiveRunTurn(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"close", "reload"} {
+		action := action
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+			prompted := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/info":
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte("data: {\"type\":\"server.connected\",\"data\":{}}\n\n"))
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+					<-r.Context().Done()
+				case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+					_, _ = w.Write([]byte(`{"data":{"id":"ses_hang"}}`))
+				case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_hang/prompt":
+					_, _ = w.Write([]byte(`{}`))
+					select {
+					case prompted <- struct{}{}:
+					default:
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			h := NewOpenCodeHarness(srv.URL)
+			defer h.Close()
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := h.RunTurn(context.Background(), RunOptions{
+					Bot:    config.BotConfig{ID: "oc-wake", Workspace: t.TempDir()},
+					Prompt: "stay open",
+				})
+				done <- err
+			}()
+
+			select {
+			case <-prompted:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for prompt")
+			}
+
+			if action == "close" {
+				h.Close()
+			} else {
+				h.Reload()
+			}
+
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), "stopped") {
+					t.Fatalf("expected server stopped error on %s, got %v", action, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("RunTurn hung after %s()", action)
+			}
+		})
+	}
+}
+
+func TestOpenCodeSSEReconnectRecoversCompletedTurn(t *testing.T) {
+	t.Parallel()
+	var (
+		dropSSE  = make(chan struct{})
+		prompted = make(chan struct{}, 1)
+		sseCalls atomic.Int32
+		doneFlag atomic.Bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/info":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			call := sseCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: {\"type\":\"server.connected\",\"data\":{}}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			if call == 1 {
+				<-prompted
+				_, _ = w.Write([]byte("data: {\"type\":\"session.text.ended\",\"data\":{\"sessionID\":\"ses_drop\",\"text\":\"partial before drop\"}}\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				<-dropSSE
+				// Close SSE stream without sending session.execution.succeeded (dropped during gap).
+				return
+			}
+			<-r.Context().Done()
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+			_, _ = w.Write([]byte(`{"data":{"id":"ses_drop"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_drop/prompt":
+			_, _ = w.Write([]byte(`{}`))
+			select {
+			case prompted <- struct{}{}:
+			default:
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/ses_drop":
+			if doneFlag.Load() {
+				_, _ = w.Write([]byte(`{"data":{"id":"ses_drop","status":"idle"}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"data":{"id":"ses_drop","status":"running"}}`))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	h := NewOpenCodeHarness(srv.URL)
+	defer h.Close()
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		doneFlag.Store(true)
+		close(dropSSE)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := h.RunTurn(ctx, RunOptions{
+		Bot:    config.BotConfig{ID: "oc-drop", Workspace: t.TempDir()},
+		Prompt: "drop sse",
+	})
+	if err != nil {
+		t.Fatalf("expected status re-check on SSE drop to recover turn, got err: %v", err)
+	}
+	if res.Text != "partial before drop" {
+		t.Fatalf("res.Text = %q, want 'partial before drop'", res.Text)
+	}
+}
+
+func TestOpenCodeLateInterruptedDoesNotAbortNextTurn(t *testing.T) {
+	t.Parallel()
+	evCh := make(chan string, 16)
+	promptNum := atomic.Int32{}
+	interruptSeen := atomic.Bool{}
+	turn2Prompted := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/info":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: {\"type\":\"server.connected\",\"data\":{}}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case msg := <-evCh:
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", msg)
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+			_, _ = w.Write([]byte(`{"data":{"id":"ses_late"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_late/prompt":
+			n := promptNum.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+			if n == 1 {
+				evCh <- `{"type":"session.text.delta","data":{"sessionID":"ses_late","delta":"starting"}}`
+			} else {
+				turn2Prompted <- struct{}{}
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_late/interrupt":
+			// Acknowledge HTTP /interrupt immediately, but intentionally withhold SSE event until Turn 2 starts.
+			interruptSeen.Store(true)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	h := NewOpenCodeHarness(srv.URL)
+	h.interruptWait = 40 * time.Millisecond
+	defer h.Close()
+
+	bot := config.BotConfig{ID: "oc-late", Workspace: t.TempDir()}
+
+	// Turn 1: cancel once the turn is actively consuming SSE events.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	res1, err1 := h.RunTurn(ctx1, RunOptions{
+		Bot:    bot,
+		Prompt: "first",
+		OnText: func(string) { cancel1() },
+	})
+	if err1 == nil || !strings.Contains(err1.Error(), "interrupted") {
+		t.Fatalf("turn 1 expected interrupted error, got %v", err1)
+	}
+	if !interruptSeen.Load() {
+		t.Fatal("expected Turn 1 cancellation to POST /interrupt")
+	}
+
+	// Turn 2: stale late session.execution.interrupted arrives right after Turn 2 starts, followed by Turn 2 output.
+	go func() {
+		<-turn2Prompted
+		evCh <- `{"type":"session.execution.interrupted","data":{"sessionID":"ses_late"}}`
+		evCh <- `{"type":"session.text.ended","data":{"sessionID":"ses_late","text":"turn2 ok"}}`
+		evCh <- `{"type":"session.execution.succeeded","data":{"sessionID":"ses_late"}}`
+	}()
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	res2, err2 := h.RunTurn(ctx2, RunOptions{Bot: bot, SessionID: res1.SessionID, Prompt: "second"})
+	if err2 != nil {
+		t.Fatalf("late interrupted from Turn 1 aborted Turn 2: %v", err2)
+	}
+	if res2.Text != "turn2 ok" {
+		t.Fatalf("Turn 2 text = %q, want 'turn2 ok'", res2.Text)
+	}
+}
+
+func TestOpenCodeEnsureDoesNotBlockCloseAndEscalatesSIGKILL(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+
+	// Subtest 1: Close() does not block on h.mu while ensure() is waiting for health,
+	// and interrupts ensure() promptly.
+	t.Run("close interrupts ensure without blocking on h.mu", func(t *testing.T) {
+		tmp := t.TempDir()
+		fakeOC := filepath.Join(tmp, "opencode-hang")
+		// Never opens HTTP port so waitHealthy keeps polling.
+		if err := os.WriteFile(fakeOC, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h := NewOpenCodeHarnessWithDB("", filepath.Join(tmp, "oc.db"))
+		h.binary = fakeOC
+
+		ensureDone := make(chan error, 1)
+		go func() {
+			_, err := h.ensure(context.Background())
+			ensureDone <- err
+		}()
+		time.Sleep(150 * time.Millisecond)
+
+		closeDone := make(chan struct{})
+		go func() {
+			h.Close()
+			close(closeDone)
+		}()
+
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close() blocked while ensure() was starting")
+		}
+		select {
+		case err := <-ensureDone:
+			if err == nil {
+				t.Fatal("expected ensure() to fail after Close()")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ensure() did not exit promptly after Close()")
+		}
+	})
+
+	// Subtest 2: terminateProcessGroup escalates SIGTERM -> SIGKILL when child ignores SIGTERM.
+	t.Run("SIGKILL escalation when child ignores SIGTERM", func(t *testing.T) {
+		cmd := exec.Command("/bin/sh", "-c", `trap '' TERM; sleep 30`)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		exited := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(exited)
+		}()
+		// Give shell time to install SIGTERM trap.
+		time.Sleep(100 * time.Millisecond)
+
+		start := time.Now()
+		terminateProcessGroup(cmd, exited, 80*time.Millisecond)
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("terminateProcessGroup took too long: %v", time.Since(start))
+		}
+		select {
+		case <-exited:
+		default:
+			t.Fatal("expected SIGTERM-ignoring process to be killed via SIGKILL escalation")
+		}
+	})
 }

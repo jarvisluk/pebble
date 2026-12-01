@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -296,8 +297,7 @@ func DetectHarnessAuth(ctx context.Context, kind string) (status string, detail 
 			return "ready", "Signed in"
 		}
 		if code, out, err := runAuthCheckFunc(ctx, binPath, "auth", "status"); err == nil && code == 0 {
-			low := strings.ToLower(out)
-			if !strings.Contains(low, "not logged in") && !strings.Contains(low, `"loggedin":false`) && !strings.Contains(low, `"loggedIn": false`) {
+			if claudeAuthOutputLoggedIn(out) {
 				return "ready", "Signed in"
 			}
 		}
@@ -354,6 +354,25 @@ func DetectHarnessAuth(ctx context.Context, kind string) (status string, detail 
 	default:
 		return "ready", ""
 	}
+}
+
+func claudeAuthOutputLoggedIn(out string) bool {
+	trimmed := strings.TrimSpace(out)
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed struct {
+			LoggedIn *bool `json:"loggedIn"`
+		}
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil && parsed.LoggedIn != nil {
+			return *parsed.LoggedIn
+		}
+	}
+	low := strings.ToLower(out)
+	if strings.Contains(low, "not logged in") ||
+		strings.Contains(low, `"loggedin":false`) ||
+		strings.Contains(low, `"loggedin": false`) {
+		return false
+	}
+	return true
 }
 
 func nonEmptyFile(path string) bool {

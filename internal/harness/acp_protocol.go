@@ -140,63 +140,84 @@ func acpPromptBlocks(opts RunOptions, includeImages bool) []map[string]any {
 	return blocks
 }
 
+type activePermEntry struct {
+	cancel context.CancelFunc
+}
+
 // acpTurnState tracks active turn context/options and in-flight interactive
 // permission approvals so they can be resolved or cancelled cleanly on turn end.
 type acpTurnState struct {
 	turnMu      sync.Mutex
+	hasTurn     bool
 	turnCtx     context.Context
 	turnOpts    RunOptions
-	permMu      sync.Mutex
-	activePerms map[string]context.CancelFunc
+	activePerms map[string]*activePermEntry
 }
 
 func (s *acpTurnState) setTurn(ctx context.Context, opts RunOptions) {
 	s.turnMu.Lock()
+	s.hasTurn = true
 	s.turnCtx = ctx
 	s.turnOpts = opts
 	s.turnMu.Unlock()
 }
 
 func (s *acpTurnState) clearTurn() {
-	s.cancelAllPerms()
-	s.setTurn(context.Background(), RunOptions{})
+	s.turnMu.Lock()
+	s.hasTurn = false
+	s.turnCtx = nil
+	s.turnOpts = RunOptions{}
+	s.cancelAllPermsLocked()
+	s.turnMu.Unlock()
 }
 
 func (s *acpTurnState) cancelAllPerms() {
-	s.permMu.Lock()
-	for id, cancel := range s.activePerms {
-		cancel()
+	s.turnMu.Lock()
+	s.cancelAllPermsLocked()
+	s.turnMu.Unlock()
+}
+
+func (s *acpTurnState) cancelAllPermsLocked() {
+	for id, entry := range s.activePerms {
+		entry.cancel()
 		delete(s.activePerms, id)
 	}
-	s.permMu.Unlock()
 }
 
 func (s *acpTurnState) resolvePermission(key string, req PermissionRequest) PermissionResponse {
 	s.turnMu.Lock()
+	if !s.hasTurn {
+		s.turnMu.Unlock()
+		return PermissionResponse{
+			Decision: "reject",
+			Reason:   "no active turn",
+		}
+	}
 	turnCtx := s.turnCtx
 	turnOpts := s.turnOpts
-	s.turnMu.Unlock()
 	if turnCtx == nil {
 		turnCtx = context.Background()
 	}
 
 	pCtx, pCancel := context.WithCancel(turnCtx)
-	s.permMu.Lock()
+	entry := &activePermEntry{cancel: pCancel}
 	if s.activePerms == nil {
-		s.activePerms = make(map[string]context.CancelFunc)
+		s.activePerms = make(map[string]*activePermEntry)
 	}
 	if prev, ok := s.activePerms[key]; ok {
-		prev()
+		prev.cancel()
 	}
-	s.activePerms[key] = pCancel
-	s.permMu.Unlock()
+	s.activePerms[key] = entry
+	s.turnMu.Unlock()
 
 	resp := ResolveApprovalDecision(pCtx, turnOpts, req)
 	pCancel()
 
-	s.permMu.Lock()
-	delete(s.activePerms, key)
-	s.permMu.Unlock()
+	s.turnMu.Lock()
+	if s.activePerms[key] == entry {
+		delete(s.activePerms, key)
+	}
+	s.turnMu.Unlock()
 	return resp
 }
 

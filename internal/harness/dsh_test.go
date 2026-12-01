@@ -2,7 +2,9 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -147,5 +149,208 @@ done
 	}
 	if got := <-resACh; got != "A-done" {
 		t.Fatalf("bot A text = %q, want A-done", got)
+	}
+}
+
+func TestDshEnsureDoesNotPublishFailedInitialize(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	tmp := t.TempDir()
+	attemptFile := filepath.Join(tmp, "attempts")
+	fakeDsh := filepath.Join(tmp, "dsh")
+	script := `#!/bin/sh
+n=0
+if [ -f "` + attemptFile + `" ]; then n=$(cat "` + attemptFile + `"); fi
+n=$((n + 1))
+echo "$n" > "` + attemptFile + `"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ "$n" = "1" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"boot failure"}}\n' "$id"
+        sleep 5
+        exit 1
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses-ok"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses-ok","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"recovered"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeDsh, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := &DshHarness{binary: fakeDsh}
+	defer h.Close()
+
+	if _, err := h.ensure(context.Background()); err == nil {
+		t.Fatal("expected first ensure to fail on initialize error")
+	}
+	h.mu.Lock()
+	published := h.conn
+	h.mu.Unlock()
+	if published != nil {
+		t.Fatal("ensure must not publish h.conn when initialize fails")
+	}
+
+	res, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "dsh-rec", Workspace: tmp},
+		Prompt: "hi",
+	})
+	if err != nil {
+		t.Fatalf("second RunTurn after failed init failed: %v", err)
+	}
+	if res.Text != "recovered" {
+		t.Fatalf("res.Text = %q, want recovered", res.Text)
+	}
+}
+
+func TestDshOldReadLoopExitDoesNotWipeNewerConnPendingOrNilPanic(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	h := &DshHarness{}
+
+	// Create two distinct connections c1 (old) and c2 (newer active).
+	lp1, err := startLineProc(exec.Command("/bin/sh", "-c", "sleep 30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lp1.kill()
+	lp2, err := startLineProc(exec.Command("/bin/sh", "-c", "sleep 30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lp2.kill()
+
+	c1 := newDshConn(lp1)
+	c2 := newDshConn(lp2)
+
+	ch1 := make(chan acpResponse, 1)
+	c1.pending[1] = ch1
+	ch2 := make(chan acpResponse, 1)
+	c2.pending[1] = ch2
+
+	h.mu.Lock()
+	h.conn = c2
+	h.mu.Unlock()
+
+	loop1Done := make(chan struct{})
+	go func() {
+		h.readLoop(c1)
+		close(loop1Done)
+	}()
+
+	// Kill old connection c1; its readLoop must fail c1's pending only and never touch c2 or h.conn.
+	lp1.kill()
+	select {
+	case <-loop1Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("c1 readLoop did not exit after kill")
+	}
+
+	select {
+	case res := <-ch1:
+		if res.Err == nil {
+			t.Fatal("expected error for c1 pending request")
+		}
+	default:
+		t.Fatal("expected c1 pending request to be failed on c1 exit")
+	}
+
+	select {
+	case res := <-ch2:
+		t.Fatalf("old c1 readLoop must not fail newer c2 pending request: %+v", res)
+	default:
+	}
+
+	c2.mu.Lock()
+	_, c2StillPending := c2.pending[1]
+	c2.mu.Unlock()
+	if !c2StillPending {
+		t.Fatal("old c1 readLoop deleted newer c2 pending entry")
+	}
+
+	h.mu.Lock()
+	cur := h.conn
+	h.mu.Unlock()
+	if cur != c2 {
+		t.Fatal("old c1 readLoop cleared newer h.conn")
+	}
+}
+
+func TestDshReloadDuringTurnDoesNotNilPanicAndPermFailsClosed(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	tmp := t.TempDir()
+	permLog := filepath.Join(tmp, "dsh-perm.log")
+	fakeDsh := filepath.Join(tmp, "dsh")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses-fc"}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      # Permission arriving during set_config_option (before setTurn!) must fail closed.
+      printf '{"jsonrpc":"2.0","id":"p-early","method":"session/request_permission","params":{"sessionId":"ses-fc","options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}],"toolCall":{"name":"Bash","args":{"command":"whoami"}}}}\n'
+      IFS= read -r presp
+      echo "$presp" > "` + permLog + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeDsh, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := &DshHarness{binary: fakeDsh}
+	defer h.Close()
+
+	// Verify openSession returns *dshSession directly so concurrent CleanupSession/Reload cannot cause nil panic.
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot: config.BotConfig{
+			ID:             "dsh-fc",
+			Workspace:      tmp,
+			Model:          "deepseek-official/deepseek-v4-flash",
+			PermissionMode: config.PermissionModeAsk,
+		},
+		Prompt: "hi",
+	}); err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(permLog)
+	if err != nil {
+		t.Fatalf("read permLog: %v", err)
+	}
+	var msg rpcMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal perm response %q: %v", raw, err)
+	}
+	if !strings.Contains(string(raw), `"optionId":"deny"`) || strings.Contains(string(raw), `"allow"`) {
+		t.Fatalf("expected early dsh permission before setTurn to fail closed with deny, got: %s", raw)
+	}
+
+	// Concurrent Reload while a turn runs must return an error cleanly without panicking.
+	h.Reload()
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "dsh-fc", Workspace: tmp},
+		Prompt: "after-reload",
+	}); err != nil {
+		t.Fatalf("RunTurn after Reload failed: %v", err)
 	}
 }

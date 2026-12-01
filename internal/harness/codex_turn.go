@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -44,11 +45,21 @@ func (h *CodexHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResul
 	defer cancel()
 
 	bin := h.effectiveBinary()
-	if h.supportsAppServer(bin) {
+	supported, probeErr := h.supportsAppServer(ctx, bin)
+	if probeErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+		}
+		return nil, probeErr
+	}
+	if supported {
 		res, fallback, err := h.runAppServerTurn(ctx, bin, opts, started)
 		if !fallback {
 			return res, err
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctxErr(ctx, bot.ID, bot.TimeoutSec)
 	}
 	return h.runExecTurn(ctx, bin, opts, started)
 }
@@ -60,6 +71,9 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 	if unpooled {
 		p, err = h.startAppServerProc(ctx, bin, opts, opts.Ephemeral)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			if errors.Is(err, errCodexAppServerInit) {
 				return nil, true, nil
 			}
@@ -70,6 +84,9 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 		var release func()
 		p, release, err = h.appProcFor(ctx, bin, opts)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			if errors.Is(err, errCodexAppServerInit) {
 				return nil, true, nil
 			}
@@ -87,10 +104,7 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 	}
 
 	p.setTurn(ctx, opts)
-	defer func() {
-		p.cancelAllPerms()
-		p.setTurn(context.Background(), RunOptions{})
-	}()
+	defer p.clearTurn()
 
 	mode := EffectivePermissionMode(opts)
 	approvalPolicy, _, sandboxPolicyType := codexPolicies(mode)
@@ -448,13 +462,17 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 		return nil, fmt.Errorf("start codex: %w", err)
 	}
 
+	var killMu sync.Mutex
+	reaped := false
 	doneWatch := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			if cmd.Process != nil {
+			killMu.Lock()
+			if !reaped && cmd.Process != nil {
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			}
+			killMu.Unlock()
 		case <-doneWatch:
 		}
 	}()
@@ -551,6 +569,9 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 	}
 
 	waitErr := cmd.Wait()
+	killMu.Lock()
+	reaped = true
+	killMu.Unlock()
 	close(doneWatch)
 
 	if ctx.Err() != nil {

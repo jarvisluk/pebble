@@ -192,3 +192,44 @@ func TestDetectHarnessAuth(t *testing.T) {
 		t.Fatalf("grok auth with auth.json = %q, want ready", st)
 	}
 }
+
+func TestDetectHarnessAuthClaudeLoggedInFalse(t *testing.T) {
+	origLookPath := lookPathFunc
+	origAuthCheck := runAuthCheckFunc
+	t.Cleanup(func() {
+		lookPathFunc = origLookPath
+		runAuthCheckFunc = origAuthCheck
+	})
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	lookPathFunc = func(bin string) (string, error) {
+		return "/usr/local/bin/" + bin, nil
+	}
+
+	cases := []struct {
+		name string
+		out  string
+		want string
+	}{
+		{name: "pretty JSON false", out: `{"loggedIn": false}`, want: "needs_login"},
+		{name: "compact JSON false", out: `{"loggedIn":false}`, want: "needs_login"},
+		{name: "extra whitespace JSON false", out: `{ "loggedIn" : false, "authMethod": "none" }`, want: "needs_login"},
+		{name: "prefixed text false", out: `Status: {"loggedIn": false}`, want: "needs_login"},
+		{name: "plain text not logged in", out: "Not logged in", want: "needs_login"},
+		{name: "JSON true", out: `{"loggedIn": true}`, want: "ready"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runAuthCheckFunc = func(context.Context, string, ...string) (int, string, error) {
+				return 0, tc.out, nil
+			}
+			got, _ := DetectHarnessAuth(context.Background(), "claude")
+			if got != tc.want {
+				t.Fatalf("DetectHarnessAuth(claude) for %q = %q, want %q", tc.out, got, tc.want)
+			}
+		})
+	}
+}

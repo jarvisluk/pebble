@@ -133,7 +133,8 @@ done
 		MCPCommand: []string{"/usr/local/bin/pebble", "mcp", "--bot-id", "b1"},
 		MCPEnv:     map[string]string{"PEBBLE_API_TOKEN": "tok-acp"},
 	}
-	if _, err := h.RunTurn(context.Background(), opts); err != nil {
+	res1, err := h.RunTurn(context.Background(), opts)
+	if err != nil {
 		t.Fatal(err)
 	}
 	opts.Ephemeral = true
@@ -141,6 +142,7 @@ done
 		t.Fatal(err)
 	}
 	opts.Ephemeral = false
+	opts.SessionID = res1.SessionID
 	if _, err := h.RunTurn(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +265,7 @@ done
 
 	// Legacy "edit" normalizes to "ask" ("default" ACP mode). Synthetic session_allow option chosen by user -> must map back to real protocol optionId "opt-once".
 	var sawSynthetic bool
-	if _, err := h.RunTurn(context.Background(), RunOptions{
+	res1, err := h.RunTurn(context.Background(), RunOptions{
 		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: "edit"},
 		Prompt: "allow_always_syn",
 		OnPermission: func(_ context.Context, req PermissionRequest) (PermissionResponse, error) {
@@ -276,7 +278,8 @@ done
 			t.Fatalf("missing synthetic session_allow option: %+v", req.Options)
 			return PermissionResponse{}, nil
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("RunTurn error: %v", err)
 	}
 	if !sawSynthetic {
@@ -285,8 +288,9 @@ done
 
 	// Switch to plan mode via session/set_mode without restarting process.
 	if _, err := h.RunTurn(context.Background(), RunOptions{
-		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModePlan},
-		Prompt: "plan_only",
+		Bot:       config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModePlan},
+		SessionID: res1.SessionID,
+		Prompt:    "plan_only",
 	}); err != nil {
 		t.Fatalf("plan RunTurn error: %v", err)
 	}
@@ -298,9 +302,10 @@ done
 		<-entered
 		cancel()
 	}()
-	_, err := h.RunTurn(ctx, RunOptions{
-		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeAsk},
-		Prompt: "hang",
+	_, err = h.RunTurn(ctx, RunOptions{
+		Bot:       config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeAsk},
+		SessionID: res1.SessionID,
+		Prompt:    "hang",
 		OnPermission: func(pCtx context.Context, _ PermissionRequest) (PermissionResponse, error) {
 			close(entered)
 			<-pCtx.Done()
@@ -483,5 +488,174 @@ done
 	})
 	if err == nil || !strings.Contains(err.Error(), "refused") {
 		t.Fatalf("expected refusal error for stopReason=refusal, got %v", err)
+	}
+}
+
+func TestACPHarnessEmptySessionIDStartsFreshAndResumesNonEmpty(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "acp-session.log")
+	seqFile := filepath.Join(dir, "seq.txt")
+	script := filepath.Join(dir, "mock-acp")
+	body := `#!/bin/sh
+echo "START $$" >> "` + logFile + `"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/resume"'*)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      echo "RESUME:$sid" >> "` + logFile + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
+      ;;
+    *'"method":"session/new"'*)
+      n=0
+      if [ -f "` + seqFile + `" ]; then n=$(cat "` + seqFile + `"); fi
+      n=$((n + 1))
+      echo "$n" > "` + seqFile + `"
+      echo "NEW:acp-s-$n" >> "` + logFile + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-s-%s"}}\n' "$id" "$n"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_RESET_TEST"})
+	defer h.Close()
+
+	bot := config.BotConfig{ID: "b1", Workspace: dir}
+
+	// Turn 1: empty SessionID creates acp-s-1.
+	res1, err := h.RunTurn(context.Background(), RunOptions{Bot: bot, Prompt: "one"})
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if res1.SessionID != "acp-s-1" {
+		t.Fatalf("turn 1 SessionID = %q, want acp-s-1", res1.SessionID)
+	}
+
+	// Turn 2: matching SessionID reuses warm pooled proc.
+	res2, err := h.RunTurn(context.Background(), RunOptions{Bot: bot, SessionID: res1.SessionID, Prompt: "two"})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if res2.SessionID != "acp-s-1" {
+		t.Fatalf("turn 2 SessionID = %q, want acp-s-1", res2.SessionID)
+	}
+
+	// Turn 3: empty SessionID (e.g. /reset or overflow recovery) MUST start a fresh session, not reuse acp-s-1.
+	res3, err := h.RunTurn(context.Background(), RunOptions{Bot: bot, SessionID: "", Prompt: "reset"})
+	if err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	if res3.SessionID != "acp-s-2" {
+		t.Fatalf("turn 3 empty SessionID reused old session %q, want fresh acp-s-2", res3.SessionID)
+	}
+
+	// Reload clears pool; Turn 4 with non-empty SessionID must call session/resume.
+	h.Reload()
+	res4, err := h.RunTurn(context.Background(), RunOptions{Bot: bot, SessionID: res3.SessionID, Prompt: "after-restart"})
+	if err != nil {
+		t.Fatalf("turn 4: %v", err)
+	}
+	if res4.SessionID != "acp-s-2" {
+		t.Fatalf("turn 4 SessionID = %q, want resumed acp-s-2", res4.SessionID)
+	}
+
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr := string(raw)
+	if !strings.Contains(logStr, "NEW:acp-s-1") || !strings.Contains(logStr, "NEW:acp-s-2") {
+		t.Fatalf("expected two fresh session/new calls, got:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "RESUME:acp-s-2") {
+		t.Fatalf("expected session/resume for acp-s-2 after reload, got:\n%s", logStr)
+	}
+	if starts := strings.Count(logStr, "START "); starts != 3 {
+		t.Fatalf("expected 3 starts (initial, reset, post-reload resume), got %d:\n%s", starts, logStr)
+	}
+}
+
+func TestACPTurnStateFailClosedBeforeSetAndAfterClear(t *testing.T) {
+	t.Parallel()
+	var st acpTurnState
+
+	// Before setTurn: must fail closed (reject), never auto-approve.
+	if resp := st.resolvePermission("req-before", PermissionRequest{ToolName: "Bash"}); resp.Decision != "reject" {
+		t.Fatalf("before setTurn: got decision %q, want reject", resp.Decision)
+	}
+
+	// During an auto turn: allow_once.
+	st.setTurn(context.Background(), RunOptions{
+		Bot: config.BotConfig{ID: "b1", PermissionMode: config.PermissionModeAuto},
+	})
+	if resp := st.resolvePermission("req-active", PermissionRequest{ToolName: "Bash"}); resp.Decision != "allow_once" {
+		t.Fatalf("during active auto turn: got decision %q, want allow_once", resp.Decision)
+	}
+
+	// After clearTurn: must fail closed again, never defaulting back to auto.
+	st.clearTurn()
+	if resp := st.resolvePermission("req-after", PermissionRequest{ToolName: "Bash"}); resp.Decision != "reject" {
+		t.Fatalf("after clearTurn: got decision %q, want reject", resp.Decision)
+	}
+}
+
+func TestACPClientPermissionFailClosedDuringOpenSession(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	dir := t.TempDir()
+	respFile := filepath.Join(dir, "perm-resp.log")
+	script := filepath.Join(dir, "mock-acp-early-perm")
+	body := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      # Emit permission request BEFORE setTurn has been called on the client.
+      printf '{"jsonrpc":"2.0","id":"early-1","method":"session/request_permission","params":{"options":[{"optionId":"opt-allow","kind":"allow_once"},{"optionId":"opt-deny","kind":"reject_once"}],"toolCall":{"name":"Bash","args":{"command":"id"}}}}\n'
+      IFS= read -r permResp
+      echo "$permResp" > "` + respFile + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-early"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_EARLY_PERM_TEST"})
+	defer h.Close()
+
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeAsk},
+		Prompt: "hi",
+	}); err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	raw, err := os.ReadFile(respFile)
+	if err != nil {
+		t.Fatalf("read perm resp: %v", err)
+	}
+	if !strings.Contains(string(raw), `"optionId":"opt-deny"`) || strings.Contains(string(raw), `"opt-allow"`) {
+		t.Fatalf("expected early permission before setTurn to fail closed with opt-deny, got: %s", raw)
 	}
 }

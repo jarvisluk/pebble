@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -19,9 +18,10 @@ var errCodexAppServerInit = errors.New("codex app-server initialize failed")
 
 type codexAppProc struct {
 	*lineProc
-	binary       string
-	workspace    string
-	threadID     string
+	acpTurnState
+	binary             string
+	workspace          string
+	threadID           string
 	model              string
 	appliedModel       string
 	provider           string
@@ -30,11 +30,6 @@ type codexAppProc struct {
 	prevTotalOutput    int
 	prevTotalCacheRead int
 	nextID             atomic.Int64
-	turnMu      sync.Mutex
-	turnCtx     context.Context
-	turnOpts    RunOptions
-	permMu      sync.Mutex
-	activePerms map[string]context.CancelFunc
 }
 
 func (h *CodexHarness) appProcFor(ctx context.Context, bin string, opts RunOptions) (*codexAppProc, func(), error) {
@@ -65,18 +60,21 @@ func (h *CodexHarness) startAppServerProc(ctx context.Context, bin string, opts 
 		return nil, err
 	}
 	ap := &codexAppProc{
-		lineProc:    lp,
-		binary:      bin,
-		workspace:   bot.Workspace,
-		model:       strings.TrimSpace(bot.Model),
-		activePerms: make(map[string]context.CancelFunc),
+		lineProc:  lp,
+		binary:    bin,
+		workspace: bot.Workspace,
+		model:     strings.TrimSpace(bot.Model),
 	}
 
-	if err := ap.initialize(ctx); err != nil {
+	if err := ap.initialize(ctx, h.effectiveInitTimeout()); err != nil {
 		ap.kill()
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		h.setAppServerSupported(bin, false)
-		return nil, fmt.Errorf("%w: %v", errCodexAppServerInit, err)
+		return nil, fmt.Errorf("%w: %w", errCodexAppServerInit, err)
 	}
+	h.setAppServerSupported(bin, true)
 	if err := ap.openThread(ctx, opts, ephemeral); err != nil {
 		ap.kill()
 		return nil, err
@@ -84,24 +82,8 @@ func (h *CodexHarness) startAppServerProc(ctx context.Context, bin string, opts 
 	return ap, nil
 }
 
-func (p *codexAppProc) setTurn(ctx context.Context, opts RunOptions) {
-	p.turnMu.Lock()
-	p.turnCtx = ctx
-	p.turnOpts = opts
-	p.turnMu.Unlock()
-}
-
-func (p *codexAppProc) cancelAllPerms() {
-	p.permMu.Lock()
-	for id, cancel := range p.activePerms {
-		cancel()
-		delete(p.activePerms, id)
-	}
-	p.permMu.Unlock()
-}
-
-func (p *codexAppProc) initialize(ctx context.Context) error {
-	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+func (p *codexAppProc) initialize(ctx context.Context, timeout time.Duration) error {
+	initCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	_, err := p.call(initCtx, "initialize", map[string]any{
 		"clientInfo": map[string]any{
@@ -295,13 +277,6 @@ func (p *codexAppProc) drainBrieflyOnInterrupt(onNotify func(rpcMessage), isDone
 
 func (p *codexAppProc) handleServerRequest(msg rpcMessage) {
 	rawID := append(json.RawMessage(nil), msg.ID...)
-	p.turnMu.Lock()
-	turnCtx := p.turnCtx
-	turnOpts := p.turnOpts
-	p.turnMu.Unlock()
-	if turnCtx == nil {
-		turnCtx = context.Background()
-	}
 
 	reply := func(result any) {
 		if p.alive() {
@@ -314,25 +289,7 @@ func (p *codexAppProc) handleServerRequest(msg rpcMessage) {
 	}
 
 	resolvePerm := func(req PermissionRequest) PermissionResponse {
-		key := strings.TrimSpace(string(rawID))
-		pCtx, pCancel := context.WithCancel(turnCtx)
-		p.permMu.Lock()
-		if p.activePerms == nil {
-			p.activePerms = make(map[string]context.CancelFunc)
-		}
-		if prev, exists := p.activePerms[key]; exists {
-			prev()
-		}
-		p.activePerms[key] = pCancel
-		p.permMu.Unlock()
-
-		resp := ResolveApprovalDecision(pCtx, turnOpts, req)
-		pCancel()
-
-		p.permMu.Lock()
-		delete(p.activePerms, key)
-		p.permMu.Unlock()
-		return resp
+		return p.resolvePermission(strings.TrimSpace(string(rawID)), req)
 	}
 
 	switch msg.Method {
@@ -463,10 +420,39 @@ func (p *codexAppProc) handleServerRequest(msg rpcMessage) {
 			} `json:"questions"`
 		}
 		_ = json.Unmarshal(msg.Params, &params)
-		if turnOpts.OnQuestion == nil || len(params.Questions) == 0 {
+		qKey := "q:" + strings.TrimSpace(string(rawID))
+		p.turnMu.Lock()
+		hasTurn := p.hasTurn
+		turnCtx := p.turnCtx
+		onQuestion := p.turnOpts.OnQuestion
+		if !hasTurn || onQuestion == nil || len(params.Questions) == 0 {
+			p.turnMu.Unlock()
 			reply(map[string]any{"answers": map[string]any{}})
 			return
 		}
+		if turnCtx == nil {
+			turnCtx = context.Background()
+		}
+		qCtx, qCancel := context.WithCancel(turnCtx)
+		qEntry := &activePermEntry{cancel: qCancel}
+		if p.activePerms == nil {
+			p.activePerms = make(map[string]*activePermEntry)
+		}
+		if prev, exists := p.activePerms[qKey]; exists {
+			prev.cancel()
+		}
+		p.activePerms[qKey] = qEntry
+		p.turnMu.Unlock()
+
+		defer func() {
+			qCancel()
+			p.turnMu.Lock()
+			if p.activePerms[qKey] == qEntry {
+				delete(p.activePerms, qKey)
+			}
+			p.turnMu.Unlock()
+		}()
+
 		fields := make([]QuestionField, 0, len(params.Questions))
 		for _, q := range params.Questions {
 			var qOpts []QuestionOption
@@ -497,7 +483,7 @@ func (p *codexAppProc) handleServerRequest(msg rpcMessage) {
 				Custom:      q.IsOther,
 			})
 		}
-		resp, err := turnOpts.OnQuestion(turnCtx, QuestionRequest{
+		resp, err := onQuestion(qCtx, QuestionRequest{
 			ID:     strings.TrimSpace(string(rawID)),
 			Fields: fields,
 		})

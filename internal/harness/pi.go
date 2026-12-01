@@ -85,6 +85,19 @@ type piEventMessage struct {
 
 var errPiCommandHandled = errors.New("prompt was handled by a pi command, no run started")
 
+// piRPCError represents a synchronous protocol-level error response returned
+// by `pi --mode rpc` (stream remains synchronized).
+type piRPCError struct {
+	msg string
+}
+
+func (e *piRPCError) Error() string { return e.msg }
+
+func isPiRPCError(err error) bool {
+	var rpcErr *piRPCError
+	return errors.As(err, &rpcErr)
+}
+
 func NewPiHarness() *PiHarness {
 	return &PiHarness{
 		binary:   envOr("PI_BIN", "pi"),
@@ -383,6 +396,10 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 	if bot.Model != "" && bot.Model != p.model {
 		provider, id := splitModel(bot.Model)
 		if _, err := h.call(ctx, p, map[string]any{"type": "set_model", "provider": provider, "modelId": id}); err != nil {
+			dropProc()
+			if ctx.Err() != nil {
+				return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			return partial, fmt.Errorf("pi set_model %q: %w", bot.Model, err)
 		}
 		p.model = bot.Model
@@ -392,7 +409,16 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 	_, hasCachedCmds := h.commands[bot.ID]
 	h.mu.Unlock()
 	if !hasCachedCmds && !opts.Ephemeral {
-		if evt, err := h.call(ctx, p, map[string]any{"type": "get_commands"}); err == nil && evt != nil {
+		evt, err := h.call(ctx, p, map[string]any{"type": "get_commands"})
+		if err != nil {
+			if !isPiRPCError(err) {
+				dropProc()
+				if ctx.Err() != nil {
+					return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+				}
+				return partial, fmt.Errorf("pi get_commands for bot %q: %w", bot.ID, err)
+			}
+		} else if evt != nil {
 			var list []SlashCommand
 			for _, c := range evt.Data.Commands {
 				src := "harness"
@@ -421,6 +447,10 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 		}
 		evt, err := h.call(ctx, p, req)
 		if err != nil {
+			dropProc()
+			if ctx.Err() != nil {
+				return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			return partial, fmt.Errorf("pi compact for bot %q: %w", bot.ID, err)
 		}
 		text := "Session context compacted."
@@ -448,6 +478,10 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 		if errors.Is(err, errPiCommandHandled) {
 			return finish(partial, "Command executed.", Usage{}, started), nil
 		}
+		dropProc()
+		if ctx.Err() != nil {
+			return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+		}
 		return partial, fmt.Errorf("pi failed for bot %q: %w", bot.ID, err)
 	}
 
@@ -473,7 +507,14 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 		case <-ctxDone(ctx, interrupted):
 			interrupted = true
 			cancelAllForms()
-			_ = p.send(map[string]any{"type": "abort"})
+			if err := p.send(map[string]any{"type": "abort"}); err != nil {
+				partial.Text = strings.Join(texts, "\n")
+				dropProc()
+				if lastErr != "" {
+					return partial, &InterruptedAfterError{Cause: fmt.Sprintf("pi interrupted after error for bot %q: %s", bot.ID, lastErr)}
+				}
+				return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			abortDeadline = time.After(10 * time.Second)
 		case <-abortDeadline:
 			partial.Text = strings.Join(texts, "\n")
@@ -623,6 +664,9 @@ func ctxDone(ctx context.Context, sent bool) <-chan struct{} {
 // call sends one command and waits for its response, ignoring events that
 // arrive meanwhile (none matter before a prompt is accepted).
 func (h *PiHarness) call(ctx context.Context, p *piProc, cmd map[string]any) (*piEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p.seq++
 	id := fmt.Sprintf("hub-%d", p.seq)
 	cmd["id"] = id
@@ -642,7 +686,7 @@ func (h *PiHarness) call(ctx context.Context, p *piProc, cmd map[string]any) (*p
 				continue
 			}
 			if !evt.Success {
-				return nil, fmt.Errorf("%s", evt.Error)
+				return nil, &piRPCError{msg: evt.Error}
 			}
 			if evt.Data.Disposition == "handled" {
 				return nil, errPiCommandHandled

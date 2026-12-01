@@ -447,10 +447,7 @@ done
 	if err := dh.CleanupSession(ctx, dres.SessionID); err != nil {
 		t.Fatalf("Dsh CleanupSession failed: %v", err)
 	}
-	dh.mu.Lock()
-	_, stillOpen := dh.open[dres.SessionID]
-	dh.mu.Unlock()
-	if stillOpen {
+	if dh.hasOpenSession(dres.SessionID) {
 		t.Fatalf("expected CleanupSession to remove dsh open session entry")
 	}
 }

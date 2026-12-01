@@ -168,7 +168,7 @@ func (h *ACPHarness) getOrStartProc(ctx context.Context, opts RunOptions) (*acpC
 	return h.pool.acquire(
 		bot.ID,
 		func(p *acpClient) bool {
-			return p.workspace == bot.Workspace && (opts.SessionID == "" || p.sessionID == opts.SessionID)
+			return p.workspace == bot.Workspace && opts.SessionID != "" && p.sessionID == opts.SessionID
 		},
 		func() (*acpClient, error) {
 			return h.startProc(ctx, opts)
@@ -198,7 +198,7 @@ func (h *ACPHarness) startProc(ctx context.Context, opts RunOptions) (*acpClient
 		ap.kill()
 		return nil, err
 	}
-	if _, err := ap.openSession(ctx, bot.Workspace, opts, false, "acp", func(msg rpcMessage) {
+	if _, err := ap.openSession(ctx, bot.Workspace, opts, true, "acp", func(msg rpcMessage) {
 		h.captureUpdateCommands(bot.ID, msg)
 	}); err != nil {
 		ap.kill()

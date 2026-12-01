@@ -82,6 +82,7 @@ func (h *AgyHarness) startACPProc(ctx context.Context, bin string, opts RunOptio
 		}
 		return nil, err
 	}
+	h.setACPSupported(bin, true)
 	info, err := ap.openSession(ctx, bot.Workspace, opts, true, "agy-acp", func(msg rpcMessage) {
 		h.commands.captureNotification(bot.ID, msg)
 	})
@@ -146,6 +147,9 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 	if unpooled {
 		p, err = h.startACPProc(ctx, bin, opts, skipPerms)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			if errors.Is(err, errLegacyStreamJSON) {
 				return nil, true, nil
 			}
@@ -156,6 +160,9 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 		var release func()
 		p, release, err = h.acpProcFor(ctx, bin, opts, skipPerms)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			if errors.Is(err, errLegacyStreamJSON) {
 				return nil, true, nil
 			}

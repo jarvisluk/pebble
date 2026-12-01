@@ -2,10 +2,12 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"bot-hub/internal/config"
 )
@@ -384,4 +386,196 @@ echo '{"type":"turn.completed"}'
 	if count := strings.Count(s, "exec --json --sandbox workspace-write -"); count != 2 {
 		t.Fatalf("expected legacy edit and ask to both emit workspace-write (count=2), got %d:\n%s", count, s)
 	}
+}
+
+func TestCodexAppServerFailClosedWithoutActiveTurn(t *testing.T) {
+	t.Parallel()
+	var out nopWriteCloser
+	p := &codexAppProc{
+		lineProc: &lineProc{
+			stdin: &out,
+			done:  make(chan struct{}),
+		},
+	}
+
+	// Before setTurn: command approval MUST decline, never auto-accept.
+	p.handleServerRequest(rpcMessage{
+		ID:     json.RawMessage(`"cmd-before"`),
+		Method: "item/commandExecution/requestApproval",
+		Params: json.RawMessage(`{"itemId":"i1","command":"rm -rf /tmp/x"}`),
+	})
+	if !strings.Contains(out.String(), `"decision":"decline"`) || strings.Contains(out.String(), `"accept"`) {
+		t.Fatalf("expected decline before setTurn, got: %s", out.String())
+	}
+
+	// Set active turn, then clearTurn: subsequent permission and user-input requests MUST fail closed.
+	out.Reset()
+	p.setTurn(context.Background(), RunOptions{
+		Bot: config.BotConfig{ID: "cx-fc", PermissionMode: config.PermissionModeAuto},
+	})
+	p.clearTurn()
+
+	p.handleServerRequest(rpcMessage{
+		ID:     json.RawMessage(`"fc-after"`),
+		Method: "item/fileChange/requestApproval",
+		Params: json.RawMessage(`{"itemId":"f1","reason":"write"}`),
+	})
+	p.handleServerRequest(rpcMessage{
+		ID:     json.RawMessage(`"perm-after"`),
+		Method: "item/permissions/requestApproval",
+		Params: json.RawMessage(`{"itemId":"p1","permissions":{"network":true}}`),
+	})
+	p.handleServerRequest(rpcMessage{
+		ID:     json.RawMessage(`"ui-after"`),
+		Method: "item/tool/requestUserInput",
+		Params: json.RawMessage(`{"questions":[{"id":"q1","question":"Name?"}]}`),
+	})
+
+	got := out.String()
+	if !strings.Contains(got, `"decision":"decline"`) || strings.Contains(got, `"accept"`) {
+		t.Fatalf("expected decline after clearTurn, got: %s", got)
+	}
+	if !strings.Contains(got, `"permissions":{}`) {
+		t.Fatalf("expected empty permissions grant after clearTurn, got: %s", got)
+	}
+	if !strings.Contains(got, `"answers":{}`) {
+		t.Fatalf("expected empty answers for user input after clearTurn, got: %s", got)
+	}
+}
+
+func TestCodexTransientCancelAndTimeoutDoNotPoisonAppServerCache(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+
+	t.Run("initialize ctx cancel does not cache false or fall back to exec", func(t *testing.T) {
+		dir := t.TempDir()
+		execMarker := filepath.Join(dir, "exec-called")
+		initStarted := filepath.Join(dir, "init-started")
+		attemptFile := filepath.Join(dir, "attempt")
+		script := filepath.Join(dir, "mock-codex-cancel")
+		body := `#!/bin/sh
+if [ "$1" = "exec" ]; then
+  : > "` + execMarker + `"
+  exit 1
+fi
+if [ "$1" = "app-server" ] && [ "$2" = "--help" ]; then
+  echo "Usage: codex app-server --stdio"
+  exit 0
+fi
+n=0
+if [ -f "` + attemptFile + `" ]; then n=$(cat "` + attemptFile + `"); fi
+n=$((n + 1))
+echo "$n" > "` + attemptFile + `"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ "$n" = "1" ]; then
+        : > "` + initStarted + `"
+        sleep 30
+      fi
+      printf '{"id":%s,"result":{"userAgent":"codex-test"}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"result":{"thread":{"id":"th-ok"}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{"id":%s,"result":{"turn":{"id":"t1","status":"inProgress"}}}\n' "$id"
+      printf '{"method":"item/agentMessage/delta","params":{"delta":"app-server ok"}}\n'
+      printf '{"method":"turn/completed","params":{"turn":{"id":"t1","status":"completed"}}}\n'
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewCodexHarness()
+		h.binary = script
+		defer h.Close()
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		go func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(initStarted); err == nil {
+					cancel1()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel1()
+		}()
+
+		_, err1 := h.RunTurn(ctx1, RunOptions{
+			Bot:    config.BotConfig{ID: "cx-c", Workspace: dir, PermissionMode: config.PermissionModeAsk},
+			Prompt: "hi",
+		})
+		if err1 == nil || !strings.Contains(err1.Error(), "interrupted") {
+			t.Fatalf("expected interrupted error on cancelled initialize, got %v", err1)
+		}
+		if _, err := os.Stat(execMarker); !os.IsNotExist(err) {
+			t.Fatal("cancelled app-server initialize must never fall back to codex exec")
+		}
+
+		h.probeMu.Lock()
+		cachedVal, cached := h.appServerSupported[script]
+		h.probeMu.Unlock()
+		if cached && !cachedVal {
+			t.Fatal("cancelled app-server initialize poisoned appServerSupported cache with false")
+		}
+
+		res2, err2 := h.RunTurn(context.Background(), RunOptions{
+			Bot:    config.BotConfig{ID: "cx-c", Workspace: dir, PermissionMode: config.PermissionModeAsk},
+			Prompt: "second",
+		})
+		if err2 != nil || res2.Text != "app-server ok" {
+			t.Fatalf("expected Turn 2 to still use app-server, got res=%+v err=%v", res2, err2)
+		}
+	})
+
+	t.Run("initialize timeout and probe timeout do not poison cache", func(t *testing.T) {
+		dir := t.TempDir()
+		execMarker := filepath.Join(dir, "exec-called")
+		script := filepath.Join(dir, "mock-codex-slow")
+		body := `#!/bin/sh
+if [ "$1" = "exec" ]; then
+  : > "` + execMarker + `"
+  exit 1
+fi
+if [ "$1" = "app-server" ] && [ "$2" = "--help" ]; then
+  sleep 2
+  exit 0
+fi
+# Hang initialize until initTimeout expires.
+sleep 30
+`
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewCodexHarness()
+		h.binary = script
+		h.probeTimeout = 80 * time.Millisecond
+		h.initTimeout = 100 * time.Millisecond
+		defer h.Close()
+
+		_, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:    config.BotConfig{ID: "cx-to", Workspace: dir, PermissionMode: config.PermissionModeAsk},
+			Prompt: "hi",
+		})
+		if err == nil {
+			t.Fatal("expected timeout error from slow initialize")
+		}
+		if _, statErr := os.Stat(execMarker); !os.IsNotExist(statErr) {
+			t.Fatal("initialize/probe timeout must never fall back to non-interactive codex exec")
+		}
+		h.probeMu.Lock()
+		cachedVal, cached := h.appServerSupported[script]
+		h.probeMu.Unlock()
+		if cached && !cachedVal {
+			t.Fatal("transient probe/init timeout poisoned appServerSupported cache with false")
+		}
+	})
 }

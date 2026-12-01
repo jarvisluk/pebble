@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"bot-hub/internal/config"
 )
@@ -582,4 +583,109 @@ done
 	if strings.Contains(string(raw), "accept-edits") {
 		t.Fatalf("unexpected legacy accept-edits flag:\n%s", raw)
 	}
+}
+
+func TestAgyTransientProbeTimeoutAndCancelDoNotPoisonACPCache(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+
+	t.Run("probe ctx cancel does not cache false or fall back to stream-json", func(t *testing.T) {
+		tmp := t.TempDir()
+		ws := filepath.Join(tmp, "ws")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		streamMarker := filepath.Join(tmp, "stream-called")
+		fakeAgy := filepath.Join(tmp, "agy-cancel")
+		script := `#!/bin/sh
+if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then
+  sleep 5
+  echo "Agent Client Protocol"
+  exit 0
+fi
+: > "` + streamMarker + `"
+exit 1
+`
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewAgyHarness()
+		h.binary = fakeAgy
+		defer h.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		if _, err := h.RunTurn(ctx, RunOptions{
+			Bot:    config.BotConfig{ID: "dev", Workspace: ws, PermissionMode: config.PermissionModeAsk},
+			Prompt: "hi",
+		}); err == nil {
+			t.Fatal("expected error when ctx cancels during ACP probe")
+		}
+		if _, err := os.Stat(streamMarker); !os.IsNotExist(err) {
+			t.Fatal("cancelled ACP probe must never fall back to legacy stream-json")
+		}
+		h.acpProbeMu.Lock()
+		val, cached := h.acpSupported[fakeAgy]
+		h.acpProbeMu.Unlock()
+		if cached && !val {
+			t.Fatal("cancelled ACP probe poisoned acpSupported cache with false")
+		}
+	})
+
+	t.Run("probe timeout still attempts ACP and caches true on success", func(t *testing.T) {
+		tmp := t.TempDir()
+		ws := filepath.Join(tmp, "ws")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeAgy := filepath.Join(tmp, "agy-slow-help")
+		script := `#!/bin/sh
+if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then
+  sleep 2
+  echo "Agent Client Protocol"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-to-1"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp survived"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewAgyHarness()
+		h.binary = fakeAgy
+		h.probeTimeout = 80 * time.Millisecond
+		defer h.Close()
+
+		res, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:    config.BotConfig{ID: "dev", Workspace: ws, PermissionMode: config.PermissionModeAuto},
+			Prompt: "hi",
+		})
+		if err != nil {
+			t.Fatalf("expected ACP turn to succeed after probe timeout, got %v", err)
+		}
+		if res.Text != "acp survived" {
+			t.Fatalf("res.Text = %q, want 'acp survived'", res.Text)
+		}
+		h.acpProbeMu.Lock()
+		val, cached := h.acpSupported[fakeAgy]
+		h.acpProbeMu.Unlock()
+		if !cached || !val {
+			t.Fatalf("expected acpSupported[fakeAgy]=true after successful ACP init, got cached=%v val=%v", cached, val)
+		}
+	})
 }
