@@ -193,13 +193,18 @@ struct ChatComposerView: View {
                             let imgIdx = att.isImage ? ((imageIds.firstIndex(of: att.id) ?? -1) + 1) : 0
                             ZStack(alignment: .topTrailing) {
                                 Group {
-                                    if att.isImage, let data = att.imageData, let img = PlatformImage(data: data) {
+                                    if att.isImage, let img = att.previewImage {
                                         ZStack(alignment: .bottomLeading) {
                                             Image(platform: img)
                                                 .resizable()
                                                 .scaledToFill()
                                                 .frame(width: 52, height: 52)
                                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                .overlay {
+                                                    if att.uploading {
+                                                        ProgressView().controlSize(.mini)
+                                                    }
+                                                }
                                             if imgIdx > 0 {
                                                 Text("#\(imgIdx)")
                                                     .font(.system(size: AppFont.caption, weight: .semibold))
@@ -322,7 +327,7 @@ struct ChatComposerView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 2)
-                .hubSubmitOnReturn {
+                .hubSubmitOnReturn(disabled: !showStop && hasUploading) {
                     if showStop {
                         interrupt()
                     } else {
@@ -468,16 +473,40 @@ struct ChatComposerView: View {
         }
     }
 
+    private static let maxAttachmentBytes = 50 * 1024 * 1024
+
     private func importFileURLs(_ urls: [URL]) {
         for url in urls {
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url) {
-                let name = url.lastPathComponent
-                let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-                let isImg = mime.hasPrefix("image/")
-                Task {
+            let name = url.lastPathComponent
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            let isImg = mime.hasPrefix("image/")
+            let maxBytes = Self.maxAttachmentBytes
+            Task {
+                let result: Result<Data, Error> = await Task.detached(priority: .userInitiated) {
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    if let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                       let size = vals.fileSize,
+                       size > maxBytes {
+                        return .failure(HubError(message: L.t("uploadFailed")))
+                    }
+                    do {
+                        let fh = try FileHandle(forReadingFrom: url)
+                        defer { try? fh.close() }
+                        let data = try fh.read(upToCount: maxBytes + 1) ?? Data()
+                        if data.count > maxBytes {
+                            return .failure(HubError(message: L.t("uploadFailed")))
+                        }
+                        return .success(data)
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+                switch result {
+                case let .success(data):
                     await uploadData(data: data, filename: name, mimeType: mime, isImage: isImg)
+                case let .failure(error):
+                    sendErr = errText(error, hub.t("uploadFailed"))
                 }
             }
         }
@@ -487,9 +516,20 @@ struct ChatComposerView: View {
         let localId = UUID().uuidString
         await MainActor.run {
             let nextImgIndex = pendingAttachments.filter(\.isImage).count + 1
-            pendingAttachments.append(PendingAttachment(id: localId, name: filename, isImage: isImage, imageData: isImage ? data : nil, uploading: true))
+            pendingAttachments.append(PendingAttachment(id: localId, name: filename, isImage: isImage, imageData: nil, previewImage: nil, uploading: true))
             if isImage {
                 input = insertImageTokensIntoDraft(input, startIndex: nextImgIndex, count: 1)
+            }
+        }
+        if isImage {
+            Task {
+                let preview = await decodePlatformImage(from: data, maxPixelSize: 160)
+                guard let preview else { return }
+                await MainActor.run {
+                    if let idx = pendingAttachments.firstIndex(where: { $0.id == localId }) {
+                        pendingAttachments[idx].previewImage = preview
+                    }
+                }
             }
         }
         do {
@@ -511,16 +551,19 @@ struct ChatComposerView: View {
     }
 
     private func submit() {
+        let hasUploading = pendingAttachments.contains { $0.uploading }
+        guard !hasUploading, !sending else { return }
         let text = input
-        let readyMediaIds = pendingAttachments.compactMap { (!$0.uploading && $0.error == nil) ? $0.media?.id : nil }
+        let sentAttachments = pendingAttachments
+        let readyMediaIds = sentAttachments.compactMap { (!$0.uploading && $0.error == nil) ? $0.media?.id : nil }
         let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard (hasText || !readyMediaIds.isEmpty), !sending else { return }
+        guard hasText || !readyMediaIds.isEmpty else { return }
         input = ""
         pendingAttachments = []
-        send(text, mediaIds: readyMediaIds, restore: true)
+        send(text, mediaIds: readyMediaIds, restore: true, restoreAttachments: sentAttachments)
     }
 
-    private func send(_ raw: String, mediaIds: [String] = [], restore: Bool = false) {
+    private func send(_ raw: String, mediaIds: [String] = [], restore: Bool = false, restoreAttachments: [PendingAttachment] = []) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !mediaIds.isEmpty else { return }
         sendErr = ""
@@ -535,7 +578,12 @@ struct ChatComposerView: View {
             } catch {
                 let msg = errText(error, hub.t("sendFailed"))
                 if !msg.hasSuffix("interrupted") {
-                    if restore { input = raw }
+                    if restore {
+                        if input.isEmpty { input = raw }
+                        if pendingAttachments.isEmpty && !restoreAttachments.isEmpty {
+                            pendingAttachments = restoreAttachments
+                        }
+                    }
                     sendErr = msg
                 }
             }

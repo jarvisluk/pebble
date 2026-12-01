@@ -15,7 +15,7 @@ const sessionSelectCols = `
 `
 
 func (s *Store) Get(botID string) (SessionRecord, bool) {
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT `+sessionSelectCols+`
 		FROM sessions
 		WHERE bot_id = ? AND status = 'active'
@@ -33,7 +33,7 @@ func (s *Store) GetSessionByID(sessionID string) (SessionRecord, bool) {
 	if sessionID == "" {
 		return SessionRecord{}, false
 	}
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT `+sessionSelectCols+`
 		FROM sessions
 		WHERE id = ?
@@ -42,7 +42,7 @@ func (s *Store) GetSessionByID(sessionID string) (SessionRecord, bool) {
 	if rec, err := scanSessionRow(row); err == nil {
 		return rec, true
 	}
-	row = s.db.QueryRow(`
+	row = s.reader().QueryRow(`
 		SELECT `+sessionSelectCols+`
 		FROM sessions
 		WHERE runtime_session_id = ?
@@ -123,7 +123,7 @@ func (s *Store) EnsureActiveSession(botID, harness, model string) (SessionRecord
 
 // LatestArchivedSession returns the most recently ended non-active session for botID.
 func (s *Store) LatestArchivedSession(botID string) (SessionRecord, bool) {
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT `+sessionSelectCols+`
 		FROM sessions
 		WHERE bot_id = ? AND status != 'active'
@@ -140,7 +140,7 @@ func (s *Store) LatestArchivedSession(botID string) (SessionRecord, bool) {
 // ArchivedCount returns the number of archived (non-active) sessions for botID.
 func (s *Store) ArchivedCount(botID string) int {
 	var n int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE bot_id = ? AND status != 'active'`, botID).Scan(&n)
+	_ = s.reader().QueryRow(`SELECT COUNT(*) FROM sessions WHERE bot_id = ? AND status != 'active'`, botID).Scan(&n)
 	return n
 }
 
@@ -318,6 +318,7 @@ func (s *Store) RecordTurnDetail(sessionID string, upd TurnRecordUpdate) (Sessio
 	existing.LastCacheReadTokens = nextCacheRead
 	existing.LastCacheWriteTokens = nextCacheWrite
 	existing.LastContextTokens = nextContext
+	existing.LastContextWindowTokens = nextContextWindow
 	existing.LastCacheTouchAt = nextCacheTouchAt
 	return existing, nil
 }
@@ -386,7 +387,7 @@ func (s *Store) ArchiveSessionByID(sessionID, status, lastError, handoffNote str
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	row := tx.QueryRow(`SELECT `+sessionSelectCols+` FROM sessions WHERE id = ? LIMIT 1`, sessionID)
+	row := tx.QueryRow(`SELECT `+sessionSelectCols+` FROM sessions WHERE id = ? AND status = 'active' LIMIT 1`, sessionID)
 	prev, err := scanSessionRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionRecord{}, false, nil
@@ -400,7 +401,7 @@ func (s *Store) ArchiveSessionByID(sessionID, status, lastError, handoffNote str
 		SET status = ?, last_error = CASE WHEN ? != '' THEN ? ELSE last_error END,
 		    handoff_note = CASE WHEN ? != '' THEN ? ELSE handoff_note END,
 		    ended_at = ?
-		WHERE id = ?
+		WHERE id = ? AND status = 'active'
 	`, status, lastError, lastError, handoffNote, handoffNote, now, prev.ID); err != nil {
 		return SessionRecord{}, false, err
 	}

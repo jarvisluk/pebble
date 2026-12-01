@@ -42,13 +42,14 @@ if [ "$SKIP_WEB" != "1" ]; then
 fi
 
 UNIVERSAL="${UNIVERSAL:-0}"
-make app APP_CONFIG=Release UNIVERSAL="$UNIVERSAL"
-
 if [ "$UNIVERSAL" = "1" ]; then
-  ARCH_LABEL="universal"
-else
-  ARCH_LABEL="$(uname -m)"
+  echo "ERROR: UNIVERSAL=1 is unsupported because the Go sidecar and bundled helper binaries are single-arch; build per-architecture macOS packages instead" >&2
+  exit 1
 fi
+VERIFY_HELPER_VERSIONS="${VERIFY_HELPER_VERSIONS:-1}"
+make app APP_CONFIG=Release UNIVERSAL="$UNIVERSAL" VERIFY_HELPER_VERSIONS="$VERIFY_HELPER_VERSIONS"
+
+ARCH_LABEL="$(uname -m)"
 
 ZIP_PATH="$OUT_DIR/Pebble_${VERSION}_macos_${ARCH_LABEL}.zip"
 DMG_PATH="$OUT_DIR/Pebble_${VERSION}_macos_${ARCH_LABEL}.dmg"
@@ -70,37 +71,46 @@ if printf '%s' "$SIGN_AUTH" | grep -q "Developer ID Application"; then
   IS_DEV_ID=1
 fi
 
-submit_notary() {
-  local target_file="$1"
-  if [ -n "${APPLE_NOTARY_KEY_PATH:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
-    xcrun notarytool submit "$target_file" \
-      --key "$APPLE_NOTARY_KEY_PATH" \
-      --key-id "$APPLE_NOTARY_KEY_ID" \
-      --issuer "$APPLE_NOTARY_ISSUER_ID" \
-      --wait
-    return 0
-  fi
-  if [ -n "${APPLE_NOTARY_APPLE_ID:-}" ] && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ] && [ -n "${APPLE_NOTARY_PASSWORD:-}" ]; then
-    xcrun notarytool submit "$target_file" \
-      --apple-id "$APPLE_NOTARY_APPLE_ID" \
-      --team-id "$APPLE_NOTARY_TEAM_ID" \
-      --password "$APPLE_NOTARY_PASSWORD" \
-      --wait
-    return 0
-  fi
-  return 1
-}
+has_notary_key_creds=0
+if [ -n "${APPLE_NOTARY_KEY_PATH:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
+  has_notary_key_creds=1
+fi
+has_notary_apple_id_creds=0
+if [ -n "${APPLE_NOTARY_APPLE_ID:-}" ] && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ] && [ -n "${APPLE_NOTARY_PASSWORD:-}" ]; then
+  has_notary_apple_id_creds=1
+fi
 
 if [ "$IS_DEV_ID" = "1" ]; then
-  if submit_notary "$DMG_PATH"; then
+  if [ "$has_notary_key_creds" = "1" ] || [ "$has_notary_apple_id_creds" = "1" ]; then
+    # Run xcrun notarytool directly under `set -e` (not inside `if`) so any notarization
+    # failure aborts the release build instead of being masked or conflated with missing creds.
+    if [ "$has_notary_key_creds" = "1" ]; then
+      xcrun notarytool submit "$DMG_PATH" \
+        --key "$APPLE_NOTARY_KEY_PATH" \
+        --key-id "$APPLE_NOTARY_KEY_ID" \
+        --issuer "$APPLE_NOTARY_ISSUER_ID" \
+        --wait
+    else
+      xcrun notarytool submit "$DMG_PATH" \
+        --apple-id "$APPLE_NOTARY_APPLE_ID" \
+        --team-id "$APPLE_NOTARY_TEAM_ID" \
+        --password "$APPLE_NOTARY_PASSWORD" \
+        --wait
+    fi
     xcrun stapler staple "$DMG_PATH"
     xcrun stapler staple "$ROOT/bin/Pebble.app"
     rm -f "$ZIP_PATH"
     ditto -c -k --sequesterRsrc --keepParent "$ROOT/bin/Pebble.app" "$ZIP_PATH"
     echo "Notarized and stapled $DMG_PATH and $ZIP_PATH"
+  elif [ "${REQUIRE_NOTARIZATION:-0}" = "1" ]; then
+    echo "ERROR: REQUIRE_NOTARIZATION=1 but APPLE_NOTARY_* credentials were not configured" >&2
+    exit 1
   else
     echo "note: Developer ID signed, but APPLE_NOTARY_* credentials not set; skipped notarization"
   fi
+elif [ "${REQUIRE_DEV_ID_SIGNING:-0}" = "1" ]; then
+  echo "ERROR: REQUIRE_DEV_ID_SIGNING=1 but $ROOT/bin/Pebble.app is not Developer ID signed (${SIGN_AUTH:-ad-hoc})" >&2
+  exit 1
 else
   echo "note: $ROOT/bin/Pebble.app is not Developer ID signed (${SIGN_AUTH:-ad-hoc}); skipped notarization"
 fi

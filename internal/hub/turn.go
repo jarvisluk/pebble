@@ -80,9 +80,23 @@ type botLane struct {
 	cancel   context.CancelCauseFunc // interrupts the running turn
 }
 
-func (l *botLane) stop() {
+func (l *botLane) beginStop(cause error) {
 	l.stopOnce.Do(func() { close(l.stopCh) })
+	l.cancelMu.Lock()
+	cancel := l.cancel
+	l.cancelMu.Unlock()
+	if cancel != nil {
+		cancel(cause)
+	}
+}
+
+func (l *botLane) waitStopped() {
 	<-l.stopped
+}
+
+func (l *botLane) stop() {
+	l.beginStop(errTurnHubShutdown)
+	l.waitStopped()
 }
 
 func (h *Hub) startLaneLocked(bot config.BotConfig) {
@@ -94,23 +108,52 @@ func (h *Hub) startLaneLocked(bot config.BotConfig) {
 	}
 	h.lanes[bot.ID] = lane
 	h.order = append(h.order, bot.ID)
+	h.laneWG.Add(1)
 	go h.runLane(lane)
 }
 
 func (h *Hub) emitStatus(lane *botLane) {
 	h.lanesMu.RLock()
-	st := h.statusOfLocked(lane)
+	snap := h.snapshotLaneLocked(lane)
 	h.lanesMu.RUnlock()
+	st := h.buildBotStatus(snap)
 	h.broadcast(Event{
 		Type:    "bot_status",
-		BotID:   lane.bot.ID,
+		BotID:   st.ID,
 		Payload: st,
 	})
 }
 
-func (h *Hub) runLane(lane *botLane) {
-	defer close(lane.stopped)
+func (h *Hub) drainQueuedLaneJobs(lane *botLane) {
 	for {
+		select {
+		case job := <-lane.ch:
+			lane.queued.Add(-1)
+			if isAutoCompactSource(job.opts) {
+				lane.autoCompactQueued.Store(false)
+			}
+			if job.respCh != nil {
+				job.respCh <- turnResponse{err: ErrHubClosed}
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (h *Hub) runLane(lane *botLane) {
+	defer func() {
+		h.drainQueuedLaneJobs(lane)
+		close(lane.stopped)
+		h.laneWG.Done()
+	}()
+	for {
+		// Prioritize stopCh over queued jobs when shutting down.
+		select {
+		case <-lane.stopCh:
+			return
+		default:
+		}
 		select {
 		case <-lane.stopCh:
 			return
@@ -119,19 +162,33 @@ func (h *Hub) runLane(lane *botLane) {
 			isAutoCompact := isAutoCompactSource(job.opts)
 			if isAutoCompact {
 				lane.autoCompactQueued.Store(false)
-				lane.compacting.Store(true)
 			}
-			lane.busy.Store(true)
-			h.emitStatus(lane)
-			h.notifyDrainState()
 			baseCtx := job.ctx
 			if baseCtx == nil {
 				baseCtx = h.TurnContext()
 			}
 			ctx, cancel := context.WithCancelCause(baseCtx)
 			lane.cancelMu.Lock()
-			lane.cancel = cancel
+			select {
+			case <-lane.stopCh:
+				lane.cancelMu.Unlock()
+				cancel(errTurnHubShutdown)
+				if job.respCh != nil {
+					job.respCh <- turnResponse{err: ErrHubClosed}
+				}
+				return
+			default:
+				lane.cancel = cancel
+			}
 			lane.cancelMu.Unlock()
+
+			if isAutoCompact {
+				lane.compacting.Store(true)
+			}
+			lane.busy.Store(true)
+			h.emitStatus(lane)
+			h.notifyDrainState()
+
 			h.lanesMu.RLock()
 			bot := lane.bot
 			h.lanesMu.RUnlock()
@@ -582,12 +639,18 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 	}
 
 	h.lanesMu.RLock()
-	apiToken := h.cfg.HTTP.APIToken
 	hubURL := h.cfg.HTTP.BaseURL()
 	cfgPath := h.cfg.ConfigPath
 	mcpCmd := config.MCPCommand(h.cfg, bot.ID)
+	cfgCopy := *h.cfg
 	h.lanesMu.RUnlock()
 
+	scopedTok := h.GetOrIssueBotToken(bot.ID)
+	if bot.Harness == "opencode" && bot.Workspace != "" && scopedTok != "" {
+		if info, statErr := os.Stat(bot.Workspace); statErr == nil && info.IsDir() {
+			_ = config.EnsureOpenCodeMCPConfig(&bot, &cfgCopy, scopedTok)
+		}
+	}
 	platPath := h.platformInstructionsPath()
 	extraEnv := map[string]string{
 		"PEBBLE_URL":    hubURL,
@@ -597,8 +660,8 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 	if cfgPath != "" {
 		extraEnv["PEBBLE_CONFIG"] = cfgPath
 	}
-	if apiToken != "" {
-		extraEnv["PEBBLE_API_TOKEN"] = apiToken
+	if scopedTok != "" {
+		extraEnv["PEBBLE_API_TOKEN"] = scopedTok
 	}
 	if h.memoryDisableClaudeAutoMemory() {
 		if _, overridden := bot.Env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; !overridden {
@@ -621,8 +684,8 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 	}()
 
 	var mcpEnv map[string]string
-	if apiToken != "" {
-		mcpEnv = map[string]string{"PEBBLE_API_TOKEN": apiToken}
+	if scopedTok != "" {
+		mcpEnv = map[string]string{"PEBBLE_API_TOKEN": scopedTok}
 	}
 	if h.canCoordinatorApprove(bot.ID) {
 		extraEnv["PEBBLE_COORDINATOR_CAN_APPROVE"] = "1"
@@ -643,6 +706,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 			if sErr != nil {
 				return nil, sErr
 			}
+			h.onActiveSessionEnsured(bot.ID, sess, bot.Harness, bot.Model)
 			if isAutoCompact {
 				if sess.ID == "" || (queuedSessionID != "" && sess.ID != queuedSessionID) || sess.RuntimeSessionID == "" {
 					return &harness.TurnResult{BotID: bot.ID, SessionID: sess.RuntimeSessionID}, nil
@@ -650,6 +714,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 			}
 			if userMsgID != "" && sess.ID != queuedSessionID {
 				_ = h.store.ReassignMessageSession(userMsgID, sess.ID, sess.TurnCount+1)
+				h.InvalidateBotStatusCache(bot.ID)
 				queuedSessionID = sess.ID
 			}
 		} else if isAutoCompact {
@@ -706,6 +771,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				if dec.ShouldRotate {
 					prevSess := sess
 					if _, archived, _ := h.store.ArchiveSessionByID(prevSess.ID, "cache_rotated", "", ""); archived {
+						h.InvalidateBotStatusCache(bot.ID)
 						rotatedPrevSessionID = prevSess.ID
 						rotatedPrevTurns = prevSess.TurnCount
 						h.clearSessionAllow(bot.ID)
@@ -713,9 +779,11 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 						if sErr != nil {
 							return nil, sErr
 						}
+						h.InvalidateBotStatusCache(bot.ID)
 						sess = newSess
 						if userMsgID != "" {
 							_ = h.store.ReassignMessageSession(userMsgID, sess.ID, sess.TurnCount+1)
+							h.InvalidateBotStatusCache(bot.ID)
 							queuedSessionID = sess.ID
 						}
 						rotRec := state.ContextRotationRecord{
@@ -865,6 +933,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 						Model:            bot.Model,
 						PromptTitle:      prompt,
 					})
+					h.InvalidateBotStatusCache(bot.ID)
 				}
 				if userStopped {
 					h.appendMessage(state.ChatMessage{
@@ -888,6 +957,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 						Model:            bot.Model,
 						PromptTitle:      prompt,
 					})
+					h.InvalidateBotStatusCache(bot.ID)
 				}
 				if res != nil && strings.TrimSpace(res.Text) != "" {
 					h.appendInternalMessage(state.ChatMessage{
@@ -930,6 +1000,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 					Text: fmt.Sprintf("Execution failed (%s): %v", firstLineSummary(prompt, 80), err),
 				})
 				_, _, _ = h.store.ArchiveSessionByID(sess.ID, "error", err.Error(), "")
+				h.InvalidateBotStatusCache(bot.ID)
 				h.triggerSessionFlushAsync(bot.ID, sess.ID, "session_overflow")
 				h.appendMessage(state.ChatMessage{
 					BotID: bot.ID, SessionID: sess.ID, Turn: turnNum,
@@ -947,6 +1018,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 					Model:            bot.Model,
 					PromptTitle:      prompt,
 				})
+				h.InvalidateBotStatusCache(bot.ID)
 			}
 			if res != nil && strings.TrimSpace(res.Text) != "" {
 				h.appendInternalMessage(state.ChatMessage{
@@ -970,7 +1042,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 			modelToSave = bot.Model
 		}
 		if h.store != nil && sess.ID != "" {
-			if _, saveErr := h.store.RecordTurnDetail(sess.ID, state.TurnRecordUpdate{
+			updatedSess, saveErr := h.store.RecordTurnDetail(sess.ID, state.TurnRecordUpdate{
 				RuntimeSessionID:    res.SessionID,
 				Harness:             bot.Harness,
 				Provider:            target.Provider,
@@ -985,9 +1057,11 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 				ContextUnknown:      contextUnknown,
 				TouchAt:             h.now().UTC().Format(time.RFC3339),
 				IncrementTurn:       !isAutoCompact,
-			}); saveErr != nil {
+			})
+			if saveErr != nil {
 				return res, fmt.Errorf("turn succeeded but failed to persist session: %w", saveErr)
 			}
+			h.updateCachedBotSession(bot.ID, updatedSess, bot.Harness, bot.Model)
 		}
 
 		if isAutoCompact {
@@ -1207,6 +1281,7 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 
 		if doRotate && h.store != nil && gen == lane.sessionGen.Load() {
 			if _, archived, _ := h.store.ArchiveSessionByID(sess.ID, "reset", "", handoff); archived {
+				h.InvalidateBotStatusCache(bot.ID)
 				h.clearSessionAllow(bot.ID)
 				_ = h.store.DismissPendingReceipts(bot.ID)
 				h.appendMessage(state.ChatMessage{

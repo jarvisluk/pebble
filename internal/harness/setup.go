@@ -52,18 +52,69 @@ var (
 	setupTasks = make(map[string]*setupEntry)
 	urlRegex   = regexp.MustCompile(`https?://[^\s"'<>]+`)
 
-	openBrowserFunc = defaultOpenBrowser
+	openBrowserFunc    = defaultOpenBrowser
+	installCommandFunc = installCommandForTarget
 )
 
+const maxSetupLineBytes = 16 * 1024
+
 func defaultOpenBrowser(u string) error {
+	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", u).Start()
+		cmd = exec.Command("open", u)
 	case "linux":
-		return exec.Command("xdg-open", u).Start()
+		cmd = exec.Command("xdg-open", u)
 	default:
 		return errors.New("unsupported OS for opening browser")
 	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
+// drainSetupPipe reads r to EOF splitting on LF or CR while bounding memory per
+// line to maxSetupLineBytes, so long installer/progress lines never trigger a
+// bufio.Scanner ErrTooLong deadlock.
+func drainSetupPipe(r io.Reader, onLine func(string)) {
+	br := bufio.NewReaderSize(r, 16*1024)
+	var (
+		line      []byte
+		truncated bool
+		chunk     [8192]byte
+	)
+	flush := func() {
+		if len(line) > 0 {
+			onLine(string(line))
+			line = line[:0]
+		}
+		truncated = false
+	}
+	for {
+		n, err := br.Read(chunk[:])
+		for i := 0; i < n; i++ {
+			b := chunk[i]
+			if b == '\n' || b == '\r' {
+				flush()
+				continue
+			}
+			if !truncated {
+				if len(line) < maxSetupLineBytes {
+					line = append(line, b)
+				} else {
+					truncated = true
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	flush()
 }
 
 func taskKey(target, kind string) string {
@@ -157,7 +208,7 @@ func appendTaskLog(key, line string) {
 
 // StartInstall launches a whitelisted one-click installation for target.
 func StartInstall(target string) (SetupTask, error) {
-	argv, err := installCommandForTarget(target)
+	argv, err := installCommandFunc(target)
 	if err != nil {
 		return SetupTask{}, err
 	}
@@ -188,16 +239,16 @@ func StartInstall(target string) (SetupTask, error) {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
-		return setTaskError(key, err), err
+		return setTaskError(key, ent, err), err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		cancel()
-		return setTaskError(key, err), err
+		return setTaskError(key, ent, err), err
 	}
 	if err := cmd.Start(); err != nil {
 		cancel()
-		return setTaskError(key, err), err
+		return setTaskError(key, ent, err), err
 	}
 
 	done := make(chan struct{})
@@ -205,8 +256,12 @@ func StartInstall(target string) (SetupTask, error) {
 	ent.cmd = cmd
 	ent.cancel = cancel
 	ent.done = done
+	alreadyStopped := setupTasks[key] != ent || ent.task.State != "running"
 	initial := cloneTask(ent.task)
 	setupMu.Unlock()
+	if alreadyStopped {
+		cancel()
+	}
 
 	go func() {
 		defer close(done)
@@ -214,10 +269,9 @@ func StartInstall(target string) (SetupTask, error) {
 		var wg sync.WaitGroup
 		readPipe := func(r io.Reader) {
 			defer wg.Done()
-			sc := bufio.NewScanner(r)
-			for sc.Scan() {
-				appendTaskLog(key, sc.Text())
-			}
+			drainSetupPipe(r, func(line string) {
+				appendTaskLog(key, line)
+			})
 		}
 		wg.Add(2)
 		go readPipe(stdout)
@@ -236,6 +290,9 @@ func StartInstall(target string) (SetupTask, error) {
 		cur.cmd = nil
 		cur.cancel = nil
 		cur.task.UpdatedAt = time.Now().UnixMilli()
+		if cur.task.State == "done" {
+			return
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			cur.task.State = "error"
 			cur.task.Error = "installation timed out"
@@ -302,16 +359,16 @@ func StartLogin(kind string) (SetupTask, error) {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
-		return setTaskError(key, err), err
+		return setTaskError(key, ent, err), err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		cancel()
-		return setTaskError(key, err), err
+		return setTaskError(key, ent, err), err
 	}
 	if err := cmd.Start(); err != nil {
 		cancel()
-		return setTaskError(key, err), err
+		return setTaskError(key, ent, err), err
 	}
 
 	done := make(chan struct{})
@@ -319,8 +376,14 @@ func StartLogin(kind string) (SetupTask, error) {
 	ent.cmd = cmd
 	ent.cancel = cancel
 	ent.done = done
+	// Guard against GetLoginStatus marking this task done while cmd.Start() was in flight
+	// (before ent.cancel/ent.cmd were published).
+	alreadyStopped := setupTasks[key] != ent || ent.task.State != "running"
 	initial := cloneTask(ent.task)
 	setupMu.Unlock()
+	if alreadyStopped {
+		cancel()
+	}
 
 	go func() {
 		defer close(done)
@@ -329,23 +392,27 @@ func StartLogin(kind string) (SetupTask, error) {
 		var openedOnce sync.Once
 		readPipe := func(r io.Reader) {
 			defer wg.Done()
-			sc := bufio.NewScanner(r)
-			for sc.Scan() {
-				line := sc.Text()
+			drainSetupPipe(r, func(line string) {
 				appendTaskLog(key, line)
 				if u := urlRegex.FindString(line); u != "" {
 					u = strings.TrimRight(u, ".,;)")
+					shouldOpen := false
 					setupMu.Lock()
-					if cur, ok := setupTasks[key]; ok && cur == ent && cur.task.LoginURL == "" {
-						cur.task.LoginURL = u
-						cur.task.UpdatedAt = time.Now().UnixMilli()
+					if cur, ok := setupTasks[key]; ok && cur == ent && cur.task.State == "running" {
+						if cur.task.LoginURL == "" {
+							cur.task.LoginURL = u
+							cur.task.UpdatedAt = time.Now().UnixMilli()
+						}
+						shouldOpen = true
 					}
 					setupMu.Unlock()
-					openedOnce.Do(func() {
-						_ = openBrowserFunc(u)
-					})
+					if shouldOpen {
+						openedOnce.Do(func() {
+							_ = openBrowserFunc(u)
+						})
+					}
 				}
-			}
+			})
 		}
 		wg.Add(2)
 		go readPipe(stdout)
@@ -420,20 +487,23 @@ func GetLoginStatus(ctx context.Context, kind string) SetupTask {
 		if ent.cancel != nil {
 			ent.cancel()
 		} else if ent.cmd != nil && ent.cmd.Process != nil {
-			_ = syscall.Kill(-ent.cmd.Process.Pid, syscall.SIGKILL)
+			_ = killProcessGroup(ent.cmd)
 		}
 	}
 	return cloneTask(ent.task)
 }
 
-func setTaskError(key string, err error) SetupTask {
+func setTaskError(key string, ent *setupEntry, err error) SetupTask {
 	setupMu.Lock()
 	defer setupMu.Unlock()
-	if ent, ok := setupTasks[key]; ok {
-		ent.task.State = "error"
-		ent.task.Error = err.Error()
-		ent.task.UpdatedAt = time.Now().UnixMilli()
-		return cloneTask(ent.task)
+	if cur, ok := setupTasks[key]; ok && cur == ent && cur.task.State == "running" {
+		cur.task.State = "error"
+		cur.task.Error = err.Error()
+		cur.task.UpdatedAt = time.Now().UnixMilli()
+		return cloneTask(cur.task)
+	}
+	if cur, ok := setupTasks[key]; ok && cur == ent {
+		return cloneTask(cur.task)
 	}
 	return SetupTask{State: "error", Error: err.Error()}
 }

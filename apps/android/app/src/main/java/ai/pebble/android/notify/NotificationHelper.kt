@@ -1,11 +1,13 @@
 package ai.pebble.android.notify
 
 import android.Manifest
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,10 +15,13 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import ai.pebble.android.PebbleApplication
 import ai.pebble.android.i18n.L
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 object NotificationHelper {
@@ -79,7 +84,7 @@ object NotificationHelper {
         val stepLabel = if (stepCount == 1) L.t("notifStepOne") else L.t("notifSteps", mapOf("n" to stepCount))
         val content = if (stepCount > 0) "$statusText · $stepLabel" else statusText
         val openIntent = deepLinkPendingIntent(context, "pebble://bot/${Uri.encode(botId)}", botId.hashCode())
-        val interruptIntent = deepLinkPendingIntent(context, "pebble://interrupt/${Uri.encode(botId)}", "int:$botId".hashCode())
+        val interruptIntent = interruptBotPendingIntent(context, botId, "int:$botId".hashCode())
         val builder = NotificationCompat.Builder(context, CHANNEL_ACTIVITY)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle(title)
@@ -167,6 +172,37 @@ object NotificationHelper {
         NotificationManagerCompat.from(context).cancel(approvalNotificationId(id))
     }
 
+    fun cancelAllActiveNotifications(
+        context: Context,
+        botIds: Collection<String>,
+        takeoverIds: Collection<String>,
+        approvalIds: Collection<String>,
+    ) {
+        val mgr = NotificationManagerCompat.from(context)
+        for (botId in botIds) {
+            runCatching { mgr.cancel(botNotificationId(botId)) }
+        }
+        for (id in takeoverIds) {
+            runCatching { mgr.cancel(takeoverNotificationId(id)) }
+        }
+        for (id in approvalIds) {
+            runCatching { mgr.cancel(approvalNotificationId(id)) }
+        }
+    }
+
+    private fun interruptBotPendingIntent(context: Context, botId: String, reqCode: Int): PendingIntent {
+        val intent = Intent(context, BotNotificationActionReceiver::class.java).apply {
+            action = BotNotificationActionReceiver.ACTION_INTERRUPT_BOT
+            putExtra(BotNotificationActionReceiver.EXTRA_BOT_ID, botId)
+        }
+        return PendingIntent.getBroadcast(
+            context,
+            reqCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
     private fun deepLinkPendingIntent(context: Context, uriStr: String, reqCode: Int): PendingIntent {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
             setPackage(context.packageName)
@@ -186,32 +222,92 @@ object NotificationHelper {
     private fun approvalNotificationId(id: String): Int = 40000 + abs(id.hashCode() % 10000)
 }
 
+class BotNotificationActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != ACTION_INTERRUPT_BOT) return
+        val botId = intent.getStringExtra(EXTRA_BOT_ID)?.trim().orEmpty()
+        if (botId.isEmpty()) return
+        val app = context.applicationContext as? PebbleApplication ?: return
+        val pendingResult = goAsync()
+        app.store.scope.launch {
+            try {
+                app.store.interruptBotWhenReady(botId, timeoutMs = 8_000L)
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    companion object {
+        const val ACTION_INTERRUPT_BOT = "ai.pebble.android.action.INTERRUPT_BOT"
+        const val EXTRA_BOT_ID = "bot_id"
+    }
+}
+
 class BotActivityService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val names = intent?.getStringArrayListExtra(EXTRA_NAMES).orEmpty()
         val notification = NotificationHelper.buildForegroundNotification(this, names)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(9001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(9001, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(9001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(9001, notification)
+            }
+        } catch (e: Throwable) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                runCatching { Log.w(TAG, "Foreground service start not allowed in background", e) }
+            } else {
+                runCatching { Log.w(TAG, "Failed to enter foreground state", e) }
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int) {
+        stopForegroundCompat()
+        stopSelf(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopForegroundCompat()
+        stopSelf(startId)
+    }
+
+    private fun stopForegroundCompat() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+    }
+
     companion object {
+        private const val TAG = "BotActivityService"
         private const val EXTRA_NAMES = "bot_names"
 
         fun start(context: Context, botNames: List<String>) {
-            runCatching {
-                val intent = Intent(context, BotActivityService::class.java).apply {
-                    putStringArrayListExtra(EXTRA_NAMES, ArrayList(botNames))
-                }
+            val intent = Intent(context, BotActivityService::class.java).apply {
+                putStringArrayListExtra(EXTRA_NAMES, ArrayList(botNames))
+            }
+            try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
+                }
+            } catch (e: Throwable) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                    runCatching { Log.w(TAG, "Foreground service start blocked from background", e) }
+                } else {
+                    runCatching { Log.w(TAG, "Failed to start BotActivityService", e) }
                 }
             }
         }

@@ -297,8 +297,8 @@ final class HubStore {
         try await performAPI { try await $0.call(path, method: method, body: body, timeout: timeout, as: T.self) }
     }
 
-    func rawAPI(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45) async throws -> Data {
-        try await performAPI { try await $0.raw(path, method: method, body: body, timeout: timeout) }
+    func rawAPI(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, requireSameOrigin: Bool = false) async throws -> Data {
+        try await performAPI { try await $0.raw(path, method: method, body: body, timeout: timeout, requireSameOrigin: requireSameOrigin) }
     }
 
     func persistServers() {

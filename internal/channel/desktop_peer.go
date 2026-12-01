@@ -48,13 +48,13 @@ func (s *HTTPServer) peerDesktopControlAllowed() bool {
 }
 
 func (s *HTTPServer) configuredPeerHosts() []config.SyncPeerConfig {
-	if s.hub == nil || s.hub.Config() == nil || s.hub.Config().Sync == nil {
+	if s.hub == nil {
 		return nil
 	}
-	sc := s.hub.Config().Sync
-	out := make([]config.SyncPeerConfig, 0, len(sc.Peers)+1)
+	_, peers, peerURL, peerToken := s.hub.ClusterSyncSnapshot()
+	out := make([]config.SyncPeerConfig, 0, len(peers)+1)
 	seen := make(map[string]bool)
-	for _, p := range sc.Peers {
+	for _, p := range peers {
 		u := strings.TrimRight(strings.TrimSpace(p.URL), "/")
 		if u == "" {
 			continue
@@ -77,13 +77,13 @@ func (s *HTTPServer) configuredPeerHosts() []config.SyncPeerConfig {
 		}
 		out = append(out, p)
 	}
-	if len(out) == 0 && strings.TrimSpace(sc.PeerURL) != "" {
-		u := strings.TrimRight(strings.TrimSpace(sc.PeerURL), "/")
+	if len(out) == 0 && strings.TrimSpace(peerURL) != "" {
+		u := strings.TrimRight(strings.TrimSpace(peerURL), "/")
 		out = append(out, config.SyncPeerConfig{
 			ID:       "peer",
 			Label:    "Peer Host",
 			URL:      u,
-			Token:    sc.PeerToken,
+			Token:    peerToken,
 			Priority: 20,
 		})
 	}

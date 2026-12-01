@@ -4,13 +4,16 @@ import {
   APIError,
   CLIENT_PROTOCOL,
   api,
+  checkAuthStatus,
   fetchBotTasks,
   fetchContextStats,
   fetchTaskEvents,
   fetchWorkspaceFiles,
   isUnsupportedCapabilityError,
+  safeHttpsUrl,
   setUnauthorizedHandler,
   uploadBotAttachment,
+  withProtocolQuery,
   workspaceFileRawURL,
 } from './api.ts';
 
@@ -203,4 +206,89 @@ test('uploadBotAttachment sends multipart FormData with protocol headers and han
     (err) => err instanceof APIError && err.status === 401
   );
   assert.equal(unauthorized, 1);
+});
+
+test('checkAuthStatus reports ok, triggers unauthorizedHandler on 401, and returns error on network failures', async (t) => {
+  let unauthorized = 0;
+  setUnauthorizedHandler(() => {
+    unauthorized += 1;
+  });
+
+  let mode = 'ok';
+  mockFetch(t, async (path, init) => {
+    assert.equal(path, '/api/bots');
+    assert.equal(init.method, 'GET');
+    assert.equal(init.headers['X-Pebble-Client'], 'web');
+    if (mode === 'ok') return jsonResponse({ bots: [] }, 200);
+    if (mode === '401') return jsonResponse({ error: 'unauthorized' }, 401);
+    if (mode === '500') return jsonResponse({ error: 'boom' }, 500);
+    throw new Error('offline');
+  });
+
+  assert.equal(await checkAuthStatus(), 'ok');
+  assert.equal(unauthorized, 0);
+
+  mode = '401';
+  assert.equal(await checkAuthStatus(), 'unauthorized');
+  assert.equal(unauthorized, 1);
+
+  mode = '500';
+  assert.equal(await checkAuthStatus(), 'error');
+  assert.equal(unauthorized, 1);
+
+  mode = 'throw';
+  assert.equal(await checkAuthStatus(), 'error');
+  assert.equal(unauthorized, 1);
+});
+
+test('safeHttpsUrl allows valid https release URLs and rejects non-https, credentialed, or malformed URLs', () => {
+  assert.equal(
+    safeHttpsUrl('https://github.com/jarvisluk/pebble/releases/tag/v1.2.3'),
+    'https://github.com/jarvisluk/pebble/releases/tag/v1.2.3'
+  );
+  assert.equal(
+    safeHttpsUrl('  HTTPS://github.com/jarvisluk/pebble/releases/latest?from=app#notes  '),
+    'https://github.com/jarvisluk/pebble/releases/latest?from=app#notes'
+  );
+
+  for (const rejected of [
+    '',
+    '   ',
+    null,
+    undefined,
+    'http://github.com/jarvisluk/pebble/releases/latest',
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'vbscript:msgbox(1)',
+    '//github.com/jarvisluk/pebble',
+    '/releases/latest',
+    'https:github.com/jarvisluk/pebble',
+    'https://user:pass@github.com/jarvisluk/pebble',
+    'https://github.com/jarvisluk/pebble\n/evil',
+    'https://',
+  ]) {
+    assert.equal(safeHttpsUrl(rejected), '', `expected rejected URL for ${JSON.stringify(rejected)}`);
+  }
+});
+
+test('withProtocolQuery appends or replaces proto while preserving existing query params and fragments', () => {
+  assert.equal(withProtocolQuery('/api/events'), `/api/events?proto=${CLIENT_PROTOCOL}`);
+  assert.equal(
+    withProtocolQuery('/api/events?bot=assistant'),
+    `/api/events?bot=assistant&proto=${CLIENT_PROTOCOL}`
+  );
+  assert.equal(
+    withProtocolQuery('ws://127.0.0.1:4321/api/desktop/stream/ws?target=node%3Abox&codec=h264'),
+    `ws://127.0.0.1:4321/api/desktop/stream/ws?target=node%3Abox&codec=h264&proto=${CLIENT_PROTOCOL}`
+  );
+  assert.equal(
+    withProtocolQuery('wss://pebble.example/api/desktop/grid/ws'),
+    `wss://pebble.example/api/desktop/grid/ws?proto=${CLIENT_PROTOCOL}`
+  );
+  assert.equal(
+    withProtocolQuery('/api/events?proto=1&bot=coder#tail'),
+    `/api/events?proto=${CLIENT_PROTOCOL}&bot=coder#tail`
+  );
+  assert.equal(withProtocolQuery('/api/events', 3), '/api/events?proto=3');
 });

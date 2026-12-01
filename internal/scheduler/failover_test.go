@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,16 +91,22 @@ func TestStandbyFailoverPolicyAndSlotDedupe(t *testing.T) {
 		t.Fatalf("expected skip when primary alive, got run=%+v err=%v", run, err)
 	}
 
-	// 2. Primary goes offline, but elapsed < 60s -> standby still waits.
+	// 2. Primary goes offline: first unreachable probe records firstUnreachableAt;
+	// elapsed < 60s since firstUnreachableAt -> standby still waits.
 	primaryAlive = false
 	now = now.Add(30 * time.Second)
 	run, err = s.execute(context.Background(), "ops", autoSched, "schedule", "")
 	if err != nil || run != nil {
-		t.Fatalf("expected wait before failover timeout, got run=%+v err=%v", run, err)
+		t.Fatalf("expected wait on first unreachable probe, got run=%+v err=%v", run, err)
+	}
+	now = now.Add(35 * time.Second)
+	run, err = s.execute(context.Background(), "ops", autoSched, "schedule", "")
+	if err != nil || run != nil {
+		t.Fatalf("expected wait before failover timeout (35s < 60s), got run=%+v err=%v", run, err)
 	}
 
-	// 3. Elapsed >= 60s -> primary_only still skipped, auto takes over.
-	now = now.Add(35 * time.Second)
+	// 3. Elapsed >= 60s since first unreachable probe -> primary_only still skipped, auto takes over.
+	now = now.Add(30 * time.Second)
 	run, err = s.execute(context.Background(), "ops", primaryOnlySched, "schedule", "")
 	if err != nil || run != nil {
 		t.Fatalf("expected primary_only skipped on standby, got run=%+v err=%v", run, err)
@@ -155,5 +163,218 @@ func TestThreeNodePriorityLadderFailover(t *testing.T) {
 	run, err = s.executeWithSlot(context.Background(), "ops", sched, "schedule", "", now)
 	if err != nil || run == nil {
 		t.Fatalf("expected P30 to take over when P10 and P20 are down, got run=%+v err=%v", run, err)
+	}
+}
+
+func TestStandbyTransientBlipImmunityAndDailyFailoverViaHeartbeat(t *testing.T) {
+	t.Parallel()
+	h := newTestFailoverHub(t, "standby", 90)
+	s := New(h)
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 11, 24, 9, 0, 0, 0, time.UTC)
+	s.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	setTime := func(ts time.Time) {
+		clockMu.Lock()
+		curTime = ts
+		clockMu.Unlock()
+	}
+
+	var primaryAlive atomic.Bool
+	primaryAlive.Store(true)
+	var probeCalls atomic.Int32
+	s.SetPrimaryProbe(func(context.Context) bool {
+		probeCalls.Add(1)
+		return primaryAlive.Load()
+	})
+	s.probeMu.Lock()
+	s.probeInterval = 10 * time.Millisecond
+	s.probeMu.Unlock()
+
+	dailySched := config.ScheduleConfig{
+		ID:             "daily-brief",
+		Name:           "Daily Brief",
+		DailyAt:        "09:00",
+		Prompt:         "brief",
+		FailoverPolicy: config.RoutineFailoverAuto,
+	}
+
+	// 1. Primary alive at 09:00 -> standby skips.
+	run, err := s.executeWithSlotKind(context.Background(), "ops", dailySched, "schedule", "", curTime, "daily")
+	if err != nil || run != nil {
+		t.Fatalf("expected skip while primary alive, got run=%+v err=%v", run, err)
+	}
+
+	// 2. Nine hours later (18:00), primary experiences ONE transient blip -> MUST NOT instantly duplicate!
+	setTime(curTime.Add(9 * time.Hour))
+	primaryAlive.Store(false)
+	run, err = s.executeWithSlotKind(context.Background(), "ops", dailySched, "schedule", "", curTime, "daily")
+	if err != nil || run != nil {
+		t.Fatalf("single transient probe blip must not trigger instant duplicate run: run=%+v err=%v", run, err)
+	}
+
+	// 3. Primary recovers -> firstUnreachableAt is cleared immediately, so a later blip is also ignored.
+	primaryAlive.Store(true)
+	s.probeHigherPeersOnce(context.Background())
+	setTime(curTime.Add(2 * time.Hour))
+	primaryAlive.Store(false)
+	run, err = s.executeWithSlotKind(context.Background(), "ops", dailySched, "schedule", "", curTime, "daily")
+	if err != nil || run != nil {
+		t.Fatalf("expected cleared firstUnreachableAt to prevent instant fire on new blip: run=%+v err=%v", run, err)
+	}
+
+	// 4. Daily failover: start background heartbeat loop while primary is down at 02:00,
+	// let heartbeat stamp firstUnreachableAt, then advance clock to 09:00 -> first daily fire takes over!
+	primaryAlive.Store(true)
+	s.probeHigherPeersOnce(context.Background())
+	setTime(time.Date(2026, 11, 25, 2, 0, 0, 0, time.UTC))
+	primaryAlive.Store(false)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		s.Wait()
+	}()
+	beforeProbes := probeCalls.Load()
+	s.Start(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for probeCalls.Load() <= beforeProbes && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if probeCalls.Load() <= beforeProbes {
+		t.Fatal("expected background heartbeat loop to probe higher-priority peer")
+	}
+
+	// Advance clock to 09:00 (7h after primary died at 02:00) -> daily routine takes over on first attempt!
+	setTime(time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC))
+	run, err = s.executeWithSlotKind(context.Background(), "ops", dailySched, "schedule", "", curTime, "daily")
+	if err != nil || run == nil {
+		t.Fatalf("expected daily routine failover to succeed after heartbeat detected downtime, got run=%+v err=%v", run, err)
+	}
+}
+
+func TestConcurrentPeerProbeNotStarvedByBlackholedHigherPeer(t *testing.T) {
+	t.Parallel()
+	h := newTestFailoverHub(t, "standby", 60)
+	h.Config().Sync.Priority = 30
+	h.Config().Sync.Peers = []config.SyncPeerConfig{
+		{ID: "p10-blackhole", URL: "http://p10", Priority: 10},
+		{ID: "p20-healthy", URL: "http://p20", Priority: 20},
+	}
+
+	s := New(h)
+	s.SetPeerProbe(func(ctx context.Context, peerURL string) bool {
+		if peerURL == "http://p10" {
+			// Slow/hanging peer that takes 150ms and fails.
+			select {
+			case <-time.After(150 * time.Millisecond):
+				return false
+			case <-ctx.Done():
+				return false
+			}
+		}
+		return true
+	})
+
+	anyAlive, _, hasTargets := s.probeHigherPeersOnce(context.Background())
+	if !hasTargets || !anyAlive {
+		t.Fatalf("expected P20 healthy probe to succeed concurrently with blackholed P10, got anyAlive=%v hasTargets=%v", anyAlive, hasTargets)
+	}
+}
+
+func TestEveryMinutesDoesNotSuppressDailyAtAndCancelledRunDoesNotPoisonSlotKey(t *testing.T) {
+	t.Parallel()
+	fh := &fakeRoutineHarness{
+		reply:   "ok",
+		blockCh: make(chan struct{}),
+		started: make(chan struct{}),
+	}
+	h, store := newTestSchedulerHub(t, fh)
+	s := New(h)
+
+	// Use today's local date because Hub.SpawnTask timestamps task.StartedAt using wall clock.
+	wall := time.Now().In(time.Local)
+	now := time.Date(wall.Year(), wall.Month(), wall.Day(), 8, 30, 0, 0, time.Local)
+	s.nowFn = func() time.Time { return now }
+
+	combined := config.ScheduleConfig{
+		ID:           "combo",
+		Name:         "Combo Routine",
+		EveryMinutes: 30,
+		DailyAt:      "09:00",
+		Prompt:       "check",
+	}
+
+	// 1. Interval run at 08:30 must NOT suppress today's 09:00 DailyAt check.
+	close(fh.blockCh)
+	fh.blockCh = nil
+	if _, err := s.executeWithSlotKind(context.Background(), "ops", combined, "schedule", "", now, "interval"); err != nil {
+		t.Fatalf("interval run failed: %v", err)
+	}
+	today := wall.Format("2006-01-02")
+	if store.HasDailyRunOnDate("ops", "combo", today) {
+		t.Fatal("interval run must NOT cause HasDailyRunOnDate to suppress DailyAt")
+	}
+
+	// 2. Daily run at 09:00 marks today's daily run as done, even after subsequent interval runs.
+	dailyAt := time.Date(wall.Year(), wall.Month(), wall.Day(), 9, 0, 0, 0, time.Local)
+	if _, err := s.executeWithSlotKind(context.Background(), "ops", combined, "schedule", "", dailyAt, "daily"); err != nil {
+		t.Fatalf("daily run failed: %v", err)
+	}
+	if !store.HasDailyRunOnDate("ops", "combo", today) {
+		t.Fatal("expected HasDailyRunOnDate=true after daily run")
+	}
+
+	// 3. Cancelled run must NOT permanently poison slot_key.
+	fh.mu.Lock()
+	fh.blockCh = make(chan struct{})
+	fh.started = make(chan struct{})
+	fh.mu.Unlock()
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	slotAt := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	slotKey := buildRoutineSlotKey("ops", "combo", combined, slotAt, "interval")
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := s.executeWithSlotKind(cancelCtx, "ops", combined, "schedule", "", slotAt, "interval")
+		errCh <- err
+	}()
+	<-fh.started
+	cancel()
+	if err := <-errCh; err == nil {
+		t.Fatal("expected cancelled run to return error")
+	}
+	if store.HasRoutineSlotKey(slotKey) {
+		t.Fatalf("cancelled run must NOT poison slot_key %q", slotKey)
+	}
+
+	// 4. Backward NTP jump: sleepUntilScheduled must not fire early when wall clock jumps backward.
+	var stepMu sync.Mutex
+	base := time.Date(2026, 11, 25, 11, 0, 0, 0, time.UTC)
+	target := base.Add(40 * time.Millisecond)
+	calls := 0
+	mockNow := func() time.Time {
+		stepMu.Lock()
+		defer stepMu.Unlock()
+		calls++
+		switch calls {
+		case 1:
+			return base // wait = 40ms
+		case 2:
+			return base.Add(-20 * time.Millisecond) // backward NTP step during sleep!
+		case 3:
+			return base.Add(10 * time.Millisecond) // still before target (wait = 30ms)
+		default:
+			return target.Add(5 * time.Millisecond) // finally past target
+		}
+	}
+	firedAt, ok := sleepUntilScheduled(context.Background(), target, mockNow)
+	if !ok || firedAt.Before(target) {
+		t.Fatalf("expected sleepUntilScheduled to wait past target after NTP backward step, ok=%v firedAt=%v target=%v", ok, firedAt, target)
 	}
 }

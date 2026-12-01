@@ -391,7 +391,13 @@ func ValidateSessionContextConfig(sc *SessionContextConfig) error {
 	return nil
 }
 
+// NormalizeBot fills defaults and validates normalized bot fields without
+// expanding ${VAR} references from untrusted API-submitted input.
 func NormalizeBot(b *BotConfig, cfg *HubConfig) {
+	normalizeBot(b, cfg, false)
+}
+
+func normalizeBot(b *BotConfig, cfg *HubConfig, expand bool) {
 	if b.Name == "" {
 		b.Name = b.ID
 	}
@@ -418,7 +424,11 @@ func NormalizeBot(b *BotConfig, cfg *HubConfig) {
 	if b.Harness == "" {
 		b.Harness = cfg.EffectiveDefaultHarness()
 	}
-	b.Model = expandEnv(b.Model)
+	if expand {
+		b.Model = strings.TrimSpace(expandEnv(b.Model))
+	} else {
+		b.Model = strings.TrimSpace(b.Model)
+	}
 	b.ModelInherited = b.Model == ""
 	if b.ModelInherited {
 		b.Model = cfg.DefaultModelFor(b.Harness)
@@ -431,15 +441,21 @@ func NormalizeBot(b *BotConfig, cfg *HubConfig) {
 	}
 	b.Workspace = absFrom(cfg.ProjectRoot, b.Workspace)
 
-	for k, v := range b.Env {
-		b.Env[k] = expandEnv(v)
+	if expand {
+		for k, v := range b.Env {
+			b.Env[k] = expandEnv(v)
+		}
 	}
-	b.Schedules = NormalizeSchedules(b.Schedules)
+	b.Schedules = normalizeSchedules(b.Schedules, expand)
 }
 
-// NormalizeSchedules expands environment references and normalizes IDs and
-// delivery modes across a bot's schedules, preserving unique IDs.
+// NormalizeSchedules normalizes IDs and delivery modes across a bot's schedules,
+// preserving unique IDs without expanding ${VAR} references on API input.
 func NormalizeSchedules(in []ScheduleConfig) []ScheduleConfig {
+	return normalizeSchedules(in, false)
+}
+
+func normalizeSchedules(in []ScheduleConfig, expand bool) []ScheduleConfig {
 	if len(in) == 0 {
 		return nil
 	}
@@ -449,9 +465,15 @@ func NormalizeSchedules(in []ScheduleConfig) []ScheduleConfig {
 		sc.Name = strings.TrimSpace(sc.Name)
 		sc.DailyAt = strings.TrimSpace(sc.DailyAt)
 		sc.Cron = strings.TrimSpace(sc.Cron)
-		sc.WebhookSecret = strings.TrimSpace(expandEnv(sc.WebhookSecret))
-		sc.WebhookURL = strings.TrimSpace(expandEnv(sc.WebhookURL))
-		sc.Model = strings.TrimSpace(expandEnv(sc.Model))
+		if expand {
+			sc.WebhookSecret = strings.TrimSpace(expandEnv(sc.WebhookSecret))
+			sc.WebhookURL = strings.TrimSpace(expandEnv(sc.WebhookURL))
+			sc.Model = strings.TrimSpace(expandEnv(sc.Model))
+		} else {
+			sc.WebhookSecret = strings.TrimSpace(sc.WebhookSecret)
+			sc.WebhookURL = strings.TrimSpace(sc.WebhookURL)
+			sc.Model = strings.TrimSpace(sc.Model)
+		}
 		sc.MainDelivery = sc.EffectiveMainDelivery()
 		if rpm, err := NormalizeRoutinePermissionMode(sc.PermissionMode); err == nil {
 			sc.PermissionMode = rpm

@@ -1,6 +1,7 @@
 package push
 
 import (
+	"bot-hub/internal/fetchutil"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -22,8 +23,20 @@ func NewRelaySender(relayURL string, client *http.Client) (*RelaySender, error) 
 	if u == "" {
 		return nil, ErrNotConfigured
 	}
+	allowPrivate := client != nil
+	parsed, err := fetchutil.ValidateRemoteURL(u, allowPrivate)
+	if err != nil {
+		return nil, fmt.Errorf("invalid push relay URL: %w", err)
+	}
+	if !allowPrivate && !strings.EqualFold(parsed.Scheme, "https") {
+		return nil, errors.New("push relay URL must use https")
+	}
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = &http.Client{
+			Timeout:       15 * time.Second,
+			Transport:     fetchutil.WrapSafeTransport(nil, false),
+			CheckRedirect: fetchutil.SafeCheckRedirect(false, nil),
+		}
 	}
 	return &RelaySender{
 		endpoint: u,
@@ -32,6 +45,9 @@ func NewRelaySender(relayURL string, client *http.Client) (*RelaySender, error) 
 }
 
 func (s *RelaySender) Mode() string { return "relay" }
+
+// SupportsPlatform allows relays to handle all mobile platforms (e.g. APNs + FCM).
+func (s *RelaySender) SupportsPlatform(string) bool { return true }
 
 func (s *RelaySender) Send(ctx context.Context, req SendRequest) error {
 	if strings.TrimSpace(req.Token) == "" {
@@ -62,6 +78,7 @@ func (s *RelaySender) Send(ctx context.Context, req SendRequest) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil
 	}
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

@@ -30,12 +30,15 @@ type AgyHarness struct {
 
 	acpProbeMu   sync.Mutex
 	acpSupported map[string]bool
+	probeTimeout time.Duration // 0 = 3s default
 
 	commands acpCommandCache
 }
 
 type agyProc struct {
 	*lineProc
+	binary         string
+	workspace      string
 	model          string
 	sessionID      string
 	permissionMode string
@@ -272,24 +275,52 @@ func (h *AgyHarness) Reload() {
 	h.acpProbeMu.Unlock()
 }
 
-func (h *AgyHarness) supportsACP(bin string) bool {
+func (h *AgyHarness) effectiveProbeTimeout() time.Duration {
+	if h.probeTimeout > 0 {
+		return h.probeTimeout
+	}
+	return 3 * time.Second
+}
+
+func (h *AgyHarness) supportsACP(ctx context.Context, bin string) (bool, error) {
 	h.acpProbeMu.Lock()
 	if h.acpSupported != nil {
 		if ok, cached := h.acpSupported[bin]; cached {
 			h.acpProbeMu.Unlock()
-			return ok
+			return ok, nil
 		}
 	}
 	h.acpProbeMu.Unlock()
 
-	pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(pctx, bin, "acp", "--help").CombinedOutput()
-	text := string(out)
-	supported := err == nil && (strings.Contains(text, "Agent Client Protocol") || strings.Contains(text, "agy acp"))
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
+	pctx, cancel := context.WithTimeout(ctx, h.effectiveProbeTimeout())
+	defer cancel()
+	probeCmd := exec.CommandContext(pctx, bin, "acp", "--help")
+	probeCmd.Env = augmentedEnv(nil)
+	out, err := probeCmd.CombinedOutput()
+	if ctx.Err() != nil {
+		// Caller cancelled/timed out: never cache false or fall back to legacy stream-json.
+		return false, ctx.Err()
+	}
+	if pctx.Err() != nil {
+		// Transient probe timeout: do not poison cache or downgrade to legacy stream-json.
+		return true, nil
+	}
+	text := string(out)
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			h.setACPSupported(bin, false)
+			return false, nil
+		}
+		return false, err
+	}
+	supported := strings.Contains(text, "Agent Client Protocol") || strings.Contains(text, "agy acp")
 	h.setACPSupported(bin, supported)
-	return supported
+	return supported, nil
 }
 
 func (h *AgyHarness) setACPSupported(bin string, supported bool) {
@@ -303,10 +334,17 @@ func (h *AgyHarness) setACPSupported(bin string, supported bool) {
 
 // writeAgyWorkspaceFiles configures workspace-local .agents/mcp_config.json and
 // .agents/rules/pebble.md for Antigravity CLI without touching global configs.
+// Ephemeral, NoPool, and Probe runs skip mutating shared .agents/mcp_config.json
+// so concurrent main-lane sessions are never clobbered with short-lived tokens or roles.
 func writeAgyWorkspaceFiles(workspace string, opts RunOptions) error {
+	if opts.ProbeMode {
+		return nil
+	}
 	agentsDir := filepath.Join(workspace, ".agents")
-	if err := upsertMCPConfig(filepath.Join(agentsDir, "mcp_config.json"), opts); err != nil {
-		return err
+	if !opts.Ephemeral && !opts.NoPool {
+		if err := upsertMCPConfig(filepath.Join(agentsDir, "mcp_config.json"), opts); err != nil {
+			return err
+		}
 	}
 
 	if opts.PlatformInstructionsPath != "" {
@@ -337,11 +375,21 @@ func (h *AgyHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 	defer cancel()
 
 	bin := h.effectiveBinary()
-	if h.supportsACP(bin) {
+	supported, probeErr := h.supportsACP(ctx, bin)
+	if probeErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+		}
+		return nil, probeErr
+	}
+	if supported {
 		res, fallback, err := h.runACPTurn(ctx, bin, opts, started)
 		if !fallback {
 			return res, err
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctxErr(ctx, bot.ID, bot.TimeoutSec)
 	}
 	return h.runStreamTurn(ctx, bin, opts, started)
 }

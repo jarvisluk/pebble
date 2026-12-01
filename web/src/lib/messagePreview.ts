@@ -41,7 +41,7 @@ export function isAgentReplyShadowedByAssistant(
 export function pickLastPreviewMessage(messages: ChatMessage[]): ChatMessage | undefined {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
-    if (!m || m.role === 'context_rotation') continue;
+    if (!m || m.role === 'context_rotation' || m.role === 'system') continue;
     if (
       m.role === 'agent_reply' &&
       messages.some((other) => other.role === 'assistant' && isSameTurnAndSession(other, m))

@@ -1,13 +1,16 @@
 package channel
 
 import (
+	"bot-hub/internal/config"
 	"bot-hub/internal/hub"
 	"bot-hub/internal/memory"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -68,7 +71,7 @@ func (s *HTTPServer) handleMemorySearch(w http.ResponseWriter, r *http.Request) 
 			limit = n
 		}
 	}
-	callerBotID := strings.TrimSpace(q.Get("callerBotId"))
+	callerBotID := s.effectiveCallerBotID(r, q.Get("callerBotId"))
 	res, err := s.hub.MemorySearch(ctx, callerBotID, memory.SearchOpts{
 		Scope:           q.Get("scope"),
 		BotID:           q.Get("botId"),
@@ -99,7 +102,7 @@ func (s *HTTPServer) handleMemoryGet(w http.ResponseWriter, r *http.Request) {
 	}
 	startLine, _ := strconv.Atoi(q.Get("startLine"))
 	endLine, _ := strconv.Atoi(q.Get("endLine"))
-	callerBotID := strings.TrimSpace(q.Get("callerBotId"))
+	callerBotID := s.effectiveCallerBotID(r, q.Get("callerBotId"))
 
 	res, err := s.hub.MemoryGet(ctx, callerBotID, memory.GetOpts{
 		ID:        id,
@@ -146,6 +149,7 @@ func (s *HTTPServer) handleMemorySave(w http.ResponseWriter, r *http.Request) {
 	if callerBotID == "" {
 		callerBotID = strings.TrimSpace(r.URL.Query().Get("callerBotId"))
 	}
+	callerBotID = s.effectiveCallerBotID(r, callerBotID)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -206,6 +210,7 @@ func (s *HTTPServer) handleMemoryPatch(w http.ResponseWriter, r *http.Request) {
 	if callerBotID == "" {
 		callerBotID = strings.TrimSpace(r.URL.Query().Get("callerBotId"))
 	}
+	callerBotID = s.effectiveCallerBotID(r, callerBotID)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -223,7 +228,7 @@ func (s *HTTPServer) handleMemoryPatch(w http.ResponseWriter, r *http.Request) {
 func (s *HTTPServer) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	q := r.URL.Query()
-	callerBotID := strings.TrimSpace(q.Get("callerBotId"))
+	callerBotID := s.effectiveCallerBotID(r, q.Get("callerBotId"))
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -249,7 +254,7 @@ func (s *HTTPServer) handleMemoryIndexGet(w http.ResponseWriter, r *http.Request
 	q := r.URL.Query()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	doc, err := s.hub.MemoryReadIndex(ctx, q.Get("callerBotId"), q.Get("scope"), q.Get("botId"))
+	doc, err := s.hub.MemoryReadIndex(ctx, s.effectiveCallerBotID(r, q.Get("callerBotId")), q.Get("scope"), q.Get("botId"))
 	if err != nil {
 		writeMemoryErr(w, err)
 		return
@@ -272,6 +277,7 @@ func (s *HTTPServer) handleMemoryIndexPut(w http.ResponseWriter, r *http.Request
 	if callerBotID == "" {
 		callerBotID = strings.TrimSpace(r.URL.Query().Get("callerBotId"))
 	}
+	callerBotID = s.effectiveCallerBotID(r, callerBotID)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	doc, err := s.hub.MemoryWriteIndex(ctx, callerBotID, body.Scope, body.BotID, body.Content)
@@ -292,7 +298,7 @@ func (s *HTTPServer) handleMemoryStatus(w http.ResponseWriter, r *http.Request) 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	q := r.URL.Query()
-	st, err := s.hub.MemoryStatus(ctx, q.Get("callerBotId"), q.Get("botId"))
+	st, err := s.hub.MemoryStatus(ctx, s.effectiveCallerBotID(r, q.Get("callerBotId")), q.Get("botId"))
 	if err != nil {
 		writeMemoryErr(w, err)
 		return
@@ -310,7 +316,7 @@ func (s *HTTPServer) handleMemoryDream(w http.ResponseWriter, r *http.Request) {
 	if body.Force != nil {
 		force = *body.Force
 	}
-	results, err, disconnected := runDetachedWithTimeout(r.Context(), s.hub.TurnContext(), 5*time.Minute, func(ctx context.Context) ([]hub.DreamRunResult, error) {
+	results, err, disconnected := runDetachedWithTimeout(s.hub, r.Context(), s.hub.TurnContext(), 5*time.Minute, func(ctx context.Context) ([]hub.DreamRunResult, error) {
 		return s.hub.RunMemoryDream(ctx, body.BotID, force)
 	})
 	if disconnected {
@@ -336,7 +342,7 @@ func (s *HTTPServer) handleMemoryDream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) handleMemoryReindex(w http.ResponseWriter, r *http.Request) {
-	stats, err, disconnected := runDetachedWithTimeout(r.Context(), s.hub.TurnContext(), 2*time.Minute, func(ctx context.Context) (memory.SyncStats, error) {
+	stats, err, disconnected := runDetachedWithTimeout(s.hub, r.Context(), s.hub.TurnContext(), 2*time.Minute, func(ctx context.Context) (memory.SyncStats, error) {
 		return s.hub.MemoryReindex(ctx)
 	})
 	if disconnected {
@@ -362,7 +368,7 @@ func (s *HTTPServer) handleMemoryImportMagpie(w http.ResponseWriter, r *http.Req
 		DryRun bool   `json:"dryRun,omitempty"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
-	res, err, disconnected := runDetachedWithTimeout(r.Context(), s.hub.TurnContext(), 1*time.Minute, func(ctx context.Context) (*memory.ImportResult, error) {
+	res, err, disconnected := runDetachedWithTimeout(s.hub, r.Context(), s.hub.TurnContext(), 1*time.Minute, func(ctx context.Context) (*memory.ImportResult, error) {
 		return s.hub.MemoryImportMagpie(ctx, memory.ImportOpts{
 			Mode:   body.Mode,
 			BotID:  body.BotID,
@@ -396,6 +402,45 @@ func (s *HTTPServer) handleMemoryLocalEmbedStatus(w http.ResponseWriter, r *http
 	writeJSON(w, http.StatusOK, s.hub.LocalEmbedStatus())
 }
 
+func validateLocalEmbedMirrorURL(raw string) error {
+	mirror := strings.TrimSpace(raw)
+	if mirror == "" {
+		return nil
+	}
+	if config.ContainsEnvRef(mirror) {
+		return errors.New("mirrorUrl must be a literal https:// URL")
+	}
+	if err := config.ValidateMemoryConfig(&config.MemoryConfig{
+		Embedding: &config.MemoryEmbedConfig{MirrorURL: mirror},
+	}); err != nil {
+		return err
+	}
+	u, err := url.Parse(mirror)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return errors.New("mirrorUrl must use https:// with a valid host")
+	}
+	if u.User != nil {
+		return errors.New("mirrorUrl must not include user credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" || strings.Contains(host, "%") || host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") {
+		return errors.New("mirrorUrl host must not target local or internal addresses")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return errors.New("mirrorUrl must not target private or loopback IP addresses")
+		}
+		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return errors.New("mirrorUrl must not target shared address space")
+		}
+	}
+	return nil
+}
+
 func (s *HTTPServer) handleMemoryLocalEmbedInstall(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ModelID   string `json:"modelId,omitempty"`
@@ -408,11 +453,15 @@ func (s *HTTPServer) handleMemoryLocalEmbedInstall(w http.ResponseWriter, r *htt
 			return
 		}
 	}
+	if err := validateLocalEmbedMirrorURL(body.MirrorURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	activate := true
 	if body.Activate != nil {
 		activate = *body.Activate
 	}
-	st, err := s.hub.StartLocalEmbedInstall(body.ModelID, body.MirrorURL, activate)
+	st, err := s.hub.StartLocalEmbedInstall(body.ModelID, strings.TrimSpace(body.MirrorURL), activate)
 	if err != nil {
 		writeMemoryErr(w, err)
 		return

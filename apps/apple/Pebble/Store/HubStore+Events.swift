@@ -74,7 +74,7 @@ extension HubStore {
                         botId: botId,
                         title: botName,
                         body: notifBody,
-                        deepLink: "pebble://bot/\(botId)"
+                        deepLink: "pebble://bot/\(enc(botId))"
                     )
                 }
                 #endif
@@ -97,17 +97,20 @@ extension HubStore {
     }
 
     func startStream(_ url: String, _ tok: String) {
+        let seq = connSeq
         stream.start(base: url, token: tok,
                      onStatus: { [weak self] ok in
-                         if self?.online != ok { self?.online = ok }
+                         guard let self, self.connSeq == seq else { return }
+                         if self.online != ok { self.online = ok }
                      },
                      onUnauthorized: { [weak self] in
-                         guard let self else { return }
+                         guard let self, self.connSeq == seq else { return }
                          #if os(macOS)
                          if self.managedMode && DesktopHostManager.shared.ready {
                              Task { @MainActor [weak self] in
-                                 guard let self, self.managedMode, self.baseURL == url else { return }
+                                 guard let self, self.connSeq == seq, self.managedMode, self.baseURL == url else { return }
                                  await DesktopHostManager.shared.refreshStatus()
+                                 guard self.connSeq == seq, self.managedMode, self.baseURL == url else { return }
                                  let snap = DesktopHostManager.shared.snapshot
                                  let snapURL = self.normalizeEndpointURL(snap.activeUrl)
                                  if !snapURL.isEmpty, snapURL == self.baseURL, snap.activeToken != tok {
@@ -121,6 +124,7 @@ extension HubStore {
                                      return
                                  }
                                  self.online = false
+                                 LiveActivityManager.shared.endAll()
                                  self.connState = .unauthorized
                                  self.connError = L.t("needsToken")
                              }
@@ -128,10 +132,14 @@ extension HubStore {
                          }
                          #endif
                          self.online = false
+                         LiveActivityManager.shared.endAll()
                          self.connState = .unauthorized
                          self.connError = L.t("needsToken")
                      },
-                     onEvent: { [weak self] type, p in self?.handleEvent(type, p, url: url, tok: tok) })
+                     onEvent: { [weak self] type, p in
+                         guard let self, self.connSeq == seq else { return }
+                         self.handleEvent(type, p, url: url, tok: tok)
+                     })
     }
 
     private func handleEvent(_ type: String, _ p: [String: Any], url: String, tok: String) {
@@ -209,9 +217,11 @@ extension HubStore {
             }
         case "routine_updated", "routine_run":
             if let bid = p["botId"] as? String {
+                let seq = connSeq
                 Task { [weak self] in
-                    guard let self else { return }
-                    if let r: RoutinesResp = try? await self.callAPI("/api/bots/\(enc(bid))/routines") {
+                    guard let self, self.connSeq == seq else { return }
+                    if let r: RoutinesResp = try? await self.callAPI("/api/bots/\(enc(bid))/routines"),
+                       self.connSeq == seq {
                         self.routines[bid] = r.routines ?? []
                     }
                 }

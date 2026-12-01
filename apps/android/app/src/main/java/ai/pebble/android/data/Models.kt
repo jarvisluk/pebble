@@ -629,7 +629,7 @@ data class DesktopTarget(
 ) {
     val displayName: String get() = name?.takeIf { it.isNotBlank() } ?: id
     val isOnline: Boolean get() = supported != false
-    val isSleeping: Boolean get() = powerState == "asleep" || powerState == "sleeping"
+    val isSleeping: Boolean get() = powerState == "frozen" || powerState == "stopped"
 }
 
 @Serializable

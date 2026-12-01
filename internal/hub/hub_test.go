@@ -275,14 +275,21 @@ func TestRunTurnInjectsPebbleEnvAndMCP(t *testing.T) {
 	opts := capH.lastOpts
 	capH.mu.Unlock()
 
+	tok := opts.ExtraEnv["PEBBLE_API_TOKEN"]
 	if opts.ExtraEnv["PEBBLE_URL"] != "http://127.0.0.1:3789" ||
 		opts.ExtraEnv["PEBBLE_BOT_ID"] != "alpha" ||
-		opts.ExtraEnv["PEBBLE_API_TOKEN"] != "tok-run" ||
 		opts.ExtraEnv["PEBBLE_CONFIG"] != cfgPath {
 		t.Fatalf("unexpected ExtraEnv in RunTurn: %+v", opts.ExtraEnv)
 	}
-	if opts.MCPEnv["PEBBLE_API_TOKEN"] != "tok-run" {
-		t.Fatalf("unexpected MCPEnv in RunTurn: %+v", opts.MCPEnv)
+	if tok == "" || tok == "tok-run" || !strings.HasPrefix(tok, ScopedTokenPrefix) {
+		t.Fatalf("expected hub-issued scoped token in ExtraEnv, got %q", tok)
+	}
+	if opts.MCPEnv["PEBBLE_API_TOKEN"] != tok {
+		t.Fatalf("expected MCPEnv PEBBLE_API_TOKEN %q to match ExtraEnv %q", opts.MCPEnv["PEBBLE_API_TOKEN"], tok)
+	}
+	claims, ok := h.LookupScopedToken(tok)
+	if !ok || claims.BotID != "alpha" || claims.Role != "" {
+		t.Fatalf("unexpected scoped token claims: ok=%v claims=%+v", ok, claims)
 	}
 }
 

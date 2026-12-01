@@ -345,6 +345,63 @@ func hasDotDotSegment(p string) bool {
 	return false
 }
 
+func isAllowedAgentExtraEnvKey(k string) bool {
+	switch k {
+	case "PEBBLE_URL", "PEBBLE_BOT_ID", "PEBBLE_HOP", "PEBBLE_TASK_ID",
+		"PEBBLE_DEVICE_ID", "PEBBLE_API_TOKEN", "PEBBLE_MCP_ROLE", "PEBBLE_MCP_TOOLSET",
+		"CLAUDE_CODE_DISABLE_AUTO_MEMORY":
+		return true
+	}
+	if strings.HasPrefix(k, "AGENT_BROWSER_") && k != "AGENT_BROWSER_EXECUTABLE_PATH" && k != "AGENT_BROWSER_PROFILE" {
+		return true
+	}
+	return false
+}
+
+func filterAgentExtraEnv(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if k == "" || v == "" {
+			continue
+		}
+		if isAllowedAgentExtraEnvKey(k) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func nodeScratchParentDir(sub string) (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		base = os.TempDir()
+	}
+	root := filepath.Join(base, "pebble-node")
+	if info, lerr := os.Lstat(root); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", fmt.Errorf("invalid node scratch root %q", root)
+		}
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(root, 0o700)
+	dir := filepath.Join(root, sub)
+	if info, lerr := os.Lstat(dir); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", fmt.Errorf("invalid node scratch dir %q", dir)
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(dir, 0o700)
+	return dir, nil
+}
+
 func (a *Agent) resolveTaskWorkdir(workspaceID, workdir, taskID string) (string, error) {
 	workspaces := a.snapshotWorkspaces()
 	wsID := strings.TrimSpace(workspaceID)
@@ -395,21 +452,31 @@ func (a *Agent) resolveTaskWorkdir(workspaceID, workdir, taskID string) (string,
 		return cand, nil
 	}
 
-	scratch := filepath.Join(os.TempDir(), "pebble-node-tasks", sanitizeTaskSegment(taskID))
-	if err := os.MkdirAll(scratch, 0o755); err != nil {
+	parent, err := nodeScratchParentDir("tasks")
+	if err != nil {
 		return "", err
 	}
+	scratch, err := os.MkdirTemp(parent, sanitizeTaskSegment(taskID)+"-*")
+	if err != nil {
+		return "", err
+	}
+	_ = os.Chmod(scratch, 0o700)
 	return scratch, nil
 }
 
-func materializeContextFiles(taskID string, files []AgentContextFile) ([]string, error) {
+func materializeContextFiles(taskID string, files []AgentContextFile) (string, []string, error) {
 	if len(files) == 0 {
-		return nil, nil
+		return "", nil, nil
 	}
-	baseDir := filepath.Join(os.TempDir(), "pebble-node-context", sanitizeTaskSegment(taskID))
-	if err := os.MkdirAll(baseDir, 0o755); err != nil {
-		return nil, err
+	parent, err := nodeScratchParentDir("context")
+	if err != nil {
+		return "", nil, err
 	}
+	baseDir, err := os.MkdirTemp(parent, sanitizeTaskSegment(taskID)+"-*")
+	if err != nil {
+		return "", nil, err
+	}
+	_ = os.Chmod(baseDir, 0o700)
 	written := make([]string, 0, len(files))
 	for _, cf := range files {
 		rel := strings.TrimSpace(cf.Path)
@@ -417,21 +484,25 @@ func materializeContextFiles(taskID string, files []AgentContextFile) ([]string,
 			continue
 		}
 		if filepath.IsAbs(rel) || hasDotDotSegment(rel) {
-			return nil, fmt.Errorf("invalid context file path %q", cf.Path)
+			_ = os.RemoveAll(baseDir)
+			return "", nil, fmt.Errorf("invalid context file path %q", cf.Path)
 		}
 		target := filepath.Clean(filepath.Join(baseDir, filepath.FromSlash(rel)))
 		if !isWithinRoot(baseDir, target) {
-			return nil, fmt.Errorf("context file path %q escapes context directory", cf.Path)
+			_ = os.RemoveAll(baseDir)
+			return "", nil, fmt.Errorf("context file path %q escapes context directory", cf.Path)
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return nil, err
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			_ = os.RemoveAll(baseDir)
+			return "", nil, err
 		}
 		if err := os.WriteFile(target, []byte(cf.Content), 0o600); err != nil {
-			return nil, err
+			_ = os.RemoveAll(baseDir)
+			return "", nil, err
 		}
 		written = append(written, target)
 	}
-	return written, nil
+	return baseDir, written, nil
 }
 
 func buildRemotePrompt(prompt, contextSummary string, contextPaths []string) string {
@@ -478,10 +549,13 @@ func (a *Agent) handleAgentStart(req AgentStartRequest) {
 		a.sendAgentError(taskID, err.Error())
 		return
 	}
-	contextPaths, err := materializeContextFiles(taskID, req.ContextFiles)
+	contextDir, contextPaths, err := materializeContextFiles(taskID, req.ContextFiles)
 	if err != nil {
 		a.sendAgentError(taskID, err.Error())
 		return
+	}
+	if contextDir != "" {
+		defer func() { _ = os.RemoveAll(contextDir) }()
 	}
 	effectiveMode := IntersectPermissionMode(req.PermissionMode, a.snapshotMaxPermissionMode())
 	mcpHubURL := strings.TrimRight(strings.TrimSpace(req.MCPHubURL), "/")
@@ -515,7 +589,7 @@ func (a *Agent) handleAgentStart(req AgentStartRequest) {
 		harnessKind:    runner.Kind(),
 		workdir:        workdir,
 		mcpHubURL:      mcpHubURL,
-		extraEnv:       req.ExtraEnv,
+		extraEnv:       filterAgentExtraEnv(req.ExtraEnv),
 		permissionMode: effectiveMode,
 		sessionID:      strings.TrimSpace(req.SessionID),
 	}
@@ -525,7 +599,7 @@ func (a *Agent) handleAgentStart(req AgentStartRequest) {
 	a.tasksMu.Unlock()
 
 	prompt := buildRemotePrompt(req.Prompt, req.ContextSummary, contextPaths)
-	a.executeAgentTurn(task, runner, prompt, effectiveMode, req.TimeoutSec)
+	a.executeAgentTurn(task, runner, prompt, effectiveMode, req.TimeoutSec, nil)
 }
 
 func (a *Agent) handleAgentSend(req AgentSendRequest) {
@@ -555,7 +629,7 @@ func (a *Agent) handleAgentSend(req AgentSendRequest) {
 		reqMode = task.permissionMode
 	}
 	effectiveMode := IntersectPermissionMode(reqMode, a.snapshotMaxPermissionMode())
-	a.executeAgentTurn(task, runner, req.Prompt, effectiveMode, req.TimeoutSec)
+	a.executeAgentTurn(task, runner, req.Prompt, effectiveMode, req.TimeoutSec, req.ExtraEnv)
 }
 
 func (a *Agent) handleAgentCancel(req AgentCancelRequest) {
@@ -595,9 +669,13 @@ func (a *Agent) cancelAllTasks(_ string) {
 	}
 }
 
-func (a *Agent) executeAgentTurn(task *remoteAgentTask, runner harness.Harness, prompt, effectiveMode string, timeoutSec int) {
+func (a *Agent) executeAgentTurn(task *remoteAgentTask, runner harness.Harness, prompt, effectiveMode string, timeoutSec int, turnExtraEnv map[string]string) {
 	task.turnMu.Lock()
 	defer task.turnMu.Unlock()
+
+	if len(turnExtraEnv) > 0 {
+		task.extraEnv = filterAgentExtraEnv(turnExtraEnv)
+	}
 
 	if timeoutSec <= 0 {
 		timeoutSec = task.bot.TimeoutSec
@@ -626,26 +704,21 @@ func (a *Agent) executeAgentTurn(task *remoteAgentTask, runner harness.Harness, 
 		task.mu.Unlock()
 	}()
 
-	_, _, token := a.snapshot()
 	pebbleBin := resolveNodePebbleBinary()
 	var mcpCmd []string
 	if task.mcpHubURL != "" {
 		mcpCmd = []string{pebbleBin, "mcp", "--hub-url", task.mcpHubURL, "--bot-id", task.bot.ID}
 	}
 	extraEnv := make(map[string]string, len(task.extraEnv)+4)
-	for k, v := range task.extraEnv {
-		if k != "" && v != "" {
-			extraEnv[k] = v
-		}
+	for k, v := range filterAgentExtraEnv(task.extraEnv) {
+		extraEnv[k] = v
 	}
 	if task.mcpHubURL != "" {
 		extraEnv["PEBBLE_URL"] = task.mcpHubURL
 	}
 	extraEnv["PEBBLE_BOT_ID"] = task.bot.ID
 	extraEnv["PEBBLE_TASK_ID"] = task.taskID
-	if token != "" {
-		extraEnv["PEBBLE_API_TOKEN"] = token
-	}
+	apiToken := strings.TrimSpace(extraEnv["PEBBLE_API_TOKEN"])
 
 	mcpEnv := map[string]string{
 		"PEBBLE_BOT_ID":  task.bot.ID,
@@ -654,8 +727,11 @@ func (a *Agent) executeAgentTurn(task *remoteAgentTask, runner harness.Harness, 
 	if task.mcpHubURL != "" {
 		mcpEnv["PEBBLE_URL"] = task.mcpHubURL
 	}
-	if token != "" {
-		mcpEnv["PEBBLE_API_TOKEN"] = token
+	if apiToken != "" {
+		mcpEnv["PEBBLE_API_TOKEN"] = apiToken
+	}
+	if role := strings.TrimSpace(extraEnv["PEBBLE_MCP_ROLE"]); role != "" {
+		mcpEnv["PEBBLE_MCP_ROLE"] = role
 	}
 
 	botCopy := task.bot
@@ -672,6 +748,7 @@ func (a *Agent) executeAgentTurn(task *remoteAgentTask, runner harness.Harness, 
 		Prompt:         prompt,
 		SessionID:      sessionID,
 		PermissionMode: effectiveMode,
+		NoPool:         true,
 		MCPCommand:     mcpCmd,
 		MCPEnv:         mcpEnv,
 		ExtraEnv:       extraEnv,

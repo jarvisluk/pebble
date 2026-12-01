@@ -240,6 +240,7 @@ func TestRoutineWebhookDetachesFromRequestContext(t *testing.T) {
 						Name:           "Deploy Hook",
 						Prompt:         "handle deploy",
 						WebhookTrigger: true,
+						WebhookSecret:  "detach-secret",
 					},
 				},
 			},
@@ -260,6 +261,7 @@ func TestRoutineWebhookDetachesFromRequestContext(t *testing.T) {
 	reqCtx, reqCancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodPost, "/hooks/ops/routines/deploy-hook", bytes.NewBufferString(`{"ref":"main"}`)).WithContext(reqCtx)
 	req.Host = "127.0.0.1:3789"
+	req.Header.Set("X-Webhook-Secret", "detach-secret")
 	rec := httptest.NewRecorder()
 	httpDone := make(chan struct{})
 	go func() {

@@ -483,13 +483,14 @@ func parseCodexConfigProvider(content string) string {
 }
 
 // acpInputIncludesCache infers whether an ACP usage payload's inputTokens already
-// includes cachedReadTokens by comparing totalTokens against inclusive vs exclusive sums.
-func acpInputIncludesCache(totalTokens, inputTokens, outputTokens, cachedRead, cachedWrite int) bool {
-	if totalTokens <= 0 || cachedRead <= 0 {
+// includes cachedReadTokens/cachedWriteTokens by comparing totalTokens against
+// inclusive vs exclusive sums (accounting for optional thoughtTokens).
+func acpInputIncludesCache(totalTokens, inputTokens, outputTokens, cachedRead, cachedWrite, thoughtTokens int) bool {
+	if totalTokens <= 0 || (cachedRead <= 0 && cachedWrite <= 0) {
 		return false
 	}
-	incl := inputTokens + outputTokens
-	excl := inputTokens + cachedRead + cachedWrite + outputTokens
+	incl := inputTokens + outputTokens + thoughtTokens
+	excl := inputTokens + cachedRead + cachedWrite + outputTokens + thoughtTokens
 	diffIncl := totalTokens - incl
 	if diffIncl < 0 {
 		diffIncl = -diffIncl

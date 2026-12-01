@@ -11,16 +11,19 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 type codexEvent struct {
-	Type     string `json:"type"`
-	ThreadID string `json:"thread_id"`
-	Model    string `json:"model"`
-	Message  string `json:"message"`
-	Error    *struct {
+	Type           string `json:"type"`
+	ThreadID       string `json:"thread_id"`
+	Model          string `json:"model"`
+	Message        string `json:"message"`
+	WillRetry      bool   `json:"willRetry"`
+	WillRetrySnake bool   `json:"will_retry"`
+	Error          *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 	Item *struct {
@@ -44,32 +47,52 @@ func (h *CodexHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResul
 	defer cancel()
 
 	bin := h.effectiveBinary()
-	if h.supportsAppServer(bin) {
+	supported, probeErr := h.supportsAppServer(ctx, bin)
+	if probeErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+		}
+		return nil, probeErr
+	}
+	if supported {
 		res, fallback, err := h.runAppServerTurn(ctx, bin, opts, started)
 		if !fallback {
 			return res, err
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctxErr(ctx, bot.ID, bot.TimeoutSec)
 	}
 	return h.runExecTurn(ctx, bin, opts, started)
 }
 
 func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts RunOptions, started time.Time) (res *TurnResult, fallback bool, err error) {
 	bot := opts.Bot
-	var p *codexAppProc
-	unpooled := opts.Ephemeral || opts.NoPool
+	var (
+		p        *codexAppProc
+		release  func()
+		unpooled = opts.Ephemeral || opts.NoPool
+	)
 	if unpooled {
-		p, err = h.startAppServerProc(ctx, bin, opts, opts.Ephemeral)
+		p, release, err = h.pool.acquireUnpooled(func() (*codexAppProc, error) {
+			return h.startAppServerProc(ctx, bin, opts, opts.Ephemeral)
+		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			if errors.Is(err, errCodexAppServerInit) {
 				return nil, true, nil
 			}
 			return nil, false, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
-		var release func()
 		p, release, err = h.appProcFor(ctx, bin, opts)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			if errors.Is(err, errCodexAppServerInit) {
 				return nil, true, nil
 			}
@@ -80,17 +103,14 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 
 	dropProc := func() {
 		if unpooled {
-			p.kill()
+			release()
 		} else {
 			h.pool.drop(bot.ID, p)
 		}
 	}
 
 	p.setTurn(ctx, opts)
-	defer func() {
-		p.cancelAllPerms()
-		p.setTurn(context.Background(), RunOptions{})
-	}()
+	defer p.clearTurn()
 
 	mode := EffectivePermissionMode(opts)
 	approvalPolicy, _, sandboxPolicyType := codexPolicies(mode)
@@ -231,6 +251,24 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 				} `json:"tokenUsage"`
 			}
 			if json.Unmarshal(msg.Params, &tu) == nil && tu.TokenUsage != nil {
+				if tot := tu.TokenUsage.Total; tot != nil {
+					if hasLatestTotal &&
+						tot.InputTokens == latestTotalIn &&
+						tot.OutputTokens == latestTotalOut &&
+						tot.CachedInputTokens == latestTotalCached {
+						// Duplicate tokenUsage notification with unchanged Total: skip to prevent
+						// double-counting Last into stepSum* and Steps.
+						break
+					}
+					if !hasLatestTotal && hasTotalBaseline &&
+						(baseTotalIn > 0 || baseTotalOut > 0 || baseTotalCached > 0) &&
+						tot.InputTokens == baseTotalIn &&
+						tot.OutputTokens == baseTotalOut &&
+						tot.CachedInputTokens == baseTotalCached {
+						// Re-emitted baseline Total from previous turn before any new tokens accrued.
+						break
+					}
+				}
 				if tu.TokenUsage.Last != nil {
 					last := tu.TokenUsage.Last
 					if last.InputTokens > 0 || last.OutputTokens > 0 || last.CachedInputTokens > 0 {
@@ -292,12 +330,15 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 				if turnID == "" || tc.Turn.ID == "" || tc.Turn.ID == turnID {
 					turnDone = true
 					switch tc.Turn.Status {
+					case "completed":
+						// Turn succeeded (including after any earlier transient retry errors).
+						turnFailed = ""
 					case "interrupted":
 						interrupted = true
 					case "failed":
 						if tc.Turn.Error != nil && tc.Turn.Error.Message != "" {
 							turnFailed = tc.Turn.Error.Message
-						} else {
+						} else if turnFailed == "" {
 							turnFailed = "turn failed"
 						}
 					}
@@ -305,10 +346,24 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 			}
 		case "error":
 			var e struct {
-				Message string `json:"message"`
+				Message        string `json:"message"`
+				WillRetry      bool   `json:"willRetry"`
+				WillRetrySnake bool   `json:"will_retry"`
+				Error          *struct {
+					Message string `json:"message"`
+				} `json:"error"`
 			}
-			if json.Unmarshal(msg.Params, &e) == nil && strings.TrimSpace(e.Message) != "" {
-				turnFailed = e.Message
+			if json.Unmarshal(msg.Params, &e) == nil {
+				if e.WillRetry || e.WillRetrySnake {
+					break
+				}
+				errText := strings.TrimSpace(e.Message)
+				if errText == "" && e.Error != nil {
+					errText = strings.TrimSpace(e.Error.Message)
+				}
+				if errText != "" {
+					turnFailed = errText
+				}
 			}
 		}
 	}
@@ -377,6 +432,12 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 	} else if opts.OnText == nil && fallbackMsg != "" && len(fallbackMsg) > len(finalText) {
 		finalText = fallbackMsg
 	}
+	if hasLatestTotal {
+		p.prevTotalInput = latestTotalIn
+		p.prevTotalOutput = latestTotalOut
+		p.prevTotalCacheRead = latestTotalCached
+		p.hasTotalBaseline = true
+	}
 	partial.Tools = tools
 	if interrupted {
 		partial.Text = finalText
@@ -384,13 +445,8 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 	}
 	if turnFailed != "" {
 		partial.Text = finalText
+		dropProc()
 		return partial, false, fmt.Errorf("codex failed for bot %q: %s", bot.ID, turnFailed)
-	}
-	if hasLatestTotal {
-		p.prevTotalInput = latestTotalIn
-		p.prevTotalOutput = latestTotalOut
-		p.prevTotalCacheRead = latestTotalCached
-		p.hasTotalBaseline = true
 	}
 	res = finish(partial, finalText, usage, started)
 	res.Tools = tools
@@ -448,13 +504,17 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 		return nil, fmt.Errorf("start codex: %w", err)
 	}
 
+	var killMu sync.Mutex
+	reaped := false
 	doneWatch := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			if cmd.Process != nil {
+			killMu.Lock()
+			if !reaped && cmd.Process != nil {
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			}
+			killMu.Unlock()
 		case <-doneWatch:
 		}
 	}()
@@ -472,12 +532,22 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 	var lastText string
 	var texts []string
 	var tools []string
+	seenToolIDs := make(map[string]bool)
 	usage := Usage{InputIncludesCache: true}
 	var errMsg string
 
 	r := bufio.NewReaderSize(stdout, 64*1024)
 	for {
-		line, readErr := r.ReadBytes('\n')
+		line, readErr := readBoundedLine(r, maxLineProcBytes)
+		if errors.Is(readErr, errLineTooLong) {
+			errMsg = fmt.Sprintf("stdout line exceeded %d bytes limit", maxLineProcBytes)
+			killMu.Lock()
+			if !reaped && cmd.Process != nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+			killMu.Unlock()
+			break
+		}
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
 			var evt codexEvent
@@ -508,11 +578,23 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 								lastText = evt.Item.Text
 							}
 						case "command_execution":
+							if evt.Item.ID != "" {
+								if seenToolIDs[evt.Item.ID] {
+									break
+								}
+								seenToolIDs[evt.Item.ID] = true
+							}
 							tools = append(tools, "shell")
 							if opts.OnToolUse != nil {
 								opts.OnToolUse("shell")
 							}
 						case "mcp_tool_call":
+							if evt.Item.ID != "" {
+								if seenToolIDs[evt.Item.ID] {
+									break
+								}
+								seenToolIDs[evt.Item.ID] = true
+							}
 							name := evt.Item.Tool
 							if name == "" {
 								name = "mcp"
@@ -524,6 +606,8 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 						}
 					}
 				case "turn.completed":
+					// A completed turn recovered from any earlier transient error notifications.
+					errMsg = ""
 					if evt.Usage != nil {
 						usage.InputTokens = evt.Usage.InputTokens
 						usage.OutputTokens = evt.Usage.OutputTokens
@@ -533,6 +617,9 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 						usage.AggregatedOnly = true
 					}
 				case "error":
+					if evt.WillRetry || evt.WillRetrySnake {
+						break
+					}
 					if evt.Message != "" {
 						errMsg = evt.Message
 					} else if evt.Error != nil && evt.Error.Message != "" {
@@ -551,6 +638,9 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 	}
 
 	waitErr := cmd.Wait()
+	killMu.Lock()
+	reaped = true
+	killMu.Unlock()
 	close(doneWatch)
 
 	if ctx.Err() != nil {

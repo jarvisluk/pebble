@@ -56,8 +56,17 @@ export const TaskStrip: React.FC<TaskStripProps> = ({
   useEffect(() => {
     if (standaloneActiveTasks.length === 0 && activeRipples.length === 0) return;
     setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    const id = window.setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now());
+    }, 1000);
+    const onVisibility = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [standaloneActiveTasks.length, activeRipples.length]);
 
   if (standaloneActiveTasks.length === 0 && activeRipples.length === 0) return null;

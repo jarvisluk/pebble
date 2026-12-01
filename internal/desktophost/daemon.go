@@ -96,11 +96,7 @@ func (s *controlServer) removeClient(c *sseClient) {
 }
 
 func (s *controlServer) authorize(w http.ResponseWriter, r *http.Request) bool {
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+	if !isLoopbackHost(r.Host) {
 		http.Error(w, `{"error":"forbidden host"}`, http.StatusForbidden)
 		return false
 	}
@@ -184,9 +180,13 @@ func (s *controlServer) handler() http.Handler {
 			return
 		}
 		p := s.host.Prefs()
+		prevLink := p.Link
 		p.Mode = strings.TrimSpace(req.Mode)
 		p.Link = strings.TrimSpace(req.Link)
 		p.RemoteToken = strings.TrimSpace(req.RemoteToken)
+		if p.Mode == "remote" && remoteLinkChanged(prevLink, p.Link) {
+			p.AllowNode = false
+		}
 		go s.host.Start(p)
 		WriteJSON(w, map[string]any{"ok": true})
 	})

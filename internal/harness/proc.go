@@ -28,20 +28,85 @@ type lineProc struct {
 	stdin  io.WriteCloser
 	lines  chan []byte
 	done   chan struct{}
+	stop   chan struct{}
 	stderr *tailWriter
 	wmu    sync.Mutex
+
+	killMu  sync.Mutex
+	stopped bool
+	killed  bool
+	reaped  bool
+}
+
+const maxLineProcBytes = 16 * 1024 * 1024
+
+var errLineTooLong = errors.New("stdout line exceeded maximum allowed length")
+
+// readBoundedLine reads one LF-delimited line (preserving U+2028/U+2029 inside
+// JSON strings) capped at maxBytes. If a single line exceeds maxBytes it stops
+// accumulating immediately and returns errLineTooLong so a runaway child process
+// cannot OOM the Hub.
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxLineProcBytes
+	}
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if err == nil {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, errLineTooLong
+			}
+			if len(buf) == 0 {
+				out := make([]byte, len(frag))
+				copy(out, frag)
+				return out, nil
+			}
+			buf = append(buf, frag...)
+			return buf, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, errLineTooLong
+			}
+			buf = append(buf, frag...)
+			continue
+		}
+		if len(frag) > 0 {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, errLineTooLong
+			}
+			buf = append(buf, frag...)
+		}
+		return buf, err
+	}
 }
 
 func startLineProc(cmd *exec.Cmd) (*lineProc, error) {
+	return startLineProcWithLimit(cmd, maxLineProcBytes)
+}
+
+func startLineProcWithLimit(cmd *exec.Cmd, maxLineBytes int) (*lineProc, error) {
+	if maxLineBytes <= 0 {
+		maxLineBytes = maxLineProcBytes
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, err
 	}
-	p := &lineProc{cmd: cmd, stdin: stdin, lines: make(chan []byte, 1024), done: make(chan struct{}), stderr: &tailWriter{}}
+	p := &lineProc{
+		cmd:    cmd,
+		stdin:  stdin,
+		lines:  make(chan []byte, 1024),
+		done:   make(chan struct{}),
+		stop:   make(chan struct{}),
+		stderr: &tailWriter{},
+	}
 	cmd.Stderr = p.stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -50,16 +115,40 @@ func startLineProc(cmd *exec.Cmd) (*lineProc, error) {
 	go func() {
 		r := bufio.NewReaderSize(stdout, 64*1024)
 		for {
+			select {
+			case <-p.stop:
+				goto finish
+			default:
+			}
 			// Split on LF only: JSON strings may contain U+2028/U+2029.
-			line, err := r.ReadBytes('\n')
+			line, err := readBoundedLine(r, maxLineBytes)
+			if errors.Is(err, errLineTooLong) {
+				_, _ = fmt.Fprintf(p.stderr, "stdout line exceeded %d bytes limit\n", maxLineBytes)
+				p.kill()
+				goto finish
+			}
 			if len(bytes.TrimSpace(line)) > 0 {
-				p.lines <- line
+				select {
+				case <-p.stop:
+					goto finish
+				default:
+				}
+				select {
+				case p.lines <- line:
+				case <-p.stop:
+					goto finish
+				}
 			}
 			if err != nil {
 				break
 			}
 		}
+	finish:
+		_ = stdout.Close()
 		_ = cmd.Wait()
+		p.killMu.Lock()
+		p.reaped = true
+		p.killMu.Unlock()
 		close(p.lines)
 		close(p.done)
 	}()
@@ -87,9 +176,21 @@ func (p *lineProc) alive() bool {
 }
 
 func (p *lineProc) kill() {
-	_ = p.stdin.Close()
-	if p.cmd.Process != nil {
+	p.killMu.Lock()
+	firstStop := !p.stopped
+	if firstStop {
+		p.stopped = true
+		if p.stop != nil {
+			close(p.stop)
+		}
+	}
+	if !p.reaped && !p.killed && p.cmd != nil && p.cmd.Process != nil {
+		p.killed = true
 		_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+	}
+	p.killMu.Unlock()
+	if firstStop && p.stdin != nil {
+		_ = p.stdin.Close()
 	}
 }
 
@@ -139,12 +240,22 @@ func newUUID() string {
 }
 
 func procEnv(cmd *exec.Cmd, opts RunOptions) []string {
-	env := cmd.Environ()
+	var env []string
+	if cmd.Env != nil {
+		env = append([]string(nil), cmd.Env...)
+	} else {
+		env = augmentedEnv(nil)
+	}
 	for k, v := range opts.Bot.Env {
-		env = append(env, k+"="+v)
+		env = setEnvVar(env, k, v)
+	}
+	if opts.Ephemeral || opts.NoPool {
+		for k, v := range opts.MCPEnv {
+			env = setEnvVar(env, k, v)
+		}
 	}
 	for k, v := range opts.ExtraEnv {
-		env = append(env, k+"="+v)
+		env = setEnvVar(env, k, v)
 	}
 	return env
 }
@@ -300,6 +411,7 @@ type procEntry[P poolProc] struct {
 	proc     P
 	inUse    int
 	lastUsed time.Time
+	evicted  bool
 }
 
 // procPool manages long-lived per-bot CLI processes. Idle reaping is off by
@@ -307,6 +419,7 @@ type procEntry[P poolProc] struct {
 type procPool[P poolProc] struct {
 	mu           sync.Mutex
 	entries      map[string]*procEntry[P]
+	unpooled     map[P]struct{}
 	idleTTL      *time.Duration // nil = read configuredProcIdleTTL()
 	reapInterval time.Duration  // 0 = defaultProcReapInterval
 	stopReaper   chan struct{}
@@ -352,9 +465,56 @@ func (p *procPool[P]) ensureReaperLocked() {
 	}()
 }
 
+func (p *procPool[P]) trackUnpooledLocked(proc P) {
+	if p.unpooled == nil {
+		p.unpooled = make(map[P]struct{})
+	}
+	p.unpooled[proc] = struct{}{}
+}
+
+func (p *procPool[P]) unpooledReleaseFunc(proc P) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			delete(p.unpooled, proc)
+			p.mu.Unlock()
+			proc.kill()
+		})
+	}
+}
+
+func (p *procPool[P]) acquireUnpooled(start func() (P, error)) (P, func(), error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		var zero P
+		return zero, nil, errors.New("harness closed")
+	}
+	p.mu.Unlock()
+
+	proc, err := start()
+	if err != nil {
+		var zero P
+		return zero, nil, err
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		proc.kill()
+		var zero P
+		return zero, nil, errors.New("harness closed")
+	}
+	p.trackUnpooledLocked(proc)
+	p.mu.Unlock()
+	return proc, p.unpooledReleaseFunc(proc), nil
+}
+
 func (p *procPool[P]) acquire(botID string, reusable func(P) bool, start func() (P, error)) (P, func(), error) {
 	var old P
 	var hasOld bool
+	var forceUnpooled bool
 
 	p.mu.Lock()
 	if p.closed {
@@ -363,15 +523,19 @@ func (p *procPool[P]) acquire(botID string, reusable func(P) bool, start func() 
 		return zero, nil, errors.New("harness closed")
 	}
 	if e := p.entries[botID]; e != nil {
-		if e.proc.alive() && (reusable == nil || reusable(e.proc)) {
+		if e.inUse > 0 {
+			// Never evict, kill, or share an active single-stream process.
+			forceUnpooled = true
+		} else if e.proc.alive() && (reusable == nil || reusable(e.proc)) {
 			e.inUse++
 			proc := e.proc
 			p.mu.Unlock()
 			return proc, p.releaseFunc(botID, e), nil
+		} else {
+			old = e.proc
+			hasOld = true
+			delete(p.entries, botID)
 		}
-		old = e.proc
-		hasOld = true
-		delete(p.entries, botID)
 	}
 	p.mu.Unlock()
 
@@ -395,10 +559,22 @@ func (p *procPool[P]) acquire(botID string, reusable func(P) bool, start func() 
 		var zero P
 		return zero, nil, errors.New("harness closed")
 	}
+	if forceUnpooled {
+		p.trackUnpooledLocked(proc)
+		p.mu.Unlock()
+		return proc, p.unpooledReleaseFunc(proc), nil
+	}
 	if p.entries == nil {
 		p.entries = make(map[string]*procEntry[P])
 	}
 	if prev := p.entries[botID]; prev != nil {
+		if prev.inUse > 0 {
+			// Another concurrent miss published an active entry while we were starting;
+			// keep our proc isolated and kill it on release rather than killing prev.
+			p.trackUnpooledLocked(proc)
+			p.mu.Unlock()
+			return proc, p.unpooledReleaseFunc(proc), nil
+		}
 		replaced = prev.proc
 		hasReplaced = true
 	}
@@ -421,14 +597,20 @@ func (p *procPool[P]) releaseFunc(botID string, entry *procEntry[P]) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			var killProc bool
 			p.mu.Lock()
-			if cur := p.entries[botID]; cur == entry {
-				if cur.inUse > 0 {
-					cur.inUse--
-				}
-				cur.lastUsed = time.Now()
+			if entry.inUse > 0 {
+				entry.inUse--
+			}
+			entry.lastUsed = time.Now()
+			if entry.evicted && entry.inUse == 0 {
+				delete(p.unpooled, entry.proc)
+				killProc = true
 			}
 			p.mu.Unlock()
+			if killProc {
+				entry.proc.kill()
+			}
 		})
 	}
 }
@@ -457,6 +639,7 @@ func (p *procPool[P]) drop(botID string, target P) {
 	if e := p.entries[botID]; e != nil && e.proc == target {
 		delete(p.entries, botID)
 	}
+	delete(p.unpooled, target)
 	p.mu.Unlock()
 	target.kill()
 }
@@ -465,8 +648,14 @@ func (p *procPool[P]) clear() {
 	var toKill []P
 	p.mu.Lock()
 	for id, e := range p.entries {
-		toKill = append(toKill, e.proc)
 		delete(p.entries, id)
+		if e.inUse > 0 {
+			// Active turn in flight: let it finish and kill on release (or Close).
+			e.evicted = true
+			p.trackUnpooledLocked(e.proc)
+		} else {
+			toKill = append(toKill, e.proc)
+		}
 	}
 	p.mu.Unlock()
 	for _, proc := range toKill {
@@ -483,6 +672,10 @@ func (p *procPool[P]) close() {
 	for id, e := range p.entries {
 		toKill = append(toKill, e.proc)
 		delete(p.entries, id)
+	}
+	for proc := range p.unpooled {
+		toKill = append(toKill, proc)
+		delete(p.unpooled, proc)
 	}
 	p.mu.Unlock()
 	if stop != nil {

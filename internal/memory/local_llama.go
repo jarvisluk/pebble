@@ -31,6 +31,9 @@ const (
 	llamaServerStopGraceTimeout   = 3 * time.Second
 	localEmbedProgressThrottle    = 250 * time.Millisecond
 	maxLocalEmbedArchiveFileBytes = 256 << 20 // 256 MiB safety cap per extracted file
+	maxLocalEmbedDownloadBytes    = 2 << 30   // 2 GiB absolute upper bound on single download
+	defaultLocalEmbedDownloadCap  = 1 << 30   // 1 GiB fallback cap when expected size is unknown
+	localEmbedDownloadTimeout     = 30 * time.Minute
 )
 
 var (
@@ -165,6 +168,8 @@ type LocalLlamaManager struct {
 
 	mu            sync.Mutex
 	closed        bool
+	closeCtx      context.Context
+	closeCancel   context.CancelFunc
 	idleTimeout   time.Duration
 	onChange      func(LocalEmbedStatus)
 	activeModelID string // active configured model ID for Status reporting
@@ -173,33 +178,60 @@ type LocalLlamaManager struct {
 	procMu       sync.Mutex
 	cmd          *exec.Cmd
 	procDone     chan struct{}
+	procGen      uint64
+	activeReqs   int
 	runningModel string
 	endpoint     string
 	idleTimer    *time.Timer
+	idleTimerGen uint64
 	lastUsedAt   time.Time
 
-	// Install lifecycle
+	// Install / uninstall lifecycle
 	installCancel context.CancelFunc
 	installWG     sync.WaitGroup
 	installState  *LocalEmbedInstallState
+	uninstalling  bool
 	lastEmitAt    time.Time
 
 	// Testability hooks (zero-cost defaults in production)
 	httpClient          *http.Client
+	maxDownloadBytes    int64
+	allowPrivateHosts   bool
 	platformKeyOverride string
 	runtimeURLsFor      func(asset llamaRuntimeAsset, mirrorURL string) []string
 	modelURLsFor        func(preset LocalEmbedPreset, mirrorURL string) []string
 	skipRuntimeSHA      bool
 	skipModelSHA        bool
 	startupTimeout      time.Duration
+	afterHealthHook     func(done <-chan struct{})
+	beforeRemoveHook    func()
 }
 
 // NewLocalLlamaManager creates a manager storing runtime and GGUF files under rootDir.
 func NewLocalLlamaManager(rootDir string) *LocalLlamaManager {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
 	return &LocalLlamaManager{
 		rootDir:     strings.TrimSpace(rootDir),
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
 		idleTimeout: DefaultLocalEmbedIdleSec * time.Second,
-		httpClient:  &http.Client{},
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   localEmbedDownloadTimeout,
+		},
 	}
 }
 
@@ -225,9 +257,9 @@ func (m *LocalLlamaManager) SetConfig(activeModelID string, idleTimeoutSec int) 
 	m.mu.Lock()
 	m.activeModelID = strings.ToLower(strings.TrimSpace(activeModelID))
 	m.idleTimeout = d
-	running := m.cmd != nil && m.procDone != nil
-	if running && m.idleTimer != nil {
-		m.idleTimer.Reset(d)
+	if m.cmd != nil && m.procDone != nil && m.activeReqs == 0 {
+		m.lastUsedAt = time.Now()
+		m.armIdleTimerLocked()
 	}
 	m.mu.Unlock()
 }
@@ -395,7 +427,7 @@ func (m *LocalLlamaManager) StartInstall(baseCtx context.Context, modelID, mirro
 		m.mu.Unlock()
 		return LocalEmbedStatus{}, errors.New("local embedding manager closed")
 	}
-	if m.installState != nil && m.installState.Active {
+	if (m.installState != nil && m.installState.Active) || m.uninstalling {
 		m.mu.Unlock()
 		return m.Status(""), ErrLocalEmbedBusy
 	}
@@ -403,6 +435,10 @@ func (m *LocalLlamaManager) StartInstall(baseCtx context.Context, modelID, mirro
 		baseCtx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(baseCtx)
+	var stopCloseWatch func() bool
+	if m.closeCtx != nil {
+		stopCloseWatch = context.AfterFunc(m.closeCtx, cancel)
+	}
 	m.installCancel = cancel
 	m.installState = &LocalEmbedInstallState{
 		Active:  true,
@@ -416,9 +452,17 @@ func (m *LocalLlamaManager) StartInstall(baseCtx context.Context, modelID, mirro
 
 	go func() {
 		defer m.installWG.Done()
-		defer cancel()
+		defer func() {
+			if stopCloseWatch != nil {
+				stopCloseWatch()
+			}
+			cancel()
+		}()
 
 		err := m.runInstall(ctx, preset, asset, mirrorURL)
+		if err == nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		if err == nil && onDone != nil {
 			m.setInstallStage(preset.ID, "indexing", 0, 0)
 			onDone(preset.ID, nil)
@@ -580,16 +624,32 @@ func (m *LocalLlamaManager) downloadWithFallback(ctx context.Context, urls []str
 	return lastErr
 }
 
+func (m *LocalLlamaManager) downloadMaxBytes(expectedSize int64) int64 {
+	if m != nil && m.maxDownloadBytes > 0 {
+		return m.maxDownloadBytes
+	}
+	if expectedSize > 0 {
+		capBytes := expectedSize + expectedSize/10 + (16 << 20)
+		if capBytes > maxLocalEmbedDownloadBytes {
+			return maxLocalEmbedDownloadBytes
+		}
+		return capBytes
+	}
+	return defaultLocalEmbedDownloadCap
+}
+
 func (m *LocalLlamaManager) downloadFile(ctx context.Context, rawURL, destPath string, expectedSize int64, expectedSHA string) error {
 	_, err := fetchutil.DownloadToFile(ctx, fetchutil.DownloadOptions{
-		Client:         m.httpClient,
-		URL:            rawURL,
-		DestPath:       destPath,
-		UserAgent:      "Pebble-LocalEmbed/1.0",
-		ExpectedSize:   expectedSize,
-		ExpectedSHA256: expectedSHA,
-		FileMode:       0o644,
-		OnProgress:     m.setInstallProgress,
+		Client:            m.httpClient,
+		URL:               rawURL,
+		DestPath:          destPath,
+		UserAgent:         "Pebble-LocalEmbed/1.0",
+		ExpectedSize:      expectedSize,
+		ExpectedSHA256:    expectedSHA,
+		MaxBytes:          m.downloadMaxBytes(expectedSize),
+		AllowPrivateHosts: m.allowPrivateHosts,
+		FileMode:          0o644,
+		OnProgress:        m.setInstallProgress,
 	})
 	return err
 }
@@ -665,46 +725,65 @@ func (m *LocalLlamaManager) Uninstall(modelID string, removeRuntime bool) (Local
 	if m == nil || m.rootDir == "" {
 		return LocalEmbedStatus{}, ErrLocalEmbedUnsupported
 	}
-	m.mu.Lock()
-	if m.installState != nil && m.installState.Active {
-		m.mu.Unlock()
-		return m.Status(""), ErrLocalEmbedBusy
-	}
-	m.mu.Unlock()
-
 	modelID = strings.ToLower(strings.TrimSpace(modelID))
+	var targetPreset LocalEmbedPreset
 	if modelID != "" {
 		preset, ok := FindLocalEmbedPreset(modelID)
 		if !ok {
 			return m.Status(""), fmt.Errorf("%w: %q", ErrLocalEmbedUnknown, modelID)
 		}
-		m.procMu.Lock()
-		m.mu.Lock()
-		shouldStop := m.runningModel == preset.ID || removeRuntime
-		m.mu.Unlock()
-		if shouldStop {
-			m.stopServerLocked()
-		}
-		m.procMu.Unlock()
-		_ = os.Remove(m.modelFilePath(preset))
-	} else if removeRuntime {
-		m.StopServer()
-		for _, p := range localEmbedPresetCatalog {
-			_ = os.Remove(m.modelFilePath(p))
-		}
+		targetPreset = preset
 	}
 
-	anyLeft := false
-	for _, p := range localEmbedPresetCatalog {
-		if m.isModelFilePresent(p) {
-			anyLeft = true
-			break
+	m.procMu.Lock()
+	m.mu.Lock()
+	if (m.installState != nil && m.installState.Active) || m.uninstalling {
+		m.mu.Unlock()
+		m.procMu.Unlock()
+		return m.Status(""), ErrLocalEmbedBusy
+	}
+	m.uninstalling = true
+	shouldStop := removeRuntime || (modelID != "" && m.runningModel == targetPreset.ID)
+	beforeRemove := m.beforeRemoveHook
+	m.mu.Unlock()
+
+	func() {
+		defer func() {
+			m.mu.Lock()
+			m.uninstalling = false
+			m.mu.Unlock()
+			m.procMu.Unlock()
+		}()
+
+		if beforeRemove != nil {
+			beforeRemove()
 		}
-	}
-	if removeRuntime || !anyLeft {
-		m.StopServer()
-		_ = os.RemoveAll(filepath.Join(m.rootDir, "runtime"))
-	}
+
+		if modelID != "" {
+			if shouldStop {
+				m.stopServerLocked()
+			}
+			_ = os.Remove(m.modelFilePath(targetPreset))
+		} else if removeRuntime {
+			m.stopServerLocked()
+			for _, p := range localEmbedPresetCatalog {
+				_ = os.Remove(m.modelFilePath(p))
+			}
+		}
+
+		anyLeft := false
+		for _, p := range localEmbedPresetCatalog {
+			if m.isModelFilePresent(p) {
+				anyLeft = true
+				break
+			}
+		}
+		if removeRuntime || !anyLeft {
+			m.stopServerLocked()
+			_ = os.RemoveAll(filepath.Join(m.rootDir, "runtime"))
+		}
+	}()
+
 	m.emitStatus(true)
 	return m.Status(""), nil
 }
@@ -712,40 +791,57 @@ func (m *LocalLlamaManager) Uninstall(modelID string, removeRuntime bool) (Local
 // EnsureEndpoint lazily starts llama-server for modelID (or reuses the warm process)
 // and resets the idle auto-unload timer.
 func (m *LocalLlamaManager) EnsureEndpoint(ctx context.Context, modelID string) (string, error) {
+	ep, release, err := m.AcquireEndpoint(ctx, modelID)
+	if err != nil {
+		return "", err
+	}
+	release()
+	return ep, nil
+}
+
+// AcquireEndpoint lazily starts llama-server for modelID (or reuses the warm process)
+// and holds an active-request lease until the returned release function is called.
+func (m *LocalLlamaManager) AcquireEndpoint(ctx context.Context, modelID string) (string, func(), error) {
 	if m == nil {
-		return "", ErrLocalEmbedNotReady
+		return "", nil, ErrLocalEmbedNotReady
 	}
 	preset, ok := FindLocalEmbedPreset(modelID)
 	if !ok {
-		return "", fmt.Errorf("%w: %q", ErrLocalEmbedUnknown, modelID)
+		return "", nil, fmt.Errorf("%w: %q", ErrLocalEmbedUnknown, modelID)
 	}
 	if !m.IsModelInstalled(preset.ID) {
-		return "", ErrLocalEmbedNotReady
+		return "", nil, ErrLocalEmbedNotReady
 	}
 
 	m.procMu.Lock()
-	defer m.procMu.Unlock()
+	if !m.IsModelInstalled(preset.ID) {
+		m.procMu.Unlock()
+		return "", nil, ErrLocalEmbedNotReady
+	}
 
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return "", errors.New("local embedding manager closed")
+		m.procMu.Unlock()
+		return "", nil, errors.New("local embedding manager closed")
 	}
 	if m.cmd != nil && m.procDone != nil && m.runningModel == preset.ID && m.endpoint != "" {
 		select {
 		case <-m.procDone:
 			// Process exited unexpectedly; fall through and restart.
-			m.cmd = nil
-			m.procDone = nil
-			m.runningModel = ""
-			m.endpoint = ""
+			m.clearProcStateLocked()
 		default:
+			gen := m.procGen
 			ep := m.endpoint
-			m.resetIdleTimerLocked()
+			m.activeReqs++
+			m.lastUsedAt = time.Now()
+			m.cancelIdleTimerLocked()
 			m.mu.Unlock()
-			return ep, nil
+			m.procMu.Unlock()
+			return ep, m.makeReleaseFunc(gen), nil
 		}
 	}
+	afterHealth := m.afterHealthHook
 	m.mu.Unlock()
 
 	// Stop any previous model before launching the requested preset.
@@ -753,7 +849,8 @@ func (m *LocalLlamaManager) EnsureEndpoint(ctx context.Context, modelID string) 
 
 	port, err := reserveLoopbackPort()
 	if err != nil {
-		return "", fmt.Errorf("allocate local embed port: %w", err)
+		m.procMu.Unlock()
+		return "", nil, fmt.Errorf("allocate local embed port: %w", err)
 	}
 
 	args := []string{
@@ -784,7 +881,8 @@ func (m *LocalLlamaManager) EnsureEndpoint(ctx context.Context, modelID string) 
 	cmd.Env = env
 
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("start llama-server: %w", err)
+		m.procMu.Unlock()
+		return "", nil, fmt.Errorf("start llama-server: %w", err)
 	}
 
 	done := make(chan struct{})
@@ -793,14 +891,7 @@ func (m *LocalLlamaManager) EnsureEndpoint(ctx context.Context, modelID string) 
 		close(done)
 		m.mu.Lock()
 		if m.cmd == cmd {
-			m.cmd = nil
-			m.procDone = nil
-			m.runningModel = ""
-			m.endpoint = ""
-			if m.idleTimer != nil {
-				m.idleTimer.Stop()
-				m.idleTimer = nil
-			}
+			m.clearProcStateLocked()
 			m.mu.Unlock()
 			m.emitStatus(true)
 			return
@@ -815,31 +906,66 @@ func (m *LocalLlamaManager) EnsureEndpoint(ctx context.Context, modelID string) 
 	}
 	if err := m.waitForHealth(ctx, ep, done, timeout); err != nil {
 		killProcess(cmd, done)
+		m.procMu.Unlock()
 		tail := strings.TrimSpace(stderrBuf.String())
 		if tail != "" {
-			return "", fmt.Errorf("llama-server failed to become ready: %w (%s)", err, tail)
+			return "", nil, fmt.Errorf("llama-server failed to become ready: %w (%s)", err, tail)
 		}
-		return "", fmt.Errorf("llama-server failed to become ready: %w", err)
+		return "", nil, fmt.Errorf("llama-server failed to become ready: %w", err)
+	}
+	if afterHealth != nil {
+		afterHealth(done)
 	}
 
 	m.mu.Lock()
+	select {
+	case <-done:
+		m.mu.Unlock()
+		m.procMu.Unlock()
+		tail := strings.TrimSpace(stderrBuf.String())
+		if tail != "" {
+			return "", nil, fmt.Errorf("llama-server exited during startup (%s)", tail)
+		}
+		return "", nil, errors.New("llama-server exited during startup")
+	default:
+	}
 	if m.closed {
 		m.mu.Unlock()
 		killProcess(cmd, done)
-		return "", errors.New("local embedding manager closed")
+		m.procMu.Unlock()
+		return "", nil, errors.New("local embedding manager closed")
 	}
+	m.procGen++
+	gen := m.procGen
 	m.cmd = cmd
 	m.procDone = done
 	m.runningModel = preset.ID
 	m.endpoint = ep
-	m.resetIdleTimerLocked()
+	m.activeReqs = 1
+	m.lastUsedAt = time.Now()
+	m.cancelIdleTimerLocked()
 	m.mu.Unlock()
+	m.procMu.Unlock()
 
 	m.emitStatus(true)
-	return ep, nil
+	return ep, m.makeReleaseFunc(gen), nil
+}
+
+func (m *LocalLlamaManager) isClosed() bool {
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	return closed
 }
 
 func (m *LocalLlamaManager) waitForHealth(ctx context.Context, baseURL string, done <-chan struct{}, timeout time.Duration) error {
+	healthCtx, healthCancel := context.WithCancel(ctx)
+	defer healthCancel()
+	if m.closeCtx != nil {
+		stopWatch := context.AfterFunc(m.closeCtx, healthCancel)
+		defer stopWatch()
+	}
+
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{Timeout: 2 * time.Second}
 	healthURL := baseURL + "/health"
@@ -847,7 +973,13 @@ func (m *LocalLlamaManager) waitForHealth(ctx context.Context, baseURL string, d
 	defer ticker.Stop()
 
 	for {
-		reqCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		if m.isClosed() {
+			return errors.New("local embedding manager closed")
+		}
+		if err := healthCtx.Err(); err != nil {
+			return err
+		}
+		reqCtx, cancel := context.WithTimeout(healthCtx, 1500*time.Millisecond)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, healthURL, nil)
 		if err == nil {
 			resp, reqErr := client.Do(req)
@@ -865,8 +997,11 @@ func (m *LocalLlamaManager) waitForHealth(ctx context.Context, baseURL string, d
 		select {
 		case <-done:
 			return errors.New("process exited before health check passed")
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-healthCtx.Done():
+			if m.isClosed() {
+				return errors.New("local embedding manager closed")
+			}
+			return healthCtx.Err()
 		case <-ticker.C:
 			if time.Now().After(deadline) {
 				return errors.New("health check timed out")
@@ -875,18 +1010,103 @@ func (m *LocalLlamaManager) waitForHealth(ctx context.Context, baseURL string, d
 	}
 }
 
-func (m *LocalLlamaManager) resetIdleTimerLocked() {
-	m.lastUsedAt = time.Now()
+func (m *LocalLlamaManager) makeReleaseFunc(gen uint64) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if m.procGen == gen {
+				if m.activeReqs > 0 {
+					m.activeReqs--
+				}
+				m.lastUsedAt = time.Now()
+				if m.cmd != nil && m.activeReqs == 0 {
+					m.armIdleTimerLocked()
+				}
+			}
+			m.mu.Unlock()
+		})
+	}
+}
+
+func (m *LocalLlamaManager) cancelIdleTimerLocked() {
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
+	m.idleTimerGen++
+}
+
+func (m *LocalLlamaManager) armIdleTimerLocked() {
 	d := m.idleTimeout
 	if d <= 0 {
 		d = DefaultLocalEmbedIdleSec * time.Second
 	}
+	m.armIdleTimerAfterLocked(d)
+}
+
+func (m *LocalLlamaManager) armIdleTimerAfterLocked(d time.Duration) {
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 	}
+	m.idleTimerGen++
+	procGen := m.procGen
+	timerGen := m.idleTimerGen
 	m.idleTimer = time.AfterFunc(d, func() {
-		m.StopServer()
+		m.onIdleTimerFired(procGen, timerGen)
 	})
+}
+
+func (m *LocalLlamaManager) onIdleTimerFired(procGen, timerGen uint64) {
+	m.procMu.Lock()
+	m.mu.Lock()
+	if m.cmd == nil || m.procGen != procGen || m.idleTimerGen != timerGen {
+		m.mu.Unlock()
+		m.procMu.Unlock()
+		return
+	}
+	if m.activeReqs > 0 {
+		m.idleTimer = nil
+		m.mu.Unlock()
+		m.procMu.Unlock()
+		return
+	}
+	d := m.idleTimeout
+	if d <= 0 {
+		d = DefaultLocalEmbedIdleSec * time.Second
+	}
+	elapsed := time.Since(m.lastUsedAt)
+	if elapsed < d {
+		rem := d - elapsed
+		if rem < time.Millisecond {
+			rem = time.Millisecond
+		}
+		m.armIdleTimerAfterLocked(rem)
+		m.mu.Unlock()
+		m.procMu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
+	stopped := m.stopServerLocked()
+	m.procMu.Unlock()
+	if stopped {
+		m.emitStatus(true)
+	}
+}
+
+func (m *LocalLlamaManager) clearProcStateLocked() {
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
+	m.idleTimerGen++
+	m.procGen++
+	m.activeReqs = 0
+	m.cmd = nil
+	m.procDone = nil
+	m.runningModel = ""
+	m.endpoint = ""
 }
 
 // StopServer gracefully terminates the running llama-server to release memory immediately.
@@ -907,14 +1127,7 @@ func (m *LocalLlamaManager) stopServerLocked() bool {
 	m.mu.Lock()
 	cmd := m.cmd
 	done := m.procDone
-	if m.idleTimer != nil {
-		m.idleTimer.Stop()
-		m.idleTimer = nil
-	}
-	m.cmd = nil
-	m.procDone = nil
-	m.runningModel = ""
-	m.endpoint = ""
+	m.clearProcStateLocked()
 	m.mu.Unlock()
 	if cmd == nil {
 		return false
@@ -923,7 +1136,7 @@ func (m *LocalLlamaManager) stopServerLocked() bool {
 	return true
 }
 
-// Close cancels any active download and terminates any running llama-server child process.
+// Close cancels any active download or startup wait and terminates any running llama-server child process.
 func (m *LocalLlamaManager) Close() {
 	if m == nil {
 		return
@@ -931,7 +1144,11 @@ func (m *LocalLlamaManager) Close() {
 	m.mu.Lock()
 	m.closed = true
 	cancel := m.installCancel
+	closeCancel := m.closeCancel
 	m.mu.Unlock()
+	if closeCancel != nil {
+		closeCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -943,7 +1160,13 @@ func killProcess(cmd *exec.Cmd, done <-chan struct{}) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		if done != nil {
+			<-done
+		}
+		return
+	}
 	if done == nil {
 		return
 	}

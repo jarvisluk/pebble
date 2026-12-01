@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { withProtocolQuery } from '../../lib/api';
 
 export type GridTileState =
   | 'connecting'
@@ -51,6 +52,7 @@ export function useDesktopGridStream({
 
     let disposed = false;
     let reconnectTimer: number | null = null;
+    let subscribedWs: WebSocket | null = null;
 
     const sendSubscribe = (ws: WebSocket) => {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -66,12 +68,13 @@ export function useDesktopGridStream({
           maxFps,
         })
       );
+      subscribedWs = ws;
     };
 
     const connect = () => {
       if (disposed) return;
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${location.host}/api/desktop/grid/ws`;
+      const url = withProtocolQuery(`${proto}//${location.host}/api/desktop/grid/ws`);
       const ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
@@ -141,6 +144,7 @@ export function useDesktopGridStream({
 
       ws.onclose = () => {
         if (wsRef.current === ws) wsRef.current = null;
+        if (subscribedWs === ws) subscribedWs = null;
         if (!disposed && activeRef.current) {
           reconnectTimer = window.setTimeout(connect, 1800);
         }
@@ -159,7 +163,11 @@ export function useDesktopGridStream({
       if (document.visibilityState === 'hidden') {
         ws.send(JSON.stringify({ type: 'pause' }));
       } else if (activeRef.current) {
-        ws.send(JSON.stringify({ type: 'resume' }));
+        if (subscribedWs !== ws) {
+          sendSubscribe(ws);
+        } else {
+          ws.send(JSON.stringify({ type: 'resume' }));
+        }
       }
     };
 

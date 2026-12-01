@@ -13,14 +13,18 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
+	"bot-hub/internal/cli"
 	"bot-hub/internal/desktophost"
+	"bot-hub/internal/update"
 	webassets "bot-hub/internal/web"
 )
 
@@ -141,11 +145,25 @@ func TestServeSetupAssetsAndSPAFallback(t *testing.T) {
 			if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
 				t.Fatalf("GET %s Content-Type = %q, want text/html", p, ct)
 			}
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("GET %s X-Content-Type-Options = %q, want nosniff", p, got)
+			}
+			if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+				t.Fatalf("GET %s X-Frame-Options = %q, want DENY", p, got)
+			}
+			if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+				t.Fatalf("GET %s Referrer-Policy = %q, want no-referrer", p, got)
+			}
+			if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+				t.Fatalf("GET %s unexpected CSP = %q", p, csp)
+			}
 			body := rec.Body.String()
 			if !strings.Contains(body, `<div id="root"></div>`) {
 				t.Fatalf("GET %s expected React index.html root mount", p)
 			}
-			if !strings.Contains(body, "__bothubMacShell") || !strings.Contains(body, "mac-app") {
+			hasInlineBootstrap := strings.Contains(body, "__bothubMacShell") && strings.Contains(body, "mac-app")
+			hasExternalBootstrap := strings.Contains(body, "theme-init.js")
+			if !hasInlineBootstrap && !hasExternalBootstrap {
 				t.Fatalf("GET %s expected Wails macOS shell bootstrap markers in index.html", p)
 			}
 		})
@@ -572,7 +590,7 @@ func TestServeSetupRemoteStartProxyAndTraySync(t *testing.T) {
 		t.Fatalf("RemoteToken = %q, want %q", got, "tok-from-link")
 	}
 
-	// Verify reverse proxy forwards upstream traffic and serves /api/local-node.
+	// Verify reverse proxy forwards upstream traffic and blocks /api/local-node on the remote origin.
 	resp, err := http.Get(proxyURL + "api/ping")
 	if err != nil {
 		t.Fatalf("GET proxy /api/ping: %v", err)
@@ -583,14 +601,22 @@ func TestServeSetupRemoteStartProxyAndTraySync(t *testing.T) {
 		t.Fatalf("unexpected proxy /api/ping response: %d %s", resp.StatusCode, string(bodyBytes))
 	}
 
-	nodeResp, err := http.Get(proxyURL + "api/local-node")
+	nodeReq, err := http.NewRequest(http.MethodPost, proxyURL+"api/local-node", strings.NewReader(`{"enabled":true}`))
 	if err != nil {
-		t.Fatalf("GET proxy /api/local-node: %v", err)
+		t.Fatalf("new POST proxy /api/local-node request: %v", err)
+	}
+	nodeReq.Header.Set("Authorization", "Bearer tok-from-link")
+	nodeResp, err := http.DefaultClient.Do(nodeReq)
+	if err != nil {
+		t.Fatalf("POST proxy /api/local-node: %v", err)
 	}
 	nodeBody, _ := io.ReadAll(nodeResp.Body)
 	nodeResp.Body.Close()
-	if nodeResp.StatusCode != http.StatusOK || !strings.Contains(string(nodeBody), `"available":true`) {
-		t.Fatalf("unexpected proxy /api/local-node response: %d %s", nodeResp.StatusCode, string(nodeBody))
+	if nodeResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected POST proxy /api/local-node blocked with 403, got %d %s", nodeResp.StatusCode, string(nodeBody))
+	}
+	if d.host.Prefs().AllowNode {
+		t.Fatal("expected AllowNode to remain false after blocked remote-proxy /api/local-node POST")
 	}
 
 	// Verify tray menu synced for active remote mode (node toggle + failover visible, failback hidden).
@@ -844,4 +870,99 @@ func TestTrayIconAssets(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewDesktopWiresServeWithRestart(t *testing.T) {
+	dir := t.TempDir()
+	d := newDesktop(dir)
+	t.Cleanup(func() {
+		d.host.Halt()
+		d.host.CloseTailscale()
+	})
+
+	if d.serveWithRestart == nil {
+		t.Fatal("newDesktop must wire serveWithRestart")
+	}
+	if reflect.ValueOf(d.serveWithRestart).Pointer() != reflect.ValueOf(cli.ServeWithRestart).Pointer() {
+		t.Fatal("newDesktop must default serveWithRestart to cli.ServeWithRestart")
+	}
+
+	quitCalled := make(chan struct{}, 1)
+	var execCalls atomic.Int32
+	var gotDir string
+	var gotOnRestart bool
+
+	d.quitApp = func() {
+		select {
+		case quitCalled <- struct{}{}:
+		default:
+		}
+	}
+	d.serveWithRestart = func(_ context.Context, root string, onRestart func(update.RestartRequest)) error {
+		gotDir = root
+		gotOnRestart = onRestart != nil
+		if onRestart != nil {
+			onRestart(update.RestartRequest{
+				Kind:       update.InstallKindMacOSApp,
+				NewVersion: "9.9.9",
+				Exec: func() error {
+					execCalls.Add(1)
+					return nil
+				},
+			})
+		}
+		return nil
+	}
+
+	if err := d.serveLocal(context.Background(), dir); err != nil {
+		t.Fatalf("serveLocal returned error: %v", err)
+	}
+	if gotDir != dir || !gotOnRestart {
+		t.Fatalf("serveWithRestart got dir=%q onRestart=%v, want dir=%q onRestart=true", gotDir, gotOnRestart, dir)
+	}
+	select {
+	case <-quitCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("requestUpdateRestart did not trigger app quit")
+	}
+
+	if execCalls.Load() != 0 {
+		t.Fatalf("restart Exec ran prematurely before app shutdown: %d", execCalls.Load())
+	}
+	if err := d.execPendingRestart(); err != nil {
+		t.Fatalf("execPendingRestart failed: %v", err)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("restart Exec count = %d, want 1", execCalls.Load())
+	}
+	// Second call must be a no-op once consumed.
+	if err := d.execPendingRestart(); err != nil {
+		t.Fatalf("second execPendingRestart failed: %v", err)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("restart Exec count after second call = %d, want 1", execCalls.Load())
+	}
+}
+
+func TestSyncTrayFromSnapshotConcurrent(t *testing.T) {
+	d := newTestDesktop(t)
+	attachTestTrayMenu(d)
+
+	snaps := []desktophost.Snapshot{
+		{Mode: "remote", AllowNode: true, CanFailover: true, CanFailback: false},
+		{Mode: "local", AllowNode: false, CanFailover: false, CanFailback: true},
+		{Mode: "", AllowNode: false, CanFailover: false, CanFailback: false},
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				d.syncTrayFromSnapshot(snaps[(id+i)%len(snaps)])
+			}
+		}(g)
+	}
+	wg.Wait()
 }

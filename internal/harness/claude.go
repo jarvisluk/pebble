@@ -28,6 +28,8 @@ type ClaudeHarness struct {
 
 type claudeProc struct {
 	*lineProc
+	binary         string
+	workspace      string
 	model          string
 	sessionID      string
 	permissionMode string
@@ -198,20 +200,38 @@ func (h *ClaudeHarness) Reload() {
 	h.pool.clear()
 }
 
+func (h *ClaudeHarness) resolveBinary() (string, bool) {
+	return resolveBinaryFor("CLAUDE_BIN", "claude", h.binary)
+}
+
+func (h *ClaudeHarness) effectiveBinary() string {
+	if bin, ok := h.resolveBinary(); ok {
+		return bin
+	}
+	if strings.TrimSpace(h.binary) != "" {
+		return h.binary
+	}
+	return envOr("CLAUDE_BIN", "claude")
+}
+
 func (h *ClaudeHarness) proc(opts RunOptions) (*claudeProc, func(), error) {
 	bot := opts.Bot
+	bin := h.effectiveBinary()
 	mode := EffectivePermissionMode(opts)
-	needPromptTool := mode != config.PermissionModeAuto
+	needPromptTool := mode != config.PermissionModeAuto && !opts.ProbeMode
 	return h.pool.acquire(
 		bot.ID,
 		func(p *claudeProc) bool {
-			return p.model == bot.Model &&
+			return p.binary == bin &&
+				p.workspace == bot.Workspace &&
+				p.model == bot.Model &&
+				opts.SessionID != "" &&
 				p.sessionID == opts.SessionID &&
 				p.permissionMode == mode &&
 				p.hasPromptTool == needPromptTool
 		},
 		func() (*claudeProc, error) {
-			return h.startProc(opts, false)
+			return h.startProc(bin, opts, false)
 		},
 	)
 }
@@ -249,7 +269,7 @@ func (h *ClaudeHarness) CleanupSession(_ context.Context, sessionID string) erro
 	return nil
 }
 
-func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc, error) {
+func (h *ClaudeHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*claudeProc, error) {
 	bot := opts.Bot
 	mode := EffectivePermissionMode(opts)
 	needPromptTool := mode != config.PermissionModeAuto && !opts.ProbeMode
@@ -292,12 +312,13 @@ func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc,
 		args = append(args, "--mcp-config", string(mcp))
 	}
 
-	cmd := exec.Command(h.binary, args...)
+	cmd := exec.Command(bin, args...)
 	cmd.Dir = bot.Workspace
 	// Drop a parent Claude Code session's variables (pebble may run inside
-	// one) so they do not override the bot's own env or Claude CLI config.
+	// one) so they do not override the bot's own env or Claude CLI config,
+	// while preserving augmented PATH entries for GUI/launchd environments.
 	cmd.Env = nil
-	for _, kv := range cmd.Environ() {
+	for _, kv := range augmentedEnv(nil) {
 		if !strings.HasPrefix(kv, "ANTHROPIC_") && !strings.HasPrefix(kv, "CLAUDECODE=") &&
 			!strings.HasPrefix(kv, "CLAUDE_CODE_") && !strings.HasPrefix(kv, "CLAUDE_AGENT_SDK_") {
 			cmd.Env = append(cmd.Env, kv)
@@ -310,6 +331,8 @@ func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc,
 	}
 	return &claudeProc{
 		lineProc:       lp,
+		binary:         bin,
+		workspace:      bot.Workspace,
 		model:          bot.Model,
 		sessionID:      opts.SessionID,
 		permissionMode: mode,
@@ -329,17 +352,20 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 
 	var (
 		p        *claudeProc
+		release  func()
 		err      error
 		unpooled = opts.Ephemeral || opts.NoPool
 	)
 	if unpooled {
-		p, err = h.startProc(opts, opts.Ephemeral)
+		bin := h.effectiveBinary()
+		p, release, err = h.pool.acquireUnpooled(func() (*claudeProc, error) {
+			return h.startProc(bin, opts, opts.Ephemeral)
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
-		var release func()
 		p, release, err = h.proc(opts)
 		if err != nil {
 			return nil, err
@@ -348,7 +374,7 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 	}
 	dropProc := func() {
 		if unpooled {
-			p.kill()
+			release()
 		} else {
 			h.drop(bot.ID, p)
 		}
@@ -396,11 +422,11 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 	stepUsages := make(map[string]StepUsage)
 	sawToolUse := false
 	var permMu sync.Mutex
-	activePerms := make(map[string]context.CancelFunc)
+	activePerms := make(map[string]*activePermEntry)
 	cancelAllPerms := func() {
 		permMu.Lock()
-		for id, c := range activePerms {
-			c()
+		for id, entry := range activePerms {
+			entry.cancel()
 			delete(activePerms, id)
 		}
 		permMu.Unlock()
@@ -479,18 +505,27 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 					Options:  StandardPermissionOptions(true),
 				}
 				pCtx, pCancel := context.WithCancel(ctx)
+				permEntry := &activePermEntry{cancel: pCancel}
 				permMu.Lock()
 				if prev, exists := activePerms[reqID]; exists {
-					prev()
+					prev.cancel()
 				}
-				activePerms[reqID] = pCancel
+				activePerms[reqID] = permEntry
 				permMu.Unlock()
 				go func() {
 					defer pCancel()
 					resp := ResolveApprovalDecision(pCtx, opts, permReq)
 					permMu.Lock()
-					delete(activePerms, reqID)
+					if activePerms[reqID] == permEntry {
+						delete(activePerms, reqID)
+					}
 					permMu.Unlock()
+					// If cancelled by turn end or superseded by a duplicate reqID while
+					// the turn ctx is still active, suppress stale control_response writes
+					// into a live pooled process.
+					if pCtx.Err() != nil && ctx.Err() == nil {
+						return
+					}
 					if !p.alive() {
 						return
 					}
@@ -558,29 +593,29 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 				if evt.Message == nil {
 					continue
 				}
-				// Ignore subagent / sidechain assistant events so spawned helper agents
-				// (e.g. Haiku subagents inside an Opus session) do not overwrite the main
-				// session model or corrupt FirstStep/LastStep context telemetry.
-				isSubagent := strings.TrimSpace(evt.ParentToolUseID) != "" || evt.IsSidechain
-				if !isSubagent {
-					if m := strings.TrimSpace(evt.Message.Model); m != "" {
-						runtimeModel = m
-						partial.Model = m
+				// Ignore subagent / sidechain assistant events completely so spawned helper
+				// agents (e.g. Haiku subagents inside an Opus session) do not overwrite the
+				// main session model, corrupt FirstStep/LastStep telemetry, or leak text/tool_use.
+				if strings.TrimSpace(evt.ParentToolUseID) != "" || evt.IsSidechain {
+					continue
+				}
+				if m := strings.TrimSpace(evt.Message.Model); m != "" {
+					runtimeModel = m
+					partial.Model = m
+				}
+				if u := evt.Message.Usage; u != nil {
+					key := strings.TrimSpace(evt.Message.ID)
+					if key == "" {
+						key = fmt.Sprintf("__anon_%d", len(stepOrder))
 					}
-					if u := evt.Message.Usage; u != nil {
-						key := strings.TrimSpace(evt.Message.ID)
-						if key == "" {
-							key = fmt.Sprintf("__anon_%d", len(stepOrder))
-						}
-						if _, exists := stepUsages[key]; !exists {
-							stepOrder = append(stepOrder, key)
-						}
-						stepUsages[key] = StepUsage{
-							InputTokens:      u.InputTokens,
-							OutputTokens:     u.OutputTokens,
-							CacheReadTokens:  u.CacheRead,
-							CacheWriteTokens: u.CacheWrite,
-						}
+					if _, exists := stepUsages[key]; !exists {
+						stepOrder = append(stepOrder, key)
+					}
+					stepUsages[key] = StepUsage{
+						InputTokens:      u.InputTokens,
+						OutputTokens:     u.OutputTokens,
+						CacheReadTokens:  u.CacheRead,
+						CacheWriteTokens: u.CacheWrite,
 					}
 				}
 				for _, c := range evt.Message.Content {
@@ -601,7 +636,9 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 				}
 			case "result":
 				if evt.IsError {
+					cancelAllPerms()
 					partial.Text = strings.Join(texts, "\n")
+					dropProc()
 					return partial, fmt.Errorf("claude failed for bot %q: %s", bot.ID, evt.Result)
 				}
 				if m := strings.TrimSpace(evt.Model); m != "" {

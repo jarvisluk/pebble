@@ -33,6 +33,13 @@ import {
   normalizePermissionMode,
   resolveHarnessPermissionModes,
 } from '../../lib/composerModel';
+import {
+  extractBoundedChunkDelta,
+  extractPersistedTurnChunks,
+  MAX_TASK_CHUNK_CHARS,
+  mergeTaskEventsBySeq,
+  reconcileLiveTailWithPersisted,
+} from '../../lib/hubSync';
 import { translate } from '../../lib/i18n';
 import { insertImageTokens, removeImageTokenFromDraft } from '../../lib/inlineImages';
 import { renderMarkdownHtml } from '../../lib/markdown';
@@ -204,8 +211,12 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   const [openSettingsTrigger, setOpenSettingsTrigger] = useState(0);
 
   const lastSeqRef = useRef(0);
-  const prevGlobalChunkLenRef = useRef(0);
+  const prevGlobalChunkRef = useRef('');
   const diffSeqRef = useRef(0);
+  const initialLoadedRef = useRef(false);
+  const pendingIncrementalRef = useRef(false);
+  const initialRefreshSeqRef = useRef(0);
+  const [initialLoadEpoch, setInitialLoadEpoch] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const chatColRef = useRef<HTMLDivElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
@@ -311,8 +322,17 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   useEffect(() => {
     if (!active) return;
     setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    const id = window.setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now());
+    }, 1000);
+    const onVisibility = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [active]);
 
   useEffect(() => {
@@ -406,6 +426,9 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   useEffect(() => {
     diffSeqRef.current += 1;
     setDiffLoading(false);
+    initialLoadedRef.current = false;
+    pendingIncrementalRef.current = false;
+    initialRefreshSeqRef.current = taskRefreshSeq;
     setInspectorOpen(false);
     setExpandedSteps({});
     setPreviewImg(null);
@@ -426,13 +449,13 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
       setPatchOpen(false);
       setErr('');
       lastSeqRef.current = 0;
-      prevGlobalChunkLenRef.current = 0;
+      prevGlobalChunkRef.current = '';
       return;
     }
 
     let cancelled = false;
     lastSeqRef.current = 0;
-    prevGlobalChunkLenRef.current = liveChunk.length;
+    prevGlobalChunkRef.current = liveChunk;
     setEvents([]);
     setLiveTail('');
     setDiff(null);
@@ -448,9 +471,18 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
       }),
       fetchTaskEvents(taskId, { limit: 500 }).then((evs) => {
         if (cancelled) return;
-        setEvents(evs);
+        setEvents((prev) => mergeTaskEventsBySeq(prev, evs));
         const maxSeq = evs.reduce((acc, ev) => Math.max(acc, ev.seq), 0);
-        lastSeqRef.current = maxSeq;
+        lastSeqRef.current = Math.max(lastSeqRef.current, maxSeq);
+        const persistedChunks = extractPersistedTurnChunks(evs);
+        if (persistedChunks) {
+          setLiveTail((prev) => reconcileLiveTailWithPersisted(prev, persistedChunks, false));
+        }
+        initialLoadedRef.current = true;
+        if (pendingIncrementalRef.current) {
+          pendingIncrementalRef.current = false;
+          setInitialLoadEpoch((n) => n + 1);
+        }
       }),
     ])
       .then(([fresh]) => {
@@ -463,8 +495,11 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
         }
       })
       .catch((e) => {
-        if (!cancelled && e instanceof Error && e.message !== 'unauthorized') {
-          setErr(e.message);
+        if (!cancelled) {
+          initialLoadedRef.current = true;
+          if (e instanceof Error && e.message !== 'unauthorized') {
+            setErr(e.message);
+          }
         }
       })
       .finally(() => {
@@ -479,38 +514,43 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
 
   useEffect(() => {
     if (!taskId || taskRefreshSeq <= 0) return;
+    if (!initialLoadedRef.current) {
+      if (taskRefreshSeq > initialRefreshSeqRef.current) {
+        pendingIncrementalRef.current = true;
+      }
+      return;
+    }
+    if (taskRefreshSeq <= initialRefreshSeqRef.current) return;
     let cancelled = false;
     fetchTaskEvents(taskId, { afterSeq: lastSeqRef.current, limit: 500 })
       .then((more) => {
         if (cancelled || more.length === 0) return;
-        setEvents((prev) => {
-          const existing = new Set(prev.map((x) => x.seq));
-          const merged = [...prev];
-          for (const ev of more) {
-            if (!existing.has(ev.seq)) merged.push(ev);
-          }
-          return merged;
-        });
+        setEvents((prev) => mergeTaskEventsBySeq(prev, more));
         const maxSeq = more.reduce((acc, ev) => Math.max(acc, ev.seq), lastSeqRef.current);
-        lastSeqRef.current = maxSeq;
-        if (
-          more.some(
-            (ev) =>
-              ev.eventType === 'message' ||
-              (ev.eventType === 'status' &&
-                typeof ev.payload === 'object' &&
-                ev.payload !== null &&
-                (ev.payload as Record<string, unknown>).status === 'completed')
-          )
-        ) {
+        lastSeqRef.current = Math.max(lastSeqRef.current, maxSeq);
+        const hasMessageOrCompleted = more.some(
+          (ev) =>
+            ev.eventType === 'message' ||
+            (ev.eventType === 'status' &&
+              typeof ev.payload === 'object' &&
+              ev.payload !== null &&
+              ((ev.payload as Record<string, unknown>).status === 'completed' ||
+                (ev.payload as Record<string, unknown>).status === 'waiting'))
+        );
+        if (hasMessageOrCompleted) {
           setLiveTail('');
+          return;
+        }
+        const fetchedChunks = extractPersistedTurnChunks(more);
+        if (fetchedChunks) {
+          setLiveTail((prev) => reconcileLiveTailWithPersisted(prev, fetchedChunks, true));
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [taskId, taskRefreshSeq]);
+  }, [taskId, taskRefreshSeq, initialLoadEpoch]);
 
   useEffect(() => {
     if (hasWorktreeInfo && !running) {
@@ -520,13 +560,19 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
 
   useEffect(() => {
     if (!taskId) return;
-    if (liveChunk.length > prevGlobalChunkLenRef.current) {
-      const delta = liveChunk.slice(prevGlobalChunkLenRef.current);
-      prevGlobalChunkLenRef.current = liveChunk.length;
-      setLiveTail((prev) => prev + delta);
-    } else if (liveChunk.length < prevGlobalChunkLenRef.current) {
-      prevGlobalChunkLenRef.current = liveChunk.length;
-      setLiveTail(liveChunk);
+    const prevChunk = prevGlobalChunkRef.current;
+    if (liveChunk === prevChunk) return;
+    prevGlobalChunkRef.current = liveChunk;
+    const { delta, reset } = extractBoundedChunkDelta(prevChunk, liveChunk);
+    if (reset) {
+      setLiveTail(delta);
+    } else if (delta) {
+      setLiveTail((prev) => {
+        const next = prev + delta;
+        return next.length > MAX_TASK_CHUNK_CHARS
+          ? next.slice(next.length - MAX_TASK_CHUNK_CHARS)
+          : next;
+      });
     }
   }, [taskId, liveChunk]);
 
@@ -844,14 +890,7 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
       });
       const more = await fetchTaskEvents(task.id, { afterSeq: lastSeqRef.current, limit: 500 });
       if (more.length > 0) {
-        setEvents((prev) => {
-          const existing = new Set(prev.map((x) => x.seq));
-          const merged = [...prev];
-          for (const ev of more) {
-            if (!existing.has(ev.seq)) merged.push(ev);
-          }
-          return merged;
-        });
+        setEvents((prev) => mergeTaskEventsBySeq(prev, more));
         lastSeqRef.current = more.reduce((acc, ev) => Math.max(acc, ev.seq), lastSeqRef.current);
       }
       threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });

@@ -3,6 +3,7 @@ package channel
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"runtime"
@@ -60,12 +61,160 @@ type clusterMobileView struct {
 	LastSeenAt     string `json:"lastSeenAt,omitempty"`
 }
 
+const (
+	fleetHeartbeatInterval = 10 * time.Second
+	fleetPeerProbeTimeout  = 3 * time.Second
+	fleetYieldDuration     = 30 * time.Second
+	fleetFailoverGrace     = 25 * time.Second
+)
+
 func (s *HTTPServer) fleetRuntime() *cluster.FleetRuntime {
 	s.fleetOnce.Do(func() {
 		hasPeers := len(s.configuredPeerHosts()) > 0
 		s.fleetRt = cluster.NewFleetRuntime(s.selfHostID(), hasPeers)
 	})
 	return s.fleetRt
+}
+
+func (s *HTTPServer) runFleetHeartbeatLoop(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if len(s.configuredPeerHosts()) > 0 {
+		s.evaluateFleetOwnership(ctx)
+	}
+	ticker := time.NewTicker(fleetHeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.evaluateFleetOwnership(ctx)
+		}
+	}
+}
+
+func (s *HTTPServer) probePeerClusterStatus(ctx context.Context, p config.SyncPeerConfig) (online bool, roleState cluster.RoleState, activeHostID string, activeHostOnline bool) {
+	pctx, cancel := context.WithTimeout(ctx, fleetPeerProbeTimeout)
+	defer cancel()
+	cli, base, tok, cleanup, err := s.dialPeerHTTP(pctx, p, fleetPeerProbeTimeout)
+	if err != nil {
+		return false, "", "", false
+	}
+	defer cleanup()
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, base+"/api/cluster/status", nil)
+	if err != nil {
+		return false, "", "", false
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return false, "", "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, "", "", false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return false, "", "", false
+	}
+	var payload struct {
+		ActiveHostID string            `json:"activeHostId"`
+		RoleState    cluster.RoleState `json:"roleState"`
+		Hosts        []struct {
+			HostID string `json:"hostId"`
+			Online bool   `json:"online"`
+		} `json:"hosts"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return true, "", "", false
+	}
+	activeID := strings.TrimSpace(payload.ActiveHostID)
+	role := cluster.RoleState(strings.TrimSpace(string(payload.RoleState)))
+	activeOnline := false
+	if activeID != "" {
+		for _, h := range payload.Hosts {
+			if strings.TrimSpace(h.HostID) == activeID && h.Online {
+				activeOnline = true
+				break
+			}
+		}
+		if !activeOnline && activeID == p.ID && role == cluster.RoleActive {
+			activeOnline = true
+		}
+	}
+	return true, role, activeID, activeOnline
+}
+
+// evaluateFleetOwnership probes configured Host Group peers, records real peer
+// reachability, and applies cluster.FleetRuntime.Evaluate.
+func (s *HTTPServer) evaluateFleetOwnership(ctx context.Context) {
+	selfHostID := s.selfHostID()
+	rt := s.fleetRuntime()
+	peers := s.configuredPeerHosts()
+
+	filtered := make([]config.SyncPeerConfig, 0, len(peers))
+	for _, p := range peers {
+		if p.ID == "" || p.ID == selfHostID {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+
+	if len(filtered) == 0 {
+		s.fleetObsMu.Lock()
+		s.fleetPeerObs = nil
+		s.fleetObsMu.Unlock()
+		rt.SetState(cluster.RoleStandalone, selfHostID)
+		return
+	}
+
+	selfPriority := 10
+	if s.hub != nil {
+		selfPriority, _, _, _ = s.hub.ClusterSyncSnapshot()
+	}
+
+	now := time.Now()
+	s.fleetObsMu.Lock()
+	prevObs := make(map[string]cluster.PeerObservation, len(s.fleetPeerObs))
+	for k, v := range s.fleetPeerObs {
+		prevObs[k] = v
+	}
+	s.fleetObsMu.Unlock()
+
+	nextObs := make(map[string]cluster.PeerObservation, len(filtered))
+	obsSlice := make([]cluster.PeerObservation, 0, len(filtered))
+	for _, p := range filtered {
+		if ctx.Err() != nil {
+			return
+		}
+		online, peerRole, peerActive, peerActiveOnline := s.probePeerClusterStatus(ctx, p)
+		obs := cluster.PeerObservation{
+			HostID:           p.ID,
+			Priority:         p.Priority,
+			Online:           online,
+			RoleState:        peerRole,
+			ActiveHostID:     peerActive,
+			ActiveHostOnline: peerActiveOnline,
+		}
+		if online {
+			obs.LastSeenAt = now
+		} else if prev, ok := prevObs[p.ID]; ok {
+			obs.LastSeenAt = prev.LastSeenAt
+		}
+		nextObs[p.ID] = obs
+		obsSlice = append(obsSlice, obs)
+	}
+
+	s.fleetObsMu.Lock()
+	s.fleetPeerObs = nextObs
+	s.fleetObsMu.Unlock()
+
+	rt.Evaluate(selfHostID, selfPriority, obsSlice, now, fleetFailoverGrace)
 }
 
 func (s *HTTPServer) handleClusterStatus(w http.ResponseWriter, r *http.Request) {
@@ -82,9 +231,9 @@ func (s *HTTPServer) handleClusterStatus(w http.ResponseWriter, r *http.Request)
 		activeHostID = selfHostID
 	}
 
-	var selfPriority = 10
-	if s.hub != nil && s.hub.Config() != nil && s.hub.Config().Sync != nil {
-		selfPriority = s.hub.Config().Sync.EffectivePriority()
+	selfPriority := 10
+	if s.hub != nil {
+		selfPriority, _, _, _ = s.hub.ClusterSyncSnapshot()
 	}
 
 	// Build active bot badges per target device.
@@ -135,6 +284,13 @@ func (s *HTTPServer) handleClusterStatus(w http.ResponseWriter, r *http.Request)
 		},
 	}
 
+	s.fleetObsMu.Lock()
+	peerObsSnap := make(map[string]cluster.PeerObservation, len(s.fleetPeerObs))
+	for k, v := range s.fleetPeerObs {
+		peerObsSnap[k] = v
+	}
+	s.fleetObsMu.Unlock()
+
 	peerIDs := make(map[string]bool)
 	for _, p := range s.configuredPeerHosts() {
 		if p.ID == "" || p.ID == selfHostID {
@@ -149,13 +305,17 @@ func (s *HTTPServer) handleClusterStatus(w http.ResponseWriter, r *http.Request)
 		if activeHostID == p.ID {
 			pState = cluster.RoleActive
 		}
+		peerOnline := false
+		if obs, ok := peerObsSnap[p.ID]; ok {
+			peerOnline = obs.Online
+		}
 		hosts = append(hosts, clusterHostView{
 			HostID:           p.ID,
 			Name:             label,
 			Priority:         p.Priority,
 			IsSelf:           false,
 			RoleState:        pState,
-			Online:           true,
+			Online:           peerOnline,
 			LastSyncAt:       lastSyncAt,
 			AllowPeerView:    true,
 			AllowPeerControl: true,
@@ -254,31 +414,9 @@ func (s *HTTPServer) handleClusterHostsReorder(w http.ResponseWriter, r *http.Re
 		return
 	}
 	selfHostID := s.selfHostID()
-	cfg := s.hub.Config()
-	if cfg.Sync == nil {
-		cfg.Sync = &config.SyncConfig{}
-	}
-	rankByID := make(map[string]int, len(body.HostIDs))
-	for i, raw := range body.HostIDs {
-		id := strings.TrimSpace(raw)
-		if id != "" {
-			rankByID[id] = (i + 1) * 10
-		}
-	}
-	if prio, ok := rankByID[selfHostID]; ok {
-		cfg.Sync.Priority = prio
-	}
-	for i := range cfg.Sync.Peers {
-		id := strings.TrimSpace(cfg.Sync.Peers[i].ID)
-		if id == "" {
-			id = strings.TrimSpace(cfg.Sync.Peers[i].Label)
-		}
-		if prio, ok := rankByID[id]; ok {
-			cfg.Sync.Peers[i].Priority = prio
-		}
-	}
-	if cfg.ConfigPath != "" {
-		_, _ = config.SaveLocal(cfg)
+	if err := s.hub.ReorderClusterHosts(selfHostID, body.HostIDs); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
 	}
 	s.hub.BroadcastEvent("cluster_status", "", map[string]any{
 		"selfHostId": selfHostID,
@@ -312,27 +450,9 @@ func (s *HTTPServer) handleClusterHostsRemove(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "cannot remove the current local host"})
 		return
 	}
-	cfg := s.hub.Config()
-	if cfg.Sync != nil {
-		kept := make([]config.SyncPeerConfig, 0, len(cfg.Sync.Peers))
-		for _, p := range cfg.Sync.Peers {
-			id := strings.TrimSpace(p.ID)
-			if id == "" {
-				id = strings.TrimSpace(p.Label)
-			}
-			if id == targetID {
-				continue
-			}
-			kept = append(kept, p)
-		}
-		cfg.Sync.Peers = kept
-		if targetID == "peer" && len(kept) == 0 {
-			cfg.Sync.PeerURL = ""
-			cfg.Sync.PeerToken = ""
-		}
-		if cfg.ConfigPath != "" {
-			_, _ = config.SaveLocal(cfg)
-		}
+	if err := s.hub.RemoveClusterHost(targetID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
 	}
 	s.hub.BroadcastEvent("cluster_status", "", map[string]any{
 		"removedHostId": targetID,
@@ -342,7 +462,7 @@ func (s *HTTPServer) handleClusterHostsRemove(w http.ResponseWriter, r *http.Req
 
 func (s *HTTPServer) handleClusterYield(w http.ResponseWriter, _ *http.Request) {
 	rt := s.fleetRuntime()
-	rt.SetState(cluster.RoleHandingBack, "")
+	rt.Yield(fleetYieldDuration, time.Now())
 	if s.hub != nil {
 		s.hub.BroadcastEvent("cluster_handback", "", map[string]any{
 			"fromHostId": s.selfHostID(),

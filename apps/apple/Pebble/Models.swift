@@ -1281,6 +1281,7 @@ struct PendingAttachment: Identifiable {
     var isImage: Bool
     var media: MessageMedia?
     var imageData: Data?
+    var previewImage: PlatformImage? = nil
     var uploading = true
     var error: String?
 }

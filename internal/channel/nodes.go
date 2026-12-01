@@ -33,13 +33,43 @@ func (s *HTTPServer) handleNodes(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *HTTPServer) handleNodeWS(w http.ResponseWriter, r *http.Request) {
+	if !s.enforceNodeProtocol(w, r, 0) {
+		return
+	}
+	auth := s.nodeAuthForRequest(r)
+	resetCh := s.sseResetChan()
+	if auth.TokenID == "" {
+		select {
+		case <-resetCh:
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "token rotated"})
+			return
+		default:
+		}
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin is already verified by s.guard.
 	})
 	if err != nil {
 		return
 	}
-	s.nodes().ServeWS(r.Context(), conn)
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
+
+	wsCtx, wsCancel := context.WithCancel(r.Context())
+	defer wsCancel()
+	if auth.TokenID == "" {
+		// Node WS authenticated via the master APIToken must close when APIToken rotates.
+		go func() {
+			select {
+			case <-resetCh:
+				wsCancel()
+				_ = conn.Close(websocket.StatusPolicyViolation, "token rotated")
+			case <-wsCtx.Done():
+			}
+		}()
+	}
+	s.nodes().ServeWSWithAuth(wsCtx, conn, auth)
 }
 
 func (s *HTTPServer) handleLocalNodeStub(w http.ResponseWriter, _ *http.Request) {
@@ -52,12 +82,19 @@ func (s *HTTPServer) handleNodePoll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	cmd, err := s.nodes().Poll(r.Context(), req, 25*time.Second)
+	if !s.enforceNodeProtocol(w, r, req.ProtocolVersion) {
+		return
+	}
+	cmd, err := s.nodes().PollWithAuth(r.Context(), req, 25*time.Second, s.nodeAuthForRequest(r))
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "credential") || strings.Contains(err.Error(), "bound to node") {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	if cmd == nil {
@@ -68,12 +105,29 @@ func (s *HTTPServer) handleNodePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) handleNodeResult(w http.ResponseWriter, r *http.Request) {
+	if !s.enforceNodeProtocol(w, r, 0) {
+		return
+	}
 	var res node.Result
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&res); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	ok := s.nodes().Deliver(res)
+	senderNodeID := strings.TrimSpace(res.NodeID)
+	if p := authPrincipalFromRequest(r); p.Kind == principalDevice && p.TokenID != "" {
+		boundID, ok := s.nodes().NodeIDForToken(p.TokenID)
+		if !ok {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "device token is not bound to a registered node"})
+			return
+		}
+		if senderNodeID != "" && senderNodeID != boundID {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "result nodeId does not match authenticated device"})
+			return
+		}
+		senderNodeID = boundID
+		res.NodeID = boundID
+	}
+	ok := s.nodes().DeliverFromNode(senderNodeID, res)
 	writeJSON(w, http.StatusOK, map[string]any{"delivered": ok})
 }
 
@@ -125,6 +179,32 @@ func (s *HTTPServer) handleNodeCall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
+	p := authPrincipalFromRequest(r)
+	isScoped := p.Kind == principalScoped
+	var enforcedSlot string
+	if isScoped {
+		req.BotID = p.BotID
+		if strings.EqualFold(strings.TrimSpace(p.Role), "computer_use") {
+			switch strings.TrimSpace(req.Action) {
+			case "exec", "file_read", "file_write", "file_list":
+			default:
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "action not permitted for computer_use worker"})
+				return
+			}
+			allowedNode, allowedSlot := allowedComputerUseNodeAndSlot(p.DeviceID, s.selfHostID())
+			if allowedNode == "" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "computer_use worker is not authorized for remote nodes"})
+				return
+			}
+			if nodeID == "" {
+				nodeID = allowedNode
+			} else if nodeID != allowedNode {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "computer_use worker is bound to a different device"})
+				return
+			}
+			enforcedSlot = allowedSlot
+		}
+	}
 	timeout := time.Duration(req.TimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = 60 * time.Second
@@ -151,34 +231,64 @@ func (s *HTTPServer) handleNodeCall(w http.ResponseWriter, r *http.Request) {
 				if m == nil {
 					m = make(map[string]any)
 				}
+				if isScoped {
+					if envMap, ok := m["env"].(map[string]any); ok && envMap != nil {
+						delete(envMap, "AGENT_BROWSER_PROFILE")
+						delete(envMap, "BOT_HUB_BOT_ID")
+					}
+					delete(m, "browserProfileBotId")
+					delete(m, "desktopSlot")
+				}
 				if !hasTargetNode || targetNode.HasCapability(protocol.CapNodeExecEnv) {
 					envMap, _ := m["env"].(map[string]any)
 					if envMap == nil {
 						envMap = make(map[string]any)
 					}
-					if _, hasPebble := envMap["PEBBLE_BOT_ID"]; !hasPebble {
-						if _, hasLegacy := envMap["BOT_HUB_BOT_ID"]; !hasLegacy {
-							envMap["PEBBLE_BOT_ID"] = req.BotID
+					if isScoped {
+						envMap["PEBBLE_BOT_ID"] = req.BotID
+						delete(envMap, "BOT_HUB_BOT_ID")
+						delete(envMap, "AGENT_BROWSER_PROFILE")
+						if session != "" {
+							envMap["AGENT_BROWSER_SESSION"] = session
+						} else {
+							delete(envMap, "AGENT_BROWSER_SESSION")
 						}
-					}
-					if _, ok := envMap["AGENT_BROWSER_SESSION"]; !ok && session != "" {
-						envMap["AGENT_BROWSER_SESSION"] = session
+					} else {
+						if _, hasPebble := envMap["PEBBLE_BOT_ID"]; !hasPebble {
+							if _, hasLegacy := envMap["BOT_HUB_BOT_ID"]; !hasLegacy {
+								envMap["PEBBLE_BOT_ID"] = req.BotID
+							}
+						}
+						if _, ok := envMap["AGENT_BROWSER_SESSION"]; !ok && session != "" {
+							envMap["AGENT_BROWSER_SESSION"] = session
+						}
 					}
 					m["env"] = envMap
 				}
 				if isolated && (!hasTargetNode || targetNode.HasCapability(protocol.CapNodeBrowserProfile)) {
-					if _, ok := m["browserProfileBotId"]; !ok {
+					if isScoped {
+						m["browserProfileBotId"] = req.BotID
+					} else if _, ok := m["browserProfileBotId"]; !ok {
 						m["browserProfileBotId"] = req.BotID
 					}
 				}
-				if boundSlot != "" && (nodeID == "" || nodeID == boundNodeID) && (!hasTargetNode || targetNode.HasCapability(protocol.CapNodeVirtualSlots)) {
-					if _, ok := m["desktopSlot"]; !ok {
-						m["desktopSlot"] = boundSlot
+				effectiveSlot := boundSlot
+				if enforcedSlot != "" {
+					effectiveSlot = enforcedSlot
+				}
+				if effectiveSlot != "" && (enforcedSlot != "" || nodeID == "" || nodeID == boundNodeID) && (!hasTargetNode || targetNode.HasCapability(protocol.CapNodeVirtualSlots)) {
+					if isScoped {
+						m["desktopSlot"] = effectiveSlot
+					} else if _, ok := m["desktopSlot"]; !ok {
+						m["desktopSlot"] = effectiveSlot
 					}
 				}
 				if b, merr := json.Marshal(m); merr == nil {
 					callArgs = b
 				}
+			} else if isScoped {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid exec args"})
+				return
 			}
 		}
 	}

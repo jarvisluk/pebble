@@ -164,7 +164,12 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
       onLoadModels={loadModels}
     />
 
-    <ConfirmModal options={confirmOpts} lang={lang} onClose={() => setConfirmOpts(null)} />
+    <ConfirmModal
+      options={confirmOpts}
+      lang={lang}
+      onClose={() => setConfirmOpts(null)}
+      onToast={showToast}
+    />
 
     <LoginModal open={loginOpen} lang={lang} onSuccess={onLoginSuccess} />
 

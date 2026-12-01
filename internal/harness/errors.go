@@ -3,8 +3,13 @@ package harness
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 )
+
+// http429Regex matches explicit HTTP/status/code/error 429 indicators without
+// false-matching arbitrary numbers such as "429000 tokens" or "1429 bytes".
+var http429Regex = regexp.MustCompile(`(?:\b(?:http(?:/[0-9.]+)?|status(?:[_ ]?code)?|code|error)\s*[:=]?\s*429\b|"(?:status(?:_?code)?|code)"\s*:\s*429\b|\b429\s+(?:too many|rate|quota|resource_exhausted|overloaded)\b|[([]429[)\]])`)
 
 // ErrorKind categorizes runtime errors returned by harnesses.
 type ErrorKind string
@@ -97,8 +102,6 @@ func ClassifyError(err error, stderr string) ClassifiedError {
 		"status 429",
 		"status: 429",
 		"code 429",
-		"429 ",
-		" 429",
 		"usage limit",
 		"usage_limit",
 		"hit your limit",
@@ -109,7 +112,7 @@ func ClassifyError(err error, stderr string) ClassifiedError {
 		"resource_exhausted",
 		"overloaded_error",
 		"http 529",
-	) {
+	) || http429Regex.MatchString(combined) {
 		return ClassifiedError{
 			Kind:      ErrorKindUsageLimit,
 			Message:   msg,

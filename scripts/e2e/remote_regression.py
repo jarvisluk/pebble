@@ -406,7 +406,21 @@ def update_local_macos_app(src_app: Path, dst_app: Path) -> None:
     dst_str = str(dst_real)
 
     # Gracefully stop the target installed instance only (never touch unrelated processes).
-    run_cmd(["osascript", "-e", f'tell application "{dst_str}" to quit'], check=False, timeout=15)
+    run_cmd(
+        [
+            "osascript",
+            "-e",
+            "on run argv",
+            "-e",
+            "tell application (item 1 of argv) to quit",
+            "-e",
+            "end run",
+            "--",
+            dst_str,
+        ],
+        check=False,
+        timeout=15,
+    )
     exe_pattern = str(dst_real / "Contents/MacOS/Pebble")
     sidecar_pattern = str(dst_real / "Contents/Resources/bin/pebble")
     deadline = time.monotonic() + 8.0
@@ -437,12 +451,73 @@ def update_local_macos_app(src_app: Path, dst_app: Path) -> None:
         shutil.rmtree(backup, ignore_errors=True)
         run_cmd(["ditto", str(src_real), str(staging)], timeout=120)
         run_cmd(["codesign", "--verify", "--deep", "--strict", str(staging)], timeout=60)
+        backed_up = False
         if dst_real.exists():
             dst_real.rename(backup)
-        staging.rename(dst_real)
+            backed_up = True
+        try:
+            staging.rename(dst_real)
+        except Exception:
+            if backed_up and backup.exists() and not dst_real.exists():
+                backup.rename(dst_real)
+            raise
         shutil.rmtree(backup, ignore_errors=True)
 
     run_cmd(["open", "-g", "-a", str(dst_real)], timeout=15)
+
+
+def build_remote_swap_script(remote_app_path: str, staging: str, backup: str) -> str:
+    """Build the remote macOS app swap script with safe argv quoting and backup rollback."""
+    return f"""
+set -euo pipefail
+APP_PATH={shlex.quote(remote_app_path)}
+STAGING={shlex.quote(staging)}
+BACKUP={shlex.quote(backup)}
+codesign --verify --deep --strict "$STAGING"
+APP_EXE={shlex.quote(remote_app_path + "/Contents/MacOS/Pebble")}
+SIDECAR_EXE={shlex.quote(remote_app_path + "/Contents/Resources/bin/pebble")}
+osascript -e 'on run argv' -e 'tell application (item 1 of argv) to quit' -e 'end run' -- "$APP_PATH" >/dev/null 2>&1 || true
+for _ in $(seq 1 32); do
+  if ! pgrep -f "$APP_EXE" >/dev/null 2>&1 && ! pgrep -f "$SIDECAR_EXE" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+done
+pkill -TERM -f "$APP_EXE" >/dev/null 2>&1 || true
+pkill -TERM -f "$SIDECAR_EXE" >/dev/null 2>&1 || true
+for _ in $(seq 1 32); do
+  if ! pgrep -f "$APP_EXE" >/dev/null 2>&1 && ! pgrep -f "$SIDECAR_EXE" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+done
+pkill -KILL -f "$APP_EXE" >/dev/null 2>&1 || true
+pkill -KILL -f "$SIDECAR_EXE" >/dev/null 2>&1 || true
+sleep 0.3
+rm -rf "$BACKUP"
+HAD_BACKUP=0
+if [ -d "$APP_PATH" ]; then
+  mv "$APP_PATH" "$BACKUP"
+  HAD_BACKUP=1
+fi
+restore_backup() {{
+  if [ "$HAD_BACKUP" -eq 1 ] && [ -d "$BACKUP" ]; then
+    rm -rf "$APP_PATH"
+    mv "$BACKUP" "$APP_PATH"
+    open -g -a "$APP_PATH" >/dev/null 2>&1 || true
+  fi
+}}
+if ! mv "$STAGING" "$APP_PATH"; then
+  restore_backup
+  exit 1
+fi
+if ! open -g -a "$APP_PATH"; then
+  restore_backup
+  exit 1
+fi
+rm -rf "$BACKUP"
+"$SIDECAR_EXE" version --json
+"""
 
 
 def deploy_macos_app_to_remote(
@@ -473,38 +548,7 @@ def deploy_macos_app_to_remote(
         timeout=180,
     )
 
-    swap_script = f"""
-set -euo pipefail
-codesign --verify --deep --strict {shlex.quote(staging)}
-APP_EXE={shlex.quote(remote_app_path + "/Contents/MacOS/Pebble")}
-SIDECAR_EXE={shlex.quote(remote_app_path + "/Contents/Resources/bin/pebble")}
-osascript -e 'tell application {shlex.quote(remote_app_path)} to quit' >/dev/null 2>&1 || true
-for _ in $(seq 1 32); do
-  if ! pgrep -f "$APP_EXE" >/dev/null 2>&1 && ! pgrep -f "$SIDECAR_EXE" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.25
-done
-pkill -TERM -f "$APP_EXE" >/dev/null 2>&1 || true
-pkill -TERM -f "$SIDECAR_EXE" >/dev/null 2>&1 || true
-for _ in $(seq 1 32); do
-  if ! pgrep -f "$APP_EXE" >/dev/null 2>&1 && ! pgrep -f "$SIDECAR_EXE" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.25
-done
-pkill -KILL -f "$APP_EXE" >/dev/null 2>&1 || true
-pkill -KILL -f "$SIDECAR_EXE" >/dev/null 2>&1 || true
-sleep 0.3
-rm -rf {shlex.quote(backup)}
-if [ -d {shlex.quote(remote_app_path)} ]; then
-  mv {shlex.quote(remote_app_path)} {shlex.quote(backup)}
-fi
-mv {shlex.quote(staging)} {shlex.quote(remote_app_path)}
-open -g -a {shlex.quote(remote_app_path)}
-rm -rf {shlex.quote(backup)}
-"$SIDECAR_EXE" version --json
-"""
+    swap_script = build_remote_swap_script(remote_app_path, staging, backup)
     proc = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host, "bash", "-s"],
         input=swap_script,

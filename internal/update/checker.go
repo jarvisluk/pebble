@@ -1,6 +1,7 @@
 package update
 
 import (
+	"bot-hub/internal/fetchutil"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -72,15 +74,31 @@ func (e *CheckError) Unwrap() error {
 // to avoid GitHub REST API unauthenticated rate limits, and uses the GitHub
 // REST API last (with optional token or gh CLI auth for private repos).
 type Checker struct {
-	Repo           string
-	ManifestURL    string
-	WebBase        string
-	APIBase        string
-	CurrentVersion string
-	Token          string
-	HTTPClient     *http.Client
-	DisableGHAuth  bool
-	ghTokenFn      func(context.Context) string
+	Repo              string
+	ManifestURL       string
+	WebBase           string
+	APIBase           string
+	CurrentVersion    string
+	Token             string
+	HTTPClient        *http.Client
+	DisableGHAuth     bool
+	AllowPrivateHosts bool
+	ghTokenFn         func(context.Context) string
+
+	verMu sync.RWMutex
+}
+
+func (c *Checker) currentVersion() string {
+	c.verMu.RLock()
+	defer c.verMu.RUnlock()
+	return strings.TrimSpace(c.CurrentVersion)
+}
+
+// SetCurrentVersion updates Checker.CurrentVersion safely for concurrent User-Agent reads.
+func (c *Checker) SetCurrentVersion(v string) {
+	c.verMu.Lock()
+	c.CurrentVersion = strings.TrimSpace(v)
+	c.verMu.Unlock()
 }
 
 type githubRelease struct {
@@ -131,13 +149,17 @@ func (c *Checker) explicitAPIBase() string {
 }
 
 func (c *Checker) effectiveToken(ctx context.Context, apiBase string) string {
-	if v := strings.TrimSpace(c.Token); v != "" {
+	trustedGH := isTrustedGitHubAuthURL(apiBase)
+	allowHTTPSAuth := trustedGH || isHTTPSURL(apiBase) || c.AllowPrivateHosts
+
+	if v := strings.TrimSpace(c.Token); v != "" && allowHTTPSAuth {
 		return v
 	}
-	if v := strings.TrimSpace(os.Getenv("PEBBLE_GITHUB_TOKEN")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("PEBBLE_GITHUB_TOKEN")); v != "" && allowHTTPSAuth {
 		return v
 	}
-	if v := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); v != "" {
+	// Ambient GITHUB_TOKEN must ONLY be sent to official GitHub HTTPS endpoints.
+	if v := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); v != "" && trustedGH {
 		return v
 	}
 	if c.DisableGHAuth {
@@ -186,10 +208,14 @@ func (c *Checker) httpClient(proxyURL string) (*http.Client, func(), error) {
 		return nil, nil, err
 	}
 	if cleanProxy == "" {
+		base := defaultUpdateHTTPClient
 		if c.HTTPClient != nil {
-			return c.HTTPClient, func() {}, nil
+			base = c.HTTPClient
 		}
-		return defaultUpdateHTTPClient, func() {}, nil
+		cp := *base
+		cp.Jar = nil
+		cp.CheckRedirect = fetchutil.SafeCheckRedirect(c.AllowPrivateHosts, base.CheckRedirect)
+		return &cp, func() {}, nil
 	}
 	u, _ := url.Parse(cleanProxy)
 	tr := &http.Transport{
@@ -199,8 +225,10 @@ func (c *Checker) httpClient(proxyURL string) (*http.Client, func(), error) {
 		IdleConnTimeout:     15 * time.Second,
 	}
 	return &http.Client{
-		Timeout:   15 * time.Second,
-		Transport: tr,
+		Timeout:       15 * time.Second,
+		Transport:     tr,
+		Jar:           nil,
+		CheckRedirect: fetchutil.SafeCheckRedirect(c.AllowPrivateHosts, nil),
 	}, tr.CloseIdleConnections, nil
 }
 
@@ -383,7 +411,10 @@ func (c *Checker) checkGitHubAPI(
 		}
 		info, ok := toReleaseInfo(rel, repo)
 		if !ok {
-			return nil, "", &CheckError{Code: ErrCodeInvalidResponse, Message: fmt.Sprintf("invalid release tag %q", rel.TagName)}
+			return nil, "", &CheckError{Code: ErrCodeInvalidResponse, Message: fmt.Sprintf("invalid release metadata for tag %q", rel.TagName)}
+		}
+		if rel.Prerelease || info.Prerelease {
+			return nil, "", &CheckError{Code: ErrCodeInvalidResponse, Message: fmt.Sprintf("prerelease %q is not allowed on stable channel", info.Tag)}
 		}
 		return info, etag, nil
 	}
@@ -419,7 +450,9 @@ func toReleaseInfo(rel githubRelease, repo string) (*ReleaseInfo, bool) {
 	}
 	urlStr := strings.TrimSpace(rel.HTMLURL)
 	if urlStr == "" {
-		urlStr = fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, tag)
+		urlStr = canonicalGitHubReleaseURL(repo, tag)
+	} else if !isHTTPSURL(urlStr) {
+		return nil, false
 	}
 	notes := strings.TrimSpace(rel.Body)
 	if r := []rune(notes); len(r) > maxNotesRunes {

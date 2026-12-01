@@ -146,7 +146,6 @@ func (h *Hub) AskQuestionForTask(ctx context.Context, bot config.BotConfig, task
 
 	h.questionsMu.Lock()
 	h.questions[id] = entry
-	items := h.listQuestionsLocked("")
 	h.questionsMu.Unlock()
 	if taskID != "" {
 		h.setTaskWaitingState(taskID, bot.ID, state.TaskStatusWaitingQuestion, state.TaskEventQuestion, map[string]any{
@@ -155,6 +154,9 @@ func (h *Hub) AskQuestionForTask(ctx context.Context, bot config.BotConfig, task
 			"deviceId":   deviceID,
 		})
 	}
+	h.questionsMu.Lock()
+	items := h.listQuestionsLocked("")
+	h.questionsMu.Unlock()
 	h.broadcastQuestions(items)
 
 	defer func() {
@@ -173,12 +175,42 @@ func (h *Hub) AskQuestionForTask(ctx context.Context, bot config.BotConfig, task
 		}
 	}()
 
+	timer := time.NewTimer(questionWaitTimeout)
+	defer timer.Stop()
+
 	select {
 	case resp := <-entry.ch:
 		return resp, nil
+	case <-timer.C:
+		return harness.QuestionResponse{Cancelled: true, Message: "question timed out"}, nil
 	case <-ctx.Done():
 		return harness.QuestionResponse{Cancelled: true}, ctx.Err()
 	}
+}
+
+// CancelQuestionsByBot cancels and removes pending questions for botID (or all bots when botID == "").
+func (h *Hub) CancelQuestionsByBot(botID string) int {
+	botID = strings.TrimSpace(botID)
+	h.questionsMu.Lock()
+	var cancelled []*pendingQuestionEntry
+	for id, entry := range h.questions {
+		if botID == "" || entry.item.BotID == botID {
+			delete(h.questions, id)
+			cancelled = append(cancelled, entry)
+		}
+	}
+	items := h.listQuestionsLocked("")
+	h.questionsMu.Unlock()
+	for _, entry := range cancelled {
+		select {
+		case entry.ch <- harness.QuestionResponse{Cancelled: true}:
+		default:
+		}
+	}
+	if len(cancelled) > 0 {
+		h.broadcastQuestions(items)
+	}
+	return len(cancelled)
 }
 
 // CancelQuestionsByTask cancels and removes any pending questions bound to taskID.
@@ -231,6 +263,38 @@ func (h *Hub) AnswerQuestion(id string, answers map[string]any, cancelled bool, 
 
 const approvalWaitTimeout = 15 * time.Minute
 
+var questionWaitTimeout = approvalWaitTimeout
+
+func (h *Hub) hasPendingQuestionForTask(taskID string) bool {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return false
+	}
+	h.questionsMu.Lock()
+	defer h.questionsMu.Unlock()
+	for _, entry := range h.questions {
+		if entry.item.TaskID == taskID {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Hub) hasPendingApprovalForTask(taskID string) bool {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return false
+	}
+	h.approvalsMu.Lock()
+	defer h.approvalsMu.Unlock()
+	for _, entry := range h.approvals {
+		if entry.item.TaskID == taskID {
+			return true
+		}
+	}
+	return false
+}
+
 func newApprovalID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
@@ -280,6 +344,21 @@ func approvalAllowKey(req harness.PermissionRequest) string {
 	return name
 }
 
+// scopedApprovalAllowKey scopes sessionAllow keys by (deviceID, taskScope, tool)
+// so approving a tool in one task or on one device never silently auto-approves
+// it on another device, another task, or the bot's main lane.
+func scopedApprovalAllowKey(taskID, deviceID string, req harness.PermissionRequest) string {
+	dev := strings.TrimSpace(deviceID)
+	if dev == "" || strings.EqualFold(dev, "local") {
+		dev = "local"
+	}
+	taskScope := "main"
+	if tid := strings.TrimSpace(taskID); tid != "" {
+		taskScope = "task:" + tid
+	}
+	return dev + "\x00" + taskScope + "\x00" + approvalAllowKey(req)
+}
+
 func (h *Hub) isSessionAllowed(botID, key string) bool {
 	if botID == "" || key == "" {
 		return false
@@ -312,6 +391,27 @@ func (h *Hub) clearSessionAllow(botID string) {
 	}
 	h.allowlistMu.Lock()
 	delete(h.sessionAllow, botID)
+	h.allowlistMu.Unlock()
+}
+
+func (h *Hub) clearTaskSessionAllow(botID, taskID string) {
+	botID = strings.TrimSpace(botID)
+	taskID = strings.TrimSpace(taskID)
+	if botID == "" || taskID == "" {
+		return
+	}
+	marker := "\x00task:" + taskID + "\x00"
+	h.allowlistMu.Lock()
+	if m := h.sessionAllow[botID]; m != nil {
+		for k := range m {
+			if strings.Contains(k, marker) {
+				delete(m, k)
+			}
+		}
+		if len(m) == 0 {
+			delete(h.sessionAllow, botID)
+		}
+	}
 	h.allowlistMu.Unlock()
 }
 
@@ -452,7 +552,7 @@ func (h *Hub) RequestApproval(ctx context.Context, bot config.BotConfig, mode st
 func (h *Hub) RequestApprovalForTask(ctx context.Context, bot config.BotConfig, taskID, deviceID, mode string, req harness.PermissionRequest) (harness.PermissionResponse, error) {
 	taskID = strings.TrimSpace(taskID)
 	deviceID = strings.TrimSpace(deviceID)
-	allowKey := approvalAllowKey(req)
+	allowKey := scopedApprovalAllowKey(taskID, deviceID, req)
 	if h.isSessionAllowed(bot.ID, allowKey) {
 		var allowAlwaysID, fallbackID string
 		for _, opt := range req.Options {
@@ -503,7 +603,6 @@ func (h *Hub) RequestApprovalForTask(ctx context.Context, bot config.BotConfig, 
 
 	h.approvalsMu.Lock()
 	h.approvals[id] = entry
-	items := h.listApprovalsLocked("")
 	h.approvalsMu.Unlock()
 	if taskID != "" {
 		h.setTaskWaitingState(taskID, bot.ID, state.TaskStatusWaitingApproval, state.TaskEventApproval, map[string]any{
@@ -515,6 +614,9 @@ func (h *Hub) RequestApprovalForTask(ctx context.Context, bot config.BotConfig, 
 			"deviceId":   deviceID,
 		})
 	}
+	h.approvalsMu.Lock()
+	items := h.listApprovalsLocked("")
+	h.approvalsMu.Unlock()
 	h.broadcastApprovals(items)
 
 	defer func() {
@@ -573,9 +675,14 @@ func (h *Hub) ReplyApprovalAsCoordinator(callerBotID, id, decision, optionID, re
 	callerBotID = strings.TrimSpace(callerBotID)
 	decision = strings.ToLower(strings.TrimSpace(decision))
 	switch decision {
-	case "allow_once", "allow_always", "reject":
+	case "allow_once", "reject":
+	case "allow_always":
+		return nil, fmt.Errorf("%w: coordinator approval only permits allow_once or reject (allow_always requires human approval)", ErrForbidden)
 	default:
-		return nil, fmt.Errorf("invalid decision %q (expected allow_once, allow_always, or reject)", decision)
+		return nil, fmt.Errorf("invalid decision %q (expected allow_once or reject)", decision)
+	}
+	if strings.EqualFold(strings.TrimSpace(optionID), "session_allow") {
+		optionID = ""
 	}
 	if callerBotID == "" {
 		return nil, fmt.Errorf("%w: callerBotId is required for coordinator approval", ErrForbidden)

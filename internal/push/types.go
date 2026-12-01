@@ -10,6 +10,8 @@ var (
 	ErrInvalidToken = errors.New("push token invalid or unregistered")
 	// ErrNotConfigured indicates push credentials or relay URL are missing.
 	ErrNotConfigured = errors.New("push sender not configured")
+	// ErrUnsupportedPlatform indicates the configured sender does not support the target device's platform.
+	ErrUnsupportedPlatform = errors.New("push platform unsupported by sender")
 )
 
 type PushType string
@@ -35,6 +37,11 @@ type SendRequest struct {
 type Sender interface {
 	Send(ctx context.Context, req SendRequest) error
 	Mode() string
+}
+
+// PlatformFilter is optionally implemented by Senders that restrict delivery to specific platforms.
+type PlatformFilter interface {
+	SupportsPlatform(platform string) bool
 }
 
 type Status struct {

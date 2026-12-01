@@ -21,16 +21,99 @@ final class LiveActivityManager {
     @ObservationIgnored private var desktopActivities: [String: Activity<PebbleActivityAttributes>] = [:]
     @ObservationIgnored private var tokenTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var startTokenTask: Task<Void, Never>?
+    @ObservationIgnored private var activityUpdatesTask: Task<Void, Never>?
 
-    private init() {}
+    private init() {
+        reconcileExistingActivities()
+    }
 
     func startObservingTokens() {
+        reconcileExistingActivities()
         if startTokenTask == nil, #available(iOS 17.2, *) {
             startTokenTask = Task {
                 for await tokenData in Activity<PebbleActivityAttributes>.pushToStartTokenUpdates {
                     let hex = tokenData.map { String(format: "%02x", $0) }.joined()
                     PushManager.shared.setLiveActivityStartToken(hex)
                 }
+            }
+        }
+        if activityUpdatesTask == nil {
+            activityUpdatesTask = Task { [weak self] in
+                for await act in Activity<PebbleActivityAttributes>.activityUpdates {
+                    self?.adoptActivity(act)
+                }
+            }
+        }
+    }
+
+    func reconcileExistingActivities() {
+        for act in Activity<PebbleActivityAttributes>.activities {
+            adoptActivity(act)
+        }
+    }
+
+    private func adoptActivity(_ act: Activity<PebbleActivityAttributes>) {
+        guard act.activityState == .active || act.activityState == .stale else { return }
+        if act.attributes.kind == "bot", let botId = act.attributes.botId, !botId.isEmpty {
+            if let existing = botActivities[botId], existing.id != act.id {
+                Task { await existing.end(nil, dismissalPolicy: .immediate) }
+            }
+            botActivities[botId] = act
+            if botStartedAt[botId] == nil {
+                botStartedAt[botId] = act.content.state.startedAt
+            }
+            if botSteps[botId] == nil {
+                botSteps[botId] = act.content.state.stepCount
+            }
+            observeActivityToken(act, key: "bot:\(botId)")
+        } else if act.attributes.kind == "desktop" {
+            let target = (act.attributes.target ?? "").isEmpty ? "local" : act.attributes.target!
+            if let existing = desktopActivities[target], existing.id != act.id {
+                Task { await existing.end(nil, dismissalPolicy: .immediate) }
+            }
+            desktopActivities[target] = act
+            observeActivityToken(act, key: "desktop:\(target)")
+        }
+    }
+
+    /// Reconciles active system Live Activities against the server's live bot list,
+    /// immediately ending any stale activities whose bot is no longer busy or present.
+    func syncBots(_ bots: [BotStatus]) {
+        reconcileExistingActivities()
+        let busyBotIds = Set(bots.filter(\.isBusy).map(\.id))
+        let staleIds = botActivities.keys.filter { !busyBotIds.contains($0) }
+        for botId in staleIds {
+            guard let act = botActivities.removeValue(forKey: botId) else { continue }
+            botStartedAt.removeValue(forKey: botId)
+            botSteps.removeValue(forKey: botId)
+            botTaskCounts.removeValue(forKey: botId)
+            activeApprovalBots.remove(botId)
+            tokenTasks.removeValue(forKey: "bot:\(botId)")?.cancel()
+            Task {
+                await act.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+    }
+
+    /// Ends all tracked and untracked system Live Activities (e.g. on disconnect, 401, or server switch).
+    func endAll() {
+        for (_, task) in tokenTasks {
+            task.cancel()
+        }
+        tokenTasks.removeAll()
+        var toEnd: [String: Activity<PebbleActivityAttributes>] = [:]
+        for act in botActivities.values { toEnd[act.id] = act }
+        for act in desktopActivities.values { toEnd[act.id] = act }
+        for act in Activity<PebbleActivityAttributes>.activities { toEnd[act.id] = act }
+        botActivities.removeAll()
+        botStartedAt.removeAll()
+        botSteps.removeAll()
+        botTaskCounts.removeAll()
+        activeApprovalBots.removeAll()
+        desktopActivities.removeAll()
+        for act in toEnd.values {
+            Task {
+                await act.end(nil, dismissalPolicy: .immediate)
             }
         }
     }
@@ -255,6 +338,9 @@ final class LiveActivityManager {
     var activitiesEnabled: Bool { false }
     private init() {}
     func startObservingTokens() {}
+    func reconcileExistingActivities() {}
+    func syncBots(_ bots: [BotStatus]) {}
+    func endAll() {}
     func handleBotStatus(_ bot: BotStatus) {}
     func handleToolUse(botId: String, tool: String) {}
     func handleTasks(botId: String, tasks: [BotTask]) {}

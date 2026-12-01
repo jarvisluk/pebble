@@ -180,7 +180,7 @@ func (s *Store) CompleteContextRotationByNewSession(newSessionID string, actualF
 // Returns 0 when no completed rotations exist yet.
 func (s *Store) EmpiricalColdStartBaseTokens(botID, harnessKind string) int {
 	query := func(where string, arg string) []int {
-		rows, err := s.db.Query(`
+		rows, err := s.reader().Query(`
 			SELECT actual_first_turn_context_tokens, seed_chars, memory_snapshot_chars
 			FROM context_rotations
 			WHERE completed_at != '' AND actual_first_turn_context_tokens > 0 AND `+where+`
@@ -251,7 +251,7 @@ func (s *Store) GetContextStats(botID string, days, limit int) (*ContextStatsSum
 		obsWhere += ` AND bot_id = ?`
 		obsArgs = append(obsArgs, botID)
 	}
-	if err := s.db.QueryRow(`
+	if err := s.reader().QueryRow(`
 		SELECT COUNT(*), COALESCE(SUM(CASE WHEN hit != 0 THEN 1 ELSE 0 END), 0)
 		FROM cache_window_observations
 		WHERE `+obsWhere, obsArgs...).Scan(&summary.CacheEvalCount, &summary.CacheHitCount); err != nil {
@@ -269,7 +269,7 @@ func (s *Store) GetContextStats(botID string, days, limit int) (*ContextStatsSum
 	}
 
 	var sumActualFirstTurn int
-	if err := s.db.QueryRow(`
+	if err := s.reader().QueryRow(`
 		SELECT
 			COUNT(*),
 			COALESCE(SUM(CASE WHEN completed_at != '' THEN 1 ELSE 0 END), 0),
@@ -289,7 +289,7 @@ func (s *Store) GetContextStats(botID string, days, limit int) (*ContextStatsSum
 	}
 
 	listArgs := append(append([]any(nil), args...), limit)
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT `+contextRotationSelectCols+`
 		FROM context_rotations
 		WHERE `+whereSQL+`

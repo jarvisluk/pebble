@@ -235,11 +235,13 @@ func (m ClusterManifest) IsHostRevoked(hostID string) bool {
 
 // PeerObservation captures the latest health/ownership observation of another host in the priority fleet.
 type PeerObservation struct {
-	HostID       string    `json:"hostId"`
-	Priority     int       `json:"priority"`
-	Online       bool      `json:"online"`
-	ActiveHostID string    `json:"activeHostId,omitempty"`
-	LastSeenAt   time.Time `json:"lastSeenAt"`
+	HostID           string    `json:"hostId"`
+	Priority         int       `json:"priority"`
+	Online           bool      `json:"online"`
+	RoleState        RoleState `json:"roleState,omitempty"`
+	ActiveHostID     string    `json:"activeHostId,omitempty"`
+	ActiveHostOnline bool      `json:"activeHostOnline,omitempty"`
+	LastSeenAt       time.Time `json:"lastSeenAt"`
 }
 
 // OwnershipDecision describes the deterministic Option 1 state transition for a host.
@@ -249,12 +251,22 @@ type OwnershipDecision struct {
 	Reason       string
 }
 
+// higherPriorityThan defines the strict total order over cluster hosts:
+// smaller Priority wins, and equal priorities are deterministically broken by smaller HostID.
+func higherPriorityThan(prioA int, idA string, prioB int, idB string) bool {
+	if prioA != prioB {
+		return prioA < prioB
+	}
+	return idA < idB
+}
+
 // EvaluateOwnership computes this host's Option 1 role state from peer observations with partial-partition safety:
 //   - If no peers are configured -> STANDALONE.
 //   - If all peers are unreachable -> OFFLINE_LOCAL (keep running locally while offline; merge on reconnect).
-//   - If any reachable peer reports a strictly higher-priority host as active -> STANDBY (prevents 3-host partial partition split).
-//   - If a strictly higher-priority peer is online -> STANDBY (unless currently yielding/handing back).
-//   - Otherwise (all higher-priority peers are offline beyond grace, and no reachable peer sees them active) -> ACTIVE.
+//   - If a strictly higher-priority peer (under (Priority, HostID)) is online -> STANDBY.
+//   - If any reachable peer reports RoleActive (or directly observes ActiveHostID online) for a higher-priority host -> STANDBY
+//     (prevents 3-host partial-partition split-brain while breaking cyclic standby deadlocks).
+//   - Otherwise (all higher-priority peers are offline beyond grace, and no reachable peer confirms them active) -> ACTIVE.
 func EvaluateOwnership(selfHostID string, selfPriority int, peers []PeerObservation, now time.Time, failoverGrace time.Duration) OwnershipDecision {
 	if len(peers) == 0 {
 		return OwnershipDecision{State: RoleStandalone, ActiveHostID: selfHostID, Reason: "single_host"}
@@ -266,15 +278,17 @@ func EvaluateOwnership(selfHostID string, selfPriority int, peers []PeerObservat
 	prioByHost := map[string]int{selfHostID: selfPriority}
 	anyPeerReachable := false
 	bestHigherOnline := ""
-	bestHigherPrio := selfPriority
+	bestHigherPrio := 0
 
 	for _, p := range peers {
 		prioByHost[p.HostID] = p.Priority
 		if p.Online {
 			anyPeerReachable = true
-			if p.Priority < bestHigherPrio || (p.Priority == bestHigherPrio && p.HostID < selfHostID && bestHigherOnline == "") {
-				bestHigherPrio = p.Priority
-				bestHigherOnline = p.HostID
+			if higherPriorityThan(p.Priority, p.HostID, selfPriority, selfHostID) {
+				if bestHigherOnline == "" || higherPriorityThan(p.Priority, p.HostID, bestHigherPrio, bestHigherOnline) {
+					bestHigherPrio = p.Priority
+					bestHigherOnline = p.HostID
+				}
 			}
 		}
 	}
@@ -283,14 +297,18 @@ func EvaluateOwnership(selfHostID string, selfPriority int, peers []PeerObservat
 		return OwnershipDecision{State: RoleOfflineLocal, ActiveHostID: selfHostID, Reason: "all_peers_unreachable"}
 	}
 
-	// Partial-partition guard: if any reachable peer reports a higher-priority host as active,
-	// respect that host even if we cannot reach it directly.
+	// Partial-partition guard: honor a reachable peer's ActiveHostID ONLY when that peer
+	// is directly observed online AND either reports RoleActive itself or directly observes
+	// ActiveHostID online (never honor standby-echoed rumors, which deadlock 3-host failovers).
 	for _, p := range peers {
 		if !p.Online || p.ActiveHostID == "" || p.ActiveHostID == selfHostID {
 			continue
 		}
-		if ap, ok := prioByHost[p.ActiveHostID]; ok && ap < selfPriority {
-			if bestHigherOnline == "" || ap < bestHigherPrio {
+		if p.RoleState != RoleActive && !p.ActiveHostOnline {
+			continue
+		}
+		if ap, ok := prioByHost[p.ActiveHostID]; ok && higherPriorityThan(ap, p.ActiveHostID, selfPriority, selfHostID) {
+			if bestHigherOnline == "" || higherPriorityThan(ap, p.ActiveHostID, bestHigherPrio, bestHigherOnline) {
 				bestHigherPrio = ap
 				bestHigherOnline = p.ActiveHostID
 			}
@@ -302,10 +320,18 @@ func EvaluateOwnership(selfHostID string, selfPriority int, peers []PeerObservat
 	}
 
 	// Check hysteresis grace for recently-seen higher-priority peers before promoting.
+	bestGraceHost := ""
+	bestGracePrio := 0
 	for _, p := range peers {
-		if p.Priority < selfPriority && !p.LastSeenAt.IsZero() && now.Sub(p.LastSeenAt) < failoverGrace {
-			return OwnershipDecision{State: RoleStandby, ActiveHostID: p.HostID, Reason: "failover_grace_wait"}
+		if !p.Online && higherPriorityThan(p.Priority, p.HostID, selfPriority, selfHostID) && !p.LastSeenAt.IsZero() && now.Sub(p.LastSeenAt) < failoverGrace {
+			if bestGraceHost == "" || higherPriorityThan(p.Priority, p.HostID, bestGracePrio, bestGraceHost) {
+				bestGraceHost = p.HostID
+				bestGracePrio = p.Priority
+			}
 		}
+	}
+	if bestGraceHost != "" {
+		return OwnershipDecision{State: RoleStandby, ActiveHostID: bestGraceHost, Reason: "failover_grace_wait"}
 	}
 
 	return OwnershipDecision{State: RoleActive, ActiveHostID: selfHostID, Reason: "highest_online_priority"}
@@ -344,7 +370,48 @@ func (f *FleetRuntime) SetState(st RoleState, activeHostID string) {
 	if activeHostID != "" {
 		f.activeHostID = activeHostID
 	}
+	if st != RoleHandingBack {
+		f.yieldedUntil = time.Time{}
+	}
 	f.mu.Unlock()
+}
+
+// Yield temporarily transitions this host into RoleHandingBack for duration so a peer can take over.
+func (f *FleetRuntime) Yield(duration time.Duration, now time.Time) {
+	if duration <= 0 {
+		duration = 30 * time.Second
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	f.mu.Lock()
+	f.roleState = RoleHandingBack
+	f.yieldedUntil = now.Add(duration)
+	f.mu.Unlock()
+}
+
+// Evaluate recomputes ownership using EvaluateOwnership while respecting active Yield windows.
+func (f *FleetRuntime) Evaluate(selfHostID string, selfPriority int, peers []PeerObservation, now time.Time, failoverGrace time.Duration) OwnershipDecision {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	decision := EvaluateOwnership(selfHostID, selfPriority, peers, now, failoverGrace)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.roleState == RoleHandingBack && !f.yieldedUntil.IsZero() && now.Before(f.yieldedUntil) {
+		if decision.State == RoleActive {
+			// Still within yield window; remain handing_back until a peer claims active or window expires.
+			return OwnershipDecision{State: RoleHandingBack, ActiveHostID: f.activeHostID, Reason: "yield_window"}
+		}
+		f.yieldedUntil = time.Time{}
+	} else if f.roleState == RoleHandingBack && !f.yieldedUntil.IsZero() && !now.Before(f.yieldedUntil) {
+		f.yieldedUntil = time.Time{}
+	}
+	f.roleState = decision.State
+	if decision.ActiveHostID != "" {
+		f.activeHostID = decision.ActiveHostID
+	}
+	return decision
 }
 
 func (f *FleetRuntime) RecordMerge(summary string) {

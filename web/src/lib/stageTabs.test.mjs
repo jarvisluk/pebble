@@ -87,3 +87,11 @@ test('closeTab selects neighbor and falls back to new tab when closing the last 
   assert.equal(st.tabs[0].kind, 'new');
   assert.equal(st.activeTabId, st.tabs[0].id);
 });
+
+test('ensureNonEmptyStageState returns a stable default new tab ID across renders', () => {
+  const first = ensureNonEmptyStageState(undefined, t);
+  const second = ensureNonEmptyStageState(undefined, t);
+  assert.equal(first.activeTabId, 'new:default');
+  assert.equal(second.activeTabId, 'new:default');
+  assert.equal(first.tabs[0].id, second.tabs[0].id);
+});

@@ -76,7 +76,7 @@ func (s *Store) GetCacheWindowProfile(profileKey string) (CacheWindowProfile, bo
 	if profileKey == "" {
 		return CacheWindowProfile{}, false, nil
 	}
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT `+cacheWindowProfileSelectCols+`
 		FROM cache_window_profiles
 		WHERE profile_key = ?
@@ -93,7 +93,7 @@ func (s *Store) GetCacheWindowProfile(profileKey string) (CacheWindowProfile, bo
 }
 
 func (s *Store) ListCacheWindowProfiles() ([]CacheWindowProfile, error) {
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT ` + cacheWindowProfileSelectCols + `
 		FROM cache_window_profiles
 		ORDER BY updated_at DESC, profile_key ASC
@@ -237,7 +237,7 @@ func (s *Store) ListCacheWindowObservations(profileKey string, limit int) ([]Cac
 	if limit <= 0 || limit > MaxCacheWindowObservationsPerProfile {
 		limit = MaxCacheWindowObservationsPerProfile
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT id, profile_key, bot_id, harness, provider, model, source,
 		       idle_sec, hit, context_tokens, cache_read_tokens, cache_write_tokens, created_at
 		FROM cache_window_observations

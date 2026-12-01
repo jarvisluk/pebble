@@ -20,6 +20,6 @@ build/apple-ios-sim/
 build/apple-ios-dev/
 *.tsbuildinfo
 web/node_modules/
-dist/
+/dist/
 build/release/
 

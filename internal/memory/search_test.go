@@ -4,9 +4,11 @@ import (
 	"bot-hub/internal/state"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -266,5 +268,235 @@ func TestTier1SemanticSearchAndGracefulFallback(t *testing.T) {
 	}
 	if resFallback.Semantic == nil || resFallback.Semantic.Error == "" {
 		t.Fatalf("expected semantic error surfaced without failing search: %+v", resFallback.Semantic)
+	}
+}
+
+func TestSyncEmbeddingsDoesNotBlockConcurrentSearchGetOrPatch(t *testing.T) {
+	t.Parallel()
+	batchEntered := make(chan struct{})
+	releaseBatch := make(chan struct{})
+	var enterOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// Block multi-item backfill batches while allowing single-item query embeddings to pass fast.
+		if len(req.Input) > 1 {
+			enterOnce.Do(func() { close(batchEntered) })
+			<-releaseBatch
+		}
+		type emb struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		out := make([]emb, len(req.Input))
+		for i := range req.Input {
+			out[i] = emb{Index: i, Embedding: []float32{0.8, 0.2, 0.0}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": out})
+	}))
+	defer srv.Close()
+
+	ms, st, _ := newTestStore(t, Config{
+		Semantic: EmbeddingConfig{
+			Enabled: true,
+			BaseURL: srv.URL,
+			Model:   "mock-slow-embed",
+		},
+	})
+	ctx := context.Background()
+
+	doc1, err := ms.Save(ctx, SaveReq{
+		Scope: ScopeBot, BotID: "bot1", Kind: KindFact,
+		Title: "Alpha Original", Text: "Original body for alpha document.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc2, err := ms.Save(ctx, SaveReq{
+		Scope: ScopeBot, BotID: "bot2", Kind: KindFact,
+		Title: "Beta Static", Text: "Static beta memory for concurrent read test.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	syncDone := make(chan error, 1)
+	go func() {
+		_, sErr := ms.SyncEmbeddings(ctx)
+		syncDone <- sErr
+	}()
+
+	select {
+	case <-batchEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SyncEmbeddings to enter Embed")
+	}
+
+	// While SyncEmbeddings is blocked in Embed(), Get, Search, and Patch must all complete immediately.
+	opDone := make(chan error, 1)
+	go func() {
+		if _, gErr := ms.Get(ctx, GetOpts{ID: doc2.Item.ID}); gErr != nil {
+			opDone <- fmt.Errorf("concurrent Get failed: %w", gErr)
+			return
+		}
+		if res, sErr := ms.Search(ctx, SearchOpts{Scope: ScopeBot, BotID: "bot2", Query: "beta"}); sErr != nil || len(res.Items) == 0 {
+			opDone <- fmt.Errorf("concurrent Search failed: res=%+v err=%v", res, sErr)
+			return
+		}
+		updated := "Updated body for alpha document while embed was in flight."
+		if _, pErr := ms.Patch(ctx, doc1.Item.ID, PatchReq{Text: &updated}); pErr != nil {
+			opDone <- fmt.Errorf("concurrent Patch failed: %w", pErr)
+			return
+		}
+		opDone <- nil
+	}()
+
+	select {
+	case opErr := <-opDone:
+		if opErr != nil {
+			close(releaseBatch)
+			t.Fatal(opErr)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseBatch)
+		t.Fatal("concurrent Get/Search/Patch blocked while SyncEmbeddings was waiting on slow Embed")
+	}
+
+	close(releaseBatch)
+	select {
+	case sErr := <-syncDone:
+		if sErr != nil {
+			t.Fatalf("SyncEmbeddings failed: %v", sErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SyncEmbeddings to finish")
+	}
+
+	// doc2 (unchanged) must have an embedding; doc1 (mutated mid-embed -> sha256 changed) must NOT get stale vector.
+	var doc2EmbCnt, doc1EmbCnt int
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM memory_embeddings e JOIN memory_chunks c ON c.chunk_id = e.chunk_id WHERE c.doc_id = ?`, doc2.Item.ID).Scan(&doc2EmbCnt)
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM memory_embeddings e JOIN memory_chunks c ON c.chunk_id = e.chunk_id WHERE c.doc_id = ?`, doc1.Item.ID).Scan(&doc1EmbCnt)
+	if doc2EmbCnt != 1 {
+		t.Fatalf("expected unchanged doc2 to have 1 embedding, got %d", doc2EmbCnt)
+	}
+	if doc1EmbCnt != 0 {
+		t.Fatalf("expected concurrently mutated doc1 to reject stale embedding write, got %d", doc1EmbCnt)
+	}
+}
+
+func TestChunkMarkdownSplitsOversizedLinesAndSyncEmbeddingsBatchFallback(t *testing.T) {
+	t.Parallel()
+
+	// 1. Oversized newline-free ASCII JSON line, CJK line, and oversized heading line must be hard-split <= 800 runes.
+	longJSON := `{"payload":"` + strings.Repeat("abcdef0123456789", 220) + `"}`
+	jsonChunks := chunkMarkdown("doc_json", longJSON, 1)
+	if len(jsonChunks) < 4 {
+		t.Fatalf("expected oversized single-line JSON to split into >= 4 chunks, got %d", len(jsonChunks))
+	}
+	var rebuilt strings.Builder
+	for _, ch := range jsonChunks {
+		if n := len([]rune(ch.text)); n == 0 || n > 800 {
+			t.Fatalf("chunk %s rune len = %d, want 1..800", ch.chunkID, n)
+		}
+		rebuilt.WriteString(ch.text)
+	}
+	if rebuilt.String() != longJSON {
+		t.Fatalf("split chunks lost content: got len %d want %d", len(rebuilt.String()), len(longJSON))
+	}
+
+	longCJK := strings.Repeat("记忆系统分块测试", 320) // 2560 CJK runes, zero whitespace/newlines
+	cjkChunks := chunkMarkdown("doc_cjk", longCJK, 1)
+	if len(cjkChunks) < 4 {
+		t.Fatalf("expected oversized single-line CJK to split into >= 4 chunks, got %d", len(cjkChunks))
+	}
+	for _, ch := range cjkChunks {
+		if n := len([]rune(ch.text)); n == 0 || n > 800 {
+			t.Fatalf("CJK chunk %s rune len = %d, want 1..800", ch.chunkID, n)
+		}
+	}
+
+	longHeading := "# " + strings.Repeat("H", 2000)
+	headChunks := chunkMarkdown("doc_head", longHeading, 1)
+	if len(headChunks) < 3 {
+		t.Fatalf("expected oversized heading line to split into >= 3 chunks, got %d", len(headChunks))
+	}
+	for _, ch := range headChunks {
+		if n := len([]rune(ch.text)); n == 0 || n > 800 {
+			t.Fatalf("heading chunk %s rune len = %d, want 1..800", ch.chunkID, n)
+		}
+		if len([]rune(ch.heading)) > 200 {
+			t.Fatalf("expected heading metadata capped <= 200 runes, got %d", len([]rune(ch.heading)))
+		}
+	}
+
+	// 2. One poisoned chunk inside batch 1 must NOT starve the remaining chunks in batch 1 or batch 2.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		for _, in := range req.Input {
+			if strings.Contains(in, "POISON_CHUNK") {
+				http.Error(w, "token limit exceeded", http.StatusBadRequest)
+				return
+			}
+		}
+		type emb struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		out := make([]emb, len(req.Input))
+		for i := range req.Input {
+			out[i] = emb{Index: i, Embedding: []float32{0.3, 0.7, 0.1}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": out})
+	}))
+	defer srv.Close()
+
+	ms, st, _ := newTestStore(t, Config{
+		Semantic: EmbeddingConfig{
+			Enabled: true,
+			BaseURL: srv.URL,
+			Model:   "mock-fallback-v1",
+		},
+	})
+	ctx := context.Background()
+
+	// Seed 35 docs (> embeddingBatchSize=32 so we span 2 batches), with one bad chunk.
+	const totalDocs = 35
+	for i := 0; i < totalDocs; i++ {
+		body := fmt.Sprintf("Valid memory item number %02d for batch fallback testing.", i)
+		if i == 1 {
+			body = "POISON_CHUNK triggers HTTP 400 from embedding backend."
+		}
+		if _, err := ms.Save(ctx, SaveReq{
+			Scope: ScopeGlobal, Kind: KindFact,
+			Title: fmt.Sprintf("Item %02d", i),
+			Text:  body,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	embedded, err := ms.SyncEmbeddings(ctx)
+	if err == nil {
+		t.Fatal("expected SyncEmbeddings to report error from the single poisoned chunk")
+	}
+	if embedded != totalDocs-1 {
+		t.Fatalf("expected %d healthy chunks embedded across both batches despite 1 poisoned chunk, got %d", totalDocs-1, embedded)
+	}
+	if dbEmbs := fmtDocCountQuery(st.DB(), ctx, "memory_embeddings"); dbEmbs != totalDocs-1 {
+		t.Fatalf("expected %d embeddings persisted in SQLite, got %d", totalDocs-1, dbEmbs)
 	}
 }

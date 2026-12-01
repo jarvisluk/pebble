@@ -155,14 +155,15 @@ func (h *Hub) ActiveDesktopTarget() ActiveDesktopTarget {
 // or a connected remote node (with optional virtual slot). Non-local targets expire after ttl.
 func (h *Hub) SetActiveDesktopTarget(target string, ttl time.Duration) (ActiveDesktopTarget, error) {
 	spec := desktop.ParseTarget(target)
-	if spec.IsLocal() && !spec.IsVirtualSlot() {
+	selfHostID := h.HostID()
+	if spec.IsLocalFor(selfHostID) && !spec.IsVirtualSlot() {
 		h.desktopTargetMu.Lock()
 		snap := h.resetActiveDesktopTargetLocked()
 		h.desktopTargetMu.Unlock()
 		h.broadcast(Event{Type: "desktop_target", Payload: snap})
 		return snap, nil
 	}
-	if spec.IsLocal() && spec.IsVirtualSlot() {
+	if spec.IsLocalFor(selfHostID) && spec.IsVirtualSlot() {
 		if h.localDeskPool == nil || !h.localDeskPool.VirtualSupported() {
 			return ActiveDesktopTarget{}, errors.New("this host does not support dedicated virtual screens (Linux only)")
 		}
@@ -324,7 +325,7 @@ func (h *Hub) botBrowserEnv(bot config.BotConfig) map[string]string {
 	}
 	if strings.TrimSpace(bot.DesktopTarget) != "" && h.localDeskPool != nil {
 		spec := desktop.ParseTarget(bot.DesktopTarget)
-		if spec.IsLocal() && spec.IsVirtualSlot() {
+		if spec.IsLocalFor(h.HostID()) && spec.IsVirtualSlot() {
 			for _, kv := range h.localDeskPool.SlotEnv(spec.VirtualSlot) {
 				if k, v, ok := strings.Cut(kv, "="); ok && v != "" {
 					if _, exists := bot.Env[k]; !exists {
@@ -350,7 +351,7 @@ func (h *Hub) GetBotBrowserInfo(botID string) (session string, isolated bool, bo
 	isolated = bot.EffectiveBrowserMode() == "isolated"
 	if strings.TrimSpace(bot.DesktopTarget) != "" {
 		spec := desktop.ParseTarget(bot.DesktopTarget)
-		if !spec.IsLocal() {
+		if !spec.IsLocalFor(h.HostID()) {
 			boundNodeID = spec.NodeID
 			boundSlot = spec.VirtualSlot
 		}
@@ -373,13 +374,15 @@ func closeBotBrowserSession(botID string) {
 
 // ActiveDesktopTaskBot returns the bot ID currently running a computer-use worker on target, if any.
 func (h *Hub) ActiveDesktopTaskBot(target string) string {
-	t := desktop.NormalizeTarget(target)
+	selfHostID := h.HostID()
+	key := desktop.CanonicalTarget(target, selfHostID)
+	spec := desktop.ParseTarget(target)
 	h.desktopTaskMu.Lock()
 	defer h.desktopTaskMu.Unlock()
-	if id := h.activeDesktopTasks[t]; id != "" {
+	if id := h.activeDesktopTasks[key]; id != "" {
 		return id
 	}
-	if t != "local" && t != "" {
+	if !spec.IsLocalFor(selfHostID) && strings.TrimSpace(target) != "" {
 		return h.activeDesktopTasks["_default"]
 	}
 	return ""
@@ -406,16 +409,17 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 	}
 	selfHostID := h.HostID()
 	spec := desktop.ParseTarget(target)
+	lockKey := desktop.CanonicalTarget(target, selfHostID)
 	if !spec.IsLocalFor(selfHostID) {
 		h.touchActiveDesktopTarget(spec.HostKey())
 	}
 
 	h.desktopTaskMu.Lock()
-	if holder := h.activeDesktopTasks[target]; holder != "" {
+	if holder := h.activeDesktopTasks[lockKey]; holder != "" {
 		h.desktopTaskMu.Unlock()
 		return nil, fmt.Errorf("%w (%s, held by bot %q)", ErrDesktopTaskBusy, target, holder)
 	}
-	h.activeDesktopTasks[target] = botID
+	h.activeDesktopTasks[lockKey] = botID
 	h.desktopTaskMu.Unlock()
 	if h.desktop != nil {
 		h.desktop.BeginAITask(target, botID, h.BotName(botID), "", selfHostID)
@@ -425,8 +429,8 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 			h.desktop.EndAITask(target, "")
 		}
 		h.desktopTaskMu.Lock()
-		if h.activeDesktopTasks[target] == botID {
-			delete(h.activeDesktopTasks, target)
+		if h.activeDesktopTasks[lockKey] == botID {
+			delete(h.activeDesktopTasks, lockKey)
 		}
 		h.desktopTaskMu.Unlock()
 	}()
@@ -512,6 +516,7 @@ func (h *Hub) RunDesktopTask(ctx context.Context, req DesktopTaskRequest) (*harn
 	finished, waitErr := h.WaitTask(ctx, task.ID)
 	if waitErr != nil {
 		_, _ = h.CancelTask(task.ID)
+		h.waitTaskRunStopped(task.ID, 3*time.Second)
 		return &harness.TurnResult{BotID: botID}, waitErr
 	}
 	res := &harness.TurnResult{

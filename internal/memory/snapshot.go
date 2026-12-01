@@ -23,7 +23,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, opts SnapshotOpts) (string, e
 		return "", nil
 	}
 	if s.db != nil {
-		_, _ = s.SyncFromDisk(ctx)
+		_ = s.ensureSynced(ctx)
 	}
 
 	cfg, _ := s.runtimeConfig()
@@ -120,8 +120,11 @@ func (s *Store) BuildSnapshot(ctx context.Context, opts SnapshotOpts) (string, e
 }
 
 func (s *Store) readSharedUserMD() string {
-	p := filepath.Join(s.workspacesDir, "_shared", "USER.md")
-	raw, err := os.ReadFile(p)
+	safeAbs, _, err := s.resolveSafeReadPath("_shared/USER.md", ScopeGlobal, "")
+	if err != nil {
+		return ""
+	}
+	raw, err := os.ReadFile(safeAbs)
 	if err != nil {
 		return ""
 	}
@@ -152,7 +155,7 @@ func (s *Store) renderBotSnapshotSection(ctx context.Context, botID string) stri
 }
 
 func (s *Store) summarizeActiveItemsForSnapshot(ctx context.Context, scope, botID string, omitImportedGlobal bool) string {
-	if s.db == nil {
+	if s.readerDB() == nil {
 		return ""
 	}
 	where := []string{"doc_type = ?", "scope = ?", "status = ?"}
@@ -165,7 +168,7 @@ func (s *Store) summarizeActiveItemsForSnapshot(ctx context.Context, scope, botI
 		where = append(where, "source_author NOT IN (?, ?)")
 		args = append(args, AuthorImport, AuthorMagpieImport)
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readerDB().QueryContext(ctx, `
 		SELECT doc_id, kind, title, pin
 		FROM memory_docs
 		WHERE `+strings.Join(where, " AND ")+`
@@ -194,10 +197,10 @@ func (s *Store) summarizeActiveItemsForSnapshot(ctx context.Context, scope, botI
 }
 
 func (s *Store) filterImportedGlobalLines(ctx context.Context, content string) string {
-	if s.db == nil || strings.TrimSpace(content) == "" {
+	if s.readerDB() == nil || strings.TrimSpace(content) == "" {
 		return content
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readerDB().QueryContext(ctx, `
 		SELECT doc_id, path, title
 		FROM memory_docs
 		WHERE doc_type = ? AND scope = ? AND source_author IN (?, ?)
@@ -288,18 +291,23 @@ func (s *Store) collectRecentDailyHeadings(botID string, now time.Time) string {
 
 	type target struct {
 		label string
-		dir   string
+		owner string
+		scope string
+		botID string
 	}
 	var targets []target
 	if botID != "" && validateBotID(botID) == nil {
 		targets = append(targets, target{
 			label: botID,
-			dir:   filepath.Join(s.workspacesDir, botID, "memory", "daily"),
+			owner: botID,
+			scope: ScopeBot,
+			botID: botID,
 		})
 	}
 	targets = append(targets, target{
 		label: "global",
-		dir:   filepath.Join(s.workspacesDir, "_shared", "memory", "daily"),
+		owner: "_shared",
+		scope: ScopeGlobal,
 	})
 
 	var blocks []string
@@ -308,8 +316,12 @@ func (s *Store) collectRecentDailyHeadings(botID string, now time.Time) string {
 		sort.Strings(sortDates)
 		for i := len(sortDates) - 1; i >= 0; i-- {
 			d := sortDates[i]
-			fp := filepath.Join(tgt.dir, d+".md")
-			info, err := os.Stat(fp)
+			relPath := filepath.ToSlash(filepath.Join(tgt.owner, "memory", "daily", d+".md"))
+			safeAbs, _, err := s.resolveSafeReadPath(relPath, tgt.scope, tgt.botID)
+			if err != nil {
+				continue
+			}
+			info, err := os.Stat(safeAbs)
 			if err != nil || info.IsDir() {
 				continue
 			}
@@ -317,7 +329,7 @@ func (s *Store) collectRecentDailyHeadings(botID string, now time.Time) string {
 			if d == dateSet[2] && info.ModTime().UTC().Before(cutoff) {
 				continue
 			}
-			raw, err := os.ReadFile(fp)
+			raw, err := os.ReadFile(safeAbs)
 			if err != nil {
 				continue
 			}

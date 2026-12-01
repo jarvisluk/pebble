@@ -3,6 +3,7 @@ package state
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -139,6 +140,7 @@ type RoutineRun struct {
 
 type Store struct {
 	db                 *sql.DB
+	readDB             *sql.DB
 	dbPath             string
 	legacySessionsPath string
 	legacyMessagesDir  string
@@ -146,6 +148,9 @@ type Store struct {
 
 	closeMu sync.Mutex
 	closed  bool
+
+	hostIDMu sync.Mutex
+	hostID   string
 }
 
 // NewStore opens the SQLite state store (hub.db next to filePath when a legacy
@@ -177,7 +182,33 @@ func NewStore(filePath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate legacy state: %w", err)
 	}
+	if dbPath != ":memory:" {
+		readDB, err := openSQLiteReadOnly(dbPath)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		s.readDB = readDB
+	}
 	return s, nil
+}
+
+// reader returns the dedicated read-only WAL connection pool for file-backed
+// databases, falling back to the single writer connection for :memory: stores.
+func (s *Store) reader() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
+// ReadDB exposes the read-only SQLite connection pool (or writer handle for :memory:)
+// for derived read-heavy packages such as internal/memory.
+func (s *Store) ReadDB() *sql.DB {
+	return s.reader()
 }
 
 // DBPath returns the path to the underlying SQLite database file.
@@ -185,7 +216,7 @@ func (s *Store) DBPath() string {
 	return s.dbPath
 }
 
-// Close closes the underlying SQLite database handle.
+// Close closes the underlying SQLite database handles.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -196,10 +227,14 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
-	if s.db != nil {
-		return s.db.Close()
+	var readErr, writeErr error
+	if s.readDB != nil {
+		readErr = s.readDB.Close()
 	}
-	return nil
+	if s.db != nil {
+		writeErr = s.db.Close()
+	}
+	return errors.Join(readErr, writeErr)
 }
 
 // Keep unused os/json imports clean if not referenced directly in store.go.

@@ -34,14 +34,14 @@ func (m *Manager) handleTakeover(payload any) {
 		m.mu.Unlock()
 
 		if prevID != item.ID {
-			reason := strings.TrimSpace(item.Reason)
+			reason := compactPreview(item.Reason, 160)
 			if reason == "" {
 				reason = "Manual action required"
 			}
 			deepLink := "pebble://desktop?target=" + target
 			m.pushAlert(APSAlert{
 				Title:    "Remote desktop takeover needed",
-				Subtitle: target,
+				Subtitle: compactPreview(target, 64),
 				Body:     reason,
 			}, "time-sensitive", "takeover-"+target, deepLink, "", target, "takeover")
 
@@ -177,9 +177,9 @@ func (m *Manager) handleApprovals(payload any) {
 		if name == "" {
 			name = "Bot"
 		}
-		label := strings.TrimSpace(item.ToolName)
+		label := compactPreview(item.ToolName, 64)
 		if label == "" {
-			label = strings.TrimSpace(item.Title)
+			label = compactPreview(item.Title, 64)
 		}
 		summary := compactPreview(item.Summary, 100)
 		body := label
@@ -258,7 +258,24 @@ func (m *Manager) handleApprovals(payload any) {
 	}
 }
 
+func senderSupportsPlatform(sender Sender, platform string) bool {
+	if sender == nil {
+		return false
+	}
+	if pf, ok := sender.(PlatformFilter); ok {
+		return pf.SupportsPlatform(platform)
+	}
+	if strings.EqualFold(sender.Mode(), "direct") {
+		return isApplePlatform(platform)
+	}
+	return true
+}
+
 func (m *Manager) pushAlert(alert APSAlert, level, collapseID, deepLink, botID, target, kind string) {
+	parentCtx := m.parentContext()
+	if parentCtx.Err() != nil || m.store == nil || m.sender == nil {
+		return
+	}
 	devices, err := m.store.ListPushDevices()
 	if err != nil {
 		return
@@ -275,10 +292,13 @@ func (m *Manager) pushAlert(alert APSAlert, level, collapseID, deepLink, botID, 
 		Kind:     kind,
 	}
 	for _, d := range devices {
-		if !d.Enabled || d.PushToken == "" {
+		if parentCtx.Err() != nil {
+			return
+		}
+		if !d.Enabled || d.PushToken == "" || !senderSupportsPlatform(m.sender, d.Platform) {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 		err := m.sender.Send(ctx, SendRequest{
 			Platform:   d.Platform,
 			Env:        d.Env,
@@ -290,8 +310,8 @@ func (m *Manager) pushAlert(alert APSAlert, level, collapseID, deepLink, botID, 
 			Payload:    payload,
 		})
 		cancel()
-		if errors.Is(err, ErrInvalidToken) {
-			_ = m.store.ClearInvalidPushToken(d.DeviceID, "push", "")
+		if errors.Is(err, ErrInvalidToken) && parentCtx.Err() == nil {
+			_ = m.store.ClearInvalidPushToken(d.DeviceID, "push", "", d.PushToken)
 		}
 	}
 }
@@ -312,13 +332,20 @@ func (m *Manager) pushDesktopActivity(activityKey, target, event string, stateVa
 }
 
 func (m *Manager) pushLiveActivity(activityKey string, attrs LiveActivityAttributes, event string, stateVal LiveActivityContentState) {
+	parentCtx := m.parentContext()
+	if parentCtx.Err() != nil || m.store == nil || m.sender == nil {
+		return
+	}
 	devices, err := m.store.ListPushDevices()
 	if err != nil {
 		return
 	}
 	nowUnix := time.Now().Unix()
 	for _, d := range devices {
-		if !d.Enabled || d.Platform != "ios" {
+		if parentCtx.Err() != nil {
+			return
+		}
+		if !d.Enabled || d.Platform != "ios" || !senderSupportsPlatform(m.sender, d.Platform) {
 			continue
 		}
 		actToken := d.ActivityTokens[activityKey]
@@ -326,11 +353,17 @@ func (m *Manager) pushLiveActivity(activityKey string, attrs LiveActivityAttribu
 		token := actToken
 		tokenField := "activity"
 
-		if token == "" {
-			if event == "end" || d.LiveActivityStartToken == "" {
+		if token != "" {
+			// Activity update tokens only accept event="update" or "end", never "start".
+			if sendEvent == "start" {
+				sendEvent = "update"
+			}
+		} else {
+			// Only perform Push-to-Start on an explicit "start" lifecycle transition,
+			// never on periodic "update" (e.g. 3s tool_use) or "end" events.
+			if event != "start" || d.LiveActivityStartToken == "" {
 				continue
 			}
-			// Push-to-Start when no active activity token is registered yet.
 			sendEvent = "start"
 			token = d.LiveActivityStartToken
 			tokenField = "start"
@@ -349,7 +382,7 @@ func (m *Manager) pushLiveActivity(activityKey string, attrs LiveActivityAttribu
 			aps.DismissalDate = nowUnix + dismissAfterSeconds
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 		err := m.sender.Send(ctx, SendRequest{
 			Platform: d.Platform,
 			Env:      d.Env,
@@ -365,8 +398,8 @@ func (m *Manager) pushLiveActivity(activityKey string, attrs LiveActivityAttribu
 			},
 		})
 		cancel()
-		if errors.Is(err, ErrInvalidToken) {
-			_ = m.store.ClearInvalidPushToken(d.DeviceID, tokenField, activityKey)
+		if errors.Is(err, ErrInvalidToken) && parentCtx.Err() == nil {
+			_ = m.store.ClearInvalidPushToken(d.DeviceID, tokenField, activityKey, token)
 		}
 	}
 }

@@ -5,7 +5,6 @@ struct MacSetupView: View {
     @Environment(HubStore.self) private var hub
     @Environment(DesktopHostManager.self) private var host
     @Environment(\.palette) private var p
-    @Environment(\.openURL) private var openURL
 
     @State private var remoteExpanded = false
     @State private var remoteLink = ""
@@ -253,11 +252,11 @@ struct MacSetupView: View {
                 }
                 .buttonStyle(.plain)
             }
-        } else if state == "needs_login", let auth = ts?.authUrl, let url = URL(string: auth) {
+        } else if state == "needs_login", let auth = ts?.authUrl, let url = validatedExternalWebURL(auth) {
             HStack {
                 Text(hub.t("tsNeedsLogin")).font(.system(size: AppFont.secondary))
                 Spacer()
-                Button(hub.t("tsOpenLogin")) { openURL(url) }
+                Button(hub.t("tsOpenLogin")) { openExternalURL(url) }
                     .buttonStyle(.borderedProminent).controlSize(.small)
             }
         } else if state == "starting" || host.tsBinding {

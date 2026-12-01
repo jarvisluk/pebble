@@ -5,12 +5,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -36,46 +38,69 @@ import (
 
 // Main runs a pebble command; args excludes the program name.
 func Main(args []string) {
+	cwd, _ := os.Getwd()
+	if code := runMain(args, cwd, os.Stdin, os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runMain(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) < 1 {
-		printUsage()
-		os.Exit(1)
+		fmt.Fprintln(stdout, usageText())
+		return 1
 	}
 
 	sub := args[0]
+	if sub == "help" || sub == "-h" || sub == "--help" {
+		fmt.Fprintln(stdout, usageText())
+		return 0
+	}
 	if sub == "version" || sub == "--version" || sub == "-v" {
-		runVersion(args[1:])
-		return
+		return runVersion(args[1:], stdout, stderr)
 	}
 	if sub == "mcp" {
-		runMCP(args[1:])
-		return
+		return runMCP(args[1:], cwd, stdin, stdout, stderr)
 	}
 	if sub == "connect" {
 		runConnect(args[1:])
-		return
+		return 0
 	}
 	if sub == "host-daemon" {
 		runHostDaemon(args[1:])
-		return
+		return 0
 	}
 	switch sub {
 	case "bot", "stage", "settings", "session", "cache", "routine", "task", "ripple", "memory", "node", "desktop", "update":
-		cwd, _ := os.Getwd()
-		os.Exit(runCommand(context.Background(), args, cwd, os.Stdout, os.Stderr))
+		return runCommand(context.Background(), args, cwd, stdout, stderr)
+	case "serve", "chat", "status":
+		// Validated before flag parsing and load() so unknown subcommands never mutate CWD.
+	default:
+		fmt.Fprintf(stderr, "unknown command: %s\n", sub)
+		fmt.Fprintln(stdout, usageText())
+		return 1
 	}
 
-	fs := flag.NewFlagSet(sub, flag.ExitOnError)
+	fs := flag.NewFlagSet(sub, flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	cfgFlag := fs.String("config", "", "path to bots.json config file")
 	var autoDesktop *bool
 	if sub == "serve" {
 		autoDesktop = fs.Bool("auto-desktop", false, "auto install headless Linux virtual desktop dependencies if missing")
 	}
-	_ = fs.Parse(args[1:])
+	if err := fs.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 	rest := fs.Args()
 
-	cwd, err := os.Getwd()
-	if err != nil {
-		log.Fatalf("getwd: %v", err)
+	if cwd == "" {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			log.Fatalf("getwd: %v", err)
+		}
 	}
 
 	h, cfgPath, err := load(cwd, *cfgFlag)
@@ -111,11 +136,8 @@ func Main(args []string) {
 	case "status":
 		defer h.Close()
 		runStatus(h, cfgPath)
-	default:
-		h.Close()
-		printUsage()
-		os.Exit(1)
 	}
+	return 0
 }
 
 func usageText() string {
@@ -144,13 +166,21 @@ func printUsage() {
 	fmt.Println(usageText())
 }
 
-func runVersion(args []string) {
-	fs := flag.NewFlagSet("version", flag.ExitOnError)
+func runVersion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	jsonFlag := fs.Bool("json", false, "output version info as JSON")
-	_ = fs.Parse(args)
-	if err := writeVersion(os.Stdout, *jsonFlag); err != nil {
-		log.Fatal(err)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
 	}
+	if err := writeVersion(stdout, *jsonFlag); err != nil {
+		fmt.Fprintf(stderr, "version error: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func writeVersion(w io.Writer, jsonOut bool) error {
@@ -212,6 +242,72 @@ func runHostDaemon(args []string) {
 	}
 }
 
+func isLoopbackHost(hostport string) bool {
+	host := strings.TrimSpace(hostport)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.ToLower(host)
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func requireLoopbackHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"invalid host"}`))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func newConnectProxyHandler(tr http.RoundTripper) http.Handler {
+	rp := &httputil.ReverseProxy{
+		Transport:     tr,
+		FlushInterval: -1,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = pr.In.Host
+			pr.Out.Host = pr.In.Host
+		},
+	}
+	return requireLoopbackHost(rp)
+}
+
+func serveConnectProxy(ctx context.Context, ln net.Listener, tr http.RoundTripper) error {
+	srv := &http.Server{
+		Handler:           newConnectProxyHandler(tr),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+	select {
+	case <-ctx.Done():
+		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(sctx); err != nil {
+			_ = srv.Close()
+		}
+		<-errCh
+		return ctx.Err()
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return ctx.Err()
+		}
+		return err
+	}
+}
+
 func runConnect(args []string) {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	listen := fs.String("listen", "127.0.0.1:3790", "local address to serve the remote Pebble hub on")
@@ -225,26 +321,18 @@ func runConnect(args []string) {
 		os.Exit(1)
 	}
 	link, linkTok := tunnel.ExtractTokenFromLink(fs.Arg(0))
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	log.Printf("[tailcat] connecting...")
-	if !*asNode {
-		err := tunnel.Forward(ctx, link, *listen, func(u string) { log.Printf("[tailcat] connected: open %s", u) })
-		if err != nil && ctx.Err() == nil {
-			log.Fatalf("%v", err)
-		}
-		return
-	}
-
 	if _, _, err := tunnel.ParseLink(link); err != nil {
 		log.Fatal(err)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	log.Printf("[tailcat] connecting...")
+
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer ln.Close()
-	go func() { <-ctx.Done(); ln.Close() }()
 
 	dial, closeClient, err := tunnel.Connect(ctx, link)
 	if err != nil {
@@ -252,31 +340,36 @@ func runConnect(args []string) {
 	}
 	defer closeClient()
 
-	tok := strings.TrimSpace(*token)
-	if tok == "" {
-		tok = config.LookupEnv("PEBBLE_API_TOKEN", "BOT_HUB_API_TOKEN")
-	}
-	if tok == "" {
-		tok = linkTok
-	}
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) { return dial(dctx) },
 	}
 	defer tr.CloseIdleConnections()
 
-	agent := node.NewAgent(node.AgentOptions{
-		NodeID:      *nodeID,
-		BaseURL:     "http://" + ln.Addr().String(),
-		Token:       tok,
-		Permissions: node.ValidPerms(strings.Split(*perms, ",")),
-		Enabled:     true,
-		HTTPClient:  &http.Client{Transport: tr},
-		OnState:     nil,
-	})
-	defer agent.Close()
-	st := agent.Status()
-	log.Printf("[tailcat] connected: open http://%s (node=%s perms=%v)", ln.Addr().String(), st.NodeID, st.Permissions)
-	if err := tunnel.ServeForward(ctx, ln, dial); err != nil && ctx.Err() == nil {
+	if *asNode {
+		tok := strings.TrimSpace(*token)
+		if tok == "" {
+			tok = config.LookupEnv("PEBBLE_API_TOKEN", "BOT_HUB_API_TOKEN")
+		}
+		if tok == "" {
+			tok = linkTok
+		}
+		agent := node.NewAgent(node.AgentOptions{
+			NodeID:      *nodeID,
+			BaseURL:     "http://" + ln.Addr().String(),
+			Token:       tok,
+			Permissions: node.ValidPerms(strings.Split(*perms, ",")),
+			Enabled:     true,
+			HTTPClient:  &http.Client{Transport: tr},
+			OnState:     nil,
+		})
+		defer agent.Close()
+		st := agent.Status()
+		log.Printf("[tailcat] connected: open http://%s (node=%s perms=%v)", ln.Addr().String(), st.NodeID, st.Permissions)
+	} else {
+		log.Printf("[tailcat] connected: open http://%s", ln.Addr().String())
+	}
+
+	if err := serveConnectProxy(ctx, ln, tr); err != nil && ctx.Err() == nil {
 		log.Fatalf("%v", err)
 	}
 }
@@ -304,21 +397,30 @@ func parseMCPServerOptions(args []string, cwd string, errOut io.Writer) (mcp.Ser
 	}, nil
 }
 
-func runMCP(args []string) {
-	cwd, _ := os.Getwd()
-	opts, err := parseMCPServerOptions(args, cwd, os.Stderr)
+func runMCPWithContext(ctx context.Context, args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
+	opts, err := parseMCPServerOptions(args, cwd, stderr)
 	if err != nil {
-		if err == flag.ErrHelp {
-			os.Exit(0)
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
 		}
-		os.Exit(2)
+		return 2
 	}
 
 	srv := mcp.NewServerWithOptions(opts)
-	if err := srv.ServeStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
-		fmt.Fprintf(os.Stderr, "mcp server error: %v\n", err)
-		os.Exit(1)
+	if err := srv.ServeStdio(ctx, stdin, stdout); err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "mcp server error: %v\n", err)
+		return 1
 	}
+	return 0
+}
+
+func runMCP(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runMCPWithContext(ctx, args, cwd, stdin, stdout, stderr)
 }
 
 func load(root, cfgFlag string) (*hub.Hub, string, error) {

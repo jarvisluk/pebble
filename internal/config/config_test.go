@@ -248,17 +248,22 @@ func TestEnsureStarterConfig(t *testing.T) {
 
 func TestScheduleConfigNormalizationAndValidation(t *testing.T) {
 	t.Setenv("TEST_ROUTINE_MODEL", "openai/gpt-4o-mini")
+	t.Setenv("TEST_API_SECRET", "top-secret-token")
 
 	root := t.TempDir()
 	cfg := &HubConfig{ProjectRoot: root}
 	bot := BotConfig{
-		ID: "assistant",
+		ID:    "assistant",
+		Model: "${TEST_API_SECRET}",
+		Env:   map[string]string{"LEAK": "${TEST_API_SECRET}"},
 		Schedules: []ScheduleConfig{
 			{
-				Name:    "Morning Brief",
-				DailyAt: "09:00",
-				Prompt:  "summarize todo",
-				Model:   "${TEST_ROUTINE_MODEL}",
+				Name:          "Morning Brief",
+				DailyAt:       "09:00",
+				Prompt:        "summarize todo",
+				Model:         "${TEST_ROUTINE_MODEL}",
+				WebhookSecret: "${TEST_API_SECRET}",
+				WebhookURL:    "https://example.com/${TEST_API_SECRET}",
 			},
 			{
 				Name:         "晨间简报",
@@ -274,13 +279,23 @@ func TestScheduleConfigNormalizationAndValidation(t *testing.T) {
 			},
 		},
 	}
+	// Exported NormalizeBot / NormalizeSchedules are used on API-submitted payloads and MUST NOT expand ${VAR}.
 	NormalizeBot(&bot, cfg)
 
+	if bot.Model != "${TEST_API_SECRET}" {
+		t.Fatalf("NormalizeBot must not expand bot.Model env var, got %q", bot.Model)
+	}
+	if bot.Env["LEAK"] != "${TEST_API_SECRET}" {
+		t.Fatalf("NormalizeBot must not expand bot.Env env var, got %q", bot.Env["LEAK"])
+	}
 	if bot.Schedules[0].ID != "morning-brief" {
 		t.Fatalf("expected slugified ID morning-brief, got %q", bot.Schedules[0].ID)
 	}
-	if bot.Schedules[0].Model != "openai/gpt-4o-mini" {
-		t.Fatalf("expected expanded Model, got %q", bot.Schedules[0].Model)
+	if bot.Schedules[0].Model != "${TEST_ROUTINE_MODEL}" {
+		t.Fatalf("NormalizeSchedules must not expand Model, got %q", bot.Schedules[0].Model)
+	}
+	if bot.Schedules[0].WebhookSecret != "${TEST_API_SECRET}" || bot.Schedules[0].WebhookURL != "https://example.com/${TEST_API_SECRET}" {
+		t.Fatalf("NormalizeSchedules must not expand WebhookSecret/WebhookURL, got %q / %q", bot.Schedules[0].WebhookSecret, bot.Schedules[0].WebhookURL)
 	}
 	if bot.Schedules[0].MainDelivery != RoutineDeliveryReceipt {
 		t.Fatalf("expected default MainDelivery receipt, got %q", bot.Schedules[0].MainDelivery)
@@ -292,6 +307,24 @@ func TestScheduleConfigNormalizationAndValidation(t *testing.T) {
 		if err := s.Validate(); err != nil {
 			t.Fatalf("schedule %d unexpectedly invalid: %v", i, err)
 		}
+	}
+
+	// Loading from local config/bots.json on disk still expands ${VAR} references.
+	cfgDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	diskCfg := `{"bots":[{"id":"assistant","schedules":[{"name":"Morning Brief","dailyAt":"09:00","prompt":"hi","model":"${TEST_ROUTINE_MODEL}"}]}]}`
+	cfgPath := filepath.Join(cfgDir, "bots.json")
+	if err := os.WriteFile(cfgPath, []byte(diskCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, err := Load(root, cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Bots[0].Schedules[0].Model != "openai/gpt-4o-mini" {
+		t.Fatalf("Load should expand disk schedule Model, got %q", loaded.Bots[0].Schedules[0].Model)
 	}
 
 	invalid := []ScheduleConfig{
@@ -717,8 +750,30 @@ func TestLegacyMigrationLookupEnvAndResolveBinary(t *testing.T) {
 	if _, hasLegacy := ocDoc.MCP.Servers["bot-hub"]; hasLegacy {
 		t.Fatalf("expected legacy bot-hub key deleted from opencode.json:\n%s", ocRaw)
 	}
-	if ocDoc.MCP.Servers["pebble"].Environment["PEBBLE_API_TOKEN"] != "tok-mig" {
-		t.Fatalf("expected pebble server with PEBBLE_API_TOKEN in opencode.json:\n%s", ocRaw)
+	if _, hasPebble := ocDoc.MCP.Servers["pebble"]; !hasPebble {
+		t.Fatalf("expected pebble server in opencode.json:\n%s", ocRaw)
+	}
+	if gotTok := ocDoc.MCP.Servers["pebble"].Environment["PEBBLE_API_TOKEN"]; gotTok != "" {
+		t.Fatalf("opencode.json must NOT contain master apiToken on config.Load, got %q:\n%s", gotTok, ocRaw)
+	}
+	wsCtx, ok := ReadWorkspaceContext(ws)
+	if !ok || wsCtx.BotID != "ops" || wsCtx.APIToken != "" {
+		t.Fatalf("expected .pebble/context.json without master apiToken, got ok=%v ctx=%+v", ok, wsCtx)
+	}
+	// Hub-issued bot-scoped pbl_s_ token IS accepted by EnsureOpenCodeMCPConfig, while raw master tokens are rejected.
+	if err := EnsureOpenCodeMCPConfig(&BotConfig{ID: "ops", Workspace: ws}, &HubConfig{ProjectRoot: root, HTTP: HTTPConfig{Host: "127.0.0.1", Port: 3789, APIToken: "tok-mig"}}, "tok-mig"); err != nil {
+		t.Fatal(err)
+	}
+	ocRawMasterAttempt, _ := os.ReadFile(filepath.Join(ws, "opencode.json"))
+	if strings.Contains(string(ocRawMasterAttempt), "tok-mig") {
+		t.Fatalf("EnsureOpenCodeMCPConfig must refuse non-scoped master token:\n%s", ocRawMasterAttempt)
+	}
+	if err := EnsureOpenCodeMCPConfig(&BotConfig{ID: "ops", Workspace: ws}, &HubConfig{ProjectRoot: root, HTTP: HTTPConfig{Host: "127.0.0.1", Port: 3789, APIToken: "tok-mig"}}, ScopedTokenPrefix+"botscoped123"); err != nil {
+		t.Fatal(err)
+	}
+	ocRawScoped, _ := os.ReadFile(filepath.Join(ws, "opencode.json"))
+	if !strings.Contains(string(ocRawScoped), ScopedTokenPrefix+"botscoped123") || strings.Contains(string(ocRawScoped), "tok-mig") {
+		t.Fatalf("expected hub-issued scoped token in opencode.json without master token:\n%s", ocRawScoped)
 	}
 	if _, hasCustom := ocDoc.MCP.Servers["custom"]; !hasCustom {
 		t.Fatalf("expected custom server preserved in opencode.json:\n%s", ocRaw)

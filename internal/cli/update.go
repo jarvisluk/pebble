@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -94,29 +95,53 @@ func resolveUpdateStateDir(co connOpts, cwd string) string {
 	return filepath.Join(cwd, "state")
 }
 
+var cliUpdateAllowPrivateHostsForTest bool
+
 func newCLIUpdateManager(co connOpts, cwd string) *update.Manager {
 	return update.NewManager(update.Options{
-		StateDir:       resolveUpdateStateDir(co, cwd),
-		CurrentVersion: protocol.AppVersion,
+		StateDir:          resolveUpdateStateDir(co, cwd),
+		CurrentVersion:    protocol.AppVersion,
+		AllowPrivateHosts: cliUpdateAllowPrivateHostsForTest,
 	})
 }
 
-func syncUpdateConfigToRunningHub(ctx context.Context, co connOpts, cwd string, patch update.ConfigPatch) (*update.Status, bool) {
-	if strings.TrimSpace(os.Getenv("PEBBLE_UPDATE_STATE_DIR")) != "" {
-		return nil, false
+func isHubAuthOrPermissionError(err error) bool {
+	var httpErr *pebbleapi.HTTPStatusError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden
+	}
+	return false
+}
+
+func requireAdminUpdateClient(c *pebbleapi.Client, subcmd string) error {
+	if err := c.Check(pebbleapi.CapUpdate, "update"); err != nil {
+		return err
+	}
+	if c.Policy().ScopedToken {
+		return fmt.Errorf("update %s requires admin credentials (scoped bot tokens cannot run offline or hub update commands)", subcmd)
+	}
+	return nil
+}
+
+func syncUpdateConfigToRunningHub(ctx context.Context, co connOpts, cwd string, patch update.ConfigPatch) (*update.Status, bool, error) {
+	if strings.TrimSpace(os.Getenv("PEBBLE_UPDATE_STATE_DIR")) != "" && strings.TrimSpace(co.hubURL) == "" {
+		return nil, false, nil
 	}
 	c := resolveClient(co, cwd)
 	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	body, err := c.PatchUpdateConfig(sctx, patch)
 	if err != nil {
-		return nil, false
+		if isHubAuthOrPermissionError(err) {
+			return nil, false, err
+		}
+		return nil, false, nil
 	}
 	var st update.Status
 	if json.Unmarshal(body, &st) != nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return &st, true
+	return &st, true, nil
 }
 
 func runUpdateCheckCmd(ctx context.Context, args []string, cwd string, stdout, stderr io.Writer) error {
@@ -128,7 +153,7 @@ func runUpdateCheckCmd(ctx context.Context, args []string, cwd string, stdout, s
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if err := resolveClient(co, cwd).Check(pebbleapi.CapUpdate, "update"); err != nil {
+	if err := requireAdminUpdateClient(resolveClient(co, cwd), "check"); err != nil {
 		return err
 	}
 	if c := strings.ToLower(strings.TrimSpace(*ch)); c != "" && c != update.ChannelStable && c != update.ChannelPrerelease {
@@ -136,6 +161,9 @@ func runUpdateCheckCmd(ctx context.Context, args []string, cwd string, stdout, s
 	}
 	if _, err := update.ValidateProxyURL(*proxy); err != nil {
 		return err
+	}
+	if _, _, authErr := fetchRunningHubUpdateStatus(ctx, co, cwd); authErr != nil {
+		return authErr
 	}
 
 	mgr := newCLIUpdateManager(co, cwd)
@@ -183,7 +211,7 @@ func runUpdateAutoCmd(ctx context.Context, args []string, cwd string, stdout, st
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if err := resolveClient(co, cwd).Check(pebbleapi.CapUpdate, "update"); err != nil {
+	if err := requireAdminUpdateClient(resolveClient(co, cwd), "auto"); err != nil {
 		return err
 	}
 	pos := fs.Args()
@@ -210,19 +238,31 @@ func runUpdateAutoCmd(ctx context.Context, args []string, cwd string, stdout, st
 		}
 	}
 
-	mgr := newCLIUpdateManager(co, cwd)
 	var st update.Status
 	if hasPatch {
-		var err error
-		st, err = mgr.UpdateConfig(patch)
-		if err != nil {
-			return err
+		synced, ok, authErr := syncUpdateConfigToRunningHub(ctx, co, cwd, patch)
+		if authErr != nil {
+			return authErr
 		}
-		if synced, ok := syncUpdateConfigToRunningHub(ctx, co, cwd, patch); ok {
+		if ok {
 			st = *synced
+		} else {
+			var err error
+			st, err = newCLIUpdateManager(co, cwd).UpdateConfig(patch)
+			if err != nil {
+				return err
+			}
 		}
 	} else {
-		st = mgr.Status()
+		live, ok, authErr := fetchRunningHubUpdateStatus(ctx, co, cwd)
+		if authErr != nil {
+			return authErr
+		}
+		if ok {
+			st = *live
+		} else {
+			st = newCLIUpdateManager(co, cwd).Status()
+		}
 	}
 
 	if *jsonOut {
@@ -245,7 +285,7 @@ func runUpdateChannelCmd(ctx context.Context, args []string, cwd string, stdout,
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if err := resolveClient(co, cwd).Check(pebbleapi.CapUpdate, "update"); err != nil {
+	if err := requireAdminUpdateClient(resolveClient(co, cwd), "channel"); err != nil {
 		return err
 	}
 	pos := fs.Args()
@@ -253,21 +293,33 @@ func runUpdateChannelCmd(ctx context.Context, args []string, cwd string, stdout,
 		return errors.New("usage: pebble update channel [stable|prerelease]")
 	}
 
-	mgr := newCLIUpdateManager(co, cwd)
 	var st update.Status
 	if len(pos) == 1 {
 		ch := strings.ToLower(strings.TrimSpace(pos[0]))
 		patch := update.ConfigPatch{Channel: &ch}
-		var err error
-		st, err = mgr.UpdateConfig(patch)
-		if err != nil {
-			return err
+		synced, ok, authErr := syncUpdateConfigToRunningHub(ctx, co, cwd, patch)
+		if authErr != nil {
+			return authErr
 		}
-		if synced, ok := syncUpdateConfigToRunningHub(ctx, co, cwd, patch); ok {
+		if ok {
 			st = *synced
+		} else {
+			var err error
+			st, err = newCLIUpdateManager(co, cwd).UpdateConfig(patch)
+			if err != nil {
+				return err
+			}
 		}
 	} else {
-		st = mgr.Status()
+		live, ok, authErr := fetchRunningHubUpdateStatus(ctx, co, cwd)
+		if authErr != nil {
+			return authErr
+		}
+		if ok {
+			st = *live
+		} else {
+			st = newCLIUpdateManager(co, cwd).Status()
+		}
 	}
 
 	if *jsonOut {
@@ -286,7 +338,7 @@ func runUpdateProxyCmd(ctx context.Context, args []string, cwd string, stdout, s
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if err := resolveClient(co, cwd).Check(pebbleapi.CapUpdate, "update"); err != nil {
+	if err := requireAdminUpdateClient(resolveClient(co, cwd), "proxy"); err != nil {
 		return err
 	}
 	pos := fs.Args()
@@ -294,7 +346,6 @@ func runUpdateProxyCmd(ctx context.Context, args []string, cwd string, stdout, s
 		return errors.New("usage: pebble update proxy [<url>|off]")
 	}
 
-	mgr := newCLIUpdateManager(co, cwd)
 	var st update.Status
 	if len(pos) == 1 {
 		val := strings.TrimSpace(pos[0])
@@ -302,16 +353,29 @@ func runUpdateProxyCmd(ctx context.Context, args []string, cwd string, stdout, s
 			val = ""
 		}
 		patch := update.ConfigPatch{Proxy: &val}
-		var err error
-		st, err = mgr.UpdateConfig(patch)
-		if err != nil {
-			return err
+		synced, ok, authErr := syncUpdateConfigToRunningHub(ctx, co, cwd, patch)
+		if authErr != nil {
+			return authErr
 		}
-		if synced, ok := syncUpdateConfigToRunningHub(ctx, co, cwd, patch); ok {
+		if ok {
 			st = *synced
+		} else {
+			var err error
+			st, err = newCLIUpdateManager(co, cwd).UpdateConfig(patch)
+			if err != nil {
+				return err
+			}
 		}
 	} else {
-		st = mgr.Status()
+		live, ok, authErr := fetchRunningHubUpdateStatus(ctx, co, cwd)
+		if authErr != nil {
+			return authErr
+		}
+		if ok {
+			st = *live
+		} else {
+			st = newCLIUpdateManager(co, cwd).Status()
+		}
 	}
 
 	if *jsonOut {
@@ -327,22 +391,25 @@ func runUpdateProxyCmd(ctx context.Context, args []string, cwd string, stdout, s
 	return err
 }
 
-func fetchRunningHubUpdateStatus(ctx context.Context, co connOpts, cwd string) (*update.Status, bool) {
+func fetchRunningHubUpdateStatus(ctx context.Context, co connOpts, cwd string) (*update.Status, bool, error) {
 	if strings.TrimSpace(os.Getenv("PEBBLE_UPDATE_STATE_DIR")) != "" && strings.TrimSpace(co.hubURL) == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	c := resolveClient(co, cwd)
 	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	body, err := c.GetUpdateStatus(sctx)
 	if err != nil {
-		return nil, false
+		if isHubAuthOrPermissionError(err) {
+			return nil, false, err
+		}
+		return nil, false, nil
 	}
 	var st update.Status
 	if json.Unmarshal(body, &st) != nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return &st, true
+	return &st, true, nil
 }
 
 func runUpdateStatusCmd(ctx context.Context, args []string, cwd string, stdout, stderr io.Writer) error {
@@ -352,12 +419,16 @@ func runUpdateStatusCmd(ctx context.Context, args []string, cwd string, stdout, 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if err := resolveClient(co, cwd).Check(pebbleapi.CapUpdate, "update"); err != nil {
+	if err := requireAdminUpdateClient(resolveClient(co, cwd), "status"); err != nil {
 		return err
 	}
 
 	var st update.Status
-	if live, ok := fetchRunningHubUpdateStatus(ctx, co, cwd); ok {
+	live, ok, authErr := fetchRunningHubUpdateStatus(ctx, co, cwd)
+	if authErr != nil {
+		return authErr
+	}
+	if ok {
 		st = *live
 	} else {
 		st = newCLIUpdateManager(co, cwd).Status()
@@ -447,7 +518,7 @@ func runUpdateApplyCmd(ctx context.Context, args []string, cwd string, stdout, s
 		return err
 	}
 	client := resolveClient(co, cwd)
-	if err := client.Check(pebbleapi.CapUpdate, "update"); err != nil {
+	if err := requireAdminUpdateClient(client, "apply"); err != nil {
 		return err
 	}
 	if c := strings.ToLower(strings.TrimSpace(*ch)); c != "" && c != update.ChannelStable && c != update.ChannelPrerelease {
@@ -482,7 +553,12 @@ func runUpdateApplyCmd(ctx context.Context, args []string, cwd string, stdout, s
 	effectiveNoWait := *noWait || inBotTurn
 
 	// Prefer coordinating with a running Hub so active turns/tasks drain cleanly before restart.
-	if _, hubAlive := fetchRunningHubUpdateStatus(ctx, co, cwd); hubAlive {
+	// Never treat HTTP 401/403 as hubAlive=false (fail immediately instead of falling back to offline disk apply).
+	_, hubAlive, authErr := fetchRunningHubUpdateStatus(ctx, co, cwd)
+	if authErr != nil {
+		return authErr
+	}
+	if hubAlive {
 		reqBody := map[string]any{
 			"version":         strings.TrimSpace(*version),
 			"channel":         strings.TrimSpace(*ch),
@@ -568,7 +644,10 @@ func runUpdateApplyCmd(ctx context.Context, args []string, cwd string, stdout, s
 				return ctx.Err()
 			case <-ticker.C:
 			}
-			cur, ok := fetchRunningHubUpdateStatus(ctx, co, cwd)
+			cur, ok, pollErr := fetchRunningHubUpdateStatus(ctx, co, cwd)
+			if pollErr != nil {
+				return pollErr
+			}
 			if !ok {
 				if !sawRestart {
 					sawRestart = true
@@ -653,7 +732,7 @@ func runUpdateCancelCmd(ctx context.Context, args []string, cwd string, stdout, 
 		return err
 	}
 	client := resolveClient(co, cwd)
-	if err := client.Check(pebbleapi.CapUpdate, "update"); err != nil {
+	if err := requireAdminUpdateClient(client, "cancel"); err != nil {
 		return err
 	}
 	raw, err := client.CancelUpdate(ctx)

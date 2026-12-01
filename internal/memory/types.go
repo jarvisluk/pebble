@@ -66,6 +66,7 @@ var (
 	ErrPathOutsideJail = errors.New("path is outside allowed memory directories")
 	ErrProtectedFile   = errors.New("protected workspace file cannot be modified")
 	ErrIndexTooLarge   = errors.New("memory index exceeds allowed line limit")
+	ErrDocIDCollision  = errors.New("memory doc_id collides with another owner")
 )
 
 // SecretError is a structured error returned when SecretGuard blocks a write.

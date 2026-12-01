@@ -10,8 +10,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -58,14 +61,15 @@ func TestDownloadToFileSuccessSHA256AndProgress(t *testing.T) {
 	var pcts []int
 
 	res, err := DownloadToFile(context.Background(), DownloadOptions{
-		URL:            srv.URL + "/artifact.bin",
-		DestPath:       dest,
-		UserAgent:      "TestAgent/1.0",
-		Accept:         "application/octet-stream",
-		ExpectedSHA256: strings.ToUpper(wantSHA),
-		MaxBytes:       int64(len(payload)),
-		FileMode:       0o600,
-		OnProgress:     PercentProgress(5, func(pct int) { pcts = append(pcts, pct) }),
+		URL:               srv.URL + "/artifact.bin",
+		DestPath:          dest,
+		UserAgent:         "TestAgent/1.0",
+		Accept:            "application/octet-stream",
+		ExpectedSHA256:    strings.ToUpper(wantSHA),
+		MaxBytes:          int64(len(payload)),
+		FileMode:          0o600,
+		OnProgress:        PercentProgress(5, func(pct int) { pcts = append(pcts, pct) }),
+		AllowPrivateHosts: true,
 	})
 	if err != nil {
 		t.Fatalf("DownloadToFile: %v", err)
@@ -102,9 +106,10 @@ func TestDownloadToFileChecksumMismatchIsAtomic(t *testing.T) {
 	}
 
 	_, err := DownloadToFile(context.Background(), DownloadOptions{
-		URL:            srv.URL + "/bad",
-		DestPath:       dest,
-		ExpectedSHA256: strings.Repeat("0", 64),
+		URL:               srv.URL + "/bad",
+		DestPath:          dest,
+		ExpectedSHA256:    strings.Repeat("0", 64),
+		AllowPrivateHosts: true,
 	})
 	if !errors.Is(err, ErrChecksumMismatch) || !strings.Contains(err.Error(), "sha256 mismatch") {
 		t.Fatalf("expected ErrChecksumMismatch, got %v", err)
@@ -138,9 +143,10 @@ func TestDownloadToFileMaxBytesHeaderAndStream(t *testing.T) {
 		dir := t.TempDir()
 		dest := filepath.Join(dir, "out.bin")
 		_, err := DownloadToFile(context.Background(), DownloadOptions{
-			URL:      srv.URL + p,
-			DestPath: dest,
-			MaxBytes: 512,
+			URL:               srv.URL + p,
+			DestPath:          dest,
+			MaxBytes:          512,
+			AllowPrivateHosts: true,
 		})
 		if !errors.Is(err, ErrSizeExceeded) {
 			t.Fatalf("%s: expected ErrSizeExceeded, got %v", p, err)
@@ -177,9 +183,10 @@ func TestDownloadToFileStripsAuthOnCrossHostRedirect(t *testing.T) {
 
 	dir := t.TempDir()
 	if _, err := DownloadToFile(context.Background(), DownloadOptions{
-		URL:           originSrv.URL + "/cross",
-		DestPath:      filepath.Join(dir, "cross.bin"),
-		Authorization: "Bearer secret-token",
+		URL:               originSrv.URL + "/cross",
+		DestPath:          filepath.Join(dir, "cross.bin"),
+		Authorization:     "Bearer secret-token",
+		AllowPrivateHosts: true,
 	}); err != nil {
 		t.Fatalf("cross redirect download: %v", err)
 	}
@@ -188,9 +195,10 @@ func TestDownloadToFileStripsAuthOnCrossHostRedirect(t *testing.T) {
 	}
 
 	if _, err := DownloadToFile(context.Background(), DownloadOptions{
-		URL:           originSrv.URL + "/same",
-		DestPath:      filepath.Join(dir, "same.bin"),
-		Authorization: "Bearer secret-token",
+		URL:               originSrv.URL + "/same",
+		DestPath:          filepath.Join(dir, "same.bin"),
+		Authorization:     "Bearer secret-token",
+		AllowPrivateHosts: true,
 	}); err != nil {
 		t.Fatalf("same-host redirect download: %v", err)
 	}
@@ -221,8 +229,9 @@ func TestDownloadToFileContextCancelAndHTTPStatus(t *testing.T) {
 
 	dir := t.TempDir()
 	res, err := DownloadToFile(context.Background(), DownloadOptions{
-		URL:      srv.URL + "/404",
-		DestPath: filepath.Join(dir, "missing.bin"),
+		URL:               srv.URL + "/404",
+		DestPath:          filepath.Join(dir, "missing.bin"),
+		AllowPrivateHosts: true,
 	})
 	var httpErr *HTTPStatusError
 	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusNotFound || res.StatusCode != http.StatusNotFound {
@@ -233,8 +242,9 @@ func TestDownloadToFileContextCancelAndHTTPStatus(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		_, dlErr := DownloadToFile(ctx, DownloadOptions{
-			URL:      srv.URL + "/slow",
-			DestPath: filepath.Join(dir, "slow.bin"),
+			URL:               srv.URL + "/slow",
+			DestPath:          filepath.Join(dir, "slow.bin"),
+			AllowPrivateHosts: true,
 		})
 		errCh <- dlErr
 	}()
@@ -566,5 +576,255 @@ func TestWriteFileLimitedBoundsAndExclusive(t *testing.T) {
 	}
 	if _, statErr := os.Stat(overDst); !os.IsNotExist(statErr) {
 		t.Fatalf("oversized destination must be removed")
+	}
+}
+
+func TestDownloadToFileBlocksPrivateAndLoopbackSSRF(t *testing.T) {
+	t.Parallel()
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte("secret-local"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	// Default DownloadOptions (AllowPrivateHosts=false) must block loopback/private/IMDS URLs before dialing.
+	blockedURLs := []string{
+		srv.URL + "/payload",
+		"http://localhost:3789/api/bots",
+		"http://127.0.0.1:3789/api/bots",
+		"http://[::1]:3789/api/bots",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/internal",
+		"http://100.64.0.1/tailnet",
+		"http://[::ffff:127.0.0.1]:80/mapped",
+		"http://[::ffff:169.254.169.254]/imds",
+		"http://host.local/foo",
+	}
+	for _, raw := range blockedURLs {
+		_, err := DownloadToFile(context.Background(), DownloadOptions{
+			URL:      raw,
+			DestPath: filepath.Join(dir, "out.bin"),
+		})
+		if !errors.Is(err, ErrBlockedAddress) {
+			t.Fatalf("URL %q: expected ErrBlockedAddress, got %v", raw, err)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("loopback server should never be dialed when AllowPrivateHosts is false, got %d hits", hits)
+	}
+
+	// Verify ValidatePublicIP directly on public vs disallowed IPs.
+	for _, pub := range []string{"1.1.1.1", "8.8.8.8", "140.82.121.4", "2606:4700:4700::1111"} {
+		if err := ValidatePublicIP(net.ParseIP(pub)); err != nil {
+			t.Fatalf("expected public IP %s allowed, got %v", pub, err)
+		}
+	}
+	for _, priv := range []string{"127.0.0.1", "::1", "169.254.169.254", "10.1.2.3", "172.16.0.1", "192.168.1.1", "100.64.1.1", "0.0.0.0", "224.0.0.1", "fc00::1", "fe80::1", "64:ff9b::7f00:1"} {
+		if err := ValidatePublicIP(net.ParseIP(priv)); !errors.Is(err, ErrBlockedAddress) {
+			t.Fatalf("expected disallowed IP %s blocked, got %v", priv, err)
+		}
+	}
+
+	// Verify dial-time protection blocks DNS resolving to loopback ("localhost") even if URL check were bypassed.
+	dial := SafeDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		t.Fatalf("base dialer must not be invoked for blocked address %s", addr)
+		return nil, errors.New("should not dial")
+	})
+	if _, err := dial(context.Background(), "tcp", "127.0.0.1:80"); !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("SafeDialContext literal loopback: expected ErrBlockedAddress, got %v", err)
+	}
+	if _, err := dial(context.Background(), "tcp", "localhost:80"); !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("SafeDialContext localhost: expected ErrBlockedAddress, got %v", err)
+	}
+}
+
+func TestDownloadToFileRejectsHTTPSDowngradeAndDetachesJar(t *testing.T) {
+	t.Parallel()
+	var httpHits int
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits++
+		_, _ = w.Write([]byte("cleartext-downgrade"))
+	}))
+	defer plainSrv.Close()
+
+	var targetCookie, targetAuth, targetProxyAuth string
+	tlsTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCookie = r.Header.Get("Cookie")
+		targetAuth = r.Header.Get("Authorization")
+		targetProxyAuth = r.Header.Get("Proxy-Authorization")
+		_, _ = w.Write([]byte("tls-target-ok"))
+	}))
+	defer tlsTarget.Close()
+
+	tlsOrigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downgrade":
+			http.Redirect(w, r, plainSrv.URL+"/payload", http.StatusFound)
+		case "/cross-tls":
+			http.Redirect(w, r, tlsTarget.URL+"/blob", http.StatusFound)
+		}
+	}))
+	defer tlsOrigin.Close()
+
+	// Build a client trusting both TLS test servers AND attaching a populated CookieJar.
+	tr := tlsOrigin.Client().Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig.InsecureSkipVerify = true
+	jar, _ := cookiejar.New(nil)
+	uTarget, _ := url.Parse(tlsTarget.URL)
+	jar.SetCookies(uTarget, []*http.Cookie{{Name: "session", Value: "secret-cookie"}})
+	client := &http.Client{Transport: tr, Jar: jar}
+
+	dir := t.TempDir()
+	// 1. HTTPS -> HTTP downgrade redirect must be rejected.
+	_, err := DownloadToFile(context.Background(), DownloadOptions{
+		Client:            client,
+		URL:               tlsOrigin.URL + "/downgrade",
+		DestPath:          filepath.Join(dir, "downgrade.bin"),
+		AllowPrivateHosts: true,
+	})
+	if !errors.Is(err, ErrInsecureRedirect) {
+		t.Fatalf("expected ErrInsecureRedirect on https->http downgrade, got %v", err)
+	}
+	if httpHits != 0 {
+		t.Fatalf("cleartext server must not be reached after https->http downgrade, got %d hits", httpHits)
+	}
+
+	// 2. Cross-host HTTPS redirect must detach Jar cookies and strip sensitive auth headers.
+	if _, err := DownloadToFile(context.Background(), DownloadOptions{
+		Client:            client,
+		URL:               tlsOrigin.URL + "/cross-tls",
+		DestPath:          filepath.Join(dir, "cross.bin"),
+		Authorization:     "Bearer top-secret",
+		AllowPrivateHosts: true,
+	}); err != nil {
+		t.Fatalf("cross-tls download failed: %v", err)
+	}
+	if targetCookie != "" || targetAuth != "" || targetProxyAuth != "" {
+		t.Fatalf("expected detached Jar and stripped auth headers, got cookie=%q auth=%q proxyAuth=%q", targetCookie, targetAuth, targetProxyAuth)
+	}
+}
+
+func TestExtractBombCapsSymlinkProtectionAndNonRegularZipFilter(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// 1. WriteFileLimited(..., exclusive=false) must refuse to follow/overwrite a symlink and leave its target intact.
+	if runtime.GOOS != "windows" {
+		victim := filepath.Join(dir, "victim.txt")
+		if err := os.WriteFile(victim, []byte("precious"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link.txt")
+		if err := os.Symlink(victim, link); err != nil {
+			t.Fatal(err)
+		}
+		_, err := WriteFileLimited(link, strings.NewReader("attacker"), 1024, 0o644, false, false)
+		if !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("expected ErrUnsafePath when overwriting symlink, got %v", err)
+		}
+		got, err := os.ReadFile(victim)
+		if err != nil || string(got) != "precious" {
+			t.Fatalf("symlink target was modified: got %q err=%v", string(got), err)
+		}
+	}
+
+	// 2. Tar.gz aggregate MaxTotalBytes cap blocks multi-file bombs even when each file is below MaxFileBytes.
+	multiTar := filepath.Join(dir, "multi.tar.gz")
+	writeTestTarGz(t, multiTar, []tarTestEntry{
+		{name: "a.bin", body: bytes.Repeat([]byte("a"), 100)},
+		{name: "b.bin", body: bytes.Repeat([]byte("b"), 100)},
+		{name: "c.bin", body: bytes.Repeat([]byte("c"), 100)},
+	})
+	outTarBytes := filepath.Join(dir, "out-tar-bytes")
+	_ = os.MkdirAll(outTarBytes, 0o755)
+	if err := ExtractFlatTarGz(multiTar, outTarBytes, ExtractOptions{
+		MaxFileBytes:  150,
+		MaxTotalBytes: 250,
+	}); !errors.Is(err, ErrSizeExceeded) {
+		t.Fatalf("expected ErrSizeExceeded on tar MaxTotalBytes, got %v", err)
+	}
+	outTarFiles := filepath.Join(dir, "out-tar-files")
+	_ = os.MkdirAll(outTarFiles, 0o755)
+	if err := ExtractFlatTarGz(multiTar, outTarFiles, ExtractOptions{
+		MaxFiles: 2,
+	}); !errors.Is(err, ErrTooManyFiles) {
+		t.Fatalf("expected ErrTooManyFiles on tar MaxFiles, got %v", err)
+	}
+
+	// 3. Gzip bomb of skipped entries in ExtractSingleFromTarGz is capped by MaxDecompressedBytes.
+	bombTar := filepath.Join(dir, "bomb.tar.gz")
+	writeTestTarGz(t, bombTar, []tarTestEntry{
+		{name: "ignored-bomb.bin", body: bytes.Repeat([]byte{0}, 128*1024)},
+		{name: "pebble", body: []byte("ok")},
+	})
+	if err := ExtractSingleFromTarGz(bombTar, filepath.Join(dir, "pebble-out"), ExtractOptions{
+		MaxFileBytes:         1024,
+		MaxDecompressedBytes: 32 * 1024,
+		Filter:               func(_, base string) bool { return base == "pebble" },
+	}); !errors.Is(err, ErrSizeExceeded) {
+		t.Fatalf("expected ErrSizeExceeded on gzip decompressed bomb, got %v", err)
+	}
+
+	// 4. Zip aggregate MaxTotalBytes, MaxFiles, and non-regular FIFO entry filtering.
+	zipPath := filepath.Join(dir, "multi.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	addZip := func(name string, body []byte, mode os.FileMode) {
+		hdr := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		hdr.SetMode(mode)
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(body) > 0 {
+			if _, err := w.Write(body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	addZip("f1.bin", bytes.Repeat([]byte("1"), 100), 0o644)
+	addZip("f2.bin", bytes.Repeat([]byte("2"), 100), 0o644)
+	addZip("f3.bin", bytes.Repeat([]byte("3"), 100), 0o644)
+	addZip("named.pipe", []byte("fifo"), os.ModeNamedPipe|0o644)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	stageBytes := filepath.Join(dir, "zip-bytes")
+	_ = os.MkdirAll(stageBytes, 0o755)
+	if err := ExtractFlatZip(zipPath, stageBytes, ExtractOptions{
+		MaxFileBytes:  150,
+		MaxTotalBytes: 250,
+	}); !errors.Is(err, ErrSizeExceeded) {
+		t.Fatalf("expected ErrSizeExceeded on zip MaxTotalBytes, got %v", err)
+	}
+
+	stageFiles := filepath.Join(dir, "zip-files")
+	_ = os.MkdirAll(stageFiles, 0o755)
+	if err := ExtractFlatZip(zipPath, stageFiles, ExtractOptions{
+		MaxFiles: 2,
+	}); !errors.Is(err, ErrTooManyFiles) {
+		t.Fatalf("expected ErrTooManyFiles on zip MaxFiles, got %v", err)
+	}
+
+	stageFifo := filepath.Join(dir, "zip-fifo")
+	_ = os.MkdirAll(stageFifo, 0o755)
+	if err := ExtractFlatZip(zipPath, stageFifo, ExtractOptions{
+		MaxFileBytes:  1024,
+		MaxTotalBytes: 1024,
+		MaxFiles:      10,
+	}); err != nil {
+		t.Fatalf("ExtractFlatZip with FIFO entry: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stageFifo, "named.pipe")); !os.IsNotExist(err) {
+		t.Fatalf("non-regular FIFO zip entry must be skipped")
 	}
 }

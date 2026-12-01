@@ -12,6 +12,29 @@ import (
 	"bot-hub/internal/pebbleapi"
 )
 
+// runLocalDesktopSetup is a test hook around offline local desktop setup.
+var runLocalDesktopSetup = defaultRunLocalDesktopSetup
+
+func defaultRunLocalDesktopSetup(ctx context.Context, stdout io.Writer) error {
+	eng := desktop.NewEngine()
+	defer eng.Close()
+	res, err := eng.Setup(ctx)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return err
+	}
+	if err := writeJSONOut(stdout, b); err != nil {
+		return err
+	}
+	if res != nil && !res.OK {
+		return errors.New(res.Error)
+	}
+	return nil
+}
+
 // --- desktop ---
 
 func runDesktopCmd(ctx context.Context, args []string, cwd string, stdout, stderr io.Writer) error {
@@ -117,25 +140,19 @@ func runDesktopCmd(ctx context.Context, args []string, cwd string, stdout, stder
 		if err := c.Check(pebbleapi.CapDesktopAdmin, "desktop setup"); err != nil {
 			return err
 		}
+		if c.Policy().ScopedToken {
+			return errors.New("desktop setup requires admin credentials and cannot run with a scoped token")
+		}
 		target := strings.TrimSpace(*nodeID)
 		if target == "" || strings.EqualFold(target, "local") {
-			eng := desktop.NewEngine()
-			defer eng.Close()
-			res, err := eng.Setup(ctx)
-			if err != nil {
-				return err
+			if c.SelfBotID() != "" {
+				body, err := c.DesktopSetupRemote(ctx, "local")
+				if err != nil {
+					return err
+				}
+				return writeJSONOut(stdout, body)
 			}
-			b, err := json.Marshal(res)
-			if err != nil {
-				return err
-			}
-			if err := writeJSONOut(stdout, b); err != nil {
-				return err
-			}
-			if res != nil && !res.OK {
-				return errors.New(res.Error)
-			}
-			return nil
+			return runLocalDesktopSetup(ctx, stdout)
 		}
 		body, err := c.DesktopSetupRemote(ctx, target)
 		if err != nil {

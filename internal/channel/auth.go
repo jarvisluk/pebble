@@ -1,0 +1,511 @@
+package channel
+
+import (
+	"bot-hub/internal/config"
+	"bot-hub/internal/desktop"
+	"bot-hub/internal/hub"
+	"bot-hub/internal/node"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"net/http"
+	"path"
+	"strings"
+)
+
+type principalKind uint8
+
+const (
+	principalAdmin principalKind = iota
+	principalDevice
+	principalScoped
+)
+
+type authPrincipal struct {
+	Kind       principalKind
+	TokenID    string
+	NodeID     string
+	Scopes     []string
+	BotID      string
+	TaskID     string
+	DeviceID   string
+	Role       string
+	CanApprove bool
+}
+
+const authPrincipalKey ctxKey = 2
+
+func withAuthPrincipal(ctx context.Context, p authPrincipal) context.Context {
+	return context.WithValue(ctx, authPrincipalKey, p)
+}
+
+func authPrincipalFromRequest(r *http.Request) authPrincipal {
+	if r == nil {
+		return authPrincipal{Kind: principalAdmin}
+	}
+	if p, ok := r.Context().Value(authPrincipalKey).(authPrincipal); ok {
+		return p
+	}
+	return authPrincipal{Kind: principalAdmin}
+}
+
+func extractBearerOrCookieToken(r *http.Request) string {
+	got := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if got == "" {
+		if c, err := r.Cookie(authCookie); err == nil {
+			got = c.Value
+		}
+	}
+	return got
+}
+
+// authenticateRequest verifies credentials for r and checks route-level scope
+// constraints. On failure, status is 401 (missing/invalid/device-scope denied)
+// or 403 (scoped bot/task/computer_use token forbidden on this route).
+func (s *HTTPServer) authenticateRequest(r *http.Request, tunneled bool) (authPrincipal, int, bool) {
+	got := extractBearerOrCookieToken(r)
+
+	s.cfgMu.RLock()
+	apiTok := s.cfg.APIToken
+	deviceTokens := append([]config.DeviceTokenConfig(nil), s.cfg.DeviceTokens...)
+	s.cfgMu.RUnlock()
+
+	hasAuth := apiTok != "" || len(deviceTokens) > 0
+
+	if got != "" {
+		if apiTok != "" && subtle.ConstantTimeCompare([]byte(got), []byte(apiTok)) == 1 {
+			return authPrincipal{Kind: principalAdmin}, 0, true
+		}
+
+		if s.hub != nil {
+			if claims, ok := s.hub.LookupScopedToken(got); ok {
+				p := authPrincipal{
+					Kind:       principalScoped,
+					BotID:      claims.BotID,
+					TaskID:     claims.TaskID,
+					DeviceID:   claims.DeviceID,
+					Role:       claims.Role,
+					CanApprove: claims.CanApprove,
+				}
+				if !scopedTokenAllowsRequest(p, r.Method, r.URL.Path) {
+					return authPrincipal{}, http.StatusForbidden, false
+				}
+				return p, 0, true
+			}
+		}
+		if strings.HasPrefix(got, hub.ScopedTokenPrefix) {
+			return authPrincipal{}, http.StatusUnauthorized, false
+		}
+
+		var gotHashHex string
+		for _, dt := range deviceTokens {
+			if dt.Revoked {
+				continue
+			}
+			matched := false
+			if dt.Token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(dt.Token)) == 1 {
+				matched = true
+			} else if hashSpec := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(dt.TokenHash), "sha256:")); hashSpec != "" {
+				if gotHashHex == "" {
+					sum := sha256.Sum256([]byte(got))
+					gotHashHex = hex.EncodeToString(sum[:])
+				}
+				if subtle.ConstantTimeCompare([]byte(gotHashHex), []byte(hashSpec)) == 1 {
+					matched = true
+				}
+			}
+			if matched {
+				if !deviceTokenAllowsRequest(dt.Scopes, r.Method, r.URL.Path) {
+					return authPrincipal{}, http.StatusUnauthorized, false
+				}
+				tokID := strings.TrimSpace(dt.ID)
+				if tokID == "" {
+					if gotHashHex == "" {
+						sum := sha256.Sum256([]byte(got))
+						gotHashHex = hex.EncodeToString(sum[:])
+					}
+					tokID = "dt_" + gotHashHex[:16]
+				}
+				return authPrincipal{
+					Kind:    principalDevice,
+					TokenID: tokID,
+					NodeID:  strings.TrimSpace(dt.NodeID),
+					Scopes:  append([]string(nil), dt.Scopes...),
+				}, 0, true
+			}
+		}
+
+		if hasAuth || tunneled {
+			return authPrincipal{}, http.StatusUnauthorized, false
+		}
+		return authPrincipal{Kind: principalAdmin}, 0, true
+	}
+
+	if hasAuth || tunneled {
+		return authPrincipal{}, http.StatusUnauthorized, false
+	}
+	return authPrincipal{Kind: principalAdmin}, 0, true
+}
+
+func (s *HTTPServer) authorized(r *http.Request) bool {
+	_, _, ok := s.authenticateRequest(r, true)
+	return ok
+}
+
+func (s *HTTPServer) nodeAuthForRequest(r *http.Request) node.NodeAuth {
+	p := authPrincipalFromRequest(r)
+	if p.Kind != principalDevice || p.TokenID == "" {
+		return node.NodeAuth{}
+	}
+	s.cfgMu.RLock()
+	forbidden := make(map[string]bool, len(s.cfg.DeviceTokens)*2)
+	for _, dt := range s.cfg.DeviceTokens {
+		id := strings.TrimSpace(dt.ID)
+		if id != "" && id != p.TokenID {
+			forbidden[id] = true
+		}
+		if nid := strings.TrimSpace(dt.NodeID); nid != "" && id != p.TokenID && nid != p.NodeID {
+			forbidden[nid] = true
+		}
+	}
+	s.cfgMu.RUnlock()
+	return node.NodeAuth{
+		TokenID:          p.TokenID,
+		AllowedNodeID:    p.NodeID,
+		ForbiddenNodeIDs: forbidden,
+	}
+}
+
+// effectiveCallerBotID returns the server-verified BotID when the request is
+// authenticated with a hub-issued scoped token, ignoring any client-supplied
+// callerBotId. Admin/UI callers continue to use supplied.
+func (s *HTTPServer) effectiveCallerBotID(r *http.Request, supplied string) string {
+	p := authPrincipalFromRequest(r)
+	if p.Kind == principalScoped && p.BotID != "" {
+		return p.BotID
+	}
+	return strings.TrimSpace(supplied)
+}
+
+func cleanAPIPath(reqPath string) string {
+	if reqPath == "" {
+		return "/"
+	}
+	cleaned := path.Clean(reqPath)
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	return cleaned
+}
+
+func isSingleSegment(s string) bool {
+	return s != "" && !strings.Contains(s, "/") && s != "." && s != ".."
+}
+
+func isNodeAgentRoute(method, reqPath string) bool {
+	p := cleanAPIPath(reqPath)
+	switch p {
+	case "/api/nodes/ws":
+		return method == http.MethodGet
+	case "/api/nodes/poll", "/api/nodes/result", "/api/nodes/heartbeat":
+		return method == http.MethodPost
+	default:
+		return false
+	}
+}
+
+func nodeCallTargetFromPath(method, reqPath string) (string, bool) {
+	if method != http.MethodPost {
+		return "", false
+	}
+	p := cleanAPIPath(reqPath)
+	const prefix = "/api/nodes/"
+	const suffix = "/call"
+	if !strings.HasPrefix(p, prefix) || !strings.HasSuffix(p, suffix) {
+		return "", false
+	}
+	nodeID := strings.TrimSuffix(strings.TrimPrefix(p, prefix), suffix)
+	if !isSingleSegment(nodeID) {
+		return "", false
+	}
+	return nodeID, true
+}
+
+func isNodeCallRoute(method, reqPath string) bool {
+	_, ok := nodeCallTargetFromPath(method, reqPath)
+	return ok
+}
+
+// allowedComputerUseNodeAndSlot resolves the remote execution node ID (and
+// optional virtual slot) authorized for a computer_use scoped token bound to
+// deviceID. Empty, local, or host-group targets return ("", "").
+func allowedComputerUseNodeAndSlot(deviceID, selfHostID string) (string, string) {
+	raw := strings.TrimSpace(deviceID)
+	if raw == "" {
+		return "", ""
+	}
+	spec := desktop.ParseTarget(raw)
+	if spec.IsLocalFor(selfHostID) || spec.Kind != desktop.TargetKindNode {
+		return "", ""
+	}
+	nodeID := strings.TrimSpace(spec.NodeID)
+	if nodeID == "" || nodeID == "_default" {
+		return "", ""
+	}
+	return nodeID, strings.TrimSpace(spec.VirtualSlot)
+}
+
+func splitBotRoute(reqPath string) (botID string, rest []string, ok bool) {
+	p := cleanAPIPath(reqPath)
+	const prefix = "/api/bots/"
+	if !strings.HasPrefix(p, prefix) {
+		return "", nil, false
+	}
+	parts := strings.Split(strings.TrimPrefix(p, prefix), "/")
+	if len(parts) == 0 || !isSingleSegment(parts[0]) {
+		return "", nil, false
+	}
+	return parts[0], parts[1:], true
+}
+
+func isMCPRoute(method, reqPath string) bool {
+	p := cleanAPIPath(reqPath)
+
+	// /api/bots and /api/bots/{id}/... (explicit method + path allowlist; NO create/PATCH/DELETE bot)
+	if p == "/api/bots" {
+		return method == http.MethodGet
+	}
+	if _, rest, ok := splitBotRoute(p); ok {
+		switch len(rest) {
+		case 0:
+			return method == http.MethodGet
+		case 1:
+			switch rest[0] {
+			case "messages", "commands", "mentions", "files", "sessions", "history", "routines", "routine-runs":
+				return method == http.MethodGet
+			case "tasks", "ripples":
+				return method == http.MethodGet || method == http.MethodPost
+			case "outbound", "message", "stage", "rotate":
+				return method == http.MethodPost
+			default:
+				return false
+			}
+		case 2:
+			switch rest[0] {
+			case "collab":
+				return method == http.MethodGet && isSingleSegment(rest[1])
+			case "sessions":
+				return method == http.MethodGet && isSingleSegment(rest[1])
+			case "files":
+				switch rest[1] {
+				case "content", "raw":
+					return method == http.MethodGet
+				case "ticket":
+					return method == http.MethodPost
+				default:
+					return false
+				}
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+
+	// /api/tasks/{taskId}...
+	if strings.HasPrefix(p, "/api/tasks/") {
+		parts := strings.Split(strings.TrimPrefix(p, "/api/tasks/"), "/")
+		if len(parts) == 1 && isSingleSegment(parts[0]) {
+			return method == http.MethodGet
+		}
+		if len(parts) == 2 && isSingleSegment(parts[0]) {
+			switch parts[1] {
+			case "events", "diff":
+				return method == http.MethodGet
+			case "send", "cancel":
+				return method == http.MethodPost
+			default:
+				return false
+			}
+		}
+		return false
+	}
+
+	// /api/ripples/{rippleId}...
+	if strings.HasPrefix(p, "/api/ripples/") {
+		parts := strings.Split(strings.TrimPrefix(p, "/api/ripples/"), "/")
+		if len(parts) == 1 && isSingleSegment(parts[0]) {
+			return method == http.MethodGet || method == http.MethodPatch
+		}
+		if len(parts) == 2 && isSingleSegment(parts[0]) {
+			switch parts[1] {
+			case "posts":
+				return method == http.MethodGet || method == http.MethodPost
+			case "members":
+				return method == http.MethodPost
+			default:
+				return false
+			}
+		}
+		if len(parts) == 4 && isSingleSegment(parts[0]) && parts[1] == "members" && isSingleSegment(parts[2]) {
+			switch parts[3] {
+			case "model", "land", "retire":
+				return method == http.MethodPost
+			default:
+				return false
+			}
+		}
+		return false
+	}
+
+	// /api/sessions and /api/history
+	if p == "/api/sessions" || p == "/api/history" {
+		return method == http.MethodGet
+	}
+	if strings.HasPrefix(p, "/api/sessions/") {
+		seg := strings.TrimPrefix(p, "/api/sessions/")
+		return method == http.MethodGet && isSingleSegment(seg)
+	}
+
+	// /api/memory (data operations only; excludes local-embed, dream, reindex, import)
+	if p == "/api/memory" {
+		return method == http.MethodGet || method == http.MethodPost
+	}
+	if p == "/api/memory/index" {
+		return method == http.MethodGet || method == http.MethodPut
+	}
+	if p == "/api/memory/status" {
+		return method == http.MethodGet
+	}
+	if strings.HasPrefix(p, "/api/memory/") {
+		seg := strings.TrimPrefix(p, "/api/memory/")
+		if !isSingleSegment(seg) {
+			return false
+		}
+		switch seg {
+		case "local-embed", "dream", "reindex", "import":
+			return false
+		}
+		return method == http.MethodGet || method == http.MethodPatch || method == http.MethodDelete
+	}
+
+	// /api/media/{id} and /api/media/{id}/ticket
+	if strings.HasPrefix(p, "/api/media/") {
+		parts := strings.Split(strings.TrimPrefix(p, "/api/media/"), "/")
+		if len(parts) == 1 && isSingleSegment(parts[0]) {
+			return method == http.MethodGet
+		}
+		if len(parts) == 2 && isSingleSegment(parts[0]) && parts[1] == "ticket" {
+			return method == http.MethodPost
+		}
+		return false
+	}
+
+	return false
+}
+
+func deviceTokenAllowsRequest(scopes []string, method, reqPath string) bool {
+	if len(scopes) == 0 {
+		return true
+	}
+	for _, raw := range scopes {
+		sc := strings.ToLower(strings.TrimSpace(raw))
+		switch sc {
+		case "*", "all", "api", "hub":
+			return true
+		case "node", "nodes", "node:ws":
+			if isNodeAgentRoute(method, reqPath) {
+				return true
+			}
+		case "node:agent", "agent":
+			if isNodeAgentRoute(method, reqPath) || isMCPRoute(method, reqPath) {
+				return true
+			}
+		case "mcp":
+			if isMCPRoute(method, reqPath) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scopedTokenAllowsRequest(p authPrincipal, method, reqPath string) bool {
+	cp := cleanAPIPath(reqPath)
+
+	// computer_use workers are strictly restricted to their bound remote device's
+	// exec/file calls (further action-filtered in handleNodeCall) and takeover requests.
+	if strings.EqualFold(strings.TrimSpace(p.Role), "computer_use") {
+		if cp == "/api/desktop/takeover/request" && method == http.MethodPost {
+			return true
+		}
+		targetNode, ok := nodeCallTargetFromPath(method, cp)
+		if !ok {
+			return false
+		}
+		allowedNode, _ := allowedComputerUseNodeAndSlot(p.DeviceID, "")
+		if allowedNode == "" {
+			return false
+		}
+		return targetNode == allowedNode || targetNode == "_default"
+	}
+
+	if isMCPRoute(method, cp) {
+		return true
+	}
+
+	// Self-bot routine management for bot/CLI sessions.
+	if botID, rest, ok := splitBotRoute(cp); ok && p.BotID != "" && botID == p.BotID && len(rest) >= 1 && rest[0] == "routines" {
+		if len(rest) == 1 && method == http.MethodPost {
+			return true
+		}
+		if len(rest) == 2 && isSingleSegment(rest[1]) && (method == http.MethodPatch || method == http.MethodDelete) {
+			return true
+		}
+		if len(rest) == 3 && isSingleSegment(rest[1]) && rest[2] == "run" && method == http.MethodPost {
+			return true
+		}
+	}
+
+	// Task update, rollback, and land for bot/MCP sessions (ownership verified in handlers).
+	if strings.HasPrefix(cp, "/api/tasks/") {
+		parts := strings.Split(strings.TrimPrefix(cp, "/api/tasks/"), "/")
+		if len(parts) == 1 && isSingleSegment(parts[0]) && method == http.MethodPatch {
+			return true
+		}
+		if len(parts) == 2 && isSingleSegment(parts[0]) && method == http.MethodPost && (parts[1] == "rollback" || parts[1] == "land") {
+			return true
+		}
+	}
+
+	// Coordinator approval endpoints (server-side verified in handleApprovalReply).
+	if cp == "/api/approvals" && method == http.MethodGet {
+		return true
+	}
+	if strings.HasPrefix(cp, "/api/approvals/") && method == http.MethodPost {
+		parts := strings.Split(strings.TrimPrefix(cp, "/api/approvals/"), "/")
+		if len(parts) == 2 && isSingleSegment(parts[0]) && parts[1] == "reply" {
+			return p.CanApprove && p.TaskID == ""
+		}
+	}
+
+	// Node list / call and desktop read / task / takeover for bot MCP tools.
+	if cp == "/api/nodes" && method == http.MethodGet {
+		return true
+	}
+	if isNodeCallRoute(method, cp) {
+		return true
+	}
+	switch cp {
+	case "/api/desktop/viewer", "/api/desktop/targets", "/api/desktop/state", "/api/desktop/windows",
+		"/api/questions", "/api/models", "/api/cache-windows", "/api/context-stats",
+		"/api/meta", "/api/status":
+		return method == http.MethodGet
+	case "/api/desktop/task", "/api/desktop/takeover/request":
+		return method == http.MethodPost
+	}
+
+	return false
+}

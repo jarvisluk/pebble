@@ -25,13 +25,24 @@ func (s *Store) GetOrCreateHostID(fallback string) string {
 	if s == nil || s.db == nil {
 		return sanitizeSyncHost(fallback)
 	}
-	if cur := strings.TrimSpace(s.GetMeta("sync_host_id")); cur != "" {
-		return cur
+	s.hostIDMu.Lock()
+	defer s.hostIDMu.Unlock()
+	if s.hostID != "" {
+		return s.hostID
+	}
+	var cur string
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'sync_host_id'`).Scan(&cur); err == nil {
+		if cur = strings.TrimSpace(cur); cur != "" {
+			s.hostID = cur
+			return cur
+		}
 	}
 	b := make([]byte, 2)
 	_, _ = rand.Read(b)
 	id := sanitizeSyncHost(fallback) + "-" + hex.EncodeToString(b)
-	_ = s.SetMeta("sync_host_id", id)
+	if err := s.setMetaLocked("sync_host_id", id); err == nil {
+		s.hostID = id
+	}
 	return id
 }
 
@@ -57,10 +68,10 @@ func sanitizeSyncHost(v string) string {
 
 // ListSyncFiles returns all tracked sync_files rows ordered by path.
 func (s *Store) ListSyncFiles() ([]SyncFileRecord, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return nil, nil
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT path, sha256, size, mtime_unix, deleted, vc_json, updated_by, updated_at
 		FROM sync_files
 		ORDER BY path ASC
@@ -85,12 +96,12 @@ func (s *Store) ListSyncFiles() ([]SyncFileRecord, error) {
 
 // GetSyncFile returns the sync_files row for relPath if present.
 func (s *Store) GetSyncFile(relPath string) (SyncFileRecord, bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return SyncFileRecord{}, false, nil
 	}
 	var r SyncFileRecord
 	var del int
-	err := s.db.QueryRow(`
+	err := s.reader().QueryRow(`
 		SELECT path, sha256, size, mtime_unix, deleted, vc_json, updated_by, updated_at
 		FROM sync_files WHERE path = ?
 	`, relPath).Scan(&r.Path, &r.SHA256, &r.Size, &r.MTimeUnix, &del, &r.VCJSON, &r.UpdatedBy, &r.UpdatedAt)

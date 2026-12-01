@@ -3,6 +3,7 @@ package channel
 import (
 	"bot-hub/internal/hub"
 	"bot-hub/internal/state"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,12 +12,61 @@ import (
 	"strings"
 )
 
+func scopedCallerContext(r *http.Request) context.Context {
+	ctx := r.Context()
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
+		if p.BotID != "" {
+			ctx = hub.WithCallerBotID(ctx, p.BotID)
+		}
+		if p.TaskID != "" {
+			ctx = hub.WithCallerTaskID(ctx, p.TaskID)
+		}
+	}
+	return ctx
+}
+
+func (s *HTTPServer) ensureRippleAccessible(w http.ResponseWriter, r *http.Request, rippleID string) bool {
+	p := authPrincipalFromRequest(r)
+	if p.Kind != principalScoped || p.BotID == "" {
+		return true
+	}
+	ripple, err := s.hub.GetRipple(rippleID)
+	if err != nil {
+		return true
+	}
+	if s.hub.IsPrivateFor(ripple.BotID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot ripple is private"})
+		return false
+	}
+	return true
+}
+
+func (s *HTTPServer) ensureRippleOwned(w http.ResponseWriter, r *http.Request, rippleID string) bool {
+	p := authPrincipalFromRequest(r)
+	if p.Kind != principalScoped {
+		return true
+	}
+	ripple, err := s.hub.GetRipple(rippleID)
+	if err != nil {
+		return true
+	}
+	if p.BotID == "" || ripple.BotID != p.BotID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "scoped bot token cannot control another bot's ripple"})
+		return false
+	}
+	return true
+}
+
 func (s *HTTPServer) handleListBotRipples(w http.ResponseWriter, r *http.Request) {
 	if s.hub == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "hub unavailable"})
 		return
 	}
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot ripples are private"})
+		return
+	}
 	q := r.URL.Query()
 	limit := 30
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
@@ -44,13 +94,23 @@ func (s *HTTPServer) handleCreateRipple(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
+		if p.BotID == "" || p.BotID != botID {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "scoped bot token cannot create ripples on another bot"})
+			return
+		}
+		if s.hub.IsPrivateFor(botID, p.BotID) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot ripples are private"})
+			return
+		}
+	}
 	var req hub.RippleCreateRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
 	req.BotID = botID
-	created, err := s.hub.CreateRipple(r.Context(), req)
+	created, err := s.hub.CreateRipple(scopedCallerContext(r), req)
 	if err != nil {
 		writeHubErr(w, err)
 		return
@@ -64,6 +124,9 @@ func (s *HTTPServer) handleGetRipple(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rippleID := r.PathValue("rippleId")
+	if !s.ensureRippleAccessible(w, r, rippleID) {
+		return
+	}
 	ripple, err := s.hub.GetRipple(rippleID)
 	if err != nil {
 		writeHubErr(w, err)
@@ -78,12 +141,15 @@ func (s *HTTPServer) handleUpdateRipple(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	rippleID := r.PathValue("rippleId")
+	if !s.ensureRippleOwned(w, r, rippleID) {
+		return
+	}
 	var req hub.RippleUpdateRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	updated, err := s.hub.UpdateRipple(r.Context(), rippleID, req)
+	updated, err := s.hub.UpdateRipple(scopedCallerContext(r), rippleID, req)
 	if err != nil {
 		writeHubErr(w, err)
 		return
@@ -97,12 +163,15 @@ func (s *HTTPServer) handleAddRippleMembers(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	rippleID := r.PathValue("rippleId")
+	if !s.ensureRippleOwned(w, r, rippleID) {
+		return
+	}
 	var req hub.RippleAddMembersRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	members, err := s.hub.AddRippleMembers(r.Context(), rippleID, req)
+	members, err := s.hub.AddRippleMembers(scopedCallerContext(r), rippleID, req)
 	if err != nil {
 		writeHubErr(w, err)
 		return
@@ -116,13 +185,16 @@ func (s *HTTPServer) handleSwitchRippleMemberModel(w http.ResponseWriter, r *htt
 		return
 	}
 	rippleID := r.PathValue("rippleId")
+	if !s.ensureRippleOwned(w, r, rippleID) {
+		return
+	}
 	alias := r.PathValue("alias")
 	var req hub.RippleModelSwitchRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	member, err := s.hub.SwitchRippleMemberModel(r.Context(), rippleID, alias, req)
+	member, err := s.hub.SwitchRippleMemberModel(scopedCallerContext(r), rippleID, alias, req)
 	if err != nil {
 		writeHubErr(w, err)
 		return
@@ -136,6 +208,9 @@ func (s *HTTPServer) handleLandRippleMember(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	rippleID := r.PathValue("rippleId")
+	if !s.ensureRippleOwned(w, r, rippleID) {
+		return
+	}
 	alias := r.PathValue("alias")
 	var body struct {
 		RemoveWorktree bool `json:"removeWorktree"`
@@ -149,7 +224,7 @@ func (s *HTTPServer) handleLandRippleMember(w http.ResponseWriter, r *http.Reque
 	if !body.RemoveWorktree && queryBool(r, "removeWorktree") {
 		body.RemoveWorktree = true
 	}
-	res, err := s.hub.LandRippleMember(r.Context(), rippleID, alias, body.RemoveWorktree)
+	res, err := s.hub.LandRippleMember(scopedCallerContext(r), rippleID, alias, body.RemoveWorktree)
 	if err != nil {
 		if errors.Is(err, hub.ErrLandConflict) && res != nil {
 			writeJSON(w, http.StatusConflict, res)
@@ -167,6 +242,9 @@ func (s *HTTPServer) handleRetireRippleMember(w http.ResponseWriter, r *http.Req
 		return
 	}
 	rippleID := r.PathValue("rippleId")
+	if !s.ensureRippleOwned(w, r, rippleID) {
+		return
+	}
 	alias := r.PathValue("alias")
 	var body struct {
 		Force bool `json:"force"`
@@ -180,7 +258,7 @@ func (s *HTTPServer) handleRetireRippleMember(w http.ResponseWriter, r *http.Req
 	if !body.Force && queryBool(r, "force") {
 		body.Force = true
 	}
-	member, err := s.hub.RetireRippleMember(r.Context(), rippleID, alias, body.Force)
+	member, err := s.hub.RetireRippleMember(scopedCallerContext(r), rippleID, alias, body.Force)
 	if err != nil {
 		writeHubErr(w, err)
 		return
@@ -194,6 +272,9 @@ func (s *HTTPServer) handleListRipplePosts(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	rippleID := r.PathValue("rippleId")
+	if !s.ensureRippleAccessible(w, r, rippleID) {
+		return
+	}
 	q := r.URL.Query()
 	var afterSeq int64
 	if raw := strings.TrimSpace(q.Get("afterSeq")); raw != "" {
@@ -231,12 +312,20 @@ func (s *HTTPServer) handlePostRippleBoard(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	rippleID := r.PathValue("rippleId")
+	if !s.ensureRippleOwned(w, r, rippleID) {
+		return
+	}
 	var req hub.RipplePostRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	post, err := s.hub.PostRippleBoard(r.Context(), rippleID, req)
+	// Prevent sub-bot workers from spoofing coordinator/system authorship on the board.
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && p.TaskID != "" {
+		req.AuthorKind = state.RippleAuthorWorker
+		req.AuthorID = p.TaskID
+	}
+	post, err := s.hub.PostRippleBoard(scopedCallerContext(r), rippleID, req)
 	if err != nil {
 		writeHubErr(w, err)
 		return

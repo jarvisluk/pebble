@@ -27,6 +27,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONObject
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class DesktopStreamOwner {
@@ -52,18 +53,23 @@ class DesktopStreamHub {
         val token: String,
         val preset: String,
         val trackFps: Boolean,
+        val reconnectGen: Int = 0,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val stateLock = Any()
     private val leases = HashMap<DesktopStreamOwner, Lease>()
     private var sidebarView: H264NativeSurfaceView? = null
     private var stageView: H264NativeSurfaceView? = null
 
     private var ws: WebSocket? = null
+    @Volatile
+    private var connGen: Long = 0L
     private var activeKey: String = ""
     private var activeToken: String = ""
     private var activePreset: String = "auto"
     private var activeTrackFps: Boolean = true
+    private var activeReconnectGen: Int = 0
     private var connected: Boolean = false
     private var hadFirstFrame: Boolean = false
     private var reportedPreFrameError: Boolean = false
@@ -91,20 +97,30 @@ class DesktopStreamHub {
     private val fpsRunnable = object : Runnable {
         override fun run() {
             val fps = frameCounter.getAndSet(0)
-            if (ws != null && activeTrackFps) {
-                activeView()?.deliverStatus(connected, fps)
+            val snap = synchronized(stateLock) {
+                if (ws != null && activeTrackFps) {
+                    Triple(activeViewLocked(), connected, true)
+                } else {
+                    Triple(null, false, false)
+                }
+            }
+            if (snap.third) {
+                snap.first?.deliverStatus(snap.second, fps)
                 mainHandler.postDelayed(this, 1000)
             }
         }
     }
 
-    private fun activeView(): H264NativeSurfaceView? = stageView ?: sidebarView
+    private fun activeViewLocked(): H264NativeSurfaceView? = stageView ?: sidebarView
+    private fun activeView(): H264NativeSurfaceView? = synchronized(stateLock) { activeViewLocked() }
 
-    fun isConnectedFor(streamKey: String): Boolean =
+    fun isConnectedFor(streamKey: String): Boolean = synchronized(stateLock) {
         ws != null && connected && activeKey == streamKey
+    }
 
-    fun currentMetaFor(streamKey: String): DesktopStreamMeta? =
+    fun currentMetaFor(streamKey: String): DesktopStreamMeta? = synchronized(stateLock) {
         if (activeKey == streamKey) lastMeta else null
+    }
 
     fun cacheFallbackFrame(target: String, bitmap: ImageBitmap, meta: DesktopStreamMeta?) {
         cachedFallbackTarget = target
@@ -125,26 +141,32 @@ class DesktopStreamHub {
     }
 
     internal fun attachView(owner: DesktopStreamOwner, view: H264NativeSurfaceView) {
-        val prev = activeView()
-        when (owner) {
-            DesktopStreamOwner.STAGE -> stageView = view
-            DesktopStreamOwner.SIDEBAR -> sidebarView = view
+        val shouldReplay = synchronized(stateLock) {
+            val prev = activeViewLocked()
+            when (owner) {
+                DesktopStreamOwner.STAGE -> stageView = view
+                DesktopStreamOwner.SIDEBAR -> sidebarView = view
+            }
+            val next = activeViewLocked()
+            next != null && next === view && (next !== prev || connected)
         }
-        val next = activeView()
-        if (next != null && next === view && (next !== prev || connected)) {
-            replayStateTo(next)
+        if (shouldReplay) {
+            replayStateTo(view)
         }
     }
 
     internal fun detachView(owner: DesktopStreamOwner, view: H264NativeSurfaceView) {
-        val prev = activeView()
-        when (owner) {
-            DesktopStreamOwner.STAGE -> if (stageView === view) stageView = null
-            DesktopStreamOwner.SIDEBAR -> if (sidebarView === view) sidebarView = null
+        val nextToReplay = synchronized(stateLock) {
+            val prev = activeViewLocked()
+            when (owner) {
+                DesktopStreamOwner.STAGE -> if (stageView === view) stageView = null
+                DesktopStreamOwner.SIDEBAR -> if (sidebarView === view) sidebarView = null
+            }
+            val next = activeViewLocked()
+            if (next != null && next !== prev && connected) next else null
         }
-        val next = activeView()
-        if (next != null && next !== prev && connected) {
-            replayStateTo(next)
+        if (nextToReplay != null) {
+            replayStateTo(nextToReplay)
         }
     }
 
@@ -156,6 +178,7 @@ class DesktopStreamHub {
         preset: String,
         active: Boolean,
         trackFps: Boolean,
+        reconnectGen: Int = 0,
     ) {
         if (!active || url.isBlank() || streamKey.isBlank()) {
             releaseLease(owner, immediate = !active)
@@ -168,6 +191,7 @@ class DesktopStreamHub {
             token = token,
             preset = preset.ifBlank { "auto" },
             trackFps = trackFps,
+            reconnectGen = reconnectGen,
         )
         reconcile()
     }
@@ -187,48 +211,82 @@ class DesktopStreamHub {
     }
 
     fun sendInput(eventJson: String) {
-        val cur = ws ?: return
+        val cur = synchronized(stateLock) { ws } ?: return
         val payload = JSONObject().put("type", "input").put("event", JSONObject(eventJson)).toString()
         cur.send(payload)
     }
 
     fun requestKeyframe() {
         activeView()?.markNeedKeyframe()
-        ws?.send("""{"type":"keyframe"}""")
+        synchronized(stateLock) { ws }?.send("""{"type":"keyframe"}""")
     }
 
     fun stopNow() {
         mainHandler.removeCallbacks(stopGraceRunnable)
         mainHandler.removeCallbacks(fpsRunnable)
         leases.clear()
-        ws?.cancel()
-        ws = null
-        activeKey = ""
-        activeToken = ""
-        activePreset = "auto"
-        connected = false
-        hadFirstFrame = false
-        reportedPreFrameError = false
-        lastMeta = null
-        lastKeyPayload = null
-        lastVps = null
-        lastSps = null
-        lastPps = null
+        val prevWs: WebSocket?
+        val sView: H264NativeSurfaceView?
+        val bView: H264NativeSurfaceView?
+        synchronized(stateLock) {
+            connGen += 1
+            prevWs = ws
+            ws = null
+            activeKey = ""
+            activeToken = ""
+            activePreset = "auto"
+            activeReconnectGen = 0
+            connected = false
+            hadFirstFrame = false
+            reportedPreFrameError = false
+            lastMeta = null
+            lastKeyPayload = null
+            lastKeyIsHevc = false
+            lastVps = null
+            lastSps = null
+            lastPps = null
+            sView = stageView
+            bView = sidebarView
+        }
         frameCounter.set(0)
-        stageView?.resetDecoder()
-        sidebarView?.resetDecoder()
+        prevWs?.cancel()
+        sView?.resetDecoder()
+        bView?.resetDecoder()
     }
 
+    private data class ReplaySnapshot(
+        val meta: DesktopStreamMeta?,
+        val connected: Boolean,
+        val keyData: ByteArray?,
+        val isHevc: Boolean,
+        val vps: ByteArray?,
+        val sps: ByteArray?,
+        val pps: ByteArray?,
+        val socket: WebSocket?,
+    )
+
     private fun replayStateTo(view: H264NativeSurfaceView) {
-        lastMeta?.let { meta ->
+        val snap = synchronized(stateLock) {
+            ReplaySnapshot(
+                meta = lastMeta,
+                connected = connected,
+                keyData = lastKeyPayload,
+                isHevc = lastKeyIsHevc,
+                vps = lastVps,
+                sps = lastSps,
+                pps = lastPps,
+                socket = ws,
+            )
+        }
+        snap.meta?.let { meta ->
             mainHandler.post { view.deliverMeta(meta) }
         }
-        val keyData = lastKeyPayload
-        if (connected && keyData != null) {
-            view.seedParameterSets(lastVps, lastSps, lastPps)
-            view.decodePacket(keyData, isKey = true, isHevc = lastKeyIsHevc, trackFrame = false)
+        val keyData = snap.keyData
+        if (snap.connected && keyData != null) {
+            view.seedParameterSets(snap.vps, snap.sps, snap.pps)
+            view.decodePacket(keyData, isKey = true, isHevc = snap.isHevc, trackFrame = false)
             mainHandler.post { view.deliverStatus(true, 0) }
-            ws?.send("""{"type":"keyframe"}""")
+            snap.socket?.send("""{"type":"keyframe"}""")
         }
     }
 
@@ -238,25 +296,40 @@ class DesktopStreamHub {
             stopNow()
             return
         }
-        val canReuse = ws != null && activeKey == win.streamKey && activeToken == win.token
-        if (canReuse) {
-            if (activeTrackFps != win.trackFps) {
-                activeTrackFps = win.trackFps
-                mainHandler.removeCallbacks(fpsRunnable)
-                if (activeTrackFps) {
-                    frameCounter.set(0)
-                    mainHandler.postDelayed(fpsRunnable, 1000)
+        var restartFps = false
+        var stopFps = false
+        var sendPresetSocket: WebSocket? = null
+        var replayView: H264NativeSurfaceView? = null
+        val canReuse = synchronized(stateLock) {
+            val reusable = ws != null &&
+                activeKey == win.streamKey &&
+                activeToken == win.token &&
+                activeReconnectGen == win.reconnectGen
+            if (reusable) {
+                if (activeTrackFps != win.trackFps) {
+                    activeTrackFps = win.trackFps
+                    if (activeTrackFps) restartFps = true else stopFps = true
                 }
-            }
-            if (activePreset != win.preset) {
-                activePreset = win.preset
-                ws?.send(JSONObject().put("type", "profile").put("preset", win.preset).toString())
-            }
-            activeView()?.let { view ->
+                if (activePreset != win.preset) {
+                    activePreset = win.preset
+                    sendPresetSocket = ws
+                }
                 if (connected) {
-                    replayStateTo(view)
+                    replayView = activeViewLocked()
                 }
             }
+            reusable
+        }
+        if (canReuse) {
+            if (stopFps) {
+                mainHandler.removeCallbacks(fpsRunnable)
+            } else if (restartFps) {
+                mainHandler.removeCallbacks(fpsRunnable)
+                frameCounter.set(0)
+                mainHandler.postDelayed(fpsRunnable, 1000)
+            }
+            sendPresetSocket?.send(JSONObject().put("type", "profile").put("preset", win.preset).toString())
+            replayView?.let { replayStateTo(it) }
             return
         }
 
@@ -265,42 +338,57 @@ class DesktopStreamHub {
 
     private fun connectFresh(lease: Lease) {
         mainHandler.removeCallbacks(fpsRunnable)
-        ws?.cancel()
-        ws = null
-        stageView?.resetDecoder()
-        sidebarView?.resetDecoder()
-
-        activeKey = lease.streamKey
-        activeToken = lease.token
-        activePreset = lease.preset
-        activeTrackFps = lease.trackFps
-        connected = false
-        hadFirstFrame = false
-        reportedPreFrameError = false
-        lastMeta = null
-        lastKeyPayload = null
-        lastVps = null
-        lastSps = null
-        lastPps = null
+        val myGen: Long
+        val prevWs: WebSocket?
+        val sView: H264NativeSurfaceView?
+        val bView: H264NativeSurfaceView?
+        synchronized(stateLock) {
+            myGen = ++connGen
+            prevWs = ws
+            ws = null
+            activeKey = lease.streamKey
+            activeToken = lease.token
+            activePreset = lease.preset
+            activeTrackFps = lease.trackFps
+            activeReconnectGen = lease.reconnectGen
+            connected = false
+            hadFirstFrame = false
+            reportedPreFrameError = false
+            lastMeta = null
+            lastKeyPayload = null
+            lastKeyIsHevc = false
+            lastVps = null
+            lastSps = null
+            lastPps = null
+            sView = stageView
+            bView = sidebarView
+        }
         frameCounter.set(0)
+        prevWs?.cancel()
+        sView?.resetDecoder()
+        bView?.resetDecoder()
 
         val reqBuilder = ApiClient.attachClientHeaders(Request.Builder().url(lease.url))
         if (lease.token.isNotBlank()) {
             reqBuilder.addHeader("Authorization", "Bearer ${lease.token}")
         }
-        if (activeTrackFps) {
+        if (lease.trackFps) {
             mainHandler.postDelayed(fpsRunnable, 1000)
         }
 
-        ws = SharedHttp.wsClient.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
+        val attemptEnded = AtomicBoolean(false)
+        val socket = SharedHttp.wsClient.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (ws === webSocket && activePreset != "auto") {
-                    webSocket.send(JSONObject().put("type", "profile").put("preset", activePreset).toString())
+                val presetToSend = synchronized(stateLock) {
+                    if (connGen == myGen) activePreset else null
+                } ?: return
+                if (presetToSend != "auto") {
+                    webSocket.send(JSONObject().put("type", "profile").put("preset", presetToSend).toString())
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (ws !== webSocket) return
+                if (connGen != myGen) return
                 runCatching {
                     val obj = JSONObject(text)
                     when (obj.optString("type")) {
@@ -318,22 +406,26 @@ class DesktopStreamHub {
                                 preset = obj.optString("preset", ""),
                                 bitrateKbps = obj.optInt("bitrateKbps", 0),
                             )
-                            lastMeta = meta
+                            synchronized(stateLock) {
+                                if (connGen != myGen) return@runCatching
+                                lastMeta = meta
+                            }
                             mainHandler.post {
+                                if (connGen != myGen) return@post
                                 activeView()?.applyMeta(meta, fps)
                             }
                         }
                         "error" -> {
                             val code = obj.optString("code", "")
                             val msg = obj.optString("error", "stream error")
-                            emitError(code, msg)
+                            emitError(myGen, code, msg)
                         }
                     }
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (ws !== webSocket) return
+                if (connGen != myGen) return
                 val arr = bytes.toByteArray()
                 if (arr.size < 2) return
                 val kind = arr[0].toInt() and 0xFF
@@ -342,73 +434,128 @@ class DesktopStreamHub {
                 val isHevc = kind == 0x04 || kind == 0x05
                 val payload = arr.copyOfRange(1, arr.size)
                 if (isKey) {
-                    cacheKeyPacket(payload, isHevc)
+                    cacheKeyPacket(myGen, payload, isHevc)
                 }
-                val view = activeView() ?: return
+                val (view, trackFps) = synchronized(stateLock) {
+                    if (connGen != myGen) return
+                    activeViewLocked() to activeTrackFps
+                }
+                if (view == null) return
                 val decoded = view.decodePacket(payload, isKey = isKey, isHevc = isHevc, trackFrame = true)
                 if (decoded) {
-                    if (activeTrackFps) frameCounter.incrementAndGet()
-                    if (!connected) {
-                        connected = true
-                        hadFirstFrame = true
-                        val curFps = if (activeTrackFps) frameCounter.get() else 0
-                        mainHandler.post { activeView()?.deliverStatus(true, curFps) }
+                    if (trackFps) frameCounter.incrementAndGet()
+                    val becameConnected = synchronized(stateLock) {
+                        if (connGen == myGen && !connected) {
+                            connected = true
+                            hadFirstFrame = true
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (becameConnected) {
+                        val curFps = if (trackFps) frameCounter.get() else 0
+                        mainHandler.post {
+                            if (connGen != myGen) return@post
+                            activeView()?.deliverStatus(true, curFps)
+                        }
                     }
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (ws !== webSocket) return
-                ws = null
-                emitError("", t.message ?: "connection failed")
+                synchronized(stateLock) {
+                    if (connGen != myGen) return
+                    attemptEnded.set(true)
+                    if (ws === webSocket) ws = null
+                }
+                emitError(myGen, "", t.message ?: "connection failed")
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (ws !== webSocket) return
-                ws = null
-                if (!hadFirstFrame) {
-                    emitError("", reason.ifBlank { "closed" })
+                val hadFirst = synchronized(stateLock) {
+                    if (connGen != myGen) return
+                    attemptEnded.set(true)
+                    if (ws === webSocket) ws = null
+                    val first = hadFirstFrame
+                    if (first) connected = false
+                    first
+                }
+                if (!hadFirst) {
+                    emitError(myGen, "", reason.ifBlank { "closed" })
                 } else {
-                    connected = false
-                    mainHandler.post { activeView()?.deliverStatus(false, 0) }
+                    mainHandler.post {
+                        if (connGen != myGen) return@post
+                        activeView()?.deliverStatus(false, 0)
+                    }
                 }
             }
         })
+
+        val stillCurrent = synchronized(stateLock) {
+            if (connGen == myGen && !attemptEnded.get()) {
+                ws = socket
+                true
+            } else {
+                connGen == myGen
+            }
+        }
+        if (!stillCurrent) {
+            socket.cancel()
+        }
     }
 
-    private fun emitError(code: String, msg: String) {
-        connected = false
-        mainHandler.post {
-            val view = activeView()
-            view?.deliverStatus(false, 0)
+    private fun emitError(myGen: Long, code: String, msg: String) {
+        val shouldNotify = synchronized(stateLock) {
+            if (connGen != myGen) return
+            connected = false
             if (!hadFirstFrame) {
                 if (!reportedPreFrameError) {
                     reportedPreFrameError = true
-                    view?.deliverStreamError(code, msg)
+                    true
+                } else {
+                    false
                 }
             } else {
+                true
+            }
+        }
+        mainHandler.post {
+            if (connGen != myGen) return@post
+            val view = activeView()
+            view?.deliverStatus(false, 0)
+            if (shouldNotify) {
                 view?.deliverStreamError(code, msg)
             }
         }
     }
 
-    private fun cacheKeyPacket(payload: ByteArray, isHevc: Boolean) {
-        lastKeyPayload = payload
-        lastKeyIsHevc = isHevc
+    private fun cacheKeyPacket(myGen: Long, payload: ByteArray, isHevc: Boolean) {
         val nalus = splitAnnexBNalus(payload)
+        var nextVps: ByteArray? = null
+        var nextSps: ByteArray? = null
+        var nextPps: ByteArray? = null
         for (n in nalus) {
             if (isHevc) {
                 when ((n[0].toInt() ushr 1) and 0x3F) {
-                    32 -> lastVps = n
-                    33 -> lastSps = n
-                    34 -> lastPps = n
+                    32 -> nextVps = n
+                    33 -> nextSps = n
+                    34 -> nextPps = n
                 }
             } else {
                 when (n[0].toInt() and 0x1F) {
-                    7 -> lastSps = n
-                    8 -> lastPps = n
+                    7 -> nextSps = n
+                    8 -> nextPps = n
                 }
             }
+        }
+        synchronized(stateLock) {
+            if (connGen != myGen) return
+            lastKeyPayload = payload
+            lastKeyIsHevc = isHevc
+            if (nextVps != null) lastVps = nextVps
+            if (nextSps != null) lastSps = nextSps
+            if (nextPps != null) lastPps = nextPps
         }
     }
 }
@@ -433,6 +580,7 @@ fun H264SurfaceView(
     preset: String = "auto",
     active: Boolean = true,
     trackFps: Boolean = true,
+    reconnectGen: Int = 0,
     owner: DesktopStreamOwner = DesktopStreamOwner.STAGE,
     streamHub: DesktopStreamHub? = null,
     controller: H264StreamController? = null,
@@ -462,14 +610,14 @@ fun H264SurfaceView(
                 view.onMeta = onMeta
                 view.onStatus = onStatus
                 view.onStreamError = onStreamError
-                view.updateConfig(streamKey, url, token, preset, active, trackFps)
+                view.updateConfig(streamKey, url, token, preset, active, trackFps, reconnectGen)
             }
         },
         update = { view ->
             view.onMeta = onMeta
             view.onStatus = onStatus
             view.onStreamError = onStreamError
-            view.updateConfig(streamKey, url, token, preset, active, trackFps)
+            view.updateConfig(streamKey, url, token, preset, active, trackFps, reconnectGen)
         },
     )
 }
@@ -496,6 +644,7 @@ internal class H264NativeSurfaceView(
     private var preset: String = "auto"
     private var active: Boolean = false
     private var trackFps: Boolean = true
+    private var reconnectGen: Int = 0
     private var lastReportedConnected: Boolean? = null
     private var lastReportedFps: Int = -1
 
@@ -508,10 +657,14 @@ internal class H264NativeSurfaceView(
     private var configuredPps: ByteArray? = null
     private var configuredW = 0
     private var configuredH = 0
+    private var configuredMaxInputSize = 0
     @Volatile
     private var needKeyframe = true
+    @Volatile
     private var videoW = 0
+    @Volatile
     private var videoH = 0
+    @Volatile
     private var streamFps = 60
     private var ptsUs = 0L
 
@@ -563,6 +716,7 @@ internal class H264NativeSurfaceView(
         nextPreset: String,
         nextActive: Boolean,
         nextTrackFps: Boolean = true,
+        nextReconnectGen: Int = 0,
     ) {
         streamKey = nextKey
         url = nextUrl
@@ -570,32 +724,42 @@ internal class H264NativeSurfaceView(
         preset = nextPreset.ifBlank { "auto" }
         active = nextActive
         trackFps = nextTrackFps
+        reconnectGen = nextReconnectGen
         if (surface != null) {
-            hub.updateLease(owner, streamKey, url, token, preset, active, trackFps)
+            hub.updateLease(owner, streamKey, url, token, preset, active, trackFps, reconnectGen)
         }
+    }
+
+    private fun resetDecoderLocked() {
+        runCatching { codec?.stop() }
+        runCatching { codec?.release() }
+        codec = null
+        vps = null
+        sps = null
+        pps = null
+        configuredVps = null
+        configuredSps = null
+        configuredPps = null
+        configuredCodec = ""
+        configuredW = 0
+        configuredH = 0
+        configuredMaxInputSize = 0
+        needKeyframe = true
     }
 
     fun resetDecoder() {
         synchronized(codecLock) {
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }
-            codec = null
-            vps = null
-            sps = null
-            pps = null
-            configuredVps = null
-            configuredSps = null
-            configuredPps = null
-            configuredCodec = ""
-            needKeyframe = true
+            resetDecoderLocked()
         }
     }
 
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-        surface = Surface(st)
+        synchronized(codecLock) {
+            surface = Surface(st)
+        }
         updateTextureTransform(width, height)
         hub.attachView(owner, this)
-        hub.updateLease(owner, streamKey, url, token, preset, active, trackFps)
+        hub.updateLease(owner, streamKey, url, token, preset, active, trackFps, reconnectGen)
     }
 
     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
@@ -604,9 +768,11 @@ internal class H264NativeSurfaceView(
 
     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
         hub.detachView(owner, this)
-        resetDecoder()
-        surface?.release()
-        surface = null
+        synchronized(codecLock) {
+            resetDecoderLocked()
+            surface?.release()
+            surface = null
+        }
         return true
     }
 
@@ -632,24 +798,32 @@ internal class H264NativeSurfaceView(
         if (trackFrame && needKeyframe && !isKey) return false
         val nalus = splitAnnexBNalus(data)
         if (nalus.isEmpty()) return false
+        var pktVps: ByteArray? = null
+        var pktSps: ByteArray? = null
+        var pktPps: ByteArray? = null
         for (n in nalus) {
             if (isHevc) {
                 when ((n[0].toInt() ushr 1) and 0x3F) {
-                    32 -> vps = n
-                    33 -> sps = n
-                    34 -> pps = n
+                    32 -> pktVps = n
+                    33 -> pktSps = n
+                    34 -> pktPps = n
                 }
             } else {
                 when (n[0].toInt() and 0x1F) {
-                    7 -> sps = n
-                    8 -> pps = n
+                    7 -> pktSps = n
+                    8 -> pktPps = n
                 }
             }
         }
 
         val targetCodec = if (isHevc) "hevc" else "h264"
-        synchronized(codecLock) {
-            val surf = surface ?: return false
+        var shouldRequestKeyframe = false
+        val produced = synchronized(codecLock) {
+            if (trackFrame && needKeyframe && !isKey) return@synchronized false
+            if (pktVps != null) vps = pktVps
+            if (pktSps != null) sps = pktSps
+            if (pktPps != null) pps = pktPps
+            val surf = surface ?: return@synchronized false
             val w = if (videoW > 0) videoW else 1280
             val h = if (videoH > 0) videoH else 720
             val curVps = vps
@@ -659,6 +833,7 @@ internal class H264NativeSurfaceView(
                 configuredCodec != targetCodec ||
                     configuredW != w ||
                     configuredH != h ||
+                    data.size > configuredMaxInputSize ||
                     !curSps.contentEquals(configuredSps) ||
                     !curPps.contentEquals(configuredPps) ||
                     (isHevc && !curVps.contentEquals(configuredVps))
@@ -669,12 +844,15 @@ internal class H264NativeSurfaceView(
                 codec = null
             }
             if (codec == null) {
-                val initSps = curSps ?: return false
-                val initPps = curPps ?: return false
-                val initVps = if (isHevc) (curVps ?: return false) else null
+                val initSps = curSps ?: return@synchronized false
+                val initPps = curPps ?: return@synchronized false
+                val initVps = if (isHevc) (curVps ?: return@synchronized false) else null
+                var createdCodec: MediaCodec? = null
                 try {
                     val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
                     val format = MediaFormat.createVideoFormat(mime, w, h)
+                    val maxInputSize = computeH264MaxInputSize(w, h, data.size)
+                    format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
                     if (isHevc && initVps != null) {
                         val sc = byteArrayOf(0, 0, 0, 1)
                         format.setByteBuffer("csd-0", ByteBuffer.wrap(sc + initVps + sc + initSps + sc + initPps))
@@ -686,50 +864,91 @@ internal class H264NativeSurfaceView(
                         format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
                     val mc = MediaCodec.createDecoderByType(mime)
+                    createdCodec = mc
                     mc.configure(format, surf, null, 0)
                     mc.start()
                     codec = mc
+                    createdCodec = null
                     configuredCodec = targetCodec
                     configuredVps = initVps?.copyOf()
                     configuredSps = initSps.copyOf()
                     configuredPps = initPps.copyOf()
                     configuredW = w
                     configuredH = h
+                    configuredMaxInputSize = maxInputSize
                 } catch (e: Exception) {
+                    runCatching { createdCodec?.release() }
                     mainHandler.post { onStreamError?.invoke("", e.message ?: "codec error") }
-                    return false
+                    return@synchronized false
                 }
             }
 
-            val mc = codec ?: return false
-            var produced = false
+            val mc = codec ?: return@synchronized false
+            var decodedAny = false
             try {
                 val inIdx = mc.dequeueInputBuffer(10_000)
                 if (inIdx >= 0) {
                     val buf = mc.getInputBuffer(inIdx)
-                    buf?.clear()
-                    buf?.put(data)
+                    if (buf == null || data.size > buf.capacity()) {
+                        resetDecoderLocked()
+                        shouldRequestKeyframe = true
+                        return@synchronized false
+                    }
+                    buf.clear()
+                    buf.put(data)
                     ptsUs += 1_000_000L / maxOf(1, streamFps)
                     val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                     mc.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
+                    if (isKey) {
+                        needKeyframe = false
+                    }
                 }
 
                 val info = MediaCodec.BufferInfo()
-                var outIdx = mc.dequeueOutputBuffer(info, 0)
-                while (outIdx >= 0) {
-                    mc.releaseOutputBuffer(outIdx, true)
-                    produced = true
-                    if (trackFrame && needKeyframe) {
-                        needKeyframe = false
+                var timeoutUs = if (isKey || !trackFrame) 10_000L else 0L
+                var drainSteps = 0
+                while (drainSteps < 16) {
+                    drainSteps += 1
+                    val outIdx = mc.dequeueOutputBuffer(info, timeoutUs)
+                    @Suppress("DEPRECATION")
+                    when {
+                        outIdx >= 0 -> {
+                            mc.releaseOutputBuffer(outIdx, true)
+                            decodedAny = true
+                            timeoutUs = 0L
+                        }
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ||
+                            outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
+                            // First keyframe commonly reports INFO_OUTPUT_FORMAT_CHANGED before
+                            // producing a frame; loop past it to drain the rendered buffer.
+                            continue
+                        }
+                        else -> break
                     }
-                    outIdx = mc.dequeueOutputBuffer(info, 0)
                 }
             } catch (_: Exception) {
-                hub.requestKeyframe()
+                resetDecoderLocked()
+                shouldRequestKeyframe = true
+                return@synchronized false
             }
-            return produced
+            decodedAny
         }
+        if (shouldRequestKeyframe) {
+            hub.requestKeyframe()
+        }
+        return produced
     }
+}
+
+internal fun computeH264MaxInputSize(width: Int, height: Int, packetSize: Int): Int {
+    val safeW = maxOf(width, 1).toLong()
+    val safeH = maxOf(height, 1).toLong()
+    val pixelEstimate = safeW * safeH
+    val packetEstimate = maxOf(packetSize, 0).toLong() * 2L
+    val floorBytes = 1024L * 1024L
+    val capBytes = 16L * 1024L * 1024L
+    val requested = maxOf(pixelEstimate, packetEstimate, floorBytes)
+    return minOf(maxOf(requested, packetSize.toLong()), capBytes).toInt()
 }
 
 private fun splitAnnexBNalus(data: ByteArray): List<ByteArray> {

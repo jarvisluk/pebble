@@ -985,6 +985,7 @@ class SandboxEndToEndTests(unittest.TestCase):
             self.assertTrue((sdir / "sandbox.pid").is_file())
             self.assertTrue((sdir / "sandbox.json").is_file())
             self.assertEqual(meta["dbPath"], str(sdir / "state" / "hub.db"))
+            self.assertEqual((sdir / "sandbox.json").stat().st_mode & 0o777, 0o600)
 
             # /healthz works without auth
             st_h, body_h, _ = self._http_json(f"{url}/healthz")
@@ -1343,6 +1344,246 @@ class SandboxEndToEndTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
         self.assertFalse(sdir.exists())
+
+
+class ScriptHardeningTests(unittest.TestCase):
+    def test_sandbox_stop_refuses_to_kill_unrelated_pid(self) -> None:
+        sandbox_sh = str(SCRIPTS_DIR / "regression-sandbox.sh")
+        unrelated = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix="pebble-unrelated-pid-") as td:
+                sdir = Path(td) / "sb"
+                sdir.mkdir(mode=0o700)
+                (sdir / "sandbox.pid").write_text(f"{unrelated.pid}\n", encoding="utf-8")
+                (sdir / "sandbox.json").write_text(
+                    json.dumps({"pid": unrelated.pid, "dir": str(sdir), "port": 0}) + "\n",
+                    encoding="utf-8",
+                )
+                os.chmod(sdir / "sandbox.json", 0o600)
+
+                proc = subprocess.run(
+                    [sandbox_sh, "stop", str(sdir)],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertIn("refusing to kill pid", proc.stderr)
+                self.assertFalse(sdir.exists())
+                # Unrelated process must still be alive.
+                self.assertIsNone(unrelated.poll())
+                os.kill(unrelated.pid, 0)
+        finally:
+            unrelated.terminate()
+            try:
+                unrelated.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                unrelated.kill()
+                unrelated.wait(timeout=5)
+
+    def test_ui_regress_android_shell_quoting_prevents_injection(self) -> None:
+        ui_sh = str(SCRIPTS_DIR / "ui-regress.sh")
+        with tempfile.TemporaryDirectory(prefix="pebble-adb-quote-") as td:
+            root = Path(td)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            marker = root / "pwned"
+            log_file = root / "adb_cmds.log"
+            fake_adb = fake_bin / "adb"
+            fake_adb.write_text(
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = "devices" ]; then
+  printf 'List of devices attached\\nemulator-5554\\tdevice\\n'
+  exit 0
+fi
+if [ "$1" = "-s" ]; then
+  shift 2
+fi
+case "$1" in
+  shell)
+    shift
+    if [ "$*" = "pm list packages ai.pebble.android" ]; then
+      echo "package:ai.pebble.android"
+      exit 0
+    fi
+    printf '%s\\n' "$*" >> {json.dumps(str(log_file))}
+    # Execute under POSIX sh with a dummy `am` function so any shell injection would run.
+    sh -c 'am() {{ :; }}; '"$*"
+    ;;
+  reverse)
+    exit 0
+    ;;
+  exec-out)
+    python3 -c 'import sys; sys.stdout.buffer.write(b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x00" * 2040)'
+    ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            os.chmod(fake_adb, 0o755)
+
+            out_dir = root / "shots"
+            hostile_token = f"tok'$(touch {marker})';touch {marker};'end"
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+            proc = subprocess.run(
+                [
+                    ui_sh,
+                    "--url",
+                    "http://127.0.0.1:45997",
+                    "--token",
+                    hostile_token,
+                    "--out",
+                    str(out_dir),
+                    "--targets",
+                    "android",
+                    "--routes",
+                    "bot/assistant",
+                    "--themes",
+                    "dark",
+                    "--settle-ms",
+                    "50",
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertFalse(marker.exists(), "shell injection executed via adb shell")
+            cmds = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertGreaterEqual(len(cmds), 2)
+            self.assertTrue(any("pebble://connect" in c for c in cmds))
+            self.assertTrue(any("pebble://bot/assistant" in c for c in cmds))
+
+    def test_build_tunnel_scripts_portable_hash_go_version_and_non_nesting_cache(self) -> None:
+        android_script = (SCRIPTS_DIR / "build-tunnel-android.sh").read_text(encoding="utf-8")
+        ios_script = (SCRIPTS_DIR / "build-tunnel-ios.sh").read_text(encoding="utf-8")
+
+        for name, text in (("build-tunnel-android.sh", android_script), ("build-tunnel-ios.sh", ios_script)):
+            self.assertIn("sha256sum", text, f"{name} missing sha256sum fallback")
+            self.assertIn("go version", text, f"{name} missing go version in cache hash")
+            self.assertIn("-print0", text, f"{name} must use find -print0")
+            self.assertIn("sort -z", text, f"{name} must use sort -z")
+            self.assertIn("xargs -0", text, f"{name} must use xargs -0")
+
+        # Exercise space-in-ROOT, sha256sum-only Linux PATH, go-version sensitivity, and
+        # concurrent cache publish non-nesting directly using extracted script functions.
+        with tempfile.TemporaryDirectory(prefix="pebble tunnel spaces ") as td:
+            root = Path(td) / "repo with spaces"
+            (root / "cmd" / "libbothub").mkdir(parents=True)
+            (root / "internal" / "tunnel").mkdir(parents=True)
+            (root / "scripts").mkdir(parents=True)
+            (root / "cmd" / "libbothub" / "main.go").write_text("package main\n", encoding="utf-8")
+            (root / "internal" / "tunnel" / "t.go").write_text("package tunnel\n", encoding="utf-8")
+            (root / "go.mod").write_text("module test\n", encoding="utf-8")
+            (root / "go.sum").write_text("", encoding="utf-8")
+            (root / "scripts" / "build-tunnel-android.sh").write_text(android_script, encoding="utf-8")
+            (root / "scripts" / "go-build-tags.txt").write_text("ts_omit_aws\n", encoding="utf-8")
+
+            # Fake bin exposing sha256sum (wrapping python hashlib) and go, deliberately WITHOUT shasum.
+            fake_bin = Path(td) / "linuxbin"
+            fake_bin.mkdir()
+            for tool in ("find", "sort", "xargs", "awk", "mktemp", "mkdir", "rmdir", "mv", "rm", "bash"):
+                src = shutil.which(tool)
+                if src:
+                    os.symlink(src, fake_bin / tool)
+            sha256sum = fake_bin / "sha256sum"
+            sha256sum.write_text(
+                f"""#!{sys.executable}
+import hashlib, sys
+paths = sys.argv[1:]
+if not paths:
+    print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest() + "  -")
+else:
+    for p in paths:
+        with open(p, "rb") as f:
+            print(hashlib.sha256(f.read()).hexdigest() + "  " + p)
+""",
+                encoding="utf-8",
+            )
+            os.chmod(sha256sum, 0o755)
+            fake_go = fake_bin / "go"
+            fake_go.write_text(
+                '#!/usr/bin/env bash\necho "go version ${FAKE_GO_VER:-go1.25.0} linux/amd64"\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_go, 0o755)
+
+            harness = """
+set -euo pipefail
+ROOT="$1"
+TAGS_FILE="$ROOT/scripts/go-build-tags.txt"
+PREBUILT="/fake/ndk"
+GO_TAGS="ts_omit_aws"
+ABIS_NORM="arm64-v8a"
+CACHE_ROOT="$2"
+CACHE_DIR="$CACHE_ROOT/hash1"
+TMP_CACHE=""
+LOCK_DIR=""
+# Extract SHA256_CMD + GO_VERSION + compute_hash + cleanup + publish_cache from script.
+eval "$(awk '/^if command -v shasum/,/^}/' "$ROOT/scripts/build-tunnel-android.sh")"
+eval "$(awk '/^cleanup\\(\\)/,/^trap cleanup EXIT/' "$ROOT/scripts/build-tunnel-android.sh")"
+eval "$(awk '/^publish_cache\\(\\)/,/^}/' "$ROOT/scripts/build-tunnel-android.sh")"
+if [ "$3" = "hash" ]; then
+  compute_hash
+else
+  mkdir -p "$CACHE_ROOT"
+  TMP_CACHE="$(mktemp -d "$CACHE_ROOT/.tmp.XXXXXX")"
+  mkdir -p "$TMP_CACHE/arm64-v8a"
+  echo "payload-$4" > "$TMP_CACHE/arm64-v8a/libbothub.so"
+  publish_cache "$TMP_CACHE" "$CACHE_DIR" 0
+fi
+"""
+            env1 = {"PATH": str(fake_bin), "FAKE_GO_VER": "go1.25.0"}
+            env2 = {"PATH": str(fake_bin), "FAKE_GO_VER": "go1.26.0"}
+            cache_root = Path(td) / "cache"
+            h1 = subprocess.run(
+                ["bash", "-c", harness, "--", str(root), str(cache_root), "hash"],
+                env=env1,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            h2 = subprocess.run(
+                ["bash", "-c", harness, "--", str(root), str(cache_root), "hash"],
+                env=env2,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(len(h1), 64)
+            self.assertNotEqual(h1, h2, "changing go version must change cache hash")
+
+            # Simulate concurrent cache-miss publishes and verify zero nested .tmp.* inside CACHE_DIR.
+            procs = [
+                subprocess.Popen(
+                    ["bash", "-c", harness, "--", str(root), str(cache_root), "publish", str(i)],
+                    env=env1,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for i in range(6)
+            ]
+            for p in procs:
+                _, err = p.communicate(timeout=15)
+                self.assertEqual(p.returncode, 0, msg=err)
+
+            cache_dir = cache_root / "hash1"
+            self.assertTrue((cache_dir / "arm64-v8a" / "libbothub.so").is_file())
+            entries = [p.name for p in cache_dir.iterdir()]
+            self.assertEqual(entries, ["arm64-v8a"], f"unexpected nested entries in cache dir: {entries}")
+            leftover = [p.name for p in cache_root.iterdir() if p.name != "hash1"]
+            self.assertEqual(leftover, [], f"leftover temp/lock entries in cache root: {leftover}")
 
 
 if __name__ == "__main__":

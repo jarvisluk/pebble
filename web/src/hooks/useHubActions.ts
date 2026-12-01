@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import type React from 'react';
 import type {
   BotDetail,
@@ -72,6 +72,9 @@ export function useHubActions(opts: UseHubActionsOpts) {
     setMsgsMap,
   } = opts;
 
+  const panelLoadSeqRef = useRef(0);
+  const localMsgSeqRef = useRef(0);
+
   const selectBot = async (id: string) => {
     const go = async () => {
       setActiveBotId(id);
@@ -96,11 +99,14 @@ export function useHubActions(opts: UseHubActionsOpts) {
   const openPanel = async (botId?: string) => {
     const targetId = botId || activeBotId;
     if (!targetId) return;
+    const seq = ++panelLoadSeqRef.current;
     try {
       const d = await api<BotDetail>(`/api/bots/${encodeURIComponent(targetId)}`);
+      if (panelLoadSeqRef.current !== seq) return;
       setPanelDetail(d);
       setPanelOpen(true);
     } catch (e) {
+      if (panelLoadSeqRef.current !== seq) return;
       if (e instanceof Error && e.message !== 'unauthorized') showToast(e.message);
     }
   };
@@ -177,11 +183,12 @@ export function useHubActions(opts: UseHubActionsOpts) {
   };
 
   const handleSendMessage = useCallback(
-    async (text: string, mediaIds?: string[]) => {
-      if (!activeBotId) return;
+    async (text: string, mediaIds?: string[]): Promise<boolean> => {
+      if (!activeBotId) return false;
       const pushLocal = (from: string, msgText: string) => {
+        const seq = ++localMsgSeqRef.current;
         const msg: ChatMessage = {
-          id: `${from}_${Date.now()}`,
+          id: `${from}_${Date.now()}_${seq}`,
           botId: activeBotId,
           role: 'system',
           from,
@@ -203,6 +210,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
           pushLocal('command', data.text);
         }
         if (text === '/reset' || text === '/mode' || /^\/mode\s+/.test(text)) void loadBots();
+        return true;
       } catch (e) {
         if (
           e instanceof Error &&
@@ -211,6 +219,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
         ) {
           pushLocal('error', e.message);
         }
+        return false;
       }
     },
     [activeBotId, loadBots]

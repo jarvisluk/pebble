@@ -274,11 +274,21 @@ final class DesktopHostManager {
     }
 
     func startRemote(link: String, token: String = "") async {
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard DeepLinkRoute.isAllowedConnectLink(trimmed, allowBareHost: true) else {
+            daemonError = L.t("enterValidAddr")
+            return
+        }
         daemonError = ""
         do {
+            let prevBase = stripLinkFragment(snapshot.link)
+            let nextBase = stripLinkFragment(trimmed)
+            if snapshot.allowNode && prevBase != nextBase {
+                _ = try? await controlRequest("/control/local-node", method: "POST", body: ["enabled": false])
+            }
             _ = try await controlRequest("/control/start", method: "POST", body: [
                 "mode": "remote",
-                "link": link,
+                "link": trimmed,
                 "remoteToken": token,
             ])
         } catch {
@@ -406,9 +416,9 @@ final class DesktopHostManager {
                                 }
                             } else if event == "open_url", let data = joined.data(using: .utf8),
                                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String],
-                                      let raw = obj["url"], let u = URL(string: raw) {
-                                _ = await MainActor.run {
-                                    NSWorkspace.shared.open(u)
+                                      let raw = obj["url"], let u = validatedExternalWebURL(raw) {
+                                await MainActor.run {
+                                    openExternalURL(u)
                                 }
                             } else if event == "update_restart" {
                                 await MainActor.run { [weak self] in

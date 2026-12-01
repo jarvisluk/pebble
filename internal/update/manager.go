@@ -60,27 +60,32 @@ type Status struct {
 
 // Options configures a Manager instance.
 type Options struct {
-	StateDir           string
-	CurrentVersion     string
-	Repo               string
-	ManifestURL        string
-	WebBase            string
-	APIBase            string
-	InitialDelay       time.Duration
-	OnChange           func(Status)
-	InstallTargetPath  string
-	Drain              *DrainHooks
-	OnRestart          func(RestartRequest)
-	SkipCodesignVerify bool
-	RestartGrace       time.Duration
+	StateDir            string
+	CurrentVersion      string
+	Repo                string
+	ManifestURL         string
+	WebBase             string
+	APIBase             string
+	InitialDelay        time.Duration
+	OnChange            func(Status)
+	InstallTargetPath   string
+	Drain               *DrainHooks
+	OnRestart           func(RestartRequest)
+	SkipCodesignVerify  bool
+	ExpectedBundleID    string
+	ExpectedTeamID      string
+	CodesignRequirement string
+	AllowPrivateHosts   bool
+	RestartGrace        time.Duration
 }
 
 type persistedState struct {
-	Config      Config       `json:"config"`
-	ETag        string       `json:"etag,omitempty"`
-	ETagChannel string       `json:"etagChannel,omitempty"`
-	Latest      *ReleaseInfo `json:"latest,omitempty"`
-	CheckedAt   string       `json:"checkedAt,omitempty"`
+	Config        Config       `json:"config"`
+	ETag          string       `json:"etag,omitempty"`
+	ETagChannel   string       `json:"etagChannel,omitempty"`
+	Latest        *ReleaseInfo `json:"latest,omitempty"`
+	LatestChannel string       `json:"latestChannel,omitempty"`
+	CheckedAt     string       `json:"checkedAt,omitempty"`
 }
 
 // DefaultConfig returns the default update-check configuration.
@@ -155,6 +160,7 @@ type Manager struct {
 	drainHooks         *DrainHooks
 	onRestart          func(RestartRequest)
 	skipCodesignVerify bool
+	codesignPolicy     codesignPolicy
 	restartGrace       time.Duration
 
 	mu            sync.Mutex
@@ -163,6 +169,7 @@ type Manager struct {
 	etag          string
 	etagCh        string
 	latest        *ReleaseInfo
+	latestCh      string
 	checked       string
 	state         string
 	errMsg        string
@@ -172,6 +179,7 @@ type Manager struct {
 	localSource   bool
 	progress      int
 	drain         *DrainStatus
+	applyID       uint64
 	applyCancel   context.CancelFunc
 	applyDone     chan struct{}
 	applyErr      error
@@ -203,20 +211,32 @@ func NewManager(opts Options) *Manager {
 		CleanupStaleBackup(target.Path)
 	}
 	m := &Manager{
-		statePath:          statePath,
-		currentVersion:     ver,
-		checker:            &Checker{Repo: opts.Repo, ManifestURL: opts.ManifestURL, WebBase: opts.WebBase, APIBase: opts.APIBase, CurrentVersion: ver},
+		statePath:      statePath,
+		currentVersion: ver,
+		checker: &Checker{
+			Repo:              opts.Repo,
+			ManifestURL:       opts.ManifestURL,
+			WebBase:           opts.WebBase,
+			APIBase:           opts.APIBase,
+			CurrentVersion:    ver,
+			AllowPrivateHosts: opts.AllowPrivateHosts,
+		},
 		initialDelay:       initDelay,
 		onChange:           opts.OnChange,
 		installTargetPath:  opts.InstallTargetPath,
 		drainHooks:         opts.Drain,
 		onRestart:          opts.OnRestart,
 		skipCodesignVerify: opts.SkipCodesignVerify,
-		restartGrace:       restartGrace,
-		cfg:                DefaultConfig(),
-		state:              StateIdle,
-		installTarget:      target,
-		wakeCh:             make(chan struct{}, 1),
+		codesignPolicy: codesignPolicy{
+			BundleID:    strings.TrimSpace(opts.ExpectedBundleID),
+			TeamID:      strings.TrimSpace(opts.ExpectedTeamID),
+			Requirement: strings.TrimSpace(opts.CodesignRequirement),
+		},
+		restartGrace:  restartGrace,
+		cfg:           DefaultConfig(),
+		state:         StateIdle,
+		installTarget: target,
+		wakeCh:        make(chan struct{}, 1),
 	}
 	m.load()
 	return m
@@ -240,6 +260,14 @@ func (m *Manager) load() {
 	m.etag = strings.TrimSpace(ps.ETag)
 	m.etagCh = strings.TrimSpace(ps.ETagChannel)
 	m.latest = ps.Latest
+	m.latestCh = strings.TrimSpace(ps.LatestChannel)
+	if m.latest != nil && m.latestCh == "" {
+		if m.etagCh != "" {
+			m.latestCh = m.etagCh
+		} else {
+			m.latestCh = m.cfg.Channel
+		}
+	}
 	m.checked = strings.TrimSpace(ps.CheckedAt)
 	if m.latest != nil {
 		if IsNewer(m.latest.Version, m.currentVersion) {
@@ -256,7 +284,8 @@ func (m *Manager) saveLocked() error {
 	if m.statePath == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(m.statePath), 0o755); err != nil {
+	dir := filepath.Dir(m.statePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	var latestCopy *ReleaseInfo
@@ -265,25 +294,46 @@ func (m *Manager) saveLocked() error {
 		latestCopy = &cp
 	}
 	ps := persistedState{
-		Config:      m.cfg,
-		ETag:        m.etag,
-		ETagChannel: m.etagCh,
-		Latest:      latestCopy,
-		CheckedAt:   m.checked,
+		Config:        m.cfg,
+		ETag:          m.etag,
+		ETagChannel:   m.etagCh,
+		Latest:        latestCopy,
+		LatestChannel: m.latestCh,
+		CheckedAt:     m.checked,
 	}
 	raw, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-	tmp := m.statePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".update-*.json.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, m.statePath); err != nil {
-		_ = os.Remove(tmp)
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
 		return err
 	}
+	if _, err := tmp.Write(raw); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, m.statePath); err != nil {
+		return err
+	}
+	committed = true
 	return nil
 }
 
@@ -377,6 +427,7 @@ func (m *Manager) UpdateConfig(patch ConfigPatch) (Status, error) {
 		m.etag = ""
 		m.etagCh = ""
 		m.latest = nil
+		m.latestCh = ""
 		m.checked = ""
 		m.errMsg = ""
 		m.errCode = ""
@@ -398,10 +449,13 @@ func (m *Manager) UpdateConfig(patch ConfigPatch) (Status, error) {
 
 // CheckNow immediately queries release sources, updating cached state and notifying listeners.
 // Concurrent calls targeting the same (channel, proxy) coalesce onto a single in-flight check.
+// When overrideChannel differs from the configured channel, the check returns a one-off Status
+// without mutating or persisting the host's cached latest release or ETag.
 func (m *Manager) CheckNow(ctx context.Context, overrideChannel, overrideProxy string) Status {
 	var ch, proxy, key string
 	var cachedETag string
 	var cachedLatest *ReleaseInfo
+	var isChannelOverride bool
 	var call *inflightCheck
 
 	for {
@@ -419,6 +473,7 @@ func (m *Manager) CheckNow(ctx context.Context, overrideChannel, overrideProxy s
 		if s := strings.TrimSpace(overrideProxy); s != "" {
 			proxy = s
 		}
+		isChannelOverride = ch != m.cfg.Channel
 		key = ch + "\x00" + proxy
 
 		if existing := m.inFlight; existing != nil {
@@ -438,17 +493,22 @@ func (m *Manager) CheckNow(ctx context.Context, overrideChannel, overrideProxy s
 		m.inFlight = call
 		cachedETag = ""
 		cachedLatest = nil
-		if m.etagCh == ch && m.latest != nil {
+		if !isChannelOverride && m.etagCh == ch && m.latestCh == ch && m.latest != nil {
 			cachedETag = m.etag
 			cp := *m.latest
 			cachedLatest = &cp
 		}
-		m.state = StateChecking
-		m.errMsg = ""
-		m.errCode = ""
-		checkingSnap := m.snapshotLocked()
+		var checkingSnap Status
+		if !isChannelOverride {
+			m.state = StateChecking
+			m.errMsg = ""
+			m.errCode = ""
+			checkingSnap = m.snapshotLocked()
+		}
 		m.mu.Unlock()
-		m.emit(checkingSnap)
+		if !isChannelOverride {
+			m.emit(checkingSnap)
+		}
 		break
 	}
 
@@ -470,36 +530,72 @@ func (m *Manager) CheckNow(ctx context.Context, overrideChannel, overrideProxy s
 	m.mu.Lock()
 	now := time.Now().UTC().Format(time.RFC3339)
 	applying := IsApplyingState(m.state)
-	if err != nil {
-		if !applying {
-			m.state = StateError
-			m.errMsg = err.Error()
-			m.errCode = ErrorCodeOf(err)
-			if m.errCode == "" {
-				m.errCode = ErrCodeNetwork
+	// Re-check whether the configured channel changed while the HTTP check was in flight.
+	channelOverride := ch != m.cfg.Channel
+
+	var snap Status
+	if channelOverride {
+		// One-off channel override: never poison m.latest / m.etag / update.json for the configured channel.
+		snap = m.snapshotLocked()
+		snap.CheckedAt = now
+		if err != nil {
+			snap.State = StateError
+			snap.Error = err.Error()
+			snap.ErrorCode = ErrorCodeOf(err)
+			if snap.ErrorCode == "" {
+				snap.ErrorCode = ErrCodeNetwork
+			}
+			snap.Latest = nil
+			snap.HasUpdate = false
+		} else {
+			snap.Error = ""
+			snap.ErrorCode = ""
+			if info != nil {
+				cp := *info
+				snap.Latest = &cp
+				snap.HasUpdate = IsNewer(cp.Version, m.currentVersion)
+				if snap.HasUpdate {
+					snap.State = StateAvailable
+				} else {
+					snap.State = StateUpToDate
+				}
+			} else {
+				snap.Latest = nil
+				snap.HasUpdate = false
+				snap.State = StateUpToDate
 			}
 		}
-		m.checked = now
 	} else {
-		m.checked = now
-		m.latest = info
-		// Persist ETag only for the configured channel so manual channel overrides don't poison cache.
-		if ch == m.cfg.Channel {
+		if err != nil {
+			if !applying {
+				m.state = StateError
+				m.errMsg = err.Error()
+				m.errCode = ErrorCodeOf(err)
+				if m.errCode == "" {
+					m.errCode = ErrCodeNetwork
+				}
+			}
+			m.checked = now
+		} else {
+			m.checked = now
+			m.latest = info
+			m.latestCh = ch
 			m.etag = etag
 			m.etagCh = ch
-		}
-		if !applying {
-			m.errMsg = ""
-			m.errCode = ""
-			if info != nil && IsNewer(info.Version, m.currentVersion) {
-				m.state = StateAvailable
-			} else {
-				m.state = StateUpToDate
+			if !applying {
+				m.errMsg = ""
+				m.errCode = ""
+				if info != nil && IsNewer(info.Version, m.currentVersion) {
+					m.state = StateAvailable
+				} else {
+					m.state = StateUpToDate
+				}
 			}
+			_ = m.saveLocked()
 		}
-		_ = m.saveLocked()
+		snap = m.snapshotLocked()
 	}
-	snap := m.snapshotLocked()
+
 	call.result = snap
 	call.err = err
 	if m.inFlight == call {
@@ -508,7 +604,9 @@ func (m *Manager) CheckNow(ctx context.Context, overrideChannel, overrideProxy s
 	completed = true
 	close(call.done)
 	m.mu.Unlock()
-	m.emit(snap)
+	if !channelOverride {
+		m.emit(snap)
+	}
 	return snap
 }
 

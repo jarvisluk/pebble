@@ -8,7 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+var persistFileMu sync.Mutex
 
 // ContainsEnvRef reports whether s contains a `${VAR}` environment variable reference.
 func ContainsEnvRef(s string) bool {
@@ -141,6 +144,9 @@ func Load(projectRoot, explicitPath string) (*HubConfig, string, error) {
 	}
 	cfg.DefaultPermissionMode = dpm
 	cfg.DefaultModel = expandEnv(cfg.DefaultModel)
+	for k, v := range cfg.DefaultModels {
+		cfg.DefaultModels[k] = strings.TrimSpace(expandEnv(v))
+	}
 	cfg.DesktopHarness = strings.TrimSpace(cfg.DesktopHarness)
 	cfg.DesktopModel = strings.TrimSpace(expandEnv(cfg.DesktopModel))
 	cfg.OpenCodeServerURL = expandEnv(cfg.OpenCodeServerURL)
@@ -149,6 +155,7 @@ func Load(projectRoot, explicitPath string) (*HubConfig, string, error) {
 	for i := range cfg.HTTP.DeviceTokens {
 		dt := &cfg.HTTP.DeviceTokens[i]
 		dt.ID = strings.TrimSpace(dt.ID)
+		dt.NodeID = strings.TrimSpace(dt.NodeID)
 		dt.Name = strings.TrimSpace(dt.Name)
 		dt.Token = strings.TrimSpace(expandEnv(dt.Token))
 		dt.TokenHash = strings.TrimSpace(dt.TokenHash)
@@ -212,6 +219,7 @@ func Load(projectRoot, explicitPath string) (*HubConfig, string, error) {
 			cfg.Memory.Dream.Model = strings.TrimSpace(expandEnv(cfg.Memory.Dream.Model))
 		}
 		if cfg.Memory.Embedding != nil {
+			cfg.Memory.Embedding.MirrorURL = strings.TrimSpace(expandEnv(cfg.Memory.Embedding.MirrorURL))
 			cfg.Memory.Embedding.BaseURL = strings.TrimSpace(expandEnv(cfg.Memory.Embedding.BaseURL))
 			cfg.Memory.Embedding.APIKey = strings.TrimSpace(expandEnv(cfg.Memory.Embedding.APIKey))
 			cfg.Memory.Embedding.Model = strings.TrimSpace(expandEnv(cfg.Memory.Embedding.Model))
@@ -290,7 +298,7 @@ func Load(projectRoot, explicitPath string) (*HubConfig, string, error) {
 			b.Schedules[j].PermissionMode = rpm
 		}
 
-		NormalizeBot(b, &cfg)
+		normalizeBot(b, &cfg, true)
 		if err := EnsureWorkspace(b, &cfg, ""); err != nil {
 			return nil, cfgPath, fmt.Errorf("init workspace for bot %q: %w", b.ID, err)
 		}
@@ -404,6 +412,9 @@ func ReadAPIToken(configPath string) string {
 
 // SaveLocal writes the current config into config/bots.json (never overwriting bots.example.json).
 func SaveLocal(cfg *HubConfig) (string, error) {
+	persistFileMu.Lock()
+	defer persistFileMu.Unlock()
+
 	target := cfg.ConfigPath
 	if target == "" || strings.HasSuffix(target, "bots.example.json") {
 		target = filepath.Join(cfg.ProjectRoot, "config", "bots.json")
@@ -436,7 +447,7 @@ func SaveLocal(cfg *HubConfig) (string, error) {
 				}
 				onDisk.Bots = append(onDisk.Bots, b)
 			}
-			return writeConfig(cfg, target, onDisk)
+			return writeConfigLocked(cfg, target, onDisk)
 		}
 	}
 
@@ -463,12 +474,15 @@ func SaveLocal(cfg *HubConfig) (string, error) {
 		toSave.MessagesDir = "./" + filepath.ToSlash(rel)
 	}
 
-	return writeConfig(cfg, target, toSave)
+	return writeConfigLocked(cfg, target, toSave)
 }
 
 // UpdateRaw applies fn to the on-disk config as written (`${VAR}`
 // references unexpanded) and saves it to config/bots.json.
 func UpdateRaw(cfg *HubConfig, fn func(raw *HubConfig) error) error {
+	persistFileMu.Lock()
+	defer persistFileMu.Unlock()
+
 	raw, err := os.ReadFile(cfg.ConfigPath)
 	if err != nil {
 		return err
@@ -484,21 +498,47 @@ func UpdateRaw(cfg *HubConfig, fn func(raw *HubConfig) error) error {
 	if strings.HasSuffix(target, "bots.example.json") {
 		target = filepath.Join(cfg.ProjectRoot, "config", "bots.json")
 	}
-	_, err = writeConfig(cfg, target, onDisk)
+	_, err = writeConfigLocked(cfg, target, onDisk)
 	return err
 }
 
-func writeConfig(cfg *HubConfig, target string, toSave HubConfig) (string, error) {
+func writeConfigLocked(cfg *HubConfig, target string, toSave HubConfig) (string, error) {
 	raw, err := json.MarshalIndent(toSave, "", "  ")
 	if err != nil {
 		return "", err
 	}
 	raw = append(raw, '\n')
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	tmpFile, err := os.CreateTemp(dir, ".bots-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmp := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		cleanup()
+		return "", err
+	}
+	if _, err := tmpFile.Write(raw); err != nil {
+		cleanup()
+		return "", err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return "", err
 	}
 	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
 		return "", err
 	}
 	cfg.ConfigPath = target

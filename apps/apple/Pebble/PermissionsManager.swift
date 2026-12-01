@@ -281,7 +281,7 @@ final class PermissionsManager {
         if item.id == "notifications" {
             if openSettings || item.status == .denied {
                 if let url = platformNotificationSettingsURL {
-                    openExternalURL(url)
+                    openSystemSettingsURL(url)
                     feedback = L.t("deskPermOpened")
                 }
             } else {
@@ -295,7 +295,7 @@ final class PermissionsManager {
         if item.id == "camera" {
             if openSettings || item.status == .denied {
                 if let url = platformAppSettingsURL {
-                    openExternalURL(url)
+                    openSystemSettingsURL(url)
                     feedback = L.t("deskPermOpened")
                 }
             } else {
@@ -307,7 +307,7 @@ final class PermissionsManager {
         if item.id == "network" {
             if openSettings {
                 if let url = platformAppSettingsURL {
-                    openExternalURL(url)
+                    openSystemSettingsURL(url)
                     feedback = L.t("deskPermOpened")
                 }
             } else {

@@ -6,11 +6,9 @@ import (
 	"bot-hub/internal/protocol"
 	"bot-hub/internal/tunnel"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,6 +76,16 @@ type Host struct {
 	dir   string
 	hooks Hooks
 
+	// opMu serializes mode lifecycle transitions (Start, Halt, Reset, FailoverToLocal, FailbackToRemote).
+	opMu sync.Mutex
+	// startCancelMu guards activeStartCancel so Halt/Reset/Start can preempt an in-flight startup promptly.
+	startCancelMu     sync.Mutex
+	activeStartCancel context.CancelFunc
+	// tsMu serializes TailscaleStart, CloseTailscale, and TailscaleLogout.
+	tsMu sync.Mutex
+	// saveMu serializes atomic desktop.json writes so concurrent saves cannot clobber newer prefs.
+	saveMu sync.Mutex
+
 	mu          sync.Mutex
 	prefs       Prefs
 	activeURL   string
@@ -87,7 +95,10 @@ type Host struct {
 	statusError string
 	stop        func()
 	nodeAgent   *node.Agent
-	tsNode      *tunnel.TailscaleNode
+	tsNode      tailscaleNodeHandle
+
+	// Testability hook (nil in production).
+	newTailscaleNodeFn func(tunnel.TailscaleOptions) tailscaleNodeHandle
 }
 
 // New creates a Host rooted at dir with optional lifecycle hooks.
@@ -195,12 +206,49 @@ func (h *Host) Load() {
 	h.mu.Unlock()
 }
 
-// Save writes desktop.json with 0600 permissions.
+// Save atomically writes desktop.json with 0600 permissions (CreateTemp + Sync + Rename).
 func (h *Host) Save() {
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+
 	h.mu.Lock()
-	raw, _ := json.MarshalIndent(h.prefs, "", "  ")
+	raw, err := json.MarshalIndent(h.prefs, "", "  ")
 	h.mu.Unlock()
-	_ = os.WriteFile(filepath.Join(h.dir, "desktop.json"), raw, 0o600)
+	if err != nil {
+		return
+	}
+	raw = append(raw, '\n')
+	if err := os.MkdirAll(h.dir, 0o755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(h.dir, ".desktop-*.json.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		return
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, filepath.Join(h.dir, "desktop.json")); err != nil {
+		return
+	}
+	committed = true
 }
 
 // WarmupCaches pre-warms harness auth caches while on the setup screen.
@@ -281,76 +329,49 @@ func (h *Host) SetLocalNode(enabled *bool, name *string, perms []string) map[str
 	}
 }
 
-// HandleLocalNode serves GET/POST /api/local-node on the remote proxy.
-func (h *Host) HandleLocalNode(w http.ResponseWriter, r *http.Request) {
-	host := r.Host
-	if h2, _, err := net.SplitHostPort(host); err == nil {
-		host = h2
+// isLoopbackHost reports whether a Host header value targets loopback only.
+func isLoopbackHost(hostport string) bool {
+	host := strings.TrimSpace(hostport)
+	if host == "" {
+		return false
 	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		http.Error(w, `{"error":"invalid host"}`, http.StatusForbidden)
-		return
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || u.Host != r.Host {
-			http.Error(w, `{"error":"cross-origin request rejected"}`, http.StatusForbidden)
+	host = strings.Trim(strings.ToLower(host), "[]")
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+// requireLoopbackHost wraps next so requests with a non-loopback Host header
+// (such as DNS-rebinding attempts) are rejected with 403 Forbidden.
+func requireLoopbackHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"invalid host"}`))
 			return
 		}
-	}
+		next.ServeHTTP(w, r)
+	})
+}
 
-	switch r.Method {
-	case http.MethodGet:
-		h.mu.Lock()
-		agent := h.nodeAgent
-		h.mu.Unlock()
-		if agent == nil {
-			WriteJSON(w, map[string]any{"available": false})
-			return
-		}
-		st := agent.Status()
-		WriteJSON(w, map[string]any{
-			"available":   true,
-			"enabled":     st.Enabled,
-			"connected":   st.Connected,
-			"status":      st.Status,
-			"error":       st.Error,
-			"nodeId":      st.NodeID,
-			"name":        st.Name,
-			"permissions": st.Permissions,
-		})
-
-	case http.MethodPost:
-		if tok := h.remoteToken(); tok != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if got == "" {
-				if c, err := r.Cookie("bot_hub_token"); err == nil {
-					got = c.Value
-				}
-			}
-			if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) != 1 {
-				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-				return
-			}
-		}
-		var req struct {
-			Enabled     *bool    `json:"enabled"`
-			Name        *string  `json:"name"`
-			Permissions []string `json:"permissions"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
-			http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
-			return
-		}
-		WriteJSON(w, h.SetLocalNode(req.Enabled, req.Name, req.Permissions))
-
-	default:
-		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+func (h *Host) preemptActiveStart() {
+	h.startCancelMu.Lock()
+	cancel := h.activeStartCancel
+	h.startCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
-// Halt stops the active local server or remote proxy.
-func (h *Host) Halt() {
+func (h *Host) setActiveStartCancel(cancel context.CancelFunc) {
+	h.startCancelMu.Lock()
+	h.activeStartCancel = cancel
+	h.startCancelMu.Unlock()
+}
+
+func (h *Host) haltLocked() {
 	h.mu.Lock()
 	stop := h.stop
 	h.stop = nil
@@ -360,12 +381,22 @@ func (h *Host) Halt() {
 	if stop != nil {
 		stop()
 	}
+}
+
+// Halt stops the active local server or remote proxy (preempting any in-flight Start).
+func (h *Host) Halt() {
+	h.preemptActiveStart()
+	h.opMu.Lock()
+	h.haltLocked()
+	h.opMu.Unlock()
 	h.notify()
 }
 
 // Reset stops any active mode and returns the host to mode selection.
 func (h *Host) Reset() {
-	h.Halt()
+	h.preemptActiveStart()
+	h.opMu.Lock()
+	h.haltLocked()
 	h.mu.Lock()
 	h.prefs.Mode = ""
 	h.activeURL = ""
@@ -375,6 +406,7 @@ func (h *Host) Reset() {
 	h.statusError = ""
 	h.mu.Unlock()
 	h.Save()
+	h.opMu.Unlock()
 	h.notify()
 	if h.hooks.OnReset != nil {
 		h.hooks.OnReset()

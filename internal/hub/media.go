@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"mime"
 	"net/http"
@@ -91,6 +92,67 @@ func (h *Hub) SaveOutboundFile(botWorkspace string, f OutboundFile) (state.Messa
 	}, false)
 }
 
+func resolveOutboundAttachmentPath(botWorkspace, rawPath string) (string, error) {
+	ws := strings.TrimSpace(botWorkspace)
+	if ws == "" {
+		return "", ErrWorkspacePathBlocked
+	}
+	p := strings.TrimSpace(rawPath)
+	if p == "" || strings.ContainsRune(p, 0) {
+		return "", ErrWorkspacePathBlocked
+	}
+	if !filepath.IsAbs(p) {
+		absPath, cleanRel, _, err := resolveWorkspacePathForDir(ws, filepath.ToSlash(p))
+		if err != nil {
+			return "", err
+		}
+		if cleanRel == "" {
+			return "", ErrWorkspaceIsDir
+		}
+		return absPath, nil
+	}
+
+	wsReal := evalSymlinksOrClean(ws)
+	var sharedReal string
+	if s, sErr := filepath.EvalSymlinks(filepath.Join(ws, "_shared")); sErr == nil {
+		sharedReal = s
+	}
+
+	// Reject any absolute path whose lexical components under ws already contain sensitive segments.
+	if lexRel, rerr := filepath.Rel(filepath.Clean(ws), filepath.Clean(p)); rerr == nil && lexRel != "." && !strings.HasPrefix(lexRel, "..") {
+		if isSensitiveWorkspaceRelPath(filepath.ToSlash(lexRel)) {
+			return "", ErrWorkspacePathBlocked
+		}
+	}
+
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", ErrWorkspaceNotFound
+		}
+		return "", ErrWorkspacePathBlocked
+	}
+	if isWithinRoot(wsReal, resolved) {
+		if resolved == wsReal {
+			return "", ErrWorkspaceIsDir
+		}
+		if isResolvedPathSensitive(wsReal, resolved) {
+			return "", ErrWorkspacePathBlocked
+		}
+		return resolved, nil
+	}
+	if sharedReal != "" && isWithinRoot(sharedReal, resolved) {
+		if resolved == sharedReal {
+			return "", ErrWorkspaceIsDir
+		}
+		if isResolvedPathSensitive(sharedReal, resolved) {
+			return "", ErrWorkspacePathBlocked
+		}
+		return resolved, nil
+	}
+	return "", ErrWorkspacePathBlocked
+}
+
 func (h *Hub) SaveOutboundAttachment(botWorkspace string, att OutboundAttachment, requireImage bool) (state.MessageMedia, error) {
 	maxBytes := int64(maxOutboundFileBytes)
 	kindLabel := "file"
@@ -121,10 +183,11 @@ func (h *Hub) SaveOutboundAttachment(botWorkspace string, att OutboundAttachment
 		if p == "" {
 			return state.MessageMedia{}, fmt.Errorf("%s path or dataBase64 is required", kindLabel)
 		}
-		if !filepath.IsAbs(p) && botWorkspace != "" {
-			p = filepath.Join(botWorkspace, p)
+		resolved, err := resolveOutboundAttachmentPath(botWorkspace, p)
+		if err != nil {
+			return state.MessageMedia{}, fmt.Errorf("resolve %s %s: %w", kindLabel, p, err)
 		}
-		info, err := os.Stat(p)
+		info, err := os.Stat(resolved)
 		if err != nil {
 			return state.MessageMedia{}, fmt.Errorf("stat %s %s: %w", kindLabel, p, err)
 		}
@@ -134,12 +197,12 @@ func (h *Hub) SaveOutboundAttachment(botWorkspace string, att OutboundAttachment
 		if info.Size() > maxBytes {
 			return state.MessageMedia{}, fmt.Errorf("%s %s exceeds max size (%d bytes)", kindLabel, p, maxBytes)
 		}
-		b, err := os.ReadFile(p)
+		b, err := os.ReadFile(resolved)
 		if err != nil {
 			return state.MessageMedia{}, fmt.Errorf("read %s %s: %w", kindLabel, p, err)
 		}
 		raw = b
-		name = filepath.Base(p)
+		name = filepath.Base(resolved)
 	}
 
 	if len(raw) == 0 {

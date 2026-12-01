@@ -190,17 +190,26 @@ def build_manifest(
     }
 
 
-def fetch_releases_via_gh(repo: str) -> list[dict[str, Any]]:
-    proc = subprocess.run(
-        ["gh", "api", f"repos/{repo}/releases?per_page=30"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    data = json.loads(proc.stdout)
-    if not isinstance(data, list):
-        raise ValueError("expected JSON array from GitHub releases API")
-    return data
+def fetch_releases_via_gh(
+    repo: str,
+    per_page: int = 100,
+    max_pages: int = 20,
+) -> list[dict[str, Any]]:
+    all_releases: list[dict[str, Any]] = []
+    for page in range(1, max_pages + 1):
+        proc = subprocess.run(
+            ["gh", "api", f"repos/{repo}/releases?per_page={per_page}&page={page}"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        data = json.loads(proc.stdout)
+        if not isinstance(data, list):
+            raise ValueError("expected JSON array from GitHub releases API")
+        all_releases.extend(data)
+        if len(data) < per_page:
+            break
+    return all_releases
 
 
 def main(argv: list[str] | None = None) -> int:

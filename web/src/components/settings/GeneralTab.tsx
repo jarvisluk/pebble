@@ -1,6 +1,6 @@
 import React from 'react';
 import type { LangPref, ResolvedLang, ServerInfo, ThemePref, UpdateStatus } from '../../types';
-import { CLIENT_PROTOCOL } from '../../lib/api';
+import { CLIENT_PROTOCOL, safeHttpsUrl } from '../../lib/api';
 import { translate } from '../../lib/i18n';
 
 interface GeneralTabProps {
@@ -66,6 +66,7 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
     state === 'restarting';
   const latest = updateStatus?.latest;
   const hasUpdate = Boolean(updateStatus?.hasUpdate && latest?.version);
+  const safeReleaseUrl = safeHttpsUrl(latest?.url);
   const canSelfUpdate = Boolean(canApplyUpdate && updateStatus?.selfUpdateSupported);
   const checkedText = updateStatus?.checkedAt ? formatCheckedAt(updateStatus.checkedAt, lang) : '';
   const targetVerLabel = updateStatus?.targetVersion
@@ -264,12 +265,12 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
                 </div>
               </div>
 
-              {hasUpdate && latest && (
+              {hasUpdate && latest && safeReleaseUrl && (
                 <div className="set-row">
                   <a
                     id="sViewRelease"
                     className="set-row-link"
-                    href={latest.url}
+                    href={safeReleaseUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                   >

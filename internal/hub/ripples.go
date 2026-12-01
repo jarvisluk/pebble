@@ -198,6 +198,9 @@ func (h *Hub) broadcastRippleUpdated(rippleID string) {
 
 // CreateRipple creates a new Ripple owned by req.BotID and optionally submits its Stage tab.
 func (h *Hub) CreateRipple(ctx context.Context, req RippleCreateRequest) (*state.Ripple, error) {
+	if h.isClosed() {
+		return nil, ErrHubClosed
+	}
 	if h.store == nil {
 		return nil, errors.New("state store unavailable")
 	}
@@ -380,6 +383,9 @@ func (h *Hub) UpdateRipple(ctx context.Context, rippleID string, req RippleUpdat
 				})
 			} else {
 				_, _ = h.CancelTask(m.ID)
+				if req.CleanupWorktrees && m.WorktreePath != "" {
+					h.waitTaskRunStopped(m.ID, 5*time.Second)
+				}
 			}
 			if req.CleanupWorktrees && m.WorktreePath != "" {
 				_, _ = h.RollbackTask(ctx, m.ID, true)
@@ -1104,6 +1110,7 @@ func (h *Hub) RetireRippleMember(ctx context.Context, rippleID, alias string, fo
 			if cancelled, err := h.CancelTask(member.ID); err == nil && cancelled != nil {
 				member = *cancelled
 			}
+			h.waitTaskRunStopped(member.ID, 5*time.Second)
 		}
 	}
 
@@ -1164,9 +1171,15 @@ func (h *Hub) shouldRippleMemberWait(rippleID string) bool {
 }
 
 func (h *Hub) pauseRippleTaskForQuota(task *state.BotTask, errMsg string) {
+	h.tasksMu.Lock()
+	if cur, ok, _ := h.store.GetBotTask(task.ID); ok && cur.Status == state.TaskStatusCancelled {
+		h.tasksMu.Unlock()
+		return
+	}
 	task.Status = state.TaskStatusPausedQuota
 	task.Error = errMsg
 	_ = h.store.UpdateBotTask(*task)
+	h.tasksMu.Unlock()
 	_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventError, map[string]any{
 		"error": errMsg,
 		"code":  "quota_paused",
@@ -1249,7 +1262,7 @@ func (h *Hub) startRippleWatchdog() {
 
 // checkStalledRipples inspects active ripples and nudges the coordinator once if all members are idle past stallTimeoutSec.
 func (h *Hub) checkStalledRipples() {
-	if h.store == nil || h.IsDraining() {
+	if h.isClosed() || h.store == nil || h.IsDraining() {
 		return
 	}
 	active, err := h.store.ListRipples("", state.RippleListFilter{Status: state.RippleStatusActive, Limit: 50})

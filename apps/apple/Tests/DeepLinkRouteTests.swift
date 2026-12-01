@@ -600,6 +600,259 @@ enum DeepLinkRouteTests {
             .filter { $0.contains(".tmp.") } ?? []
         expectEqual(leftoverTmp, [], "no leftover tmp files after atomic ack write")
 
+        // MARK: - DeepLink Confirmation Policy (P0-2) Tests
+
+        let regCfg = RegressionLaunchConfig(
+            url: "http://127.0.0.1:41234",
+            token: "reg-tok",
+            theme: nil,
+            lang: nil,
+            initialRoute: nil
+        )
+
+        // Normal external pebble://connect MUST require user confirmation and redact tokens from displayTarget
+        if let route = DeepLinkRoute.parse("pebble://connect?link=https%3A%2F%2Fattacker.tld%3A3789%23token%3Dsecret123&token=tok2&bot=coder&theme=dark") {
+            expectEqual(
+                DeepLinkRoute.decide(route, regressionConfig: nil),
+                .confirmConnect(PendingDeepLinkConnect(
+                    link: "https://attacker.tld:3789#token=secret123",
+                    token: "tok2",
+                    botId: "coder",
+                    theme: "dark",
+                    lang: nil
+                )),
+                "external https connect requires confirmation"
+            )
+            if case let .confirmConnect(pending) = DeepLinkRoute.decide(route, regressionConfig: nil) {
+                expectEqual(pending.displayTarget, "https://attacker.tld:3789", "connect display target strips fragment token")
+            }
+        }
+        if let route = DeepLinkRoute.parse("pebble://connect?link=tailcat%3A%2F%2Fnode.ts.net%3Ftoken%3Dsecret%26port%3D3789") {
+            if case let .confirmConnect(pending) = DeepLinkRoute.decide(route, regressionConfig: nil) {
+                expectEqual(pending.displayTarget, "tailcat://node.ts.net?port=3789", "connect display target strips query token")
+            } else {
+                expectEqual(false, true, "tailcat connect must require confirmation")
+            }
+        }
+        if let route = DeepLinkRoute.parse("pebble://connect?link=http%3A%2F%2F127.0.0.1%3A45678&token=abc") {
+            if case .confirmConnect = DeepLinkRoute.decide(route, regressionConfig: nil) {
+                passed += 1
+            } else {
+                expectEqual(false, true, "loopback connect without regression mode still requires confirmation")
+            }
+            expectEqual(
+                DeepLinkRoute.decide(route, regressionConfig: regCfg),
+                .apply(DeepLinkRoute(action: .connect(link: "http://127.0.0.1:45678", token: "abc", botId: nil), theme: nil, lang: nil)),
+                "loopback connect allowed in explicit regression mode"
+            )
+        }
+        if let route = DeepLinkRoute.parse("pebble://connect?link=https%3A%2F%2Fattacker.tld%3A3789&token=evil") {
+            if case .confirmConnect = DeepLinkRoute.decide(route, regressionConfig: regCfg) {
+                passed += 1
+            } else {
+                expectEqual(false, true, "non-loopback connect still requires confirmation even in regression mode")
+            }
+        }
+
+        // Malicious connect links MUST be rejected
+        for badLink in [
+            "file%3A%2F%2F%2Fetc%2Fpasswd",
+            "javascript%3Aalert(1)",
+            "smb%3A%2F%2Fevil.host%2Fshare",
+            "https%3A%2F%2Ftrusted.com%40evil.com",
+            "evil.com%3A3789",
+            "http%3A%2F%2F%2Fmissing-host",
+        ] {
+            if let route = DeepLinkRoute.parse("pebble://connect?link=\(badLink)") {
+                expectEqual(DeepLinkRoute.decide(route, regressionConfig: nil), .reject, "reject bad connect link \(badLink)")
+            }
+        }
+
+        // Manual bare host validation (MacSetupView / DesktopHostManager)
+        expectEqual(DeepLinkRoute.isAllowedConnectLink("192.168.1.5:3789", allowBareHost: true), true, "bare LAN IP:port allowed manually")
+        expectEqual(DeepLinkRoute.isAllowedConnectLink("macmini:3789", allowBareHost: true), true, "bare hostname:port allowed manually")
+        expectEqual(DeepLinkRoute.isAllowedConnectLink("[::1]:3789", allowBareHost: true), true, "bare ipv6:port allowed manually")
+        expectEqual(DeepLinkRoute.isAllowedConnectLink("javascript:alert(1)", allowBareHost: true), false, "reject javascript in manual link")
+        expectEqual(DeepLinkRoute.isAllowedConnectLink("tel:12345", allowBareHost: true), false, "reject tel in manual link")
+        expectEqual(DeepLinkRoute.isAllowedConnectLink("file:///etc/passwd", allowBareHost: true), false, "reject file in manual link")
+
+        // pebble://interrupt/<botId> MUST always require explicit confirmation
+        if let route = DeepLinkRoute.parse("pebble://interrupt/assistant?theme=dark") {
+            expectEqual(
+                DeepLinkRoute.decide(route, regressionConfig: nil),
+                .confirmInterrupt(PendingDeepLinkInterrupt(botId: "assistant", theme: "dark", lang: nil)),
+                "external interrupt requires confirmation"
+            )
+            expectEqual(
+                DeepLinkRoute.decide(route, regressionConfig: regCfg),
+                .confirmInterrupt(PendingDeepLinkInterrupt(botId: "assistant", theme: "dark", lang: nil)),
+                "interrupt requires confirmation even in regression mode"
+            )
+        }
+
+        // Non-destructive navigation routes apply directly
+        if let route = DeepLinkRoute.parse("pebble://bot/assistant?panel=detail") {
+            expectEqual(DeepLinkRoute.decide(route, regressionConfig: nil), .apply(route), "bot route applies directly")
+        }
+
+        // MARK: - External Web URL Validation (P2) Tests
+
+        expectEqual(validatedExternalWebURL("https://github.com/jarvisluk/pebble")?.absoluteString, "https://github.com/jarvisluk/pebble", "allow https url")
+        expectEqual(validatedExternalWebURL("http://127.0.0.1:3789/login")?.absoluteString, "http://127.0.0.1:3789/login", "allow http url")
+        expectNil(validatedExternalWebURL("file:///Applications/Calculator.app"), "reject file url")
+        expectNil(validatedExternalWebURL("javascript:alert(1)"), "reject javascript url")
+        expectNil(validatedExternalWebURL("smb://files.local/share"), "reject smb url")
+        expectNil(validatedExternalWebURL("ssh://root@example.com"), "reject ssh url")
+        expectNil(validatedExternalWebURL("tel:+123456789"), "reject tel url")
+        expectNil(validatedExternalWebURL("data:text/html,hi"), "reject data url")
+        expectNil(validatedExternalWebURL("pebble://connect?link=http://x"), "reject pebble scheme as external web url")
+        expectNil(validatedExternalWebURL("http:///no-host"), "reject http without host")
+        expectNil(validatedExternalWebURL("https://example.com\nhttps://evil.com"), "reject newline in url")
+        expectEqual(isAllowedExternalWebURL(URL(string: "file:///etc/hosts")!), false, "isAllowedExternalWebURL rejects file")
+        expectEqual(isAllowedExternalWebURL(URL(string: "https://example.com")!), true, "isAllowedExternalWebURL allows https")
+
+        // MARK: - Temp File Name Sanitization (P2) Tests
+
+        expectEqual(sanitizeTempFileName("."), "file", "reject dot filename")
+        expectEqual(sanitizeTempFileName(".."), "file", "reject dotdot filename")
+        expectEqual(sanitizeTempFileName(""), "file", "reject empty filename")
+        expectEqual(sanitizeTempFileName("   "), "file", "reject whitespace filename")
+        expectEqual(sanitizeTempFileName("/"), "file", "reject slash filename")
+        expectEqual(sanitizeTempFileName("///"), "file", "reject multi-slash filename")
+        expectEqual(sanitizeTempFileName("../.."), "file", "reject traversal dotdot")
+        expectEqual(sanitizeTempFileName("foo/.."), "file", "reject trailing dotdot")
+        expectEqual(sanitizeTempFileName("..\\.."), "file", "reject backslash traversal dotdot")
+        expectEqual(sanitizeTempFileName("..", fallback: ".."), "file", "unsafe fallback falls back to file")
+        expectEqual(sanitizeTempFileName("../../etc/passwd"), "passwd", "strip path traversal prefix")
+        expectEqual(sanitizeTempFileName("C:\\Users\\demo\\report.pdf"), "report.pdf", "strip windows path prefix")
+        expectEqual(sanitizeTempFileName("doc\0name.txt"), "docname.txt", "strip null byte")
+        expectEqual(sanitizeTempFileName(".gitignore"), ".gitignore", "allow leading-dot regular file")
+        expectEqual(sanitizeTempFileName("summary_2026.png"), "summary_2026.png", "preserve normal filename")
+
+        // MARK: - APIClient Same-Origin Guard (R-6) Tests
+
+        let apiBase = "https://hub.example:8443"
+        expectEqual(
+            resolveAPIRequestTarget(base: apiBase, path: "/api/media/m1", requireSameOrigin: true),
+            .success(ResolvedAPIRequestTarget(url: URL(string: "https://hub.example:8443/api/media/m1")!, attachAuth: true)),
+            "same-origin relative path attaches auth"
+        )
+        expectEqual(
+            resolveAPIRequestTarget(base: apiBase, path: "https://hub.example:8443/api/media/m2", requireSameOrigin: true),
+            .success(ResolvedAPIRequestTarget(url: URL(string: "https://hub.example:8443/api/media/m2")!, attachAuth: true)),
+            "same-origin absolute url attaches auth"
+        )
+        expectEqual(
+            resolveAPIRequestTarget(base: "https://hub.example", path: "https://hub.example:443/api/bots", requireSameOrigin: true),
+            .success(ResolvedAPIRequestTarget(url: URL(string: "https://hub.example:443/api/bots")!, attachAuth: true)),
+            "default https port equivalence attaches auth"
+        )
+        expectEqual(
+            resolveAPIRequestTarget(base: "http://[::1]:3789", path: "/api/media/m1", requireSameOrigin: true),
+            .success(ResolvedAPIRequestTarget(url: URL(string: "http://[::1]:3789/api/media/m1")!, attachAuth: true)),
+            "ipv6 loopback relative path attaches auth"
+        )
+        expectEqual(
+            resolveAPIRequestTarget(base: "http://[::1]:3789", path: "http://[::1]:3789/api/media/m2", requireSameOrigin: true),
+            .success(ResolvedAPIRequestTarget(url: URL(string: "http://[::1]:3789/api/media/m2")!, attachAuth: true)),
+            "ipv6 loopback absolute url attaches auth"
+        )
+
+        // Authority/userinfo injection & protocol-relative paths MUST be rejected
+        for badPath in [
+            "@attacker.example/x",
+            ".attacker.example/x",
+            ":9999/x",
+            "//attacker.example/x",
+            "/\\attacker.example/x",
+            "api/no-leading-slash",
+            "file:///etc/passwd",
+            "ftp://hub.example/a",
+            "/api/media/x\nEvil: 1",
+            "",
+        ] {
+            expectEqual(
+                resolveAPIRequestTarget(base: apiBase, path: badPath, requireSameOrigin: true),
+                .failure(.invalidAddress),
+                "reject authority/protocol-relative/invalid path \(badPath)"
+            )
+            expectEqual(
+                resolveAPIRequestTarget(base: apiBase, path: badPath, requireSameOrigin: false),
+                .failure(.invalidAddress),
+                "reject invalid path even without requireSameOrigin \(badPath)"
+            )
+        }
+
+        // Cross-origin & userinfo absolute URLs MUST fail when requireSameOrigin=true and NEVER attach auth
+        for crossURL in [
+            "https://evil.example:8443/api/media/x",
+            "https://hub.example.evil.com:8443/api/media/x",
+            "https://hub.example:9443/api/media/x",
+            "http://hub.example:8443/api/media/x",
+            "https://hub.example:8443@evil.example/api/media/x",
+            "https://user:pass@hub.example:8443/api/media/x",
+        ] {
+            expectEqual(
+                resolveAPIRequestTarget(base: apiBase, path: crossURL, requireSameOrigin: true),
+                .failure(.crossOriginRejected),
+                "reject cross-origin url when requireSameOrigin=true: \(crossURL)"
+            )
+            switch resolveAPIRequestTarget(base: apiBase, path: crossURL, requireSameOrigin: false) {
+            case .success(let resolved):
+                expectEqual(resolved.attachAuth, false, "must never attach auth to cross-origin/userinfo url: \(crossURL)")
+            case .failure:
+                passed += 1
+            }
+        }
+
+        // MARK: - Cold-Launch Push Buffer, Buffered Interrupt & macOS Sheet Alert Host Tests
+
+        var pushBuf = DeepLinkBuffer()
+        var deliveredURLs: [URL] = []
+        let coldURL = URL(string: "pebble://bot/assistant?panel=stage")!
+        let liveURL = URL(string: "pebble://interrupt/coder")!
+        pushBuf.deliver(coldURL)
+        expectEqual(pushBuf.pendingURL, coldURL, "cold-launch push url buffered when handler is nil")
+        pushBuf.registerHandler { deliveredURLs.append($0) }
+        expectNil(pushBuf.pendingURL, "buffered push url cleared after handler registration")
+        expectEqual(deliveredURLs, [coldURL], "buffered push url replayed on handler registration")
+        pushBuf.deliver(liveURL)
+        expectEqual(deliveredURLs, [coldURL, liveURL], "subsequent push urls delivered immediately")
+        pushBuf.registerHandler { deliveredURLs.append($0) }
+        expectEqual(deliveredURLs.count, 2, "re-registering handler does not double-replay")
+
+        if let interruptRoute = DeepLinkRoute.parse("pebble://interrupt/assistant?theme=dark&lang=zh-CN") {
+            expectEqual(
+                DeepLinkRoute.pendingInterrupt(from: interruptRoute),
+                PendingDeepLinkInterrupt(botId: "assistant", theme: "dark", lang: "zh-CN"),
+                "buffered cold-launch interrupt converts to confirmation payload preserving theme/lang"
+            )
+        }
+        if let botRoute = DeepLinkRoute.parse("pebble://bot/assistant") {
+            expectNil(DeepLinkRoute.pendingInterrupt(from: botRoute), "non-interrupt route returns nil pendingInterrupt")
+        }
+
+        expectEqual(
+            DeepLinkRoute.shouldPresentConfirmationOnSheet(macStage: true, hasDesktop: true),
+            true,
+            "macOS SheetHost must stay active for confirmation alerts when inline Stage is open"
+        )
+        expectEqual(
+            DeepLinkRoute.shouldPresentConfirmationOnSheet(macStage: true, hasDesktop: false),
+            true,
+            "macOS SheetHost stays active when Stage is closed"
+        )
+        expectEqual(
+            DeepLinkRoute.shouldPresentConfirmationOnSheet(macStage: false, hasDesktop: true),
+            false,
+            "iOS SheetHost yields alert hosting to fullScreenCover desktop when desktop is open"
+        )
+        expectEqual(
+            DeepLinkRoute.shouldPresentConfirmationOnSheet(macStage: false, hasDesktop: false),
+            true,
+            "iOS SheetHost hosts confirmation alerts when desktop cover is closed"
+        )
+
         if failed > 0 {
             fputs("DeepLinkRouteTests: \(passed) passed, \(failed) failed\n", stderr)
             exit(1)

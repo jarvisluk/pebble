@@ -48,13 +48,23 @@ type SyncStatus struct {
 	LastError       string       `json:"lastError,omitempty"`
 }
 
+// ApplyPortableFunc merges a PortableBundle into live Hub state under Hub locks
+// and returns a detached HubConfig snapshot safe for rebuilding workspace glue.
+type ApplyPortableFunc func(bundle config.PortableBundle) (changed bool, added []string, updated []string, cfgSnap *config.HubConfig, err error)
+
+// ExportPortableFunc snapshots the Hub's portable config under Hub locks.
+type ExportPortableFunc func(sourceHost string) config.PortableBundle
+
 // Syncer coordinates portable config export/import, P2P file sync, DB cursor sync, and Git checkpoints.
 type Syncer struct {
 	cfg    *config.HubConfig
 	store  *state.Store
 	hostID string
 
+	opMu             sync.Mutex
 	mu               sync.Mutex
+	applyPortableFn  ApplyPortableFunc
+	exportPortableFn ExportPortableFunc
 	lastSync         *SyncSummary
 	lastCheckpoint   string
 	lastCheckpointOK bool
@@ -92,7 +102,71 @@ func (s *Syncer) SetStore(store *state.Store) {
 	s.mu.Unlock()
 }
 
+func (s *Syncer) SetApplyPortableFunc(fn ApplyPortableFunc) {
+	s.mu.Lock()
+	s.applyPortableFn = fn
+	s.mu.Unlock()
+}
+
+func (s *Syncer) SetExportPortableFunc(fn ExportPortableFunc) {
+	s.mu.Lock()
+	s.exportPortableFn = fn
+	s.mu.Unlock()
+}
+
+func (s *Syncer) applyPortable(bundle config.PortableBundle) (bool, []string, []string, *config.HubConfig, error) {
+	s.mu.Lock()
+	fn := s.applyPortableFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(bundle)
+	}
+	changed, added, updated, err := config.ApplyPortable(s.cfg, bundle)
+	return changed, added, updated, s.cfg, err
+}
+
+func (s *Syncer) exportPortable(sourceHost string) config.PortableBundle {
+	s.mu.Lock()
+	fn := s.exportPortableFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(sourceHost)
+	}
+	return config.ExportPortable(s.cfg, sourceHost)
+}
+
+// CheckpointPush runs CheckpointPushWithExport using the Syncer's configured
+// ExportPortableFunc callback when present.
+func (s *Syncer) CheckpointPush(ctx context.Context) (CheckpointResult, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.mu.Lock()
+	exportFn := s.exportPortableFn
+	hostID := s.hostID
+	s.mu.Unlock()
+	return CheckpointPushWithExport(ctx, s.cfg, hostID, exportFn)
+}
+
+// CheckpointPull runs CheckpointPullWithApply using the Syncer's configured
+// ApplyPortableFunc callback when present.
+func (s *Syncer) CheckpointPull(ctx context.Context) (PullResult, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.mu.Lock()
+	applyFn := s.applyPortableFn
+	s.mu.Unlock()
+	return CheckpointPullWithApply(ctx, s.cfg, applyFn)
+}
+
+func (s *Syncer) hostAndStore() (string, *state.Store) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hostID, s.store
+}
+
 func (s *Syncer) HostID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.hostID
 }
 
@@ -133,6 +207,8 @@ func (s *Syncer) RecordCheckpoint(ok bool, err error) {
 
 // PullFromPeer pulls portable bot config and changed workspace/media files from peerBaseURL.
 func (s *Syncer) PullFromPeer(ctx context.Context, client *http.Client, peerBaseURL, peerToken string) (SyncSummary, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.cfg == nil {
 		return SyncSummary{}, errors.New("syncer config is nil")
 	}
@@ -146,12 +222,15 @@ func (s *Syncer) PullFromPeer(ctx context.Context, client *http.Client, peerBase
 		s.recordErr(err)
 		return SyncSummary{}, fmt.Errorf("fetch peer portable config: %w", err)
 	}
-	changed, _, _, err := config.ApplyPortable(s.cfg, bundle)
+	changed, _, _, cfgSnap, err := s.applyPortable(bundle)
 	if err != nil {
 		s.recordErr(err)
 		return SyncSummary{}, fmt.Errorf("apply portable config: %w", err)
 	}
-	if err := RebuildWorkspaceGlue(s.cfg); err != nil {
+	if cfgSnap == nil {
+		cfgSnap = s.cfg
+	}
+	if err := RebuildWorkspaceGlue(cfgSnap); err != nil {
 		s.recordErr(err)
 		return SyncSummary{}, err
 	}
@@ -161,7 +240,8 @@ func (s *Syncer) PullFromPeer(ctx context.Context, client *http.Client, peerBase
 		s.recordErr(err)
 		return SyncSummary{}, fmt.Errorf("fetch peer manifest: %w", err)
 	}
-	localManifest, err := BuildManifestWithStore(s.cfg.ProjectRoot, s.hostID, s.store, true)
+	hostID, store := s.hostAndStore()
+	localManifest, err := BuildManifestWithStore(s.cfg.ProjectRoot, hostID, store, true)
 	if err != nil {
 		s.recordErr(err)
 		return SyncSummary{}, err
@@ -186,14 +266,14 @@ func (s *Syncer) PullFromPeer(ctx context.Context, client *http.Client, peerBase
 			} else if !rf.Deleted && !lf.Deleted && lf.SHA256 == rf.SHA256 {
 				continue
 			}
-		} else if rf.Deleted && s.store == nil {
+		} else if rf.Deleted && store == nil {
 			continue
 		}
 
 		applied, conflict, err := ApplyRemoteFileEntry(
 			s.cfg.ProjectRoot,
-			s.hostID,
-			s.store,
+			hostID,
+			store,
 			rf,
 			func() ([]byte, error) {
 				return fetchPeerFile(ctx, cli, base, tok, rf.Path)
@@ -235,6 +315,8 @@ func (s *Syncer) PullFromPeer(ctx context.Context, client *http.Client, peerBase
 
 // PushToPeer pushes local portable bot config and changed files to peerBaseURL.
 func (s *Syncer) PushToPeer(ctx context.Context, client *http.Client, peerBaseURL, peerToken string) (SyncSummary, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.cfg == nil {
 		return SyncSummary{}, errors.New("syncer config is nil")
 	}
@@ -243,7 +325,8 @@ func (s *Syncer) PushToPeer(ctx context.Context, client *http.Client, peerBaseUR
 		return SyncSummary{}, errors.New("peerUrl is required")
 	}
 
-	bundle := config.ExportPortable(s.cfg, s.hostID)
+	hostID, store := s.hostAndStore()
+	bundle := s.exportPortable(hostID)
 	var applyResp struct {
 		Changed bool `json:"changed"`
 	}
@@ -252,7 +335,7 @@ func (s *Syncer) PushToPeer(ctx context.Context, client *http.Client, peerBaseUR
 		return SyncSummary{}, fmt.Errorf("push portable config: %w", err)
 	}
 
-	localManifest, err := BuildManifestWithStore(s.cfg.ProjectRoot, s.hostID, s.store, true)
+	localManifest, err := BuildManifestWithStore(s.cfg.ProjectRoot, hostID, store, true)
 	if err != nil {
 		s.recordErr(err)
 		return SyncSummary{}, err
@@ -279,7 +362,7 @@ func (s *Syncer) PushToPeer(ctx context.Context, client *http.Client, peerBaseUR
 			} else if !lf.Deleted && !rf.Deleted && rf.SHA256 == lf.SHA256 {
 				continue
 			}
-		} else if lf.Deleted && s.store == nil {
+		} else if lf.Deleted && store == nil {
 			continue
 		}
 
@@ -291,7 +374,7 @@ func (s *Syncer) PushToPeer(ctx context.Context, client *http.Client, peerBaseUR
 				continue
 			}
 		}
-		conflict, err := pushPeerFile(ctx, cli, base, tok, s.hostID, lf, data)
+		conflict, err := pushPeerFile(ctx, cli, base, tok, hostID, lf, data)
 		if err != nil {
 			s.recordErr(err)
 			return SyncSummary{}, fmt.Errorf("push %s: %w", lf.Path, err)
@@ -347,14 +430,20 @@ func (s *Syncer) pullDelta(ctx context.Context, cli *http.Client, base, tok, pee
 	afterRunAt := store.GetMeta(runKey)
 
 	totalMsgs, totalRuns := 0, 0
-	for round := 0; round < 50; round++ {
+	batchLimit := 500
+	for round := 0; round < 200; round++ {
 		q := url.Values{}
 		q.Set("afterMsgId", strconv.FormatInt(afterMsgID, 10))
+		q.Set("limit", strconv.Itoa(batchLimit))
 		if afterRunAt != "" {
 			q.Set("afterRunAt", afterRunAt)
 		}
 		var delta state.SyncDelta
 		if err := doJSONRequest(ctx, cli, http.MethodGet, base+"/api/sync/delta?"+q.Encode(), tok, nil, &delta); err != nil {
+			if errors.Is(err, errJSONResponseTooLarge) && batchLimit > 1 {
+				batchLimit = max(1, batchLimit/2)
+				continue
+			}
 			return totalMsgs, totalRuns, err
 		}
 		if len(delta.Messages) == 0 && len(delta.RoutineRuns) == 0 {
@@ -377,12 +466,12 @@ func (s *Syncer) pullDelta(ctx context.Context, cli *http.Client, base, tok, pee
 				return totalMsgs, totalRuns, err
 			}
 			totalRuns += ins
-			if delta.NextRunCursor > afterRunAt {
+			if delta.NextRunCursor != "" && state.CompareRoutineRunCursor(delta.NextRunCursor, afterRunAt) > 0 {
 				afterRunAt = delta.NextRunCursor
 				_ = store.SetMeta(runKey, afterRunAt)
 			}
 		}
-		if len(delta.Messages) < 500 && len(delta.RoutineRuns) < 500 {
+		if len(delta.Messages) < batchLimit && len(delta.RoutineRuns) < batchLimit {
 			break
 		}
 	}
@@ -443,7 +532,7 @@ func (s *Syncer) pushDelta(ctx context.Context, cli *http.Client, base, tok, pee
 			afterMsgID = nextMsg
 			_ = store.SetMeta(msgKey, strconv.FormatInt(afterMsgID, 10))
 		}
-		if nextRun > afterRunAt {
+		if nextRun != "" && state.CompareRoutineRunCursor(nextRun, afterRunAt) > 0 {
 			afterRunAt = nextRun
 			_ = store.SetMeta(runKey, afterRunAt)
 		}
@@ -454,14 +543,47 @@ func (s *Syncer) pushDelta(ctx context.Context, cli *http.Client, base, tok, pee
 	return totalMsgs, totalRuns, nil
 }
 
+func normalizeOriginHost(scheme, host string) string {
+	u := &url.URL{Scheme: strings.ToLower(scheme), Host: host}
+	hostname := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port == "" {
+		return hostname
+	}
+	if strings.Contains(hostname, ":") {
+		return "[" + hostname + "]:" + port
+	}
+	return hostname + ":" + port
+}
+
+func samePeerOrigin(rawA, rawB string) bool {
+	a := strings.TrimRight(strings.TrimSpace(rawA), "/")
+	b := strings.TrimRight(strings.TrimSpace(rawB), "/")
+	if a == "" || b == "" {
+		return false
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Scheme == "" || ub.Scheme == "" || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		normalizeOriginHost(ua.Scheme, ua.Host) == normalizeOriginHost(ub.Scheme, ub.Host)
+}
+
 func (s *Syncer) resolvePeer(client *http.Client, peerBaseURL, peerToken string) (string, string, *http.Client) {
-	base := strings.TrimRight(strings.TrimSpace(peerBaseURL), "/")
+	rawBase := strings.TrimRight(strings.TrimSpace(peerBaseURL), "/")
+	base := rawBase
 	tok := strings.TrimSpace(peerToken)
 	if s.cfg != nil && s.cfg.Sync != nil {
+		cfgPeerURL := strings.TrimRight(strings.TrimSpace(s.cfg.Sync.PeerURL), "/")
 		if base == "" {
-			base = s.cfg.Sync.PeerURL
+			base = cfgPeerURL
 		}
-		if tok == "" {
+		if tok == "" && (rawBase == "" || samePeerOrigin(rawBase, cfgPeerURL)) {
 			tok = s.cfg.Sync.PeerToken
 		}
 	}
@@ -487,6 +609,10 @@ func (s *Syncer) recordErr(err error) {
 	}
 }
 
+const maxJSONResponseBytes = 32 * 1024 * 1024
+
+var errJSONResponseTooLarge = errors.New("json response exceeds max size")
+
 func doJSONRequest(ctx context.Context, cli *http.Client, method, targetURL, token string, body any, out any) error {
 	var bodyReader io.Reader
 	if body != nil {
@@ -511,9 +637,12 @@ func doJSONRequest(ctx context.Context, cli *http.Client, method, targetURL, tok
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseBytes+1))
 	if err != nil {
 		return err
+	}
+	if len(raw) > maxJSONResponseBytes {
+		return fmt.Errorf("%w (%d bytes)", errJSONResponseTooLarge, maxJSONResponseBytes)
 	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -542,7 +671,14 @@ func fetchPeerFile(ctx context.Context, cli *http.Client, base, token, relPath s
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, MaxSyncFileSize+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxSyncFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxSyncFileSize {
+		return nil, fmt.Errorf("file %q exceeds max sync size (%d bytes)", relPath, MaxSyncFileSize)
+	}
+	return data, nil
 }
 
 func pushPeerFile(ctx context.Context, cli *http.Client, base, token, hostID string, entry FileEntry, data []byte) (string, error) {

@@ -115,3 +115,18 @@ test('renderMarkdownHtml respects localized details and image labels', () => {
   assert.ok(zhHtml.includes('<span class="md-img-fallback">[图片: diagram]</span>'));
   assert.ok(zhHtml.includes('<span class="md-img-fallback">[图片]</span>'));
 });
+
+test('renderMarkdownHtml guards LaTeX command lookups against Object.prototype properties', () => {
+  const html = renderMarkdownHtml(
+    'Proto: $\\toString + \\constructor{x} + \\valueOf + \\hasOwnProperty + \\alpha + \\hat{y}$',
+    'Copy'
+  );
+  assert.ok(!html.includes('function '), 'must not leak native prototype function text');
+  assert.ok(!html.includes('[native code]'), 'must not leak [native code]');
+  assert.ok(html.includes('<span class="md-math-rm">toString</span>'));
+  assert.ok(html.includes('<span class="md-math-rm">constructor</span>'));
+  assert.ok(html.includes('<span class="md-math-rm">valueOf</span>'));
+  assert.ok(html.includes('<span class="md-math-rm">hasOwnProperty</span>'));
+  assert.ok(html.includes('α'));
+  assert.ok(html.includes('y\u0302'));
+});

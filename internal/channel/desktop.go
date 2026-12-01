@@ -21,7 +21,7 @@ func (s *HTTPServer) desktopCoord() *desktop.Coordinator {
 	if s.hub != nil && s.hub.Desktop() != nil {
 		return s.hub.Desktop()
 	}
-	s.deskOnce.Do(func() {
+	s.deskCoordOnce.Do(func() {
 		s.fallbackDesk = desktop.NewCoordinator(nil, nil)
 	})
 	return s.fallbackDesk
@@ -31,10 +31,15 @@ func (s *HTTPServer) localDeskPool() *desktop.EnginePool {
 	if s.hub != nil && s.hub.LocalDesktopPool() != nil {
 		return s.hub.LocalDesktopPool()
 	}
-	s.deskOnce.Do(func() {
-		s.fallbackDesk = desktop.NewCoordinator(nil, nil)
-		s.fallbackEngine = desktop.NewEnginePool(desktop.VirtualConfig{})
+	s.deskPoolOnce.Do(func() {
+		s.fallbackEngineMu.Lock()
+		if s.fallbackEngine == nil {
+			s.fallbackEngine = desktop.NewEnginePool(desktop.VirtualConfig{})
+		}
+		s.fallbackEngineMu.Unlock()
 	})
+	s.fallbackEngineMu.Lock()
+	defer s.fallbackEngineMu.Unlock()
 	return s.fallbackEngine
 }
 
@@ -639,7 +644,8 @@ func (s *HTTPServer) handleDesktopPermissions(w http.ResponseWriter, r *http.Req
 	defer cancel()
 
 	var resp desktop.PermissionsResponse
-	if spec.IsLocal() {
+	selfHostID := s.selfHostID()
+	if spec.IsLocalFor(selfHostID) {
 		eng, err := s.localDeskPool().ForSlot(spec.VirtualSlot)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -653,6 +659,9 @@ func (s *HTTPServer) handleDesktopPermissions(w http.ResponseWriter, r *http.Req
 		if lp != nil {
 			resp = *lp
 		}
+	} else if spec.IsPeerHost(selfHostID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "desktop permissions inspection is not supported for remote peer hosts"})
+		return
 	} else {
 		if status, msg, reqCap, ok := s.checkRemoteDesktopCapability(spec.NodeID, spec.VirtualSlot, ""); !ok {
 			writeNodeUpgradeErr(w, status, msg, reqCap)
@@ -693,7 +702,8 @@ func (s *HTTPServer) handleDesktopPermissionRequest(w http.ResponseWriter, r *ht
 	defer cancel()
 
 	var res desktop.PermissionRequestResult
-	if spec.IsLocal() {
+	selfHostID := s.selfHostID()
+	if spec.IsLocalFor(selfHostID) {
 		eng, err := s.localDeskPool().ForSlot(spec.VirtualSlot)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -707,6 +717,9 @@ func (s *HTTPServer) handleDesktopPermissionRequest(w http.ResponseWriter, r *ht
 		if rp != nil {
 			res = *rp
 		}
+	} else if spec.IsPeerHost(selfHostID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "desktop permission requests are not supported for remote peer hosts"})
+		return
 	} else {
 		if status, msg, reqCap, ok := s.checkRemoteDesktopCapability(spec.NodeID, spec.VirtualSlot, protocol.CapNodeDesktopPermissions); !ok {
 			writeNodeUpgradeErr(w, status, msg, reqCap)

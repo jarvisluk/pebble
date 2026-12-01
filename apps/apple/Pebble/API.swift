@@ -2,6 +2,8 @@ import Foundation
 import Security
 #if os(iOS)
 import PebbleTunnelC
+#else
+import Darwin
 #endif
 
 struct HubError: LocalizedError {
@@ -114,6 +116,17 @@ let hubAPISession: URLSession = {
     return URLSession(configuration: cfg)
 }()
 
+/// 独立的 Ephemeral WebSocket 会话，不读写共享 Cookie、缓存与凭据存储。
+let hubWebSocketSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.httpShouldSetCookies = false
+    cfg.httpCookieAcceptPolicy = .never
+    cfg.httpCookieStorage = nil
+    cfg.urlCache = nil
+    cfg.urlCredentialStorage = nil
+    return URLSession(configuration: cfg)
+}()
+
 struct APIClient {
     var base: String
     var token: String
@@ -128,9 +141,20 @@ struct APIClient {
         req.setValue(appVersion, forHTTPHeaderField: "X-Pebble-Version")
     }
 
-    func raw(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45) async throws -> Data {
-        guard let url = URL(string: base + path) else { throw HubError(message: L.t("enterValidAddr")) }
-        var req = URLRequest(url: url)
+    func resolveRequestTarget(_ path: String, requireSameOrigin: Bool = false) throws -> ResolvedAPIRequestTarget {
+        switch resolveAPIRequestTarget(base: base, path: path, requireSameOrigin: requireSameOrigin) {
+        case .success(let target):
+            return target
+        case .failure(.crossOriginRejected):
+            throw HubError(message: "Cross-origin URL rejected", status: 403, code: "cross_origin_rejected")
+        case .failure(.invalidAddress):
+            throw HubError(message: L.t("enterValidAddr"))
+        }
+    }
+
+    func buildRequest(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, requireSameOrigin: Bool = false) throws -> URLRequest {
+        let target = try resolveRequestTarget(path, requireSameOrigin: requireSameOrigin)
+        var req = URLRequest(url: target.url)
         req.httpMethod = method
         req.timeoutInterval = timeout
         Self.attachClientHeaders(&req)
@@ -138,7 +162,14 @@ struct APIClient {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if !token.isEmpty && target.attachAuth {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    func raw(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, requireSameOrigin: Bool = false) async throws -> Data {
+        let req = try buildRequest(path, method: method, body: body, timeout: timeout, requireSameOrigin: requireSameOrigin)
         let (data, resp) = try await hubAPISession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw HubError(message: L.t("invalidTokenErr"), unauthorized: true, status: 401) }
@@ -159,14 +190,16 @@ struct APIClient {
     }
 
     func uploadAttachment(_ path: String, data: Data, filename: String, mimeType: String) async throws -> InboundAttachmentResponse {
-        guard let url = URL(string: base + path) else { throw HubError(message: L.t("enterValidAddr")) }
+        let target = try resolveRequestTarget(path, requireSameOrigin: true)
         let boundary = "Boundary-\(UUID().uuidString)"
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: target.url)
         req.httpMethod = "POST"
         req.timeoutInterval = 60
         Self.attachClientHeaders(&req)
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if !token.isEmpty && target.attachAuth {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
 
         var body = Data()
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
@@ -218,15 +251,21 @@ struct APIClient {
         guard let url = workspaceFileRawURL(botId: botId, path: path, ticket: tk.ticket, download: true) else {
             throw HubError(message: L.t("downloadFailed"))
         }
-        let (tmpURL, resp) = try await hubAPISession.download(from: url)
+        let target = try resolveRequestTarget(url.absoluteString, requireSameOrigin: true)
+        let (tmpURL, resp) = try await hubAPISession.download(from: target.url)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if !(200..<300).contains(code) {
             throw HubError(message: "HTTP \(code)", status: code)
         }
         let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("pebble-files", isDirectory: true)
         try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-        let safeName = fileName.replacingOccurrences(of: "/", with: "_")
-        let dest = destDir.appendingPathComponent(safeName)
+        let safeName = sanitizeTempFileName(fileName, fallback: "download")
+        let dest = destDir.appendingPathComponent(safeName, isDirectory: false)
+        let stdDir = destDir.standardizedFileURL.path
+        let stdDest = dest.standardizedFileURL.path
+        guard stdDest.hasPrefix(stdDir + "/") else {
+            throw HubError(message: L.t("downloadFailed"))
+        }
         if FileManager.default.fileExists(atPath: dest.path) {
             try? FileManager.default.removeItem(at: dest)
         }
@@ -303,7 +342,9 @@ final class EventStream {
                     let (bytes, resp) = try await hubAPISession.bytes(for: req)
                     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                     if code == 401 {
+                        if Task.isCancelled { return }
                         await onStatus(false)
+                        if Task.isCancelled { return }
                         await onUnauthorized()
                         return
                     }
@@ -313,11 +354,13 @@ final class EventStream {
                     var eventId: UInt64 = 0
                     var dataLines: [String] = []
                     for try await byte in bytes {
+                        if Task.isCancelled { return }
                         if byte != 10 { buf.append(byte); continue }
                         var line = String(decoding: buf, as: UTF8.self)
                         buf.removeAll(keepingCapacity: true)
                         if line.hasSuffix("\r") { line.removeLast() }
                         if line.isEmpty {
+                            if Task.isCancelled { return }
                             if event == "ready" {
                                 delay = 1
                                 await onStatus(true)
@@ -350,6 +393,7 @@ final class EventStream {
                 } catch {
                     if Task.isCancelled { return }
                 }
+                if Task.isCancelled { return }
                 await onStatus(false)
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 delay = min(delay * 1.8, 12)
@@ -491,6 +535,7 @@ enum SecureStore {
             dir = pebbleDir
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         let safeKey = key.replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
         return dir.appendingPathComponent("apple-\(safeKey).json")
     }
@@ -500,11 +545,47 @@ enum SecureStore {
         return try? Data(contentsOf: url)
     }
 
+    private static func writeAtomicPrivate(_ data: Data, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        let tmpName = ".\(url.lastPathComponent).\(UUID().uuidString).tmp"
+        let tmpURL = dir.appendingPathComponent(tmpName)
+        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var succeeded = false
+        defer {
+            close(fd)
+            if !succeeded {
+                unlink(tmpURL.path)
+            }
+        }
+        _ = fchmod(fd, mode_t(0o600))
+        try data.withUnsafeBytes { rawBuf in
+            guard let basePtr = rawBuf.baseAddress else { return }
+            var remaining = rawBuf.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, basePtr.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+        _ = fsync(fd)
+        guard rename(tmpURL.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        succeeded = true
+    }
+
     static func write(_ key: String, _ data: Data?) {
         guard let url = fileURL(key) else { return }
         if let data {
-            try? data.write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try? writeAtomicPrivate(data, to: url)
         } else {
             try? FileManager.default.removeItem(at: url)
         }

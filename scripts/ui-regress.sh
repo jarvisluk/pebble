@@ -282,7 +282,7 @@ mobile_open_url() {
   fi
 
   if [ "$platform" = "android" ]; then
-    "$adb_bin" -s "$device_id" shell am start -a android.intent.action.VIEW -d "'${url}'" ai.pebble.android/.MainActivity >/dev/null 2>&1
+    adb_start_view_intent "$adb_bin" "$device_id" "$url"
     return $?
   fi
 
@@ -816,6 +816,15 @@ run_target_sim() {
     reason="Some ${target} screenshots failed sanity check"
   fi
   write_target_result "$result_json" "$target" "$status" "$reason" "$cleanup_msg" "$captures_jsonl"
+}
+
+adb_start_view_intent() {
+  local adb_bin="$1"
+  local serial="$2"
+  local intent_url="$3"
+  local remote_cmd
+  remote_cmd="$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in ["am", "start", "-a", "android.intent.action.VIEW", "-d", sys.argv[1], "ai.pebble.android/.MainActivity"]))' "$intent_url")"
+  "$adb_bin" -s "$serial" shell "$remote_cmd" >/dev/null 2>&1 || true
 }
 
 run_target_android() {

@@ -50,24 +50,50 @@ func resolveWSProfileUpdate(curPreset, maxPreset, rawWant string) (nextCur, next
 }
 
 func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Request) {
+	if !s.enforceClientProtocol(w, r) {
+		return
+	}
+	resetCh := s.sseResetChan()
+	select {
+	case <-resetCh:
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "token rotated"})
+		return
+	default:
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin is already verified by s.guard.
 	})
 	if err != nil {
 		return
 	}
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
 	defer conn.CloseNow()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	// Tear down this WebSocket immediately if the API token is rotated or the server shuts down.
+	go func() {
+		select {
+		case <-resetCh:
+			cancel()
+			_ = conn.Close(websocket.StatusPolicyViolation, "token rotated")
+		case <-ctx.Done():
+		}
+	}()
 
 	target := s.resolveDesktopTarget(r, "")
 	spec := desktop.ParseTarget(target)
 	selfHostID := s.selfHostID()
 	if !spec.IsLocalFor(selfHostID) {
-		s.serveRemoteDesktopWS(r.Context(), conn, selfHostID, target, spec)
+		s.serveRemoteDesktopWS(ctx, conn, selfHostID, target, spec)
 		return
 	}
 	eng, err := s.localDeskPool().ForSlot(spec.VirtualSlot)
 	if err != nil {
-		_ = sendWSError(r.Context(), conn, "", err.Error())
+		_ = sendWSError(ctx, conn, "", err.Error())
 		_ = conn.Close(websocket.StatusUnsupportedData, "unsupported slot")
 		return
 	}
@@ -81,9 +107,6 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 		maxPreset = resolved
 	}
 	reqCodec := desktop.NormalizeVideoCodec(r.URL.Query().Get("codec"))
-
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
 
 	var (
 		mu           sync.Mutex
@@ -109,7 +132,10 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 	// Ordered input worker: serialize mouse/keyboard events and guarantee synthetic modifier/button release on disconnect.
 	inputSess := desktop.NewInputSession()
 	inputCh := make(chan desktop.UnifiedInput, 128)
+	inputDone := make(chan struct{})
 	defer func() {
+		cancel()
+		<-inputDone
 		if rels := inputSess.ReleaseEvents(); len(rels) > 0 {
 			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
 			for _, ev := range rels {
@@ -119,6 +145,7 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 		}
 	}()
 	go func() {
+		defer close(inputDone)
 		for {
 			select {
 			case <-ctx.Done():
@@ -304,7 +331,10 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 					} else {
 						pktBuf = pktBuf[:needLen]
 					}
-					if activeCodec == "hevc" {
+					mu.Lock()
+					codec := activeCodec
+					mu.Unlock()
+					if codec == "hevc" {
 						if chunk.Key {
 							pktBuf[0] = wsFrameHEVCKey
 						} else {
@@ -385,12 +415,15 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 			preset,
 			reqCodec,
 			func(meta desktop.H264Meta) error {
+				mu.Lock()
 				if meta.Codec != "" {
 					activeCodec = meta.Codec
 				}
+				codec := activeCodec
+				mu.Unlock()
 				return writeText(map[string]any{
 					"type":          "meta",
-					"codec":         activeCodec,
+					"codec":         codec,
 					"preset":        meta.Preset,
 					"auto":          true,
 					"fps":           meta.FPS,
@@ -540,7 +573,10 @@ func (s *HTTPServer) serveRemoteDesktopWS(
 
 	inputSess := desktop.NewInputSession()
 	inputCh := make(chan desktop.UnifiedInput, 128)
+	inputDone := make(chan struct{})
 	defer func() {
+		cancel()
+		<-inputDone
 		if rels := inputSess.ReleaseEvents(); len(rels) > 0 {
 			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
 			for _, ev := range rels {
@@ -550,6 +586,7 @@ func (s *HTTPServer) serveRemoteDesktopWS(
 		}
 	}()
 	go func() {
+		defer close(inputDone)
 		for {
 			select {
 			case <-ctx.Done():

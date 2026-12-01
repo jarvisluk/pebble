@@ -220,18 +220,60 @@ func (h *Hub) collectDreamMessages(botID string, sinceRowID int64) (excerpts []s
 	return excerpts, maxRowID, lastSessionID, count
 }
 
+func readDailyLogWithinMemoryJail(botMemRoot, dailyDir, name string) ([]byte, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return nil, os.ErrPermission
+	}
+	memInfo, err := os.Lstat(botMemRoot)
+	if err != nil || memInfo.Mode()&os.ModeSymlink != 0 || !memInfo.IsDir() {
+		return nil, os.ErrPermission
+	}
+	realMemRoot, err := filepath.EvalSymlinks(botMemRoot)
+	if err != nil {
+		return nil, err
+	}
+	dailyInfo, err := os.Lstat(dailyDir)
+	if err != nil || dailyInfo.Mode()&os.ModeSymlink != 0 || !dailyInfo.IsDir() {
+		return nil, os.ErrPermission
+	}
+	realDaily, err := filepath.EvalSymlinks(dailyDir)
+	if err != nil {
+		return nil, err
+	}
+	if rel, rerr := filepath.Rel(realMemRoot, realDaily); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, os.ErrPermission
+	}
+	cand := filepath.Join(realDaily, name)
+	fi, err := os.Lstat(cand)
+	if err != nil || fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return nil, os.ErrPermission
+	}
+	realPath, err := filepath.EvalSymlinks(cand)
+	if err != nil {
+		return nil, err
+	}
+	if rel, rerr := filepath.Rel(realMemRoot, realPath); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, os.ErrPermission
+	}
+	return os.ReadFile(realPath)
+}
+
 func (h *Hub) collectRecentDailyLogs(botID, sinceDate string) (logs []string, latestDate string) {
 	if h.memory == nil {
 		return nil, sinceDate
 	}
-	dir := filepath.Join(h.memory.WorkspacesDir(), botID, "memory", "daily")
+	botMemRoot := filepath.Join(h.memory.WorkspacesDir(), botID, "memory")
+	dir := filepath.Join(botMemRoot, "daily")
+	if info, err := os.Lstat(dir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, sinceDate
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, sinceDate
 	}
 	var names []string
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
+		if ent.IsDir() || ent.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
 			continue
 		}
 		names = append(names, ent.Name())
@@ -246,7 +288,7 @@ func (h *Hub) collectRecentDailyLogs(botID, sinceDate string) (logs []string, la
 		if sinceDate != "" && d < sinceDate {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, name))
+		raw, err := readDailyLogWithinMemoryJail(botMemRoot, dir, name)
 		if err != nil || strings.TrimSpace(string(raw)) == "" {
 			continue
 		}

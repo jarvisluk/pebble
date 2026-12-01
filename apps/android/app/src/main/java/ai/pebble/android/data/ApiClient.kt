@@ -13,11 +13,15 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import okhttp3.Call
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okio.BufferedSource
 import java.io.IOException
 import java.net.ConnectException
@@ -25,6 +29,7 @@ import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.net.UnknownServiceException
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
@@ -127,8 +132,164 @@ fun buildPairingLink(baseLink: String, token: String): String? {
     return "$base#token=${encodeURIComponent(tok)}"
 }
 
+private fun isValidDnsLabel(label: String): Boolean {
+    if (label.isEmpty() || label.length > 63) return false
+    if (label.first() == '-' || label.last() == '-') return false
+    return label.all { ch -> ch in 'a'..'z' || ch in '0'..'9' || ch == '-' }
+}
+
+private fun hasAllowedDomainSuffix(host: String, suffixLabels: List<String>): Boolean {
+    val labels = host.split('.')
+    if (labels.size <= suffixLabels.size) return false
+    val suffixStart = labels.size - suffixLabels.size
+    for (i in suffixLabels.indices) {
+        if (labels[suffixStart + i] != suffixLabels[i]) return false
+    }
+    return labels.all(::isValidDnsLabel)
+}
+
+private fun parseIpv4Octets(host: String): IntArray? {
+    val parts = host.split('.')
+    if (parts.size != 4) return null
+    val out = IntArray(4)
+    for (i in 0..3) {
+        val seg = parts[i]
+        if (seg.isEmpty() || seg.length > 3) return null
+        if (seg.length > 1 && seg[0] == '0') return null
+        if (!seg.all { it in '0'..'9' }) return null
+        val v = seg.toIntOrNull() ?: return null
+        if (v !in 0..255) return null
+        out[i] = v
+    }
+    return out
+}
+
+private fun isAllowedCleartextIpv4(b0: Int, b1: Int): Boolean =
+    b0 == 127 || // loopback 127.0.0.0/8 (includes 127.0.0.1)
+        b0 == 10 || // RFC1918 10.0.0.0/8 (includes emulator host 10.0.2.2)
+        (b0 == 172 && b1 in 16..31) || // RFC1918 172.16.0.0/12
+        (b0 == 192 && b1 == 168) || // RFC1918 192.168.0.0/16
+        (b0 == 169 && b1 == 254) || // link-local 169.254.0.0/16
+        (b0 == 100 && b1 in 64..127) // Tailscale CGNAT 100.64.0.0/10
+
+private fun parseIpv6Bytes(raw: String): ByteArray? {
+    if (!raw.contains(':')) return null
+    val doubleColonIdx = raw.indexOf("::")
+    if (doubleColonIdx >= 0 && raw.indexOf("::", doubleColonIdx + 2) >= 0) return null
+
+    fun parseGroups(segment: String): List<Int>? {
+        if (segment.isEmpty()) return emptyList()
+        val parts = segment.split(':')
+        val groups = ArrayList<Int>(parts.size + 1)
+        for (i in parts.indices) {
+            val part = parts[i]
+            if (part.contains('.')) {
+                if (i != parts.lastIndex) return null
+                val v4 = parseIpv4Octets(part) ?: return null
+                groups.add((v4[0] shl 8) or v4[1])
+                groups.add((v4[2] shl 8) or v4[3])
+            } else {
+                if (part.isEmpty() || part.length > 4) return null
+                val value = part.toIntOrNull(16) ?: return null
+                if (value !in 0..0xFFFF) return null
+                groups.add(value)
+            }
+        }
+        return groups
+    }
+
+    val fullGroups: List<Int> = if (doubleColonIdx >= 0) {
+        val left = parseGroups(raw.substring(0, doubleColonIdx)) ?: return null
+        val right = parseGroups(raw.substring(doubleColonIdx + 2)) ?: return null
+        val missing = 8 - (left.size + right.size)
+        if (missing <= 0) return null
+        ArrayList<Int>(8).apply {
+            addAll(left)
+            repeat(missing) { add(0) }
+            addAll(right)
+        }
+    } else {
+        val all = parseGroups(raw) ?: return null
+        if (all.size != 8) return null
+        all
+    }
+
+    val out = ByteArray(16)
+    for (i in 0..7) {
+        val g = fullGroups[i]
+        out[i * 2] = ((g ushr 8) and 0xFF).toByte()
+        out[i * 2 + 1] = (g and 0xFF).toByte()
+    }
+    return out
+}
+
+internal fun isCleartextHostAllowed(rawHost: String): Boolean {
+    var host = rawHost.trim().lowercase()
+    if (host.isEmpty()) return false
+    if (host.startsWith("[") && host.endsWith("]")) {
+        host = host.substring(1, host.length - 1)
+    }
+    if (host.contains(':') && host.contains('%')) {
+        host = host.substringBefore('%')
+    }
+    if (!host.contains(':') && host.endsWith('.') && !host.endsWith("..")) {
+        host = host.dropLast(1)
+    }
+    if (host.isEmpty()) return false
+
+    if (host == "localhost" || hasAllowedDomainSuffix(host, listOf("localhost"))) return true
+    if (hasAllowedDomainSuffix(host, listOf("local"))) return true
+    if (hasAllowedDomainSuffix(host, listOf("ts", "net"))) return true
+
+    parseIpv4Octets(host)?.let { v4 ->
+        return isAllowedCleartextIpv4(v4[0], v4[1])
+    }
+
+    if (host.contains(':')) {
+        val v6 = parseIpv6Bytes(host) ?: return false
+        val b0 = v6[0].toInt() and 0xFF
+        val b1 = v6[1].toInt() and 0xFF
+        // Loopback ::1
+        val isLoopback = (0..14).all { v6[it] == 0.toByte() } && v6[15] == 1.toByte()
+        if (isLoopback) return true
+        // Link-local fe80::/10
+        if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+        // ULA fc00::/7 (includes Tailscale IPv6 fd7a:115c:a1e0::/48)
+        if ((b0 and 0xFE) == 0xFC) return true
+        // IPv4-mapped IPv6 ::ffff:0:0/96
+        val isV4Mapped = (0..9).all { v6[it] == 0.toByte() } &&
+            v6[10] == 0xFF.toByte() &&
+            v6[11] == 0xFF.toByte()
+        if (isV4Mapped) {
+            return isAllowedCleartextIpv4(v6[12].toInt() and 0xFF, v6[13].toInt() and 0xFF)
+        }
+        return false
+    }
+
+    return false
+}
+
+internal fun isCleartextUrlAllowed(url: HttpUrl): Boolean =
+    url.isHttps || isCleartextHostAllowed(url.host)
+
+internal object CleartextHostPolicyInterceptor : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val req = chain.request()
+        if (!isCleartextUrlAllowed(req.url)) {
+            throw UnknownServiceException(
+                "CLEARTEXT communication to ${req.url.host} not permitted by network security policy",
+            )
+        }
+        return chain.proceed(req)
+    }
+}
+
 object SharedHttp {
-    val apiClient: OkHttpClient = OkHttpClient.Builder()
+    private fun baseBuilder(): OkHttpClient.Builder = OkHttpClient.Builder()
+        .addInterceptor(CleartextHostPolicyInterceptor)
+        .addNetworkInterceptor(CleartextHostPolicyInterceptor)
+
+    val apiClient: OkHttpClient = baseBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(45, TimeUnit.SECONDS)
@@ -138,18 +299,41 @@ object SharedHttp {
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    val sseClient: OkHttpClient = OkHttpClient.Builder()
+    val sseClient: OkHttpClient = baseBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(75, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    val wsClient: OkHttpClient = OkHttpClient.Builder()
+    val wsClient: OkHttpClient = baseBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(15, TimeUnit.SECONDS)
         .build()
 }
+
+internal fun sanitizeTempFileName(raw: String?, fallback: String = "file"): String {
+    val base = raw.orEmpty()
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .replace('\u0000', '_')
+        .trim()
+    if (base.isEmpty() || base == "." || base == ".." || base.all { it == '.' }) {
+        val fb = fallback
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace('\u0000', '_')
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trim()
+        return if (fb.isEmpty() || fb == "." || fb == ".." || fb.all { it == '.' }) "file" else fb
+    }
+    return base.replace('/', '_').replace('\\', '_')
+}
+
+internal data class ResolvedRequestTarget(
+    val url: String,
+    val attachAuth: Boolean,
+)
 
 class ApiClient(
     val base: String,
@@ -161,6 +345,65 @@ class ApiClient(
                 .header("X-Pebble-Protocol", CLIENT_PROTOCOL.toString())
                 .header("X-Pebble-Client", "android")
                 .header("X-Pebble-Version", BuildConfig.VERSION_NAME)
+
+        internal fun isSameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
+            a.scheme == b.scheme && a.host == b.host && a.port == b.port
+    }
+
+    internal fun resolveRequestTarget(path: String, requireSameOrigin: Boolean = false): ResolvedRequestTarget {
+        val trimmedBase = base.trim().trimEnd('/')
+        if (trimmedBase.isEmpty()) throw HubException(L.t("enterValidAddr"))
+        val baseHttp = trimmedBase.toHttpUrlOrNull() ?: throw HubException(L.t("enterValidAddr"))
+        val trimmedPath = path.trim()
+        if (trimmedPath.isEmpty()) throw HubException(L.t("enterValidAddr"))
+
+        val lower = trimmedPath.lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            val targetHttp = trimmedPath.toHttpUrlOrNull() ?: throw HubException(L.t("enterValidAddr"))
+            val sameOrigin = isSameOrigin(baseHttp, targetHttp)
+            if (requireSameOrigin && !sameOrigin) {
+                throw HubException("Cross-origin URL rejected", status = 403, code = "cross_origin_rejected")
+            }
+            return ResolvedRequestTarget(url = targetHttp.toString(), attachAuth = sameOrigin)
+        }
+        if (trimmedPath.startsWith("//") || trimmedPath.contains("://")) {
+            throw HubException(L.t("enterValidAddr"))
+        }
+        val rel = if (trimmedPath.startsWith("/")) trimmedPath else "/$trimmedPath"
+        val full = "$trimmedBase$rel"
+        val targetHttp = full.toHttpUrlOrNull() ?: throw HubException(L.t("enterValidAddr"))
+        val sameOrigin = isSameOrigin(baseHttp, targetHttp)
+        if (!sameOrigin) {
+            throw HubException("Cross-origin URL rejected", status = 403, code = "cross_origin_rejected")
+        }
+        return ResolvedRequestTarget(url = full, attachAuth = true)
+    }
+
+    internal fun buildRequest(
+        path: String,
+        method: String = "GET",
+        body: Map<String, Any?>? = null,
+        requireSameOrigin: Boolean = false,
+    ): Request {
+        val target = resolveRequestTarget(path, requireSameOrigin = requireSameOrigin)
+        val builder = attachClientHeaders(Request.Builder().url(target.url))
+        if (token.isNotEmpty() && target.attachAuth) {
+            builder.header("Authorization", "Bearer $token")
+        }
+        val reqBody = if (body != null) {
+            val jsonText = mapToJsonObject(body).toString()
+            jsonText.toRequestBody("application/json; charset=utf-8".toMediaType())
+        } else if (method == "POST" || method == "PUT" || method == "PATCH") {
+            "{}".toRequestBody("application/json; charset=utf-8".toMediaType())
+        } else {
+            null
+        }
+        when (method) {
+            "GET" -> builder.get()
+            "DELETE" -> builder.delete(reqBody)
+            else -> builder.method(method, reqBody)
+        }
+        return builder.build()
     }
 
     suspend fun rawBytes(
@@ -168,28 +411,12 @@ class ApiClient(
         method: String = "GET",
         body: Map<String, Any?>? = null,
         longTimeout: Boolean = false,
+        requireSameOrigin: Boolean = false,
     ): ByteArray =
         withContext(Dispatchers.IO) {
-            val url = resolveUrl(path)
-            val builder = attachClientHeaders(Request.Builder().url(url))
-            if (token.isNotEmpty()) {
-                builder.header("Authorization", "Bearer $token")
-            }
-            val reqBody = if (body != null) {
-                val jsonText = mapToJsonObject(body).toString()
-                jsonText.toRequestBody("application/json; charset=utf-8".toMediaType())
-            } else if (method == "POST" || method == "PUT" || method == "PATCH") {
-                "{}".toRequestBody("application/json; charset=utf-8".toMediaType())
-            } else {
-                null
-            }
-            when (method) {
-                "GET" -> builder.get()
-                "DELETE" -> builder.delete(reqBody)
-                else -> builder.method(method, reqBody)
-            }
+            val request = buildRequest(path, method = method, body = body, requireSameOrigin = requireSameOrigin)
             val httpClient = if (longTimeout) SharedHttp.longApiClient else SharedHttp.apiClient
-            httpClient.newCall(builder.build()).execute().use { resp ->
+            httpClient.newCall(request).execute().use { resp ->
                 val code = resp.code
                 val bytes = resp.body?.bytes() ?: ByteArray(0)
                 if (code == 401) {
@@ -227,7 +454,7 @@ class ApiClient(
         filename: String,
         mimeType: String,
     ): InboundAttachmentResponse = withContext(Dispatchers.IO) {
-        val url = resolveUrl(path)
+        val target = resolveRequestTarget(path, requireSameOrigin = true)
         val safeName = filename.replace("\"", "_")
         val fileBody = bytes.toRequestBody(mimeType.toMediaType())
         val multipart = MultipartBody.Builder()
@@ -236,10 +463,10 @@ class ApiClient(
             .build()
         val builder = attachClientHeaders(
             Request.Builder()
-                .url(url)
+                .url(target.url)
                 .post(multipart),
         )
-        if (token.isNotEmpty()) {
+        if (token.isNotEmpty() && target.attachAuth) {
             builder.header("Authorization", "Bearer $token")
         }
         val uploadClient = SharedHttp.apiClient.newBuilder()
@@ -291,17 +518,17 @@ class ApiClient(
     ): java.io.File = withContext(Dispatchers.IO) {
         val tk = issueWorkspaceFileTicket(botId, path)
         val url = workspaceFileRawUrl(botId, path, tk.ticket, download = true)
-        val bytes = rawBytes(url)
+        val bytes = rawBytes(url, requireSameOrigin = true)
         val destDir = java.io.File(cacheDir, "pebble-files").apply { mkdirs() }
-        val safeName = fileName.replace('/', '_').replace('\\', '_').ifBlank { "file" }
+        val safeName = sanitizeTempFileName(fileName, fallback = "file")
         val dest = java.io.File(destDir, safeName)
+        val destDirCanon = destDir.canonicalPath
+        val destCanon = dest.canonicalPath
+        if (!destCanon.startsWith("$destDirCanon${java.io.File.separator}")) {
+            throw IOException("Invalid temp file path")
+        }
         dest.writeBytes(bytes)
         dest
-    }
-
-    private fun resolveUrl(path: String): String {
-        if (base.isBlank()) throw HubException(L.t("enterValidAddr"))
-        return if (path.startsWith("http://") || path.startsWith("https://")) path else "$base$path"
     }
 
     private fun extractErrorDetails(bytes: ByteArray): Pair<String?, String> = runCatching {
@@ -313,9 +540,11 @@ class ApiClient(
 }
 
 class EventStream {
+    private val lock = Any()
     private var job: Job? = null
-    @Volatile
     private var activeCall: Call? = null
+    @Volatile
+    private var streamGen: Long = 0L
 
     fun start(
         scope: CoroutineScope,
@@ -327,10 +556,12 @@ class EventStream {
     ) {
         stop()
         if (base.isBlank()) return
-        job = scope.launch(Dispatchers.IO) {
+        val myGen = synchronized(lock) { ++streamGen }
+        val newJob = scope.launch(Dispatchers.IO) {
             var delayMs = 1000L
             var lastSeq = 0L
-            while (isActive) {
+            while (isActive && streamGen == myGen) {
+                var call: Call? = null
                 try {
                     val eventPath = if (lastSeq > 0L) "/api/events?since=$lastSeq" else "/api/events"
                     val reqBuilder = ApiClient.attachClientHeaders(
@@ -344,14 +575,28 @@ class EventStream {
                     if (token.isNotEmpty()) {
                         reqBuilder.header("Authorization", "Bearer $token")
                     }
-                    val call = SharedHttp.sseClient.newCall(reqBuilder.build())
-                    activeCall = call
-                    call.execute().use { resp ->
+                    val created = SharedHttp.sseClient.newCall(reqBuilder.build())
+                    val registered = synchronized(lock) {
+                        if (streamGen == myGen && isActive) {
+                            activeCall = created
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!registered) {
+                        created.cancel()
+                        break
+                    }
+                    call = created
+                    created.execute().use { resp ->
                         val code = resp.code
                         if (code == 401) {
-                            withContext(Dispatchers.Main) {
-                                onStatus(false)
-                                onUnauthorized()
+                            if (streamGen == myGen) {
+                                withContext(Dispatchers.Main) {
+                                    onStatus(false)
+                                    onUnauthorized()
+                                }
                             }
                             return@launch
                         }
@@ -361,16 +606,20 @@ class EventStream {
                         val source = resp.body?.source() ?: throw IOException("empty sse stream")
                         readSseLoop(
                             source = source,
-                            isStillActive = { isActive },
+                            isStillActive = { isActive && streamGen == myGen },
                             onReady = {
                                 delayMs = 1000L
-                                withContext(Dispatchers.Main) { onStatus(true) }
+                                if (streamGen == myGen) {
+                                    withContext(Dispatchers.Main) { onStatus(true) }
+                                }
                             },
                             onSeq = { seq ->
                                 if (seq > 0L) lastSeq = seq
                             },
                             onEvent = { ev, obj ->
-                                withContext(Dispatchers.Main) { onEvent(ev, obj) }
+                                if (streamGen == myGen) {
+                                    withContext(Dispatchers.Main) { onEvent(ev, obj) }
+                                }
                             },
                         )
                     }
@@ -379,13 +628,30 @@ class EventStream {
                 } catch (_: Throwable) {
                     // fall through to reconnect
                 } finally {
-                    activeCall = null
+                    if (call != null) {
+                        synchronized(lock) {
+                            if (activeCall === call) {
+                                activeCall = null
+                            }
+                        }
+                    }
                 }
-                if (!isActive) break
+                if (!isActive || streamGen != myGen) break
                 withContext(Dispatchers.Main) { onStatus(false) }
                 delay(delayMs)
                 delayMs = min((delayMs * 1.8).toLong(), 12_000L)
             }
+        }
+        val keep = synchronized(lock) {
+            if (streamGen == myGen) {
+                job = newJob
+                true
+            } else {
+                false
+            }
+        }
+        if (!keep) {
+            newJob.cancel()
         }
     }
 
@@ -436,9 +702,16 @@ class EventStream {
     }
 
     fun stop() {
-        job?.cancel()
-        job = null
-        activeCall?.cancel()
-        activeCall = null
+        val prevJob: Job?
+        val prevCall: Call?
+        synchronized(lock) {
+            streamGen += 1
+            prevJob = job
+            job = null
+            prevCall = activeCall
+            activeCall = null
+        }
+        prevJob?.cancel()
+        prevCall?.cancel()
     }
 }

@@ -93,7 +93,7 @@ interface ChatViewProps {
   onOpenCreate: () => void;
   onSelectBot?: (id: string) => void;
   onCloseDesktopChat?: () => void;
-  onSendMessage: (text: string, mediaIds?: string[]) => Promise<void>;
+  onSendMessage: (text: string, mediaIds?: string[]) => Promise<boolean | void>;
   onInterrupt: () => Promise<void>;
 }
 
@@ -177,15 +177,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setCursorPos,
   });
   const [previewImg, setPreviewImg] = useState<MessageMedia | null>(null);
+  const [sendingByBot, setSendingByBot] = useState<Record<string, number>>({});
+  const sending = Boolean(activeBot?.id && (sendingByBot[activeBot.id] ?? 0) > 0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const appliedScrollSeqRef = useRef(0);
   const suppressAutoBottomUntilRef = useRef(0);
   const chatColRef = useRef<HTMLDivElement>(null);
   const composerWrapRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const attachmentsRef = useRef<PendingAttachment[]>(attachments);
+  const activeBotIdRef = useRef<string | undefined>(activeBot?.id);
+  const mountedRef = useRef(true);
 
+  attachmentsRef.current = attachments;
+  activeBotIdRef.current = activeBot?.id;
 
   const acListLen = acContext?.kind === 'slash' ? filteredCommands.length : mentionItems.length;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      attachmentsRef.current.forEach((a) => {
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      });
+    };
+  }, []);
 
   useEffect(() => {
     setDraft('');
@@ -245,25 +262,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
+      const target = e.target as Node | null;
       if (!target) return;
-      if (!target.closest('.ac-pop, #input')) {
+      if (!acRef.current?.contains(target) && !inputRef.current?.contains(target)) {
         setAcDismissed(true);
-      }
-      const copyBtn = target.closest<HTMLElement>('[data-copy]');
-      if (copyBtn && copyBtn.closest('#thread')) {
-        const code = copyBtn.closest('.code')?.querySelector('code')?.textContent || copyBtn.dataset.copy || '';
-        navigator.clipboard?.writeText(code).then(() => {
-          copyBtn.textContent = t('copied');
-          setTimeout(() => {
-            copyBtn.textContent = t('copy');
-          }, 1200);
-        });
       }
     };
     document.addEventListener('click', onDocClick);
     return () => document.removeEventListener('click', onDocClick);
-  }, [lang]);
+  }, [acRef, inputRef, setAcDismissed]);
 
   useLayoutEffect(() => {
     const ta = inputRef.current;
@@ -395,6 +402,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       ]);
       void uploadBotAttachment(botId, file)
         .then((res) => {
+          if (!mountedRef.current || activeBotIdRef.current !== botId) return;
           setAttachments((prev) =>
             prev.map((a) =>
               a.id === localId
@@ -410,6 +418,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           );
         })
         .catch((err) => {
+          if (!mountedRef.current || activeBotIdRef.current !== botId) return;
           setAttachments((prev) =>
             prev.map((a) =>
               a.id === localId
@@ -441,30 +450,60 @@ export const ChatView: React.FC<ChatViewProps> = ({
     });
   };
 
-  const readyMediaIds = attachments.filter((a) => a.media?.id && !a.uploading && !a.error).map((a) => a.media!.id);
+  const readyAttachments = attachments.filter((a) => a.media?.id && !a.uploading && !a.error);
+  const readyMediaIds = readyAttachments.map((a) => a.media!.id);
   const hasUploading = attachments.some((a) => a.uploading);
   const hasContent = Boolean(draft.trim()) || readyMediaIds.length > 0;
   const stopMode = Boolean(activeBot?.busy || activeBot?.compacting) && !hasContent;
-  const canSend = stopMode || (hasContent && !hasUploading && Boolean(activeBot));
+  const canSend = stopMode || (hasContent && !hasUploading && !sending && Boolean(activeBot));
 
   const handleSend = async () => {
     if (stopMode) {
       await onInterrupt();
       return;
     }
-    const text = draft.trim();
-    if ((!text && readyMediaIds.length === 0) || hasUploading || !activeBot) return;
+    const rawDraft = draft;
+    const text = rawDraft.trim();
+    if ((!text && readyMediaIds.length === 0) || hasUploading || sending || !activeBot) return;
+    const sendBotId = activeBot.id;
     const sentMediaIds = [...readyMediaIds];
-    setDraft('');
+    const sentAttIds = new Set(readyAttachments.map((a) => a.id));
+    setSendingByBot((prev) => ({ ...prev, [sendBotId]: (prev[sendBotId] ?? 0) + 1 }));
+    let ok = false;
+    try {
+      const res = await onSendMessage(text, sentMediaIds);
+      ok = res !== false;
+    } catch {
+      ok = false;
+    } finally {
+      if (mountedRef.current) {
+        setSendingByBot((prev) => {
+          const nextCount = (prev[sendBotId] ?? 1) - 1;
+          if (nextCount <= 0) {
+            if (!(sendBotId in prev)) return prev;
+            const next = { ...prev };
+            delete next[sendBotId];
+            return next;
+          }
+          return { ...prev, [sendBotId]: nextCount };
+        });
+      }
+    }
+    if (!ok || !mountedRef.current || activeBotIdRef.current !== sendBotId) return;
+    setDraft((cur) => (cur === rawDraft ? '' : cur));
     setCursorPos(0);
     setAcDismissed(false);
     setAttachments((prev) => {
-      prev.forEach((a) => {
-        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-      });
-      return [];
+      const kept: PendingAttachment[] = [];
+      for (const a of prev) {
+        if (sentAttIds.has(a.id)) {
+          if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+        } else {
+          kept.push(a);
+        }
+      }
+      return kept;
     });
-    await onSendMessage(text, sentMediaIds);
   };
 
   useEffect(() => {

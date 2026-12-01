@@ -37,11 +37,17 @@ internal fun buildEphemeralProfile(
     )
 }
 
+internal fun shouldRunBackgroundService(
+    inForeground: Boolean,
+    isConnected: Boolean,
+    busyCount: Int,
+): Boolean = !inForeground && isConnected && busyCount > 0
+
 internal fun PebbleStore.syncBackgroundServiceImpl() {
     val busyNames = bots.filter { it.isBusy }.map { it.displayName }
-    if (!inForeground && busyNames.isNotEmpty() && isConnected) {
+    if (shouldRunBackgroundService(inForeground = inForeground, isConnected = isConnected, busyCount = busyNames.size)) {
         BotActivityService.start(appContext, busyNames)
-    } else if (busyNames.isEmpty()) {
+    } else {
         BotActivityService.stop(appContext)
     }
 }
@@ -103,9 +109,11 @@ private fun PebbleStore.handleConnectError(error: Throwable) {
     if (error is HubException && error.unauthorized) {
         connState = ConnState.UNAUTHORIZED
         connError = error.message
+        clearActiveNotificationsAndService()
     } else {
         connState = ConnState.ERROR
         connError = errText(error, L.t("connFailed"))
+        syncBackgroundService()
     }
 }
 
@@ -174,6 +182,8 @@ private suspend fun PebbleStore.connectEndpoint(
         usingStandby = isStandby
         connState = ConnState.CONNECTED
         connError = ""
+        syncBackgroundService()
+        drainPendingNotificationInterrupts()
 
         for (b in list) {
             scope.launch {
@@ -228,19 +238,55 @@ internal suspend fun PebbleStore.resumeImpl() {
     if (baseURL.isEmpty()) return
     val url = baseURL
     val tok = authToken
+    val seq = connSeq
     try {
-        val d = api.call<BotsResp>("/api/bots")
+        val client = ApiClient(url, tok)
+        val d = client.call<BotsResp>("/api/bots")
+        if (seq != connSeq) return
         serverInfo = d.server
-        bots = d.bots.orEmpty()
+        val botList = d.bots.orEmpty()
+        bots = botList
+        syncBackgroundService()
         startStream(url, tok)
         activeChat?.let { bid ->
-            val m = api.call<MessagesResp>("/api/bots/${encodeURIComponent(bid)}/messages?limit=200")
+            val m = client.call<MessagesResp>("/api/bots/${encodeURIComponent(bid)}/messages?limit=200")
+            if (seq != connSeq) return
             val list = m.messages.orEmpty()
             msgs[bid] = list
             pickLastPreviewMessage(list)?.let { last[bid] = it }
         }
+        for (b in botList) {
+            scope.launch {
+                runCatching { client.call<TasksResp>("/api/bots/${encodeURIComponent(b.id)}/tasks?limit=50") }
+                    .getOrNull()?.tasks?.let { t ->
+                        if (seq == connSeq) tasks[b.id] = t
+                    }
+            }
+            if (b.id != activeChat) {
+                scope.launch {
+                    runCatching { client.call<MessagesResp>("/api/bots/${encodeURIComponent(b.id)}/messages?limit=10") }
+                        .getOrNull()?.messages?.let { pickLastPreviewMessage(it) }?.let { m ->
+                            if (seq == connSeq) last[b.id] = m
+                        }
+                }
+            }
+        }
+        scope.launch { runCatching { client.call<ApprovalsResp>("/api/approvals") }.getOrNull()?.items?.let { if (seq == connSeq) approvals = it } }
+        scope.launch { runCatching { client.call<QuestionsResp>("/api/questions") }.getOrNull()?.items?.let { if (seq == connSeq) questions = it } }
+        scope.launch { runCatching { client.call<TakeoversResp>("/api/desktop/takeovers") }.getOrNull()?.items?.let { if (seq == connSeq) takeovers = it } }
+        scope.launch { runCatching { client.call<NodesResp>("/api/nodes") }.getOrNull()?.nodes?.let { if (seq == connSeq) nodes = it } }
+        scope.launch {
+            runCatching { client.call<TargetsResp>("/api/desktop/targets") }.getOrNull()?.let { t ->
+                if (seq == connSeq) {
+                    desktopTargets = t.targets.orEmpty()
+                    t.activeTarget?.let { activeDesktopTarget = it }
+                }
+            }
+        }
     } catch (_: Throwable) {
-        connectProfile(cur)
+        if (seq == connSeq) {
+            connectProfile(cur)
+        }
     }
 }
 
@@ -321,18 +367,26 @@ internal suspend fun PebbleStore.addAndConnectServerImpl(
         )
         list.add(0, target)
     }
+    val switchingServer = activeServerId != target.id || ephemeralServer != null
     ephemeralServer = null
     servers = list
     activeServerId = target.id
     persistServers()
+    if (switchingServer) {
+        clearActiveNotificationsAndService()
+    }
     connectProfile(target)
 }
 
 internal suspend fun PebbleStore.selectServerImpl(id: String) {
     val target = servers.firstOrNull { it.id == id } ?: return
+    val switchingServer = activeServerId != id || ephemeralServer != null
     ephemeralServer = null
     activeServerId = id
     persistServers()
+    if (switchingServer) {
+        clearActiveNotificationsAndService()
+    }
     connectProfile(target)
 }
 
@@ -343,6 +397,7 @@ internal suspend fun PebbleStore.removeServerImpl(id: String) {
     if (removingActive) activeServerId = list.firstOrNull()?.id
     persistServers()
     if (!removingActive) return
+    clearActiveNotificationsAndService()
     val next = list.firstOrNull()
     if (next != null) {
         connectProfile(next)
@@ -360,6 +415,7 @@ internal suspend fun PebbleStore.removeServerImpl(id: String) {
         cacheWindowProfiles = emptyList(); activeCacheProbes = emptyList(); lastCacheProbeEvent = null; contextStats = null; localEmbedStatus = null
         connState = ConnState.IDLE
         connError = ""
+        syncBackgroundService()
     }
 }
 

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
-	"strings"
 )
 
 func (s *HTTPServer) handleReset(w http.ResponseWriter, r *http.Request) {
@@ -26,6 +25,10 @@ func (s *HTTPServer) handleReset(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleRotate(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && p.BotID != "" && p.BotID != botID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "scoped bot token cannot rotate another bot session"})
+		return
+	}
 	var body struct {
 		HandoffNote string `json:"handoffNote"`
 		Defer       bool   `json:"defer"`
@@ -59,7 +62,7 @@ func (s *HTTPServer) serveSessionList(w http.ResponseWriter, r *http.Request, bo
 			limit = n
 		}
 	}
-	callerBotID := strings.TrimSpace(q.Get("callerBotId"))
+	callerBotID := s.effectiveCallerBotID(r, q.Get("callerBotId"))
 	list, err := s.hub.ListSessions(callerBotID, state.SessionListOptions{
 		BotID:         botID,
 		Query:         q.Get("query"),
@@ -95,7 +98,7 @@ func (s *HTTPServer) serveSessionRecall(w http.ResponseWriter, r *http.Request, 
 		}
 		return 0
 	}
-	callerBotID := strings.TrimSpace(q.Get("callerBotId"))
+	callerBotID := s.effectiveCallerBotID(r, q.Get("callerBotId"))
 	res, err := s.hub.RecallSession(callerBotID, state.RecallOptions{
 		SessionID: sessionID,
 		BotID:     botID,
@@ -138,7 +141,7 @@ func (s *HTTPServer) serveHistorySearch(w http.ResponseWriter, r *http.Request, 
 		}
 		return 0
 	}
-	callerBotID := strings.TrimSpace(q.Get("callerBotId"))
+	callerBotID := s.effectiveCallerBotID(r, q.Get("callerBotId"))
 	res, err := s.hub.SearchHistory(callerBotID, state.HistorySearchOptions{
 		Query:     q.Get("query"),
 		BotID:     botID,

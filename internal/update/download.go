@@ -101,6 +101,8 @@ func (c *Checker) downloadHTTPClient(proxyURL string) (*http.Client, func(), err
 		if c.HTTPClient != nil {
 			cp := *c.HTTPClient
 			cp.Timeout = 0
+			cp.Jar = nil
+			cp.CheckRedirect = fetchutil.SafeCheckRedirect(c.AllowPrivateHosts, c.HTTPClient.CheckRedirect)
 			return &cp, func() {}, nil
 		}
 		tr := &http.Transport{
@@ -108,7 +110,11 @@ func (c *Checker) downloadHTTPClient(proxyURL string) (*http.Client, func(), err
 			ResponseHeaderTimeout: 30 * time.Second,
 			IdleConnTimeout:       30 * time.Second,
 		}
-		return &http.Client{Transport: tr}, tr.CloseIdleConnections, nil
+		return &http.Client{
+			Transport:     tr,
+			Jar:           nil,
+			CheckRedirect: fetchutil.SafeCheckRedirect(c.AllowPrivateHosts, nil),
+		}, tr.CloseIdleConnections, nil
 	}
 	u, _ := url.Parse(cleanProxy)
 	tr := &http.Transport{
@@ -116,7 +122,11 @@ func (c *Checker) downloadHTTPClient(proxyURL string) (*http.Client, func(), err
 		ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout:       15 * time.Second,
 	}
-	return &http.Client{Transport: tr}, tr.CloseIdleConnections, nil
+	return &http.Client{
+		Transport:     tr,
+		Jar:           nil,
+		CheckRedirect: fetchutil.SafeCheckRedirect(c.AllowPrivateHosts, nil),
+	}, tr.CloseIdleConnections, nil
 }
 
 func (c *Checker) effectiveDownloadWebBase() string {
@@ -177,6 +187,9 @@ func (c *Checker) downloadReleaseAssetToFile(
 	if statusCode == http.StatusNotFound || statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 		if tok := c.effectiveToken(ctx, apiBase); tok != "" {
 			assetAPIURL, aerr := c.lookupGitHubAPIAssetURL(ctx, client, apiBase, repo, tag, assetName, tok)
+			if aerr != nil && ErrorCodeOf(aerr) == ErrCodeInvalidResponse {
+				return "", aerr
+			}
 			if aerr == nil && assetAPIURL != "" {
 				sha2, _, err2 := c.streamURLToFile(ctx, client, assetAPIURL, "Bearer "+tok, "application/octet-stream", destPath, maxBytes, onProgress)
 				if err2 == nil {
@@ -195,6 +208,30 @@ func (c *Checker) downloadReleaseAssetToFile(
 	return "", err
 }
 
+// isSafeAssetAPIURL ensures an asset download URL returned by the GitHub Releases API
+// matches apiBase's scheme and host (and uses https unless AllowPrivateHosts is explicitly set)
+// before any Authorization bearer token is attached.
+func isSafeAssetAPIURL(rawAssetURL, apiBase string, allowPrivate bool) bool {
+	assetU, err := url.Parse(strings.TrimSpace(rawAssetURL))
+	if err != nil || assetU.Host == "" || assetU.User != nil {
+		return false
+	}
+	baseU, err := url.Parse(strings.TrimSpace(apiBase))
+	if err != nil || baseU.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(assetU.Host, baseU.Host) {
+		return false
+	}
+	if !strings.EqualFold(assetU.Scheme, baseU.Scheme) {
+		return false
+	}
+	if !allowPrivate && !strings.EqualFold(assetU.Scheme, "https") {
+		return false
+	}
+	return true
+}
+
 func (c *Checker) lookupGitHubAPIAssetURL(ctx context.Context, client *http.Client, apiBase, repo, tag, assetName, token string) (string, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/tags/%s", strings.TrimRight(apiBase, "/"), repo, url.PathEscape(tag))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -206,7 +243,10 @@ func (c *Checker) lookupGitHubAPIAssetURL(ctx context.Context, client *http.Clie
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := client.Do(req)
+	safeClient := *client
+	safeClient.Jar = nil
+	safeClient.CheckRedirect = fetchutil.SafeCheckRedirect(c.AllowPrivateHosts, client.CheckRedirect)
+	resp, err := safeClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -225,7 +265,14 @@ func (c *Checker) lookupGitHubAPIAssetURL(ctx context.Context, client *http.Clie
 	}
 	for _, a := range doc.Assets {
 		if a.Name == assetName && strings.TrimSpace(a.URL) != "" {
-			return strings.TrimSpace(a.URL), nil
+			cand := strings.TrimSpace(a.URL)
+			if !isSafeAssetAPIURL(cand, apiBase, c.AllowPrivateHosts) {
+				return "", &CheckError{
+					Code:    ErrCodeInvalidResponse,
+					Message: fmt.Sprintf("untrusted release asset API URL for %q", assetName),
+				}
+			}
+			return cand, nil
 		}
 	}
 	return "", os.ErrNotExist
@@ -239,15 +286,16 @@ func (c *Checker) streamURLToFile(
 	onProgress func(pct int),
 ) (string, int, error) {
 	res, err := fetchutil.DownloadToFile(ctx, fetchutil.DownloadOptions{
-		Client:        client,
-		URL:           targetURL,
-		DestPath:      destPath,
-		UserAgent:     c.userAgent(),
-		Accept:        acceptHeader,
-		Authorization: authHeader,
-		MaxBytes:      maxBytes,
-		FileMode:      0o600,
-		OnProgress:    fetchutil.PercentProgress(5, onProgress),
+		Client:            client,
+		URL:               targetURL,
+		DestPath:          destPath,
+		UserAgent:         c.userAgent(),
+		Accept:            acceptHeader,
+		Authorization:     authHeader,
+		MaxBytes:          maxBytes,
+		FileMode:          0o600,
+		OnProgress:        fetchutil.PercentProgress(5, onProgress),
+		AllowPrivateHosts: c.AllowPrivateHosts,
 	})
 	if err != nil {
 		if ctx.Err() != nil {

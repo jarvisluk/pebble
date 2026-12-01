@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -54,6 +55,12 @@ func TestFakeLlamaServerHelper(t *testing.T) {
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		if os.Getenv("FAKE_LLAMA_EXIT_AFTER_HEALTH") == "1" {
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				os.Exit(0)
+			}()
+		}
 	})
 	mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -213,6 +220,7 @@ func TestLocalLlamaInstallLazyStartEmbedIdleUnloadAndUninstall(t *testing.T) {
 		t.Fatal("expected non-nil LocalLlamaManager")
 	}
 	mgr.platformKeyOverride = "darwin/arm64"
+	mgr.allowPrivateHosts = true
 	mgr.skipRuntimeSHA = true
 	mgr.skipModelSHA = true
 	mgr.runtimeURLsFor = func(_ llamaRuntimeAsset, _ string) []string {
@@ -335,6 +343,7 @@ func TestLocalLlamaDownloadVerifiesSHA256AndRejectsMismatch(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	mgr := NewLocalLlamaManager(root)
+	mgr.allowPrivateHosts = true
 	defer mgr.Close()
 
 	payload := []byte("valid-gguf-payload")
@@ -353,5 +362,204 @@ func TestLocalLlamaDownloadVerifiesSHA256AndRejectsMismatch(t *testing.T) {
 	goodDest := filepath.Join(root, "good.part")
 	if err := mgr.downloadFile(context.Background(), srv.URL+"/file", goodDest, int64(len(payload)), validSHA); err != nil {
 		t.Fatalf("expected valid sha256 download to succeed, got %v", err)
+	}
+}
+
+func seedFakeInstalledLocalLlama(t *testing.T, modelID string) *LocalLlamaManager {
+	t.Helper()
+	root := t.TempDir()
+	mgr := NewLocalLlamaManager(root)
+	mgr.platformKeyOverride = "darwin/arm64"
+	t.Cleanup(func() { mgr.Close() })
+
+	if err := os.MkdirAll(mgr.runtimeDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(mgr.modelsDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mgr.runtimeBinaryPath(), buildFakeLlamaServerScript(t), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	preset, ok := FindLocalEmbedPreset(modelID)
+	if !ok {
+		t.Fatalf("unknown preset %s", modelID)
+	}
+	if err := os.WriteFile(mgr.modelFilePath(preset), []byte("fake-gguf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return mgr
+}
+
+func TestLocalLlamaIdleTimerGenerationActiveLeaseAndElapsedGuard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh shebang fake llama-server test is unix-only")
+	}
+	t.Setenv("GO_WANT_FAKE_LLAMA_HELPER", "1")
+
+	const modelID = "qwen3-embedding-0.6b"
+	mgr := seedFakeInstalledLocalLlama(t, modelID)
+	mgr.mu.Lock()
+	mgr.idleTimeout = 150 * time.Millisecond
+	mgr.mu.Unlock()
+
+	// 1. Acquire active lease: server must NOT unload while lease is held, even past idleTimeout
+	// or if a timer callback fires directly.
+	ep, release, err := mgr.AcquireEndpoint(context.Background(), modelID)
+	if err != nil {
+		t.Fatalf("AcquireEndpoint failed: %v", err)
+	}
+	mgr.mu.Lock()
+	gen1 := mgr.procGen
+	timerGen1 := mgr.idleTimerGen
+	mgr.mu.Unlock()
+
+	// Simulate an idle timer callback firing while activeReqs > 0.
+	mgr.onIdleTimerFired(gen1, timerGen1)
+	time.Sleep(240 * time.Millisecond)
+	if !mgr.Status(modelID).Running {
+		t.Fatal("server stopped while active request lease was held")
+	}
+	resp, err := http.Get(ep + "/health")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected server healthy during active lease, got resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// 2. Release lease -> arms fresh idle timer; stale generation callback and early elapsed callback must NOT stop server.
+	release()
+	mgr.mu.Lock()
+	curGen := mgr.procGen
+	curTimerGen := mgr.idleTimerGen
+	mgr.mu.Unlock()
+
+	// Stale generation callback is ignored.
+	mgr.onIdleTimerFired(curGen-1, curTimerGen)
+	mgr.onIdleTimerFired(curGen, curTimerGen-1)
+	if !mgr.Status(modelID).Running {
+		t.Fatal("stale generation timer callback stopped active server")
+	}
+
+	// Early callback (elapsed < idleTimeout) must re-arm instead of stopping prematurely.
+	mgr.mu.Lock()
+	mgr.idleTimeout = 200 * time.Millisecond
+	mgr.lastUsedAt = time.Now()
+	curTimerGen = mgr.idleTimerGen
+	mgr.mu.Unlock()
+	mgr.onIdleTimerFired(curGen, curTimerGen)
+	if !mgr.Status(modelID).Running {
+		t.Fatal("idle callback stopped server before idleTimeout actually elapsed")
+	}
+
+	// 3. Once genuinely idle with activeReqs == 0, server auto-unloads cleanly.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !mgr.Status(modelID).Running {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if mgr.Status(modelID).Running {
+		t.Fatal("expected server to auto-unload once lease released and idleTimeout elapsed")
+	}
+}
+
+func TestLocalLlamaStartupExitRaceNeverPublishesDeadCmd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh shebang fake llama-server test is unix-only")
+	}
+	t.Setenv("GO_WANT_FAKE_LLAMA_HELPER", "1")
+	t.Setenv("FAKE_LLAMA_EXIT_AFTER_HEALTH", "1")
+
+	const modelID = "qwen3-embedding-0.6b"
+	mgr := seedFakeInstalledLocalLlama(t, modelID)
+	// Wait right after /health succeeds until the child exits and closes done before m.mu.Lock().
+	mgr.afterHealthHook = func(done <-chan struct{}) {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("fake llama-server did not exit after /health")
+		}
+	}
+
+	_, release, err := mgr.AcquireEndpoint(context.Background(), modelID)
+	if release != nil {
+		release()
+	}
+	if err == nil {
+		t.Fatal("expected AcquireEndpoint to fail when process exited during startup window")
+	}
+	if st := mgr.Status(modelID); st.Running {
+		t.Fatalf("dead process was published with Running=true: %+v", st)
+	}
+}
+
+func TestLocalLlamaUninstallLockPreventsConcurrentInstallAndLaunchTOCTOU(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh shebang fake llama-server test is unix-only")
+	}
+	t.Setenv("GO_WANT_FAKE_LLAMA_HELPER", "1")
+
+	const modelID = "qwen3-embedding-0.6b"
+	mgr := seedFakeInstalledLocalLlama(t, modelID)
+
+	inUninstall := make(chan struct{})
+	resumeUninstall := make(chan struct{})
+	mgr.beforeRemoveHook = func() {
+		close(inUninstall)
+		<-resumeUninstall
+	}
+
+	unDone := make(chan error, 1)
+	go func() {
+		_, err := mgr.Uninstall(modelID, false)
+		unDone <- err
+	}()
+
+	select {
+	case <-inUninstall:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Uninstall to enter removal critical section")
+	}
+
+	// Concurrent StartInstall while Uninstall holds the uninstall lock must fail with ErrLocalEmbedBusy.
+	if _, err := mgr.StartInstall(context.Background(), modelID, "", nil); !errors.Is(err, ErrLocalEmbedBusy) {
+		close(resumeUninstall)
+		t.Fatalf("expected ErrLocalEmbedBusy from StartInstall during Uninstall, got %v", err)
+	}
+
+	// Concurrent AcquireEndpoint must block behind procMu until Uninstall finishes, then return ErrLocalEmbedNotReady.
+	acqDone := make(chan error, 1)
+	go func() {
+		_, rel, err := mgr.AcquireEndpoint(context.Background(), modelID)
+		if rel != nil {
+			rel()
+		}
+		acqDone <- err
+	}()
+
+	// Give AcquireEndpoint a moment to contend on procMu before releasing Uninstall.
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case err := <-acqDone:
+		close(resumeUninstall)
+		t.Fatalf("AcquireEndpoint bypassed procMu during Uninstall: err=%v", err)
+	default:
+	}
+
+	close(resumeUninstall)
+	if err := <-unDone; err != nil {
+		t.Fatalf("Uninstall failed: %v", err)
+	}
+	select {
+	case err := <-acqDone:
+		if !errors.Is(err, ErrLocalEmbedNotReady) {
+			t.Fatalf("expected ErrLocalEmbedNotReady after Uninstall completed, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for AcquireEndpoint after Uninstall")
+	}
+	if mgr.Status(modelID).Running {
+		t.Fatal("expected server not running after Uninstall")
 	}
 }

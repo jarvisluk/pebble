@@ -35,8 +35,10 @@ func TestGuard(t *testing.T) {
 	}{
 		{"same-origin ok", config.HTTPConfig{Host: "127.0.0.1"}, "POST", "/api/bots/a/message", "127.0.0.1:3789", "http://127.0.0.1:3789", "", 200},
 		{"cross-site POST blocked", config.HTTPConfig{Host: "127.0.0.1"}, "POST", "/api/bots/a/message", "127.0.0.1:3789", "https://evil.example", "", 403},
-		{"cross-site webhook blocked", config.HTTPConfig{Host: "127.0.0.1"}, "POST", "/hooks/a", "127.0.0.1:3789", "https://evil.example", "", 403},
-		{"webhook any host ok", config.HTTPConfig{Host: "127.0.0.1"}, "POST", "/hooks/a", "tunnel.example", "", "", 200},
+		{"cross-site webhook blocked", config.HTTPConfig{Host: "127.0.0.1", WebhookSecret: "wh-sec"}, "POST", "/hooks/a", "127.0.0.1:3789", "https://evil.example", "", 403},
+		{"webhook with secret any host ok", config.HTTPConfig{Host: "127.0.0.1", WebhookSecret: "wh-sec"}, "POST", "/hooks/a", "tunnel.example", "", "", 200},
+		{"webhook without secret dns rebinding blocked", config.HTTPConfig{Host: "127.0.0.1"}, "POST", "/hooks/a", "tunnel.example", "", "", 403},
+		{"webhook without secret requires auth when apiToken set", config.HTTPConfig{Host: "127.0.0.1", APIToken: "t"}, "POST", "/hooks/a", "127.0.0.1:3789", "", "", 401},
 		{"dns rebinding blocked", config.HTTPConfig{Host: "127.0.0.1"}, "GET", "/api/bots", "evil.example:3789", "", "", 403},
 		{"token missing", config.HTTPConfig{Host: "127.0.0.1", APIToken: "t"}, "GET", "/api/bots", "localhost:3789", "", "", 401},
 		{"token ok", config.HTTPConfig{Host: "127.0.0.1", APIToken: "t"}, "GET", "/api/bots", "localhost:3789", "", "Bearer t", 200},

@@ -87,6 +87,14 @@ func ResolveOptions(explicit Options, cwd string) Options {
 
 	if (out.HubURL == "" || out.BotID == "" || out.ConfigPath == "" || out.Token == "") && strings.TrimSpace(cwd) != "" {
 		ws := DiscoverWorkspaceContext(cwd)
+		// Isolated computer_use and task workers must never inherit main-bot
+		// workspace tokens (or master configPath for computer_use) from disk.
+		if strings.EqualFold(out.Role, RoleComputerUse) {
+			ws.Token = ""
+			ws.ConfigPath = ""
+		} else if out.TaskID != "" {
+			ws.Token = ""
+		}
 		mergeMissingConn(&out, ws)
 	}
 

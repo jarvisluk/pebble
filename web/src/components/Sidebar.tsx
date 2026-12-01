@@ -10,6 +10,7 @@ import type {
   SettingsTab,
   TakeoverRequest,
 } from '../types';
+import { safeHttpsUrl } from '../lib/api';
 import { translate } from '../lib/i18n';
 import { formatShortTime, plainPreviewText } from '../lib/theme';
 import {
@@ -101,6 +102,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSwitchSettingsTab,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+  const safeUpdateUrl = safeHttpsUrl(updateNotice?.url);
   const [collapsedTree, setCollapsedTree] = useState<Record<string, boolean>>({});
   const q = filter.toLowerCase();
   const filteredBots = bots.filter(
@@ -198,14 +200,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="compat-note-row">
                 <span>{updateNotice.text}</span>
                 <div className="row-inline-sm">
-                  <a
-                    className="mp go"
-                    href={updateNotice.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    {t('updateBannerView')}
-                  </a>
+                  {safeUpdateUrl && (
+                    <a
+                      className="mp go"
+                      href={safeUpdateUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {t('updateBannerView')}
+                    </a>
+                  )}
                   {onDismissUpdateNotice && (
                     <button type="button" className="mp" onClick={onDismissUpdateNotice}>
                       {t('dismiss')}

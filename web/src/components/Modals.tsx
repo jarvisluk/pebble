@@ -279,11 +279,22 @@ interface ConfirmModalProps {
   options: ConfirmOptions | null;
   lang: ResolvedLang;
   onClose: () => void;
+  onToast?: (msg: string) => void;
 }
 
-export const ConfirmModal: React.FC<ConfirmModalProps> = ({ options, lang, onClose }) => {
+export const ConfirmModal: React.FC<ConfirmModalProps> = ({ options, lang, onClose, onToast }) => {
   const t = (k: string) => translate(lang, k);
   const [running, setRunning] = useState(false);
+
+  const reportError = (err: unknown) => {
+    if (err instanceof Error) {
+      if (err.message !== 'unauthorized') {
+        onToast?.(err.message || t('failed'));
+      }
+      return;
+    }
+    onToast?.(String(err || t('failed')));
+  };
 
   return (
     <div
@@ -318,6 +329,8 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ options, lang, onClo
                 setRunning(true);
                 try {
                   await fn();
+                } catch (err) {
+                  reportError(err);
                 } finally {
                   setRunning(false);
                 }
@@ -338,6 +351,8 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ options, lang, onClo
               setRunning(true);
               try {
                 await fn();
+              } catch (err) {
+                reportError(err);
               } finally {
                 setRunning(false);
               }

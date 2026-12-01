@@ -434,9 +434,9 @@ func TestWSHandshakeStreamingApprovalsAndCancel(t *testing.T) {
 	if lastOpts.Bot.Workspace != subDir {
 		t.Fatalf("expected resolved workdir %q, got %q", subDir, lastOpts.Bot.Workspace)
 	}
-	if lastOpts.ExtraEnv["PEBBLE_TASK_ID"] != "task-1" || lastOpts.ExtraEnv["PEBBLE_API_TOKEN"] != "node-tok" ||
-		lastOpts.MCPEnv["PEBBLE_TASK_ID"] != "task-1" || !slices.Contains(lastOpts.MCPCommand, "mcp") {
-		t.Fatalf("unexpected MCP/env wiring: cmd=%v extra=%v mcp=%v", lastOpts.MCPCommand, lastOpts.ExtraEnv, lastOpts.MCPEnv)
+	if lastOpts.ExtraEnv["PEBBLE_TASK_ID"] != "task-1" || lastOpts.ExtraEnv["PEBBLE_API_TOKEN"] != "" ||
+		lastOpts.MCPEnv["PEBBLE_TASK_ID"] != "task-1" || lastOpts.MCPEnv["PEBBLE_API_TOKEN"] != "" || !slices.Contains(lastOpts.MCPCommand, "mcp") {
+		t.Fatalf("unexpected MCP/env wiring (node token must never leak): cmd=%v extra=%v mcp=%v", lastOpts.MCPCommand, lastOpts.ExtraEnv, lastOpts.MCPEnv)
 	}
 	if !strings.Contains(lastOpts.Prompt, "Parent summary") || !strings.Contains(lastOpts.Prompt, "ctx.md") {
 		t.Fatalf("expected context summary/files in prompt, got:\n%s", lastOpts.Prompt)

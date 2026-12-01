@@ -168,7 +168,8 @@ func (s *HTTPServer) handleDesktopStreamOffer(w http.ResponseWriter, r *http.Req
 
 	var res desktop.StreamOfferResult
 	var err error
-	if spec.IsLocal() {
+	selfHostID := s.selfHostID()
+	if spec.IsLocalFor(selfHostID) {
 		var eng *desktop.Engine
 		eng, err = s.localDeskPool().ForSlot(spec.VirtualSlot)
 		if err == nil {
@@ -178,6 +179,9 @@ func (s *HTTPServer) handleDesktopStreamOffer(w http.ResponseWriter, r *http.Req
 				res = *lp
 			}
 		}
+	} else if spec.IsPeerHost(selfHostID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "webrtc stream offer is not supported for remote peer hosts"})
+		return
 	} else {
 		if status, msg, reqCap, ok := s.checkRemoteDesktopCapability(spec.NodeID, spec.VirtualSlot, ""); !ok {
 			writeNodeUpgradeErr(w, status, msg, reqCap)
@@ -214,10 +218,14 @@ func (s *HTTPServer) handleDesktopStreamClose(w http.ResponseWriter, r *http.Req
 	spec := desktop.ParseTarget(target)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if spec.IsLocal() {
+	selfHostID := s.selfHostID()
+	if spec.IsLocalFor(selfHostID) {
 		if eng, err := s.localDeskPool().ForSlot(spec.VirtualSlot); err == nil {
 			_ = eng.StreamClose(ctx, body.Session)
 		}
+	} else if spec.IsPeerHost(selfHostID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "webrtc stream close is not supported for remote peer hosts"})
+		return
 	} else {
 		if status, msg, reqCap, ok := s.checkRemoteDesktopCapability(spec.NodeID, spec.VirtualSlot, ""); !ok {
 			writeNodeUpgradeErr(w, status, msg, reqCap)
@@ -240,7 +248,8 @@ func (s *HTTPServer) handleDesktopSetup(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 
 	var res desktop.SetupResult
-	if spec.IsLocal() {
+	selfHostID := s.selfHostID()
+	if spec.IsLocalFor(selfHostID) {
 		eng, err := s.localDeskPool().ForSlot(spec.VirtualSlot)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -254,6 +263,9 @@ func (s *HTTPServer) handleDesktopSetup(w http.ResponseWriter, r *http.Request) 
 		if rp != nil {
 			res = *rp
 		}
+	} else if spec.IsPeerHost(selfHostID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "desktop setup is not supported for remote peer hosts"})
+		return
 	} else {
 		if status, msg, reqCap, ok := s.checkRemoteDesktopCapability(spec.NodeID, spec.VirtualSlot, protocol.CapNodeDesktopPower); !ok {
 			writeNodeUpgradeErr(w, status, msg, reqCap)
@@ -287,7 +299,8 @@ func (s *HTTPServer) handleDesktopPower(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 
 	var st desktop.HostStatus
-	if spec.IsLocal() {
+	selfHostID := s.selfHostID()
+	if spec.IsLocalFor(selfHostID) {
 		eng, err := s.localDeskPool().ForSlot(spec.VirtualSlot)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -301,6 +314,9 @@ func (s *HTTPServer) handleDesktopPower(w http.ResponseWriter, r *http.Request) 
 		if sp != nil {
 			st = *sp
 		}
+	} else if spec.IsPeerHost(selfHostID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "desktop power control is not supported for remote peer hosts"})
+		return
 	} else {
 		if status, msg, reqCap, ok := s.checkRemoteDesktopCapability(spec.NodeID, spec.VirtualSlot, protocol.CapNodeDesktopPower); !ok {
 			writeNodeUpgradeErr(w, status, msg, reqCap)
@@ -339,6 +355,14 @@ func (s *HTTPServer) handleDesktopTakeoverRequest(w http.ResponseWriter, r *http
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
+	}
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
+		if p.BotID != "" {
+			body.BotID = p.BotID
+		}
+		if p.TaskID != "" {
+			body.TaskID = p.TaskID
+		}
 	}
 	timeout := time.Duration(body.TimeoutSec) * time.Second
 	if timeout <= 0 {
@@ -398,6 +422,9 @@ func (s *HTTPServer) handleDesktopTask(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
+	}
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && p.BotID != "" {
+		body.BotID = p.BotID
 	}
 	res, err := s.hub.RunDesktopTask(r.Context(), hub.DesktopTaskRequest{
 		BotID:      body.BotID,

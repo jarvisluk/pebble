@@ -71,6 +71,7 @@ import ai.pebble.android.data.ServerProfile
 import ai.pebble.android.data.TailscalePeer
 import ai.pebble.android.data.errText
 import ai.pebble.android.data.normalizeAddress
+import ai.pebble.android.data.openExternalHttpUrl
 import ai.pebble.android.notify.NotificationHelper
 import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.PebbleFont
@@ -94,7 +95,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.res.painterResource
 import ai.pebble.android.ui.theme.PebbleIcons
 
-private const val DESKTOP_DOWNLOAD_URL = "https://github.com/pebble-ai/bot-hub/releases/latest"
+private const val DESKTOP_DOWNLOAD_URL = "https://github.com/jarvisluk/pebble/releases/latest"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -445,9 +446,7 @@ fun ConnectScreen(
                                 fontSize = PebbleFont.caption,
                                 fontWeight = FontWeight.Medium,
                                 modifier = Modifier.clickable {
-                                    runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(DESKTOP_DOWNLOAD_URL)))
-                                    }
+                                    openExternalHttpUrl(context, DESKTOP_DOWNLOAD_URL)
                                 },
                             )
                             Text("·", color = p.mute, fontSize = PebbleFont.caption)
@@ -820,9 +819,7 @@ fun ConnectScreen(
                                     if (!auth.isNullOrBlank()) {
                                         Button(
                                             onClick = {
-                                                runCatching {
-                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(auth)))
-                                                }
+                                                openExternalHttpUrl(context, auth)
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
                                         ) {

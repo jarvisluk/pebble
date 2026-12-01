@@ -193,10 +193,10 @@ func (s *Store) CreateRipple(r Ripple) (Ripple, error) {
 
 // GetRipple loads a Ripple by ID.
 func (s *Store) GetRipple(rippleID string) (Ripple, bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return Ripple{}, false, errors.New("state store unavailable")
 	}
-	row := s.db.QueryRow(`SELECT `+rippleSelectCols+` FROM ripples WHERE id = ?`, strings.TrimSpace(rippleID))
+	row := s.reader().QueryRow(`SELECT `+rippleSelectCols+` FROM ripples WHERE id = ?`, strings.TrimSpace(rippleID))
 	r, err := scanRippleRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Ripple{}, false, nil
@@ -252,7 +252,7 @@ func (s *Store) IncrementRippleStats(rippleID string, deltaTurns int, deltaCost 
 
 // ListRipples returns Ripples optionally filtered by botID and status.
 func (s *Store) ListRipples(botID string, filter RippleListFilter) ([]Ripple, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return []Ripple{}, nil
 	}
 	limit := filter.Limit
@@ -277,7 +277,7 @@ func (s *Store) ListRipples(botID string, filter RippleListFilter) ([]Ripple, er
 		clause = "WHERE " + strings.Join(where, " AND ")
 	}
 	args = append(args, limit)
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT `+rippleSelectCols+`
 		FROM ripples
 		`+clause+`
@@ -302,10 +302,10 @@ func (s *Store) ListRipples(botID string, filter RippleListFilter) ([]Ripple, er
 
 // ListRippleMembers returns all BotTasks belonging to rippleID in creation order.
 func (s *Store) ListRippleMembers(rippleID string) ([]BotTask, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return []BotTask{}, nil
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT `+botTaskSelectCols+`
 		FROM bot_tasks
 		WHERE ripple_id = ?
@@ -329,10 +329,10 @@ func (s *Store) ListRippleMembers(rippleID string) ([]BotTask, error) {
 
 // GetRippleMemberByAlias returns the most recent BotTask in rippleID matching alias (case-insensitive).
 func (s *Store) GetRippleMemberByAlias(rippleID, alias string) (BotTask, bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return BotTask{}, false, errors.New("state store unavailable")
 	}
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT `+botTaskSelectCols+`
 		FROM bot_tasks
 		WHERE ripple_id = ? AND LOWER(alias) = LOWER(?)
@@ -398,7 +398,7 @@ func (s *Store) AppendRipplePost(p RipplePost) (RipplePost, error) {
 
 // ListRipplePosts returns board posts for rippleID with seq > afterSeq in ascending order.
 func (s *Store) ListRipplePosts(rippleID string, filter RipplePostFilter) ([]RipplePost, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return []RipplePost{}, nil
 	}
 	limit := filter.Limit
@@ -408,7 +408,7 @@ func (s *Store) ListRipplePosts(rippleID string, filter RipplePostFilter) ([]Rip
 	if limit > 1000 {
 		limit = 1000
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT seq, ripple_id, bot_id, author_kind, author_id, author_alias,
 		       mentions_json, kind, body, attachments_json, hop, created_at
 		FROM ripple_posts
@@ -449,20 +449,20 @@ func (s *Store) ListRipplePosts(rippleID string, filter RipplePostFilter) ([]Rip
 
 // CountRipplePosts returns the total number of board posts in rippleID.
 func (s *Store) CountRipplePosts(rippleID string) (int, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return 0, nil
 	}
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM ripple_posts WHERE ripple_id = ?`, strings.TrimSpace(rippleID)).Scan(&n)
+	err := s.reader().QueryRow(`SELECT COUNT(*) FROM ripple_posts WHERE ripple_id = ?`, strings.TrimSpace(rippleID)).Scan(&n)
 	return n, err
 }
 
 // LatestRipplePost returns the newest board post in rippleID, if any.
 func (s *Store) LatestRipplePost(rippleID string) (*RipplePost, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return nil, nil
 	}
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT seq, ripple_id, bot_id, author_kind, author_id, author_alias,
 		       mentions_json, kind, body, attachments_json, hop, created_at
 		FROM ripple_posts

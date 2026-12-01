@@ -20,13 +20,24 @@ import type {
   TakeoverRequest,
   UpdateStatus,
 } from '../types';
+import { checkAuthStatus, withProtocolQuery } from '../lib/api';
+import {
+  advanceEventSeqCursor,
+  appendBoundedTaskChunk,
+  mergeMessageUpdate,
+  nextSseReconnectDelayMs,
+} from '../lib/hubSync';
 import { isAgentReplyShadowedByAssistant, messageTurnKey } from '../lib/messagePreview';
 import { isTaskTerminal, upsertRippleList, upsertTaskList } from '../lib/tasks';
+
+const AUTH_PROBE_COOLDOWN_MS = 3000;
+const RESYNC_COOLDOWN_MS = 1500;
 
 export interface UseHubEventsOpts {
   esRef: React.MutableRefObject<EventSource | null>;
   lastEventIdRef: React.MutableRefObject<number>;
   activeBotIdRef: React.MutableRefObject<string | null>;
+  seenIdsRef?: React.MutableRefObject<Set<string>>;
   msgsMapRef?: React.MutableRefObject<Record<string, ChatMessage[]>>;
   lastMapRef?: React.MutableRefObject<Record<string, ChatMessage>>;
   deskOpenRef: React.MutableRefObject<boolean>;
@@ -36,6 +47,8 @@ export interface UseHubEventsOpts {
   unboxAutoPromptedRef: React.MutableRefObject<boolean>;
   loginOpenRef: React.MutableRefObject<boolean>;
   loadBots: () => Promise<void>;
+  loadMessages?: (id: string, initial?: boolean) => Promise<void>;
+  markMessageUpdated?: (msgId: string) => void;
   loadSettings: (fresh?: boolean) => Promise<SettingsData>;
   refreshNodes: () => Promise<void>;
   refreshTakeovers: () => Promise<void>;
@@ -64,6 +77,7 @@ export interface UseHubEventsOpts {
   setQuestions: React.Dispatch<React.SetStateAction<PendingQuestion[]>>;
   setApprovals: React.Dispatch<React.SetStateAction<PendingApproval[]>>;
   setRoutineRefreshSeq: React.Dispatch<React.SetStateAction<number>>;
+  setClusterRefreshSeq?: React.Dispatch<React.SetStateAction<number>>;
   setUpdateStatus: React.Dispatch<React.SetStateAction<UpdateStatus | null>>;
   setCacheProbeEvent: React.Dispatch<React.SetStateAction<{ seq: number; job: CacheProbeJob } | null>>;
   setLocalEmbedEvent: React.Dispatch<React.SetStateAction<LocalEmbedStatusEvent | null>>;
@@ -73,71 +87,167 @@ export interface UseHubEventsOpts {
 }
 
 export function useHubEvents(opts: UseHubEventsOpts) {
-  const {
-    esRef,
-    lastEventIdRef,
-    activeBotIdRef,
-    msgsMapRef,
-    lastMapRef,
-    deskOpenRef,
-    deskTargetRef,
-    panelOpenRef,
-    panelDetailRef,
-    unboxAutoPromptedRef,
-    loginOpenRef,
-    loadBots,
-    loadSettings,
-    refreshNodes,
-    refreshTakeovers,
-    refreshActiveDesktopTarget,
-    refreshApprovals,
-    refreshQuestions,
-    refreshUpdateStatus,
-    removeBotLocally,
-    applyActiveDesktopTarget,
-    onStageOpenEvent,
-    setMsgsMap,
-    setLastMap,
-    setUnreadMap,
-    setToolMap,
-    setBots,
-    setTasksMap,
-    setTaskToolMap,
-    setTaskChunksMap,
-    setTaskEventSeqMap,
-    setRipplesMap,
-    setRippleEventSeqMap,
-    setNodesFromEvents,
-    setLiveScreen,
-    setScreenSeq,
-    setTakeovers,
-    setQuestions,
-    setApprovals,
-    setRoutineRefreshSeq,
-    setUpdateStatus,
-    setCacheProbeEvent,
-    setLocalEmbedEvent,
-    setUnboxStep,
-    setUnboxOpen,
-    setBootReady,
-  } = opts;
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
 
   const seenAssistantTurnsRef = useRef<Set<string>>(new Set());
+  const seenEventMsgIdsRef = useRef<Set<string>>(new Set());
+  const authProbeInFlightRef = useRef(false);
+  const lastAuthProbeAtRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const pendingHiddenReconnectRef = useRef(false);
+  const resyncInFlightRef = useRef(false);
+  const lastResyncAtRef = useRef(0);
 
-  const connectEvents = useCallback(() => {
-    esRef.current?.close();
-    const cursor = lastEventIdRef.current;
-    const url = cursor > 0 ? `/api/events?since=${cursor}` : '/api/events';
-    const es = new EventSource(url);
-    esRef.current = es;
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerResync = useCallback(async () => {
+    const now = Date.now();
+    if (resyncInFlightRef.current || now - lastResyncAtRef.current < RESYNC_COOLDOWN_MS) return;
+    if (optsRef.current.loginOpenRef.current) return;
+    resyncInFlightRef.current = true;
+    lastResyncAtRef.current = now;
+    try {
+      const cur = optsRef.current;
+      await Promise.allSettled([
+        cur.loadBots(),
+        cur.loadSettings(),
+        cur.refreshNodes(),
+        cur.refreshTakeovers(),
+        cur.refreshActiveDesktopTarget(),
+        cur.refreshApprovals(),
+        cur.refreshQuestions(),
+        cur.refreshUpdateStatus(),
+      ]);
+      cur.setClusterRefreshSeq?.((n) => n + 1);
+    } finally {
+      resyncInFlightRef.current = false;
+    }
+  }, []);
+
+  const connectEvents = useCallback(
+    (connectOpts?: { resyncOnFirstReady?: boolean; resetBackoff?: boolean }) => {
+      clearReconnectTimer();
+      pendingHiddenReconnectRef.current = false;
+      if (connectOpts?.resetBackoff !== false) {
+        reconnectAttemptRef.current = 0;
+      }
+      optsRef.current.esRef.current?.close();
+      // Do not append a fixed ?since= cursor to the EventSource URL: the server
+      // prioritizes ?since= over Last-Event-ID, which would pin every browser
+      // reconnect to the initial cursor forever. Native EventSource tracks and
+      // sends Last-Event-ID automatically across reconnects.
+      const es = new EventSource(withProtocolQuery('/api/events'));
+      optsRef.current.esRef.current = es;
+      let openedCount = 0;
+      let resyncOnFirstReady = Boolean(connectOpts?.resyncOnFirstReady);
+      let pendingClosedProbe = false;
+
+      const scheduleReconnectIfClosed = () => {
+        if (optsRef.current.esRef.current !== es || optsRef.current.loginOpenRef.current) return;
+        if (es.readyState !== EventSource.CLOSED) return;
+        clearReconnectTimer();
+        if (typeof document !== 'undefined' && document.hidden) {
+          pendingHiddenReconnectRef.current = true;
+          return;
+        }
+        const delayMs = nextSseReconnectDelayMs(reconnectAttemptRef.current);
+        reconnectAttemptRef.current += 1;
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (optsRef.current.esRef.current !== es || optsRef.current.loginOpenRef.current) return;
+          if (typeof document !== 'undefined' && document.hidden) {
+            pendingHiddenReconnectRef.current = true;
+            return;
+          }
+          connectEvents({ resyncOnFirstReady: true, resetBackoff: false });
+        }, delayMs);
+      };
+
+      const runAuthProbe = (forceOnClosed: boolean) => {
+        if (optsRef.current.esRef.current !== es) return;
+        if (optsRef.current.loginOpenRef.current) {
+          es.close();
+          optsRef.current.esRef.current = null;
+          clearReconnectTimer();
+          pendingHiddenReconnectRef.current = false;
+          reconnectAttemptRef.current = 0;
+          return;
+        }
+        if (forceOnClosed && typeof document !== 'undefined' && document.hidden) {
+          scheduleReconnectIfClosed();
+          return;
+        }
+        if (authProbeInFlightRef.current) {
+          if (forceOnClosed) pendingClosedProbe = true;
+          return;
+        }
+        const now = Date.now();
+        if (!forceOnClosed && now - lastAuthProbeAtRef.current < AUTH_PROBE_COOLDOWN_MS) {
+          return;
+        }
+        authProbeInFlightRef.current = true;
+        lastAuthProbeAtRef.current = now;
+        void checkAuthStatus()
+          .then((status) => {
+            if (optsRef.current.esRef.current !== es) return;
+            if (status === 'unauthorized') {
+              es.close();
+              optsRef.current.esRef.current = null;
+              clearReconnectTimer();
+              pendingHiddenReconnectRef.current = false;
+              reconnectAttemptRef.current = 0;
+              return;
+            }
+            if (es.readyState === EventSource.CLOSED) {
+              scheduleReconnectIfClosed();
+            }
+          })
+          .finally(() => {
+            authProbeInFlightRef.current = false;
+            if (pendingClosedProbe && optsRef.current.esRef.current === es) {
+              pendingClosedProbe = false;
+              runAuthProbe(true);
+            }
+          });
+      };
+
+      es.onerror = () => {
+        if (optsRef.current.esRef.current !== es) return;
+        runAuthProbe(es.readyState === EventSource.CLOSED);
+      };
+
+      es.addEventListener('ready', () => {
+        if (optsRef.current.esRef.current !== es) return;
+        reconnectAttemptRef.current = 0;
+        pendingHiddenReconnectRef.current = false;
+        openedCount += 1;
+        if (openedCount > 1 || resyncOnFirstReady) {
+          resyncOnFirstReady = false;
+          void triggerResync();
+        }
+      });
+
     const on = (type: string, fn: (data: any) => void) => {
       es.addEventListener(type, (e) => {
+        if (optsRef.current.esRef.current !== es) return;
         const me = e as MessageEvent;
         try {
           const parsed = JSON.parse(me.data);
           const rawId = me.lastEventId ? Number(me.lastEventId) : parsed?.seq;
-          if (typeof rawId === 'number' && Number.isFinite(rawId) && rawId > lastEventIdRef.current) {
-            lastEventIdRef.current = rawId;
+          const { nextCursor, regressed } = advanceEventSeqCursor(
+            optsRef.current.lastEventIdRef.current,
+            rawId
+          );
+          optsRef.current.lastEventIdRef.current = nextCursor;
+          if (regressed) {
+            void triggerResync();
           }
           fn(parsed);
         } catch {}
@@ -146,7 +256,23 @@ export function useHubEvents(opts: UseHubEventsOpts) {
 
     on('message', ({ payload: m }: { payload?: ChatMessage }) => {
       if (!m?.botId) return;
-      setMsgsMap((prev) => {
+      const cur = optsRef.current;
+      const alreadySeen = Boolean(
+        m.id &&
+          (seenEventMsgIdsRef.current.has(m.id) ||
+            cur.seenIdsRef?.current.has(m.id) ||
+            (cur.msgsMapRef?.current[m.botId] || []).some((x) => x.id === m.id) ||
+            cur.lastMapRef?.current[m.botId]?.id === m.id)
+      );
+      if (m.id) {
+        const seen = seenEventMsgIdsRef.current;
+        seen.add(m.id);
+        if (seen.size > 4000) {
+          const oldest = seen.values().next().value;
+          if (oldest) seen.delete(oldest);
+        }
+      }
+      cur.setMsgsMap((prev) => {
         const list = prev[m.botId] || [];
         if (m.id && list.some((x) => x.id === m.id)) return prev;
         if (m.role === 'context_rotation' && m.sessionId && m.turn === 0) {
@@ -174,12 +300,12 @@ export function useHubEvents(opts: UseHubEventsOpts) {
       }
       if (m.role !== 'system' && m.role !== 'context_rotation') {
         const shadowed = isAgentReplyShadowedByAssistant(m, {
-          currentLast: lastMapRef?.current[m.botId],
-          existingMessages: msgsMapRef?.current[m.botId],
+          currentLast: cur.lastMapRef?.current[m.botId],
+          existingMessages: cur.msgsMapRef?.current[m.botId],
           seenAssistantTurnKeys: seenAssistantTurnsRef.current,
         });
         if (!shadowed) {
-          setLastMap((prev) => {
+          cur.setLastMap((prev) => {
             if (
               isAgentReplyShadowedByAssistant(m, {
                 currentLast: prev[m.botId],
@@ -190,8 +316,8 @@ export function useHubEvents(opts: UseHubEventsOpts) {
             }
             return { ...prev, [m.botId]: m };
           });
-          if (activeBotIdRef.current !== m.botId) {
-            setUnreadMap((prev) => ({ ...prev, [m.botId]: (prev[m.botId] || 0) + 1 }));
+          if (!alreadySeen && cur.activeBotIdRef.current !== m.botId) {
+            cur.setUnreadMap((prev) => ({ ...prev, [m.botId]: (prev[m.botId] || 0) + 1 }));
           }
         }
       }
@@ -199,21 +325,28 @@ export function useHubEvents(opts: UseHubEventsOpts) {
 
     on('message_updated', ({ payload: m }: { payload?: ChatMessage }) => {
       if (!m?.botId || !m.id) return;
-      setMsgsMap((prev) => {
+      const cur = optsRef.current;
+      cur.markMessageUpdated?.(m.id);
+      cur.setMsgsMap((prev) => {
         const list = prev[m.botId];
         if (!list) return prev;
         const idx = list.findIndex((x) => x.id === m.id);
         if (idx < 0) return prev;
         const copy = [...list];
-        copy[idx] = m;
+        copy[idx] = mergeMessageUpdate(list[idx], m);
         return { ...prev, [m.botId]: copy };
       });
-      setLastMap((prev) => (prev[m.botId]?.id === m.id ? { ...prev, [m.botId]: m } : prev));
+      cur.setLastMap((prev) => {
+        const existing = prev[m.botId];
+        if (!existing || existing.id !== m.id) return prev;
+        return { ...prev, [m.botId]: mergeMessageUpdate(existing, m) };
+      });
     });
 
     on('bot_status', ({ payload: st }: { payload?: BotStatus }) => {
       if (!st) return;
-      setBots((prev) => {
+      const cur = optsRef.current;
+      cur.setBots((prev) => {
         const idx = prev.findIndex((b) => b.id === st.id);
         if (idx >= 0) {
           const copy = [...prev];
@@ -223,7 +356,7 @@ export function useHubEvents(opts: UseHubEventsOpts) {
         return [...prev, st];
       });
       if (!st.busy) {
-        setToolMap((prev) => {
+        cur.setToolMap((prev) => {
           const copy = { ...prev };
           delete copy[st.id];
           return copy;
@@ -233,100 +366,134 @@ export function useHubEvents(opts: UseHubEventsOpts) {
 
     on('tool_use', ({ payload: p }: { payload?: { botId?: string; tool?: string } }) => {
       if (!p?.botId) return;
-      setToolMap((prev) => ({ ...prev, [p.botId!]: p.tool || '' }));
+      optsRef.current.setToolMap((prev) => ({ ...prev, [p.botId!]: p.tool || '' }));
     });
 
     on('bot_created', ({ payload: st }: { payload?: BotStatus }) => {
       if (!st) return;
-      setBots((prev) => (prev.some((b) => b.id === st.id) ? prev : [...prev, st]));
+      optsRef.current.setBots((prev) => (prev.some((b) => b.id === st.id) ? prev : [...prev, st]));
     });
 
     on('bot_deleted', ({ botId, payload }: { botId?: string; payload?: { id?: string } }) => {
       const id = botId || payload?.id;
-      if (id) removeBotLocally(id);
+      if (id) optsRef.current.removeBotLocally(id);
     });
 
     on('nodes_changed', ({ payload }: { payload?: { nodes?: NodeInfo[] } }) => {
-      setNodesFromEvents(payload?.nodes || []);
+      optsRef.current.setNodesFromEvents(payload?.nodes || []);
     });
 
     on('desktop', ({ payload }: { payload?: ScreenState }) => {
-      if (payload && deskOpenRef.current && payload.target === deskTargetRef.current) {
-        setLiveScreen(payload);
-        setScreenSeq((n) => n + 1);
+      const cur = optsRef.current;
+      if (payload && cur.deskOpenRef.current && payload.target === cur.deskTargetRef.current) {
+        cur.setLiveScreen(payload);
+        cur.setScreenSeq((n) => n + 1);
       }
     });
 
     on('desktop_target', ({ payload }: { payload?: ActiveDesktopTarget }) => {
       if (payload) {
-        applyActiveDesktopTarget(payload, true);
+        optsRef.current.applyActiveDesktopTarget(payload, true);
       }
     });
 
     on('stage_open', ({ botId, payload }: { botId?: string; payload?: StageOpenEvent }) => {
       if (!payload?.kind) return;
-      const targetBotId = payload.botId || botId || activeBotIdRef.current || '';
+      const cur = optsRef.current;
+      const targetBotId = payload.botId || botId || cur.activeBotIdRef.current || '';
       if (!targetBotId) return;
-      onStageOpenEvent(targetBotId, payload);
+      cur.onStageOpenEvent(targetBotId, payload);
     });
 
     on('takeover', ({ payload }: { payload?: { items?: TakeoverRequest[] } }) => {
-      setTakeovers(payload?.items || []);
+      optsRef.current.setTakeovers(payload?.items || []);
     });
 
     on('questions', ({ payload }: { payload?: { items?: PendingQuestion[] } }) => {
-      setQuestions(payload?.items || []);
+      optsRef.current.setQuestions(payload?.items || []);
     });
 
     on('approvals', ({ payload }: { payload?: { items?: PendingApproval[] } }) => {
-      setApprovals(payload?.items || []);
+      optsRef.current.setApprovals(payload?.items || []);
     });
 
     on('routine_updated', ({ botId }: { botId?: string }) => {
-      if (panelOpenRef.current && panelDetailRef.current?.id === botId) {
-        setRoutineRefreshSeq((n) => n + 1);
+      const cur = optsRef.current;
+      if (cur.panelOpenRef.current && cur.panelDetailRef.current?.id === botId) {
+        cur.setRoutineRefreshSeq((n) => n + 1);
       }
     });
 
     on('routine_run', ({ payload: run }: { payload?: { botId?: string } }) => {
-      if (run?.botId && panelOpenRef.current && panelDetailRef.current?.id === run.botId) {
-        setRoutineRefreshSeq((n) => n + 1);
+      const cur = optsRef.current;
+      if (run?.botId && cur.panelOpenRef.current && cur.panelDetailRef.current?.id === run.botId) {
+        cur.setRoutineRefreshSeq((n) => n + 1);
+      }
+    });
+
+    on('settings_changed', () => {
+      void optsRef.current.loadSettings().catch(() => {});
+    });
+
+    on('cluster_status', () => {
+      optsRef.current.setClusterRefreshSeq?.((n) => n + 1);
+    });
+
+    on('cluster_handback', () => {
+      optsRef.current.setClusterRefreshSeq?.((n) => n + 1);
+    });
+
+    on('sync_conflict_resolved', () => {
+      optsRef.current.setClusterRefreshSeq?.((n) => n + 1);
+    });
+
+    on('sync_merged', ({ payload }: { payload?: { messagesSynced?: number } }) => {
+      const cur = optsRef.current;
+      cur.setClusterRefreshSeq?.((n) => n + 1);
+      if (payload && typeof payload.messagesSynced === 'number' && payload.messagesSynced > 0) {
+        const activeId = cur.activeBotIdRef.current;
+        if (activeId && cur.loadMessages) {
+          void cur.loadMessages(activeId, true);
+        }
+        void cur.loadBots().catch(() => {});
       }
     });
 
     on('update_status', ({ payload }: { payload?: UpdateStatus }) => {
-      if (payload) setUpdateStatus(payload);
+      if (payload) optsRef.current.setUpdateStatus(payload);
     });
 
     on('cache_probe_updated', ({ payload }: { payload?: CacheProbeJob }) => {
       if (payload?.profileKey) {
-        setCacheProbeEvent((prev) => ({ seq: (prev?.seq || 0) + 1, job: payload }));
+        optsRef.current.setCacheProbeEvent((prev) => ({ seq: (prev?.seq || 0) + 1, job: payload }));
       }
     });
 
     on('local_embed_status', ({ payload }: { payload?: LocalEmbedStatus }) => {
       if (payload && typeof payload.supported === 'boolean') {
-        setLocalEmbedEvent((prev) => ({ seq: (prev?.seq || 0) + 1, status: payload }));
+        optsRef.current.setLocalEmbedEvent((prev) => ({ seq: (prev?.seq || 0) + 1, status: payload }));
       }
     });
 
     on('task_created', ({ payload: task }: { payload?: BotTask }) => {
       if (!task?.id || !task.botId) return;
-      setTasksMap((prev) => ({
+      const cur = optsRef.current;
+      cur.setTasksMap((prev) => ({
         ...prev,
         [task.botId]: upsertTaskList(prev[task.botId] || [], task),
       }));
-      setTaskEventSeqMap((prev) => ({ ...prev, [task.id]: (prev[task.id] || 0) + 1 }));
+      cur.setTaskEventSeqMap((prev) => ({ ...prev, [task.id]: (prev[task.id] || 0) + 1 }));
     });
 
     on('task_updated', ({ payload: task }: { payload?: BotTask }) => {
       if (!task?.id || !task.botId) return;
-      setTasksMap((prev) => ({
+      const cur = optsRef.current;
+      cur.setTasksMap((prev) => ({
         ...prev,
         [task.botId]: upsertTaskList(prev[task.botId] || [], task),
       }));
       if (task.status === 'queued') {
-        setTaskChunksMap((prev) => {
+        cur.setTaskChunksMap((prev) => {
           if (!prev[task.id]) return prev;
           const copy = { ...prev };
           delete copy[task.id];
@@ -334,110 +501,138 @@ export function useHubEvents(opts: UseHubEventsOpts) {
         });
       }
       if (isTaskTerminal(task.status) || task.status !== 'running') {
-        setTaskToolMap((prev) => {
+        cur.setTaskToolMap((prev) => {
           if (!prev[task.id]) return prev;
           const copy = { ...prev };
           delete copy[task.id];
           return copy;
         });
       }
-      setTaskEventSeqMap((prev) => ({ ...prev, [task.id]: (prev[task.id] || 0) + 1 }));
+      cur.setTaskEventSeqMap((prev) => ({ ...prev, [task.id]: (prev[task.id] || 0) + 1 }));
     });
 
     on('task_completed', ({ payload: task }: { payload?: BotTask }) => {
       if (!task?.id || !task.botId) return;
-      setTasksMap((prev) => ({
+      const cur = optsRef.current;
+      cur.setTasksMap((prev) => ({
         ...prev,
         [task.botId]: upsertTaskList(prev[task.botId] || [], task),
       }));
-      setTaskToolMap((prev) => {
+      cur.setTaskToolMap((prev) => {
         if (!prev[task.id]) return prev;
         const copy = { ...prev };
         delete copy[task.id];
         return copy;
       });
-      setTaskChunksMap((prev) => {
+      cur.setTaskChunksMap((prev) => {
         if (!prev[task.id]) return prev;
         const copy = { ...prev };
         delete copy[task.id];
         return copy;
       });
-      setTaskEventSeqMap((prev) => ({ ...prev, [task.id]: (prev[task.id] || 0) + 1 }));
-      if (task.kind === 'routine' && panelOpenRef.current && panelDetailRef.current?.id === task.botId) {
-        setRoutineRefreshSeq((n) => n + 1);
+      cur.setTaskEventSeqMap((prev) => ({ ...prev, [task.id]: (prev[task.id] || 0) + 1 }));
+      if (task.kind === 'routine' && cur.panelOpenRef.current && cur.panelDetailRef.current?.id === task.botId) {
+        cur.setRoutineRefreshSeq((n) => n + 1);
       }
     });
 
     on('task_chunk', ({ payload: p }: { payload?: { taskId?: string; chunk?: string } }) => {
       if (!p?.taskId || !p.chunk) return;
-      setTaskChunksMap((prev) => ({
-        ...prev,
-        [p.taskId!]: (prev[p.taskId!] || '') + p.chunk!,
-      }));
+      optsRef.current.setTaskChunksMap((prev) => appendBoundedTaskChunk(prev, p.taskId!, p.chunk!));
     });
 
     on('task_tool_use', ({ payload: p }: { payload?: { taskId?: string; tool?: string } }) => {
       if (!p?.taskId) return;
-      setTaskToolMap((prev) => ({ ...prev, [p.taskId!]: p.tool || '' }));
-      setTaskEventSeqMap((prev) => ({ ...prev, [p.taskId!]: (prev[p.taskId!] || 0) + 1 }));
+      const cur = optsRef.current;
+      cur.setTaskToolMap((prev) => ({ ...prev, [p.taskId!]: p.tool || '' }));
+      cur.setTaskEventSeqMap((prev) => ({ ...prev, [p.taskId!]: (prev[p.taskId!] || 0) + 1 }));
     });
 
     on('ripple_created', ({ payload: rp }: { payload?: Ripple }) => {
       if (!rp?.id || !rp.botId) return;
-      setRipplesMap((prev) => ({
+      const cur = optsRef.current;
+      cur.setRipplesMap((prev) => ({
         ...prev,
         [rp.botId]: upsertRippleList(prev[rp.botId] || [], rp),
       }));
-      setRippleEventSeqMap((prev) => ({ ...prev, [rp.id]: (prev[rp.id] || 0) + 1 }));
+      cur.setRippleEventSeqMap((prev) => ({ ...prev, [rp.id]: (prev[rp.id] || 0) + 1 }));
     });
 
     on('ripple_updated', ({ payload: rp }: { payload?: Ripple }) => {
       if (!rp?.id || !rp.botId) return;
-      setRipplesMap((prev) => ({
+      const cur = optsRef.current;
+      cur.setRipplesMap((prev) => ({
         ...prev,
         [rp.botId]: upsertRippleList(prev[rp.botId] || [], rp),
       }));
-      setRippleEventSeqMap((prev) => ({ ...prev, [rp.id]: (prev[rp.id] || 0) + 1 }));
+      cur.setRippleEventSeqMap((prev) => ({ ...prev, [rp.id]: (prev[rp.id] || 0) + 1 }));
     });
 
     on('ripple_post', ({ payload: post }: { payload?: RipplePost }) => {
       if (!post?.rippleId) return;
-      setRippleEventSeqMap((prev) => ({
+      optsRef.current.setRippleEventSeqMap((prev) => ({
         ...prev,
         [post.rippleId]: (prev[post.rippleId] || 0) + 1,
       }));
     });
-  }, [removeBotLocally]);
+  },
+  [clearReconnectTimer, triggerResync]
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      if (document.hidden) return;
+      if (!pendingHiddenReconnectRef.current) return;
+      if (optsRef.current.loginOpenRef.current) {
+        pendingHiddenReconnectRef.current = false;
+        return;
+      }
+      const es = optsRef.current.esRef.current;
+      if (!es || es.readyState === EventSource.CLOSED) {
+        pendingHiddenReconnectRef.current = false;
+        connectEvents({ resyncOnFirstReady: true, resetBackoff: false });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [connectEvents]);
 
   const maybeAutoOpenUnbox = useCallback((s: SettingsData | null) => {
-    if (unboxAutoPromptedRef.current || loginOpenRef.current) return;
+    const cur = optsRef.current;
+    if (cur.unboxAutoPromptedRef.current || cur.loginOpenRef.current) return;
     if (s?.onboarding?.needsSetup) {
-      unboxAutoPromptedRef.current = true;
-      setUnboxStep(1);
-      setUnboxOpen(true);
+      cur.unboxAutoPromptedRef.current = true;
+      cur.setUnboxStep(1);
+      cur.setUnboxOpen(true);
     }
   }, []);
 
   useEffect(() => {
-    Promise.all([loadBots(), loadSettings()])
+    const cur = optsRef.current;
+    Promise.all([cur.loadBots(), cur.loadSettings()])
       .then(([, s]) => {
         connectEvents();
-        void refreshNodes();
-        void refreshTakeovers();
-        void refreshActiveDesktopTarget();
-        void refreshApprovals();
-        void refreshQuestions();
-        void refreshUpdateStatus();
+        void optsRef.current.refreshNodes();
+        void optsRef.current.refreshTakeovers();
+        void optsRef.current.refreshActiveDesktopTarget();
+        void optsRef.current.refreshApprovals();
+        void optsRef.current.refreshQuestions();
+        void optsRef.current.refreshUpdateStatus();
         maybeAutoOpenUnbox(s);
-        setBootReady(true);
+        optsRef.current.setBootReady(true);
       })
       .catch(() => {
-        setBootReady(true);
+        optsRef.current.setBootReady(true);
       });
     return () => {
-      esRef.current?.close();
+      clearReconnectTimer();
+      pendingHiddenReconnectRef.current = false;
+      optsRef.current.esRef.current?.close();
     };
-  }, []);
+  }, [clearReconnectTimer, connectEvents, maybeAutoOpenUnbox]);
 
   return { connectEvents, maybeAutoOpenUnbox };
 }

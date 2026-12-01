@@ -25,7 +25,7 @@ func (h *OpenCodeHarness) Models(ctx context.Context) ([]string, error) {
 	var fetchErr error
 	ids := h.modelsCache.get(func() ([]string, bool) {
 		h.mu.Lock()
-		serverActive := h.external != "" || h.baseURL != ""
+		serverActive := h.external != "" || h.server != nil
 		h.mu.Unlock()
 
 		if !serverActive {
@@ -44,7 +44,7 @@ func (h *OpenCodeHarness) Models(ctx context.Context) ([]string, error) {
 			}
 		}
 
-		base, pw, err := h.ensure(ctx)
+		srv, err := h.ensure(ctx)
 		if err != nil {
 			if serverActive {
 				fetchErr = err
@@ -57,7 +57,7 @@ func (h *OpenCodeHarness) Models(ctx context.Context) ([]string, error) {
 				ProviderID string `json:"providerID"`
 			} `json:"data"`
 		}
-		if _, err := h.apiClient(base, pw).do(ctx, http.MethodGet, "/api/model", nil, &out); err != nil {
+		if _, err := h.apiClient(srv.baseURL, srv.password).do(ctx, http.MethodGet, "/api/model", nil, &out); err != nil {
 			if serverActive {
 				fetchErr = err
 			}
@@ -110,13 +110,13 @@ func (h *OpenCodeHarness) ListCommands(ctx context.Context, bot config.BotConfig
 		{Name: "help", Description: "Show available commands", Source: "harness"},
 	}
 	h.mu.Lock()
-	ready := h.baseURL != "" || h.external != ""
+	ready := h.server != nil || h.external != ""
 	h.mu.Unlock()
 
 	var remoteCmds, remoteSkills []SlashCommand
 	if ready {
-		if base, pw, err := h.ensure(ctx); err == nil {
-			api := h.apiClient(base, pw)
+		if srv, err := h.ensure(ctx); err == nil {
+			api := h.apiClient(srv.baseURL, srv.password)
 			q := ""
 			if bot.Workspace != "" {
 				q = "?location[directory]=" + url.QueryEscape(bot.Workspace)
@@ -183,7 +183,10 @@ func (h *OpenCodeHarness) ListCommands(ctx context.Context, bot config.BotConfig
 
 func (h *OpenCodeHarness) ListAgents(ctx context.Context, bot config.BotConfig) ([]AgentInfo, error) {
 	h.mu.Lock()
-	base, pw := h.baseURL, h.password
+	var base, pw string
+	if h.server != nil {
+		base, pw = h.server.baseURL, h.server.password
+	}
 	h.mu.Unlock()
 
 	var remote []AgentInfo
@@ -228,18 +231,18 @@ type ocAPI struct {
 	client   *http.Client
 }
 
-func (a *ocAPI) do(ctx context.Context, method, path string, body, out any) (int, error) {
+func (a *ocAPI) doRaw(ctx context.Context, method, path string, body any) (int, []byte, error) {
 	var rd io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		rd = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, a.base+path, rd)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	req.SetBasicAuth(serverUser(), a.pw)
 	if body != nil {
@@ -251,7 +254,7 @@ func (a *ocAPI) do(ctx context.Context, method, path string, body, out any) (int
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
@@ -260,14 +263,22 @@ func (a *ocAPI) do(ctx context.Context, method, path string, body, out any) (int
 			Message string `json:"message"`
 		}
 		if json.Unmarshal(raw, &e) == nil && e.Message != "" {
-			return resp.StatusCode, errors.New(e.Message)
+			return resp.StatusCode, raw, errors.New(e.Message)
 		}
-		return resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return resp.StatusCode, raw, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return resp.StatusCode, raw, nil
+}
+
+func (a *ocAPI) do(ctx context.Context, method, path string, body, out any) (int, error) {
+	code, raw, err := a.doRaw(ctx, method, path, body)
+	if err != nil {
+		return code, err
 	}
 	if out != nil && len(raw) > 0 {
-		return resp.StatusCode, json.Unmarshal(raw, out)
+		return code, json.Unmarshal(raw, out)
 	}
-	return resp.StatusCode, nil
+	return code, nil
 }
 
 func waitHealthy(ctx context.Context, base, pw string) error {

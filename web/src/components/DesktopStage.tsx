@@ -12,7 +12,7 @@ import type {
 import { api } from '../lib/api';
 import { translate } from '../lib/i18n';
 import { useDesktopInput } from './desktop/useDesktopInput';
-import { useDesktopStream } from './desktop/useDesktopStream';
+import { useDesktopStream, type DesktopStreamSession } from './desktop/useDesktopStream';
 import { isLocalTarget, type DesktopMode } from './desktop/wsH264Client';
 
 interface DesktopStageProps {
@@ -92,7 +92,7 @@ export const DesktopStage: React.FC<DesktopStageProps> = ({
   const dcRef = useRef<RTCDataChannel | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
-  const sessionRef = useRef('');
+  const sessionRef = useRef<DesktopStreamSession | null>(null);
   const statsTimerRef = useRef<number | null>(null);
   const hostStatusRef = useRef<DesktopHostStatus | null>(null);
   const frameRef = useRef<DesktopFrame | null>(null);
@@ -113,6 +113,12 @@ export const DesktopStage: React.FC<DesktopStageProps> = ({
   targetRef.current = target;
   selectedWindowIdRef.current = selectedWindowId;
   windowsRef.current = windows;
+
+  useEffect(() => {
+    setSelectedWindowId('');
+    selectedWindowIdRef.current = '';
+    frameRef.current = null;
+  }, [target]);
 
   useEffect(() => {
     if (liveScreen && open && liveScreen.target === target) {
@@ -323,9 +329,12 @@ export const DesktopStage: React.FC<DesktopStageProps> = ({
                 id="deskWindow"
                 className="d-sel"
                 aria-label={t('deskWindow')}
-                value={selectedWindowId}
+                disabled={mode === 'ws-h264'}
+                value={mode === 'ws-h264' ? '' : selectedWindowId}
                 onChange={(e) => {
                   const wid = e.target.value;
+                  selectedWindowIdRef.current = wid;
+                  frameRef.current = null;
                   setSelectedWindowId(wid);
                   const app = windows.find((w) => w.id === wid)?.app || '';
                   if (app) {

@@ -165,10 +165,21 @@ func (h *ACPHarness) resolveBinary() (string, error) {
 
 func (h *ACPHarness) getOrStartProc(ctx context.Context, opts RunOptions) (*acpClient, func(), error) {
 	bot := opts.Bot
+	wantAuto := EffectivePermissionMode(opts) == config.PermissionModeAuto
 	return h.pool.acquire(
 		bot.ID,
 		func(p *acpClient) bool {
-			return p.workspace == bot.Workspace && (opts.SessionID == "" || p.sessionID == opts.SessionID)
+			if p.workspace != bot.Workspace || opts.SessionID == "" || p.sessionID != opts.SessionID {
+				return false
+			}
+			// Never reuse an auto/bypass process for a restrictive (plan/ask) turn or vice versa.
+			if p.bypassSession != wantAuto {
+				return false
+			}
+			if !wantAuto && isACPBypassMode(p.appliedMode) {
+				return false
+			}
+			return true
 		},
 		func() (*acpClient, error) {
 			return h.startProc(ctx, opts)
@@ -193,12 +204,15 @@ func (h *ACPHarness) startProc(ctx context.Context, opts RunOptions) (*acpClient
 		return nil, err
 	}
 	ap := newACPClient(lp, bot.Workspace, "acp", nil)
+	if EffectivePermissionMode(opts) == config.PermissionModeAuto {
+		ap.bypassSession = true
+	}
 
 	if err := ap.initialize(ctx); err != nil {
 		ap.kill()
 		return nil, err
 	}
-	if _, err := ap.openSession(ctx, bot.Workspace, opts, false, "acp", func(msg rpcMessage) {
+	if _, err := ap.openSession(ctx, bot.Workspace, opts, true, "acp", func(msg rpcMessage) {
 		h.captureUpdateCommands(bot.ID, msg)
 	}); err != nil {
 		ap.kill()
@@ -223,17 +237,19 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 
 	var (
 		p        *acpClient
+		release  func()
 		err      error
 		unpooled = opts.Ephemeral || opts.NoPool
 	)
 	if unpooled {
-		p, err = h.startProc(ctx, opts)
+		p, release, err = h.pool.acquireUnpooled(func() (*acpClient, error) {
+			return h.startProc(ctx, opts)
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
-		var release func()
 		p, release, err = h.getOrStartProc(ctx, opts)
 		if err != nil {
 			return nil, err
@@ -242,7 +258,7 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 	}
 	dropProc := func() {
 		if unpooled {
-			p.kill()
+			release()
 		} else {
 			h.dropProc(bot.ID, p)
 		}
@@ -252,7 +268,23 @@ func (h *ACPHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 	p.setTurn(ctx, opts)
 	defer p.clearTurn()
 
-	_ = p.setMode(ctx, pickACPMode(p.availableModes, mode))
+	targetMode := pickACPMode(p.availableModes, mode)
+	if mode != config.PermissionModeAuto {
+		if targetMode == "" {
+			if len(p.availableModes) > 0 || isACPBypassMode(p.appliedMode) {
+				dropProc()
+				return nil, fmt.Errorf("%s does not support permission mode %q", h.opts.Kind, mode)
+			}
+		} else if err := p.setMode(ctx, targetMode); err != nil {
+			dropProc()
+			return nil, fmt.Errorf("%s set mode %q: %w", h.opts.Kind, targetMode, err)
+		}
+	} else if targetMode != "" {
+		if err := p.setMode(ctx, targetMode); err != nil {
+			dropProc()
+			return nil, fmt.Errorf("%s set mode %q: %w", h.opts.Kind, targetMode, err)
+		}
+	}
 
 	acc := &acpTurnAccumulator{
 		opts: opts,

@@ -447,10 +447,7 @@ done
 	if err := dh.CleanupSession(ctx, dres.SessionID); err != nil {
 		t.Fatalf("Dsh CleanupSession failed: %v", err)
 	}
-	dh.mu.Lock()
-	_, stillOpen := dh.open[dres.SessionID]
-	dh.mu.Unlock()
-	if stillOpen {
+	if dh.hasOpenSession(dres.SessionID) {
 		t.Fatalf("expected CleanupSession to remove dsh open session entry")
 	}
 }
@@ -1069,4 +1066,39 @@ done
 			t.Fatalf("expected dsh AggregatedOnly ContextTokens=0, got %d", got)
 		}
 	})
+}
+
+func TestACPInputIncludesCacheColdCacheWriteAndThoughtTokens(t *testing.T) {
+	t.Parallel()
+
+	// Signature: acpInputIncludesCache(totalTokens, inputTokens, outputTokens, cachedRead, cachedWrite, thoughtTokens)
+	// Cold cache write (cachedRead==0, cachedWrite>0, total == input+output):
+	// input already includes cache write -> must return true so TotalInputTokens does NOT double-count!
+	if !acpInputIncludesCache(10500, 10000, 500, 0, 8000, 0) {
+		t.Fatal("expected acpInputIncludesCache=true when cachedRead=0, cachedWrite=8000, total=input+output")
+	}
+
+	// Thought tokens included in total (total == input + output + thought):
+	if !acpInputIncludesCache(10800, 10000, 500, 4000, 1000, 300) {
+		t.Fatal("expected acpInputIncludesCache=true when total=input+output+thought")
+	}
+
+	// Separate cache tokens (total == input + cachedRead + cachedWrite + output):
+	if acpInputIncludesCache(7500, 2000, 500, 4000, 1000, 0) {
+		t.Fatal("expected acpInputIncludesCache=false when total includes cache tokens on top of input")
+	}
+
+	// Zero cache tokens -> false.
+	if acpInputIncludesCache(2500, 2000, 500, 0, 0, 0) {
+		t.Fatal("expected acpInputIncludesCache=false when no cache tokens reported")
+	}
+
+	// Tool call deduplication by ToolCallID across tool_call + tool_call_update.
+	var acc acpTurnAccumulator
+	acc.applyUpdate(acpSessionUpdate{SessionUpdate: "tool_call", ToolCallID: "tc-1", Title: "Bash"})
+	acc.applyUpdate(acpSessionUpdate{SessionUpdate: "tool_call_update", ToolCallID: "tc-1", Title: "Bash"})
+	acc.applyUpdate(acpSessionUpdate{SessionUpdate: "tool_call_update", ToolCallID: "tc-2", Title: "Read"})
+	if len(acc.tools) != 2 || acc.tools[0] != "Bash" || acc.tools[1] != "Read" {
+		t.Fatalf("expected deduplicated tools [Bash Read], got %v", acc.tools)
+	}
 }

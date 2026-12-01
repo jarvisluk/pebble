@@ -509,7 +509,7 @@ struct SettingsNetworkTab: View {
 
             if state == "needs_login", let auth = hub.hostTailscale?.authUrl, !auth.isEmpty {
                 HStack(spacing: 8) {
-                    if let url = URL(string: auth) {
+                    if let url = validatedExternalWebURL(auth) {
                         Button(hub.t("tsOpenLogin")) { openExternalURL(url) }
                             .buttonStyle(HubPrimaryButtonStyle())
                     }

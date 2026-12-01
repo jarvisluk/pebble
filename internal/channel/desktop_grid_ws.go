@@ -42,16 +42,39 @@ type gridTargetSlot struct {
 // It uses lightweight hash-deduped JPEG thumbnails (0 hardware H.264/HEVC encoder slots),
 // drops immediately to 0 FPS when paused, and never wakes frozen/stopped virtual screens.
 func (s *HTTPServer) handleDesktopGridWS(w http.ResponseWriter, r *http.Request) {
+	if !s.enforceClientProtocol(w, r) {
+		return
+	}
+	resetCh := s.sseResetChan()
+	select {
+	case <-resetCh:
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "token rotated"})
+		return
+	default:
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin verified by s.guard.
 	})
 	if err != nil {
 		return
 	}
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
 	defer conn.CloseNow()
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	// Tear down this Grid WebSocket immediately if the API token is rotated or the server shuts down.
+	go func() {
+		select {
+		case <-resetCh:
+			cancel()
+			_ = conn.Close(websocket.StatusPolicyViolation, "token rotated")
+		case <-ctx.Done():
+		}
+	}()
 
 	var (
 		mu       sync.Mutex
@@ -138,6 +161,8 @@ func (s *HTTPServer) handleDesktopGridWS(w http.ResponseWriter, r *http.Request)
 				paused = false
 				subVer++
 				ver := subVer
+				snapDim := maxDim
+				snapFPS := maxFPS
 				targetList := make([]string, len(clean))
 				for i, sl := range clean {
 					targetList[i] = sl.target
@@ -147,8 +172,8 @@ func (s *HTTPServer) handleDesktopGridWS(w http.ResponseWriter, r *http.Request)
 					"type":    "subscribed",
 					"version": ver,
 					"targets": targetList,
-					"maxDim":  maxDim,
-					"maxFps":  maxFPS,
+					"maxDim":  snapDim,
+					"maxFps":  snapFPS,
 				})
 				triggerWake()
 			case "pause":
@@ -199,44 +224,39 @@ func (s *HTTPServer) handleDesktopGridWS(w http.ResponseWriter, r *http.Request)
 		var wg sync.WaitGroup
 
 		for _, sl := range curSlots {
-			if !sl.nextPollAt.IsZero() && now.Before(sl.nextPollAt) {
+			mu.Lock()
+			skip := !sl.nextPollAt.IsZero() && now.Before(sl.nextPollAt)
+			prevHash := sl.lastHash
+			mu.Unlock()
+			if skip {
 				continue
 			}
 			wg.Add(1)
-			go func(slot *gridTargetSlot) {
+			go func(slot *gridTargetSlot, ifNoneMatch string) {
 				defer wg.Done()
 				fctx, fcancel := context.WithTimeout(ctx, 4*time.Second)
 				defer fcancel()
 
-				jpegBytes, hash, stateStr, unchanged, ferr := s.fetchGridThumb(fctx, selfHostID, slot.target, curDim, 62, slot.lastHash)
+				jpegBytes, hash, stateStr, unchanged, ferr := s.fetchGridThumb(fctx, selfHostID, slot.target, curDim, 62, ifNoneMatch)
 
-				// Ensure subscription did not change while capturing.
+				// Ensure subscription did not change while capturing and update slot fields under mu.
 				mu.Lock()
-				stale := subVer != curVer || paused
-				mu.Unlock()
-				if stale || ctx.Err() != nil {
+				if subVer != curVer || paused || ctx.Err() != nil {
+					mu.Unlock()
 					return
 				}
-
+				stateChanged := false
 				if stateStr != "" && stateStr != slot.lastState {
 					slot.lastState = stateStr
-					_ = writeText(map[string]any{
-						"type":   "target_state",
-						"target": slot.target,
-						"idx":    slot.idx,
-						"state":  stateStr,
-					})
+					stateChanged = true
 				}
-
-				if ferr != nil {
+				sendFrame := false
+				switch {
+				case ferr != nil:
 					slot.nextPollAt = time.Now().Add(3 * time.Second)
-					return
-				}
-				if stateStr == "frozen" || stateStr == "stopped" || stateStr == "offline" || stateStr == "permission_denied" {
+				case stateStr == "frozen" || stateStr == "stopped" || stateStr == "offline" || stateStr == "permission_denied":
 					slot.nextPollAt = time.Now().Add(3 * time.Second)
-					return
-				}
-				if unchanged || len(jpegBytes) == 0 {
+				case unchanged || len(jpegBytes) == 0:
 					slot.staticCount++
 					// Back off static idle screens down to 0.33 FPS (3s) so idle grid consumes near-zero CPU/bandwidth.
 					delay := baseInterval
@@ -246,17 +266,29 @@ func (s *HTTPServer) handleDesktopGridWS(w http.ResponseWriter, r *http.Request)
 						delay = 1500 * time.Millisecond
 					}
 					slot.nextPollAt = time.Now().Add(delay)
-					return
+				default:
+					slot.staticCount = 0
+					slot.lastHash = hash
+					slot.nextPollAt = time.Now().Add(baseInterval)
+					sendFrame = true
 				}
+				mu.Unlock()
 
-				slot.staticCount = 0
-				slot.lastHash = hash
-				slot.nextPollAt = time.Now().Add(baseInterval)
-				seq := frameSeq.Add(1)
-				if err := writeBinaryFrame(slot.idx, seq, 0, jpegBytes); err != nil {
-					cancel()
+				if stateChanged {
+					_ = writeText(map[string]any{
+						"type":   "target_state",
+						"target": slot.target,
+						"idx":    slot.idx,
+						"state":  stateStr,
+					})
 				}
-			}(sl)
+				if sendFrame {
+					seq := frameSeq.Add(1)
+					if err := writeBinaryFrame(slot.idx, seq, 0, jpegBytes); err != nil {
+						cancel()
+					}
+				}
+			}(sl, prevHash)
 		}
 		wg.Wait()
 	}
@@ -323,7 +355,10 @@ func (s *HTTPServer) fetchGridThumb(
 	}, spec.VirtualSlot), 3500*time.Millisecond, &thumbResp)
 	if rerr != nil {
 		// Backward compatibility for older nodes that don't implement desktop_thumb yet.
-		if strings.Contains(strings.ToLower(rerr.Error()), "unknown desktop action") {
+		errLower := strings.ToLower(rerr.Error())
+		if strings.Contains(errLower, "unknown desktop action") ||
+			strings.Contains(errLower, "unsupported node action") ||
+			strings.Contains(errLower, "unsupported action") {
 			var fr desktop.FrameResult
 			if ferr := s.callRemoteDesktop(ctx, spec.NodeID, "desktop_frame", withSlotArg(map[string]any{
 				"maxDim":  maxDim,

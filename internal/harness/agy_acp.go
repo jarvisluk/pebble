@@ -38,6 +38,7 @@ func (h *AgyHarness) acpProcFor(ctx context.Context, bin string, opts RunOptions
 				p.workspace == bot.Workspace &&
 				p.skipPerms == skipPerms &&
 				p.agent == bot.Agent &&
+				opts.SessionID != "" &&
 				p.sessionID == opts.SessionID
 		},
 		func() (*agyACPProc, error) {
@@ -82,6 +83,7 @@ func (h *AgyHarness) startACPProc(ctx context.Context, bin string, opts RunOptio
 		}
 		return nil, err
 	}
+	h.setACPSupported(bin, true)
 	info, err := ap.openSession(ctx, bot.Workspace, opts, true, "agy-acp", func(msg rpcMessage) {
 		h.commands.captureNotification(bot.ID, msg)
 	})
@@ -105,6 +107,9 @@ func (p *agyACPProc) setModel(ctx context.Context, modelID string) error {
 	}, nil)
 	mCancel()
 	if mErr != nil {
+		if ctx.Err() != nil || !p.alive() {
+			return mErr
+		}
 		cCtx, cCancel := context.WithTimeout(ctx, 5*time.Second)
 		_, cErr := p.call(cCtx, "session/set_config_option", map[string]any{
 			"sessionId": p.sessionID,
@@ -112,8 +117,20 @@ func (p *agyACPProc) setModel(ctx context.Context, modelID string) error {
 			"value":     modelID,
 		}, nil)
 		cCancel()
-		if cErr != nil && !strings.Contains(mErr.Error(), "-32601") && !strings.Contains(cErr.Error(), "-32601") {
-			return mErr
+		if cErr != nil {
+			if ctx.Err() != nil || !p.alive() {
+				return cErr
+			}
+			mUnsupported := strings.Contains(mErr.Error(), "-32601")
+			cUnsupported := strings.Contains(cErr.Error(), "-32601")
+			if !cUnsupported {
+				return cErr
+			}
+			if !mUnsupported {
+				return mErr
+			}
+			// Neither RPC is implemented on this server; do not falsely cache appliedModel.
+			return nil
 		}
 	}
 	p.appliedModel = modelID
@@ -141,21 +158,31 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 	mode := EffectivePermissionMode(opts)
 	skipPerms := mode == config.PermissionModeAuto
 
-	var p *agyACPProc
-	unpooled := opts.Ephemeral || opts.NoPool
+	var (
+		p        *agyACPProc
+		release  func()
+		unpooled = opts.Ephemeral || opts.NoPool
+	)
 	if unpooled {
-		p, err = h.startACPProc(ctx, bin, opts, skipPerms)
+		p, release, err = h.acpPool.acquireUnpooled(func() (*agyACPProc, error) {
+			return h.startACPProc(ctx, bin, opts, skipPerms)
+		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			if errors.Is(err, errLegacyStreamJSON) {
 				return nil, true, nil
 			}
 			return nil, false, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
-		var release func()
 		p, release, err = h.acpProcFor(ctx, bin, opts, skipPerms)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			if errors.Is(err, errLegacyStreamJSON) {
 				return nil, true, nil
 			}
@@ -166,7 +193,7 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 
 	dropProc := func() {
 		if unpooled {
-			p.kill()
+			release()
 		} else {
 			h.acpPool.drop(bot.ID, p)
 		}

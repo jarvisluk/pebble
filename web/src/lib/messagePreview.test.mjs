@@ -37,6 +37,9 @@ test('pickLastPreviewMessage prefers same-turn assistant over trailing agent_rep
 
   assert.equal(pickLastPreviewMessage([user1, assistant1, reply1]), assistant1);
   assert.equal(pickLastPreviewMessage([user1, assistant1, reply1, rot]), assistant1);
+
+  const cmd = msg({ id: 'command_1', role: 'system', from: 'command', text: 'Session reset.' });
+  assert.equal(pickLastPreviewMessage([user1, assistant1, cmd]), assistant1);
 });
 
 test('pickLastPreviewMessage keeps agent_reply when turn has no assistant message', () => {

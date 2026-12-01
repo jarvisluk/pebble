@@ -112,6 +112,8 @@ func (m *Manager) lockForApply() (Status, bool) {
 				select {
 				case <-prevDone:
 				case <-time.After(3 * time.Second):
+					// Previous waiting_idle goroutine did not exit promptly; report busy rather than overlapping.
+					return m.Status(), true
 				}
 			}
 			continue
@@ -149,7 +151,7 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 	if IsApplyingState(m.state) && m.state != StateWaitingIdle {
 		snap := m.snapshotLocked()
 		m.mu.Unlock()
-		return snap, nil
+		return snap, &CheckError{Code: ErrCodeBusy, Message: "an update is already in progress"}
 	}
 	if !target.Supported {
 		code := ErrCodeSelfUpdateUnsupported
@@ -168,9 +170,10 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 	// any existing waiting_idle update.
 	if localPath != "" {
 		skipCodesign := m.skipCodesignVerify
+		policy := m.codesignPolicy
 		m.mu.Unlock()
 
-		stageDir, stagedPath, targetVer, err := stageAndVerifyLocalArtifact(ctx, localPath, target, skipCodesign)
+		stageDir, stagedPath, targetVer, err := stageAndVerifyLocalArtifact(ctx, localPath, target, skipCodesign, policy)
 		if err != nil {
 			return m.Status(), err
 		}
@@ -178,7 +181,7 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 		// Supersede any previously armed waiting_idle update cleanly.
 		if busySnap, busy := m.lockForApply(); busy {
 			cleanupStagedArtifact(stageDir, stagedPath)
-			return busySnap, nil
+			return busySnap, &CheckError{Code: ErrCodeBusy, Message: "an update is already in progress"}
 		}
 
 		idleWait, idleSec := opts.effectiveIdleWait()
@@ -186,6 +189,8 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 		done := make(chan struct{})
 		startedAt := time.Now().UTC().Format(time.RFC3339)
 
+		m.applyID++
+		id := m.applyID
 		m.targetVer = targetVer
 		m.localSource = true
 		m.progress = 100
@@ -217,7 +222,7 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 			initDrain := m.drainHooks.BeginDrain("update")
 			initDrain.StartedAt = startedAt
 			m.mu.Lock()
-			if m.state == StateDraining {
+			if m.applyID == id && m.state == StateDraining {
 				d := initDrain
 				m.drain = &d
 				snap = m.snapshotLocked()
@@ -226,13 +231,17 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 		}
 
 		m.emit(snap)
-		go m.runStagedApply(applyCtx, done, target, targetVer, stagedPath, stageDir, opts, alreadyDraining, startedAt)
+		go m.runStagedApply(applyCtx, id, done, target, targetVer, stagedPath, stageDir, opts, alreadyDraining, startedAt)
 		return snap, nil
 	}
 
 	proxy := m.cfg.Proxy
 	if s := strings.TrimSpace(opts.Proxy); s != "" {
 		proxy = s
+	}
+	wantCh := m.cfg.Channel
+	if s := strings.ToLower(strings.TrimSpace(opts.Channel)); s != "" {
+		wantCh = s
 	}
 	explicitVer := strings.TrimSpace(opts.Version)
 	var targetVer, targetTag string
@@ -244,32 +253,47 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 			m.mu.Unlock()
 			return snap, &CheckError{Code: ErrCodeInvalidResponse, Message: fmt.Sprintf("invalid target version %q", explicitVer)}
 		}
+		if !opts.Force && !IsNewer(v.Normalized, m.currentVersion) {
+			snap := m.snapshotLocked()
+			m.mu.Unlock()
+			return snap, &CheckError{
+				Code:    ErrCodeVerifyFailed,
+				Message: fmt.Sprintf("target version %s is not newer than current version %s (use force to downgrade or reinstall)", v.Normalized, m.currentVersion),
+			}
+		}
 		targetVer = v.Normalized
 		if strings.HasPrefix(explicitVer, "v") || strings.HasPrefix(explicitVer, "V") {
 			targetTag = explicitVer
 		} else {
 			targetTag = "v" + v.Normalized
 		}
-	} else if m.latest != nil && (opts.Force || IsNewer(m.latest.Version, m.currentVersion)) {
-		targetVer = m.latest.Version
-		targetTag = m.latest.Tag
-		if targetTag == "" {
-			targetTag = "v" + targetVer
-		}
 	} else {
-		needCheck = true
+		cacheChannelMatches := (m.latestCh == wantCh) || (m.latestCh == "" && wantCh == m.cfg.Channel)
+		cacheAllowedForChannel := m.latest != nil && cacheChannelMatches && !(wantCh == ChannelStable && m.latest.Prerelease)
+		if cacheAllowedForChannel && (opts.Force || IsNewer(m.latest.Version, m.currentVersion)) {
+			targetVer = m.latest.Version
+			targetTag = m.latest.Tag
+			if targetTag == "" {
+				targetTag = "v" + targetVer
+			}
+		} else {
+			needCheck = true
+		}
 	}
 	m.mu.Unlock()
 
 	if needCheck {
 		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		st := m.CheckNow(cctx, opts.Channel, opts.Proxy)
+		st := m.CheckNow(cctx, wantCh, opts.Proxy)
 		cancel()
 		if st.State == StateError {
 			return st, &CheckError{Code: st.ErrorCode, Message: st.Error}
 		}
 		if st.Latest == nil || (!opts.Force && !st.HasUpdate) {
 			return st, nil
+		}
+		if wantCh == ChannelStable && st.Latest.Prerelease {
+			return st, &CheckError{Code: ErrCodeInvalidResponse, Message: fmt.Sprintf("prerelease %q is not allowed on stable channel", st.Latest.Tag)}
 		}
 		targetVer = st.Latest.Version
 		targetTag = st.Latest.Tag
@@ -280,10 +304,12 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 
 	// Supersede any previously armed waiting_idle update before starting a new download.
 	if busySnap, busy := m.lockForApply(); busy {
-		return busySnap, nil
+		return busySnap, &CheckError{Code: ErrCodeBusy, Message: "an update is already in progress"}
 	}
 	applyCtx, applyCancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	m.applyID++
+	id := m.applyID
 	m.state = StateDownloading
 	m.targetVer = targetVer
 	m.localSource = false
@@ -298,7 +324,7 @@ func (m *Manager) StartApply(ctx context.Context, opts ApplyOptions) (Status, er
 	m.mu.Unlock()
 
 	m.emit(snap)
-	go m.runApply(applyCtx, done, target, targetVer, targetTag, proxy, opts)
+	go m.runApply(applyCtx, id, done, target, targetVer, targetTag, proxy, opts)
 	return snap, nil
 }
 
@@ -313,6 +339,7 @@ func (m *Manager) ApplySync(ctx context.Context, opts ApplyOptions) (Status, err
 	}
 
 	m.mu.Lock()
+	id := m.applyID
 	done := m.applyDone
 	m.mu.Unlock()
 	if done == nil {
@@ -322,7 +349,12 @@ func (m *Manager) ApplySync(ctx context.Context, opts ApplyOptions) (Status, err
 	select {
 	case <-done:
 	case <-ctx.Done():
-		_, _ = m.CancelApply()
+		m.mu.Lock()
+		stillMine := m.applyID == id
+		m.mu.Unlock()
+		if stillMine {
+			_, _ = m.CancelApply()
+		}
 		return m.Status(), ctx.Err()
 	}
 
@@ -377,7 +409,7 @@ func (m *Manager) restoreIdleStateLocked() {
 	}
 }
 
-func (m *Manager) failApply(err error, draining bool) {
+func (m *Manager) failApply(id uint64, err error, draining bool) {
 	if draining && m.drainHooks != nil && m.drainHooks.EndDrain != nil {
 		m.drainHooks.EndDrain()
 	}
@@ -390,6 +422,10 @@ func (m *Manager) failApply(err error, draining bool) {
 		}
 	}
 	m.mu.Lock()
+	if m.applyID != id {
+		m.mu.Unlock()
+		return
+	}
 	m.state = StateError
 	m.errMsg = err.Error()
 	m.errCode = code
@@ -404,11 +440,15 @@ func (m *Manager) failApply(err error, draining bool) {
 	m.emit(snap)
 }
 
-func (m *Manager) cancelApplyCleanup(draining bool) {
+func (m *Manager) cancelApplyCleanup(id uint64, draining bool) {
 	if draining && m.drainHooks != nil && m.drainHooks.EndDrain != nil {
 		m.drainHooks.EndDrain()
 	}
 	m.mu.Lock()
+	if m.applyID != id {
+		m.mu.Unlock()
+		return
+	}
 	m.restoreIdleStateLocked()
 	m.applyCancel = nil
 	m.applyErr = context.Canceled
@@ -419,6 +459,7 @@ func (m *Manager) cancelApplyCleanup(draining bool) {
 
 func (m *Manager) runStagedApply(
 	ctx context.Context,
+	id uint64,
 	done chan struct{},
 	target InstallTarget,
 	targetVer, stagedPath, stageDir string,
@@ -427,11 +468,12 @@ func (m *Manager) runStagedApply(
 	startedAt string,
 ) {
 	defer close(done)
-	m.finishStagedApply(ctx, target, targetVer, stagedPath, stageDir, opts, alreadyDraining, startedAt)
+	m.finishStagedApply(ctx, id, target, targetVer, stagedPath, stageDir, opts, alreadyDraining, startedAt)
 }
 
 func (m *Manager) runApply(
 	ctx context.Context,
+	id uint64,
 	done chan struct{},
 	target InstallTarget,
 	targetVer, targetTag, proxy string,
@@ -441,7 +483,7 @@ func (m *Manager) runApply(
 
 	client, cleanupClient, err := m.checker.downloadHTTPClient(proxy)
 	if err != nil {
-		m.failApply(err, false)
+		m.failApply(id, err, false)
 		return
 	}
 	defer cleanupClient()
@@ -452,16 +494,16 @@ func (m *Manager) runApply(
 	sumsRaw, err := m.checker.fetchReleaseAssetBytes(ctx, client, repo, targetTag, "SHA256SUMS.txt", maxSumsBytes)
 	if err != nil {
 		if ctx.Err() != nil {
-			m.cancelApplyCleanup(false)
+			m.cancelApplyCleanup(id, false)
 			return
 		}
-		m.failApply(err, false)
+		m.failApply(id, err, false)
 		return
 	}
 	sums := ParseSHA256Sums(string(sumsRaw))
 	assetName, expectedSHA, ok := SelectAssetForTarget(sums, targetVer, target.Kind, runtime.GOOS, runtime.GOARCH)
 	if !ok {
-		m.failApply(&CheckError{
+		m.failApply(id, &CheckError{
 			Code:    ErrCodeAssetNotFound,
 			Message: fmt.Sprintf("no release asset for %s (%s/%s) in %s", target.Kind, runtime.GOOS, runtime.GOARCH, targetTag),
 		}, false)
@@ -471,7 +513,7 @@ func (m *Manager) runApply(
 	// 2. Stream-download release archive while computing SHA-256.
 	tmpFile, err := os.CreateTemp("", "pebble-release-*")
 	if err != nil {
-		m.failApply(&CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}, false)
+		m.failApply(id, &CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}, false)
 		return
 	}
 	tmpArchive := tmpFile.Name()
@@ -480,7 +522,7 @@ func (m *Manager) runApply(
 
 	actualSHA, err := m.checker.downloadReleaseAssetToFile(ctx, client, repo, targetTag, assetName, tmpArchive, maxDownloadBytes, func(pct int) {
 		m.mu.Lock()
-		changed := m.state == StateDownloading && m.progress != pct
+		changed := m.applyID == id && m.state == StateDownloading && m.progress != pct
 		if changed {
 			m.progress = pct
 		}
@@ -492,45 +534,52 @@ func (m *Manager) runApply(
 	})
 	if err != nil {
 		if ctx.Err() != nil {
-			m.cancelApplyCleanup(false)
+			m.cancelApplyCleanup(id, false)
 			return
 		}
-		m.failApply(err, false)
+		m.failApply(id, err, false)
 		return
 	}
 
 	// 3. Verify checksum, extract to staging location on target filesystem, and validate binary/signature.
 	m.mu.Lock()
+	if m.applyID != id {
+		m.mu.Unlock()
+		return
+	}
 	m.state = StateVerifying
 	m.progress = 100
+	skipCodesign := m.skipCodesignVerify
+	policy := m.codesignPolicy
 	verifySnap := m.snapshotLocked()
 	m.mu.Unlock()
 	m.emit(verifySnap)
 
 	if err := fetchutil.VerifySHA256(actualSHA, expectedSHA); err != nil {
-		m.failApply(&CheckError{
+		m.failApply(id, &CheckError{
 			Code:    ErrCodeChecksumMismatch,
 			Message: fmt.Sprintf("SHA-256 mismatch for %s (expected %s, got %s)", assetName, expectedSHA, actualSHA),
 		}, false)
 		return
 	}
 
-	stageDir, stagedPath, err := stageAndVerifyReleaseArchive(ctx, tmpArchive, target, targetVer, m.skipCodesignVerify)
+	stageDir, stagedPath, err := stageAndVerifyReleaseArchive(ctx, tmpArchive, target, targetVer, skipCodesign, policy)
 	if err != nil {
 		if ctx.Err() != nil {
-			m.cancelApplyCleanup(false)
+			m.cancelApplyCleanup(id, false)
 			return
 		}
-		m.failApply(err, false)
+		m.failApply(id, err, false)
 		return
 	}
 
 	_ = os.Remove(tmpArchive)
-	m.finishStagedApply(ctx, target, targetVer, stagedPath, stageDir, opts, false, "")
+	m.finishStagedApply(ctx, id, target, targetVer, stagedPath, stageDir, opts, false, "")
 }
 
 func (m *Manager) finishStagedApply(
 	ctx context.Context,
+	id uint64,
 	target InstallTarget,
 	targetVer, stagedPath, stageDir string,
 	opts ApplyOptions,
@@ -543,7 +592,7 @@ func (m *Manager) finishStagedApply(
 
 	if ctx.Err() != nil {
 		cleanupStaged()
-		m.cancelApplyCleanup(alreadyDraining)
+		m.cancelApplyCleanup(id, alreadyDraining)
 		return
 	}
 
@@ -570,6 +619,11 @@ func (m *Manager) finishStagedApply(
 
 		for {
 			m.mu.Lock()
+			if m.applyID != id {
+				m.mu.Unlock()
+				cleanupStaged()
+				return
+			}
 			m.state = StateWaitingIdle
 			if m.drain == nil {
 				m.drain = &DrainStatus{
@@ -588,7 +642,7 @@ func (m *Manager) finishStagedApply(
 				cur.StartedAt = startedAt
 				cur.IdleSeconds = idleSec
 				m.mu.Lock()
-				if m.state == StateWaitingIdle {
+				if m.applyID == id && m.state == StateWaitingIdle {
 					c := cur
 					m.drain = &c
 				}
@@ -599,18 +653,18 @@ func (m *Manager) finishStagedApply(
 			if waitErr != nil {
 				cleanupStaged()
 				if ctx.Err() != nil {
-					m.cancelApplyCleanup(false)
+					m.cancelApplyCleanup(id, false)
 					return
 				}
 				if errors.Is(waitErr, context.DeadlineExceeded) {
-					m.failApply(&CheckError{
+					m.failApply(id, &CheckError{
 						Code:    ErrCodeDrainTimeout,
 						Message: "timed out waiting for hub to become idle; update cancelled without interrupting running work",
 						Err:     waitErr,
 					}, false)
 					return
 				}
-				m.failApply(waitErr, false)
+				m.failApply(id, waitErr, false)
 				return
 			}
 
@@ -626,6 +680,14 @@ func (m *Manager) finishStagedApply(
 				draining = true
 				act.StartedAt = startedAt
 				m.mu.Lock()
+				if m.applyID != id {
+					m.mu.Unlock()
+					if m.drainHooks.EndDrain != nil {
+						m.drainHooks.EndDrain()
+					}
+					cleanupStaged()
+					return
+				}
 				m.state = StateDraining
 				m.drain = &act
 				drainSnap := m.snapshotLocked()
@@ -644,6 +706,14 @@ func (m *Manager) finishStagedApply(
 			draining = true
 
 			m.mu.Lock()
+			if m.applyID != id {
+				m.mu.Unlock()
+				if m.drainHooks.EndDrain != nil {
+					m.drainHooks.EndDrain()
+				}
+				cleanupStaged()
+				return
+			}
 			m.state = StateDraining
 			m.drain = &initDrain
 			drainSnap := m.snapshotLocked()
@@ -660,7 +730,7 @@ func (m *Manager) finishStagedApply(
 			waitErr := m.drainHooks.WaitDrained(drainCtx, func(cur DrainStatus) {
 				cur.StartedAt = startedAt
 				m.mu.Lock()
-				if m.state == StateDraining {
+				if m.applyID == id && m.state == StateDraining {
 					c := cur
 					m.drain = &c
 				}
@@ -674,18 +744,18 @@ func (m *Manager) finishStagedApply(
 			if waitErr != nil {
 				cleanupStaged()
 				if ctx.Err() != nil {
-					m.cancelApplyCleanup(draining)
+					m.cancelApplyCleanup(id, draining)
 					return
 				}
 				if errors.Is(waitErr, context.DeadlineExceeded) {
-					m.failApply(&CheckError{
+					m.failApply(id, &CheckError{
 						Code:    ErrCodeDrainTimeout,
 						Message: "timed out waiting for active tasks to finish; update cancelled without interrupting running work",
 						Err:     waitErr,
 					}, draining)
 					return
 				}
-				m.failApply(waitErr, draining)
+				m.failApply(id, waitErr, draining)
 				return
 			}
 		}
@@ -694,12 +764,30 @@ func (m *Manager) finishStagedApply(
 	// Final cancellation check before entering point-of-no-return swap + restart.
 	if ctx.Err() != nil {
 		cleanupStaged()
-		m.cancelApplyCleanup(draining)
+		m.cancelApplyCleanup(id, draining)
+		return
+	}
+
+	// Refuse to enter StateRestarting or swap when restart is required but no restart hook is wired.
+	if !opts.NoRestart && m.onRestart == nil {
+		cleanupStaged()
+		m.failApply(id, &CheckError{
+			Code:    ErrCodeApplyFailed,
+			Message: "restart handler is not configured for this process",
+		}, draining)
 		return
 	}
 
 	// 5. Point of no return: mark restarting and swap into place.
 	m.mu.Lock()
+	if m.applyID != id {
+		m.mu.Unlock()
+		if draining && m.drainHooks != nil && m.drainHooks.EndDrain != nil {
+			m.drainHooks.EndDrain()
+		}
+		cleanupStaged()
+		return
+	}
 	m.state = StateRestarting
 	m.drain = nil
 	m.applyCancel = nil
@@ -713,7 +801,7 @@ func (m *Manager) finishStagedApply(
 			backupPath, err := swapBinaryAtomic(stagedPath, target.Path)
 			if err != nil {
 				cleanupStaged()
-				m.failApply(err, draining)
+				m.failApply(id, err, draining)
 				return
 			}
 			if backupPath != "" {
@@ -727,14 +815,14 @@ func (m *Manager) finishStagedApply(
 				Relaunch:  false,
 			}); err != nil {
 				cleanupStaged()
-				m.failApply(&CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}, draining)
+				m.failApply(id, &CheckError{Code: ErrCodeApplyFailed, Message: err.Error(), Err: err}, draining)
 				return
 			}
 		}
 
+		m.checker.SetCurrentVersion(targetVer)
 		m.mu.Lock()
 		m.currentVersion = targetVer
-		m.checker.CurrentVersion = targetVer
 		m.restoreIdleStateLocked()
 		m.state = StateUpToDate
 		doneSnap := m.snapshotLocked()
@@ -749,7 +837,7 @@ func (m *Manager) finishStagedApply(
 		backupPath, err := swapBinaryAtomic(stagedPath, target.Path)
 		if err != nil {
 			cleanupStaged()
-			m.failApply(err, draining)
+			m.failApply(id, err, draining)
 			return
 		}
 		targetPath := target.Path
@@ -782,7 +870,7 @@ func (m *Manager) finishStagedApply(
 			NewVersion: targetVer,
 			Exec: func() error {
 				waitPIDs := []int{os.Getpid()}
-				if ppid := os.Getppid(); ppid > 1 {
+				if ppid := os.Getppid(); ppid > 1 && isPIDInsideBundle(ppid, targetPath) {
 					waitPIDs = append(waitPIDs, ppid)
 				}
 				return spawnDetachedAppSwapHelper(staged, targetPath, sDir, logDir, waitPIDs)
@@ -793,7 +881,5 @@ func (m *Manager) finishStagedApply(
 	if m.restartGrace > 0 {
 		time.Sleep(m.restartGrace)
 	}
-	if m.onRestart != nil {
-		m.onRestart(req)
-	}
+	m.onRestart(req)
 }

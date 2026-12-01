@@ -2,12 +2,80 @@ package memory
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
 )
+
+type trackedDir struct {
+	absPath   string
+	mtimeNano int64
+}
+
+type trackedFile struct {
+	absPath   string
+	mtimeNano int64
+	size      int64
+	isSymlink bool
+}
+
+type diskSyncSnapshot struct {
+	rootPath   string
+	rootExists bool
+	dirs       []trackedDir
+	files      []trackedFile
+}
+
+func (d *diskSyncSnapshot) isClean() bool {
+	if d == nil {
+		return false
+	}
+	if !d.rootExists {
+		_, err := os.Lstat(d.rootPath)
+		return os.IsNotExist(err)
+	}
+	for _, dir := range d.dirs {
+		info, err := os.Lstat(dir.absPath)
+		if err != nil || !info.IsDir() || info.ModTime().UnixNano() != dir.mtimeNano {
+			return false
+		}
+	}
+	for _, f := range d.files {
+		linfo, err := os.Lstat(f.absPath)
+		if err != nil {
+			return false
+		}
+		if f.isSymlink {
+			if linfo.Mode()&os.ModeSymlink == 0 {
+				return false
+			}
+			info, err := os.Stat(f.absPath)
+			if err != nil || info.IsDir() || info.ModTime().UnixNano() != f.mtimeNano || info.Size() != f.size {
+				return false
+			}
+			continue
+		}
+		if linfo.IsDir() || linfo.Mode()&os.ModeSymlink != 0 || linfo.ModTime().UnixNano() != f.mtimeNano || linfo.Size() != f.size {
+			return false
+		}
+	}
+	return true
+}
+
+func racyMtimeWindow() time.Duration {
+	if runtime.GOOS == "darwin" {
+		// APFS provides nanosecond-resolution mtimes.
+		return 0
+	}
+	// Guard against coarse kernel jiffy clocks (e.g. Linux HZ=250) where back-to-back
+	// writes within a few ms can share an identical directory/file mtime.
+	return 10 * time.Millisecond
+}
 
 type diskFileMeta struct {
 	absPath string
@@ -21,9 +89,16 @@ type diskFileMeta struct {
 
 type existingDocState struct {
 	docID string
+	scope string
+	botID string
 	mtime int64
 	size  int64
 	sha   string
+}
+
+type docOwner struct {
+	scope string
+	botID string
 }
 
 type parsedDoc struct {
@@ -71,6 +146,25 @@ type savedEmbedding struct {
 	chunkSHA  string
 }
 
+// ensureSynced performs a lock-free stat validation of tracked memory directories
+// and files, running a full incremental SyncFromDisk only when disk state changed
+// or no validated snapshot exists yet.
+func (s *Store) ensureSynced(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	if snap := s.diskCache.Load(); snap != nil && snap.isClean() {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if snap := s.diskCache.Load(); snap != nil && snap.isClean() {
+		return nil
+	}
+	_, err := s.syncFromDiskLocked(ctx)
+	return err
+}
+
 // SyncFromDisk performs an incremental scan of workspaces/_shared/memory and workspaces/<bot>/memory,
 // checking mtime+size first and sha256 second, and updating SQLite derived tables only for changed files.
 // It never writes back to Markdown files.
@@ -85,7 +179,7 @@ func (s *Store) SyncFromDisk(ctx context.Context) (SyncStats, error) {
 
 func (s *Store) syncFromDiskLocked(ctx context.Context) (SyncStats, error) {
 	var stats SyncStats
-	files, err := s.discoverMemoryFiles()
+	files, snap, err := s.discoverMemoryFilesWithDirs()
 	if err != nil {
 		return stats, err
 	}
@@ -96,14 +190,29 @@ func (s *Store) syncFromDiskLocked(ctx context.Context) (SyncStats, error) {
 		return stats, err
 	}
 
+	presentPaths := make(map[string]bool, len(files))
+	for _, f := range files {
+		presentPaths[f.relPath] = true
+	}
+	// Pre-populate doc_id owners for still-present files so a newly written file in
+	// another bot workspace (even one sorting alphabetically earlier) cannot hijack an existing doc_id.
+	claimedOwners := make(map[string]docOwner, len(existing))
+	for relPath, prev := range existing {
+		if presentPaths[relPath] {
+			claimedOwners[prev.docID] = docOwner{scope: prev.scope, botID: prev.botID}
+		}
+	}
+
 	seen := make(map[string]bool, len(files))
+	seenDocIDs := make(map[string]bool, len(files))
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
 		seen[f.relPath] = true
 		prev, hasPrev := existing[f.relPath]
-		if hasPrev && prev.mtime == f.mtime && prev.size == f.size {
+		if hasPrev && prev.mtime == f.mtime && prev.size == f.size && prev.scope == f.scope && prev.botID == f.botID {
+			seenDocIDs[prev.docID] = true
 			stats.Unchanged++
 			continue
 		}
@@ -111,30 +220,47 @@ func (s *Store) syncFromDiskLocked(ctx context.Context) (SyncStats, error) {
 		rawBytes, readErr := os.ReadFile(f.absPath)
 		if readErr != nil {
 			if os.IsNotExist(readErr) {
+				snap = nil
 				delete(seen, f.relPath)
 				continue
 			}
 			return stats, readErr
 		}
 		sum := sha256Hex(rawBytes)
-		if hasPrev && prev.sha == sum {
+		if hasPrev && prev.sha == sum && prev.scope == f.scope && prev.botID == f.botID {
 			if _, err := s.db.ExecContext(ctx, `UPDATE memory_docs SET mtime_unix = ?, size = ? WHERE doc_id = ?`, f.mtime, f.size, prev.docID); err != nil {
 				return stats, err
 			}
+			seenDocIDs[prev.docID] = true
 			stats.Unchanged++
 			continue
 		}
 
 		doc := parseDiskDoc(f, string(rawBytes), sum)
+		owner := docOwner{scope: doc.scope, botID: doc.botID}
+		if existingOwner, ok := claimedOwners[doc.docID]; ok && existingOwner != owner {
+			// Cross-owner doc_id collision: reject hijack without touching the legitimate owner.
+			delete(seen, f.relPath)
+			continue
+		}
+		if seenDocIDs[doc.docID] {
+			continue
+		}
 		if err := s.upsertParsedDocLocked(ctx, doc); err != nil {
+			if errors.Is(err, ErrDocIDCollision) {
+				delete(seen, f.relPath)
+				continue
+			}
 			return stats, err
 		}
+		claimedOwners[doc.docID] = owner
+		seenDocIDs[doc.docID] = true
 		stats.Indexed++
 		stats.Chunks += len(doc.chunks)
 	}
 
 	for relPath, prev := range existing {
-		if seen[relPath] {
+		if seen[relPath] || seenDocIDs[prev.docID] {
 			continue
 		}
 		if err := s.deleteDocFromIndexLocked(ctx, prev.docID); err != nil {
@@ -142,23 +268,131 @@ func (s *Store) syncFromDiskLocked(ctx context.Context) (SyncStats, error) {
 		}
 		stats.Deleted++
 	}
+	s.diskCache.Store(snap)
 	return stats, nil
 }
 
-// Reindex rebuilds memory_docs, memory_chunks, and both FTS5 tables from disk.
-// It intentionally preserves memory_stats and memory_dismissed.
+// Reindex rebuilds memory_docs, memory_chunks, and both FTS5 tables from disk atomically
+// in a single SQLite transaction while preserving unchanged chunk embeddings, memory_stats,
+// and memory_dismissed.
 func (s *Store) Reindex(ctx context.Context) (SyncStats, error) {
 	if s == nil || s.db == nil {
 		return SyncStats{}, nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	stats, err := s.reindexAtomicLocked(ctx)
+	s.mu.Unlock()
+	if err != nil {
+		return SyncStats{}, err
+	}
+
+	cfg, embedClient := s.runtimeConfig()
+	if embedClient != nil && cfg.Semantic.Enabled {
+		_, _ = s.SyncEmbeddings(ctx)
+	}
+	return stats, nil
+}
+
+func (s *Store) reindexAtomicLocked(ctx context.Context) (SyncStats, error) {
+	var stats SyncStats
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+	files, snap, err := s.discoverMemoryFilesWithDirs()
+	if err != nil {
+		return stats, err
+	}
+	stats.Scanned = len(files)
+
+	existing, _ := s.loadExistingDocStates(ctx)
+	presentPaths := make(map[string]bool, len(files))
+	for _, f := range files {
+		presentPaths[f.relPath] = true
+	}
+	prevOwnerByDocID := make(map[string]docOwner, len(existing))
+	for relPath, prev := range existing {
+		if presentPaths[relPath] {
+			prevOwnerByDocID[prev.docID] = docOwner{scope: prev.scope, botID: prev.botID}
+		}
+	}
+
+	candidates := make([]parsedDoc, 0, len(files))
+	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return SyncStats{}, err
+		}
+		rawBytes, readErr := os.ReadFile(f.absPath)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
+				continue
+			}
+			return SyncStats{}, readErr
+		}
+		candidates = append(candidates, parseDiskDoc(f, string(rawBytes), sha256Hex(rawBytes)))
+	}
+	// Resolve doc_id precedence deterministically:
+	// 1. Global (_shared) always beats bot workspaces.
+	// 2. Existing authoritative owner in SQLite beats newcomers attempting a doc_id hijack.
+	// 3. Earlier mtime, then relPath.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if (a.scope == ScopeGlobal) != (b.scope == ScopeGlobal) {
+			return a.scope == ScopeGlobal
+		}
+		aPrev, aHas := prevOwnerByDocID[a.docID]
+		bPrev, bHas := prevOwnerByDocID[b.docID]
+		aOwned := aHas && aPrev == (docOwner{scope: a.scope, botID: a.botID})
+		bOwned := bHas && bPrev == (docOwner{scope: b.scope, botID: b.botID})
+		if aOwned != bOwned {
+			return aOwned
+		}
+		if a.mtime != b.mtime {
+			return a.mtime < b.mtime
+		}
+		return a.relPath < b.relPath
+	})
+
+	docs := make([]parsedDoc, 0, len(candidates))
+	seenDocIDs := make(map[string]bool, len(candidates))
+	for _, doc := range candidates {
+		if seenDocIDs[doc.docID] {
+			continue
+		}
+		seenDocIDs[doc.docID] = true
+		docs = append(docs, doc)
+		stats.Indexed++
+		stats.Chunks += len(doc.chunks)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return SyncStats{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	preserved := make(map[embCacheKey]savedEmbedding)
+	rows, err := tx.QueryContext(ctx, `
+		SELECT e.chunk_id, c.sha256, e.model, e.dim, e.vec, e.updated_at
+		FROM memory_embeddings e
+		JOIN memory_chunks c ON c.chunk_id = e.chunk_id
+	`)
+	if err != nil {
+		return SyncStats{}, err
+	}
+	for rows.Next() {
+		var key embCacheKey
+		var se savedEmbedding
+		if scanErr := rows.Scan(&key.chunkID, &key.sha256, &se.model, &se.dim, &se.vec, &se.updatedAt); scanErr != nil {
+			_ = rows.Close()
+			return SyncStats{}, scanErr
+		}
+		se.chunkSHA = key.sha256
+		preserved[key] = se
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return SyncStats{}, err
+	}
 
 	for _, stmt := range []string{
 		`DELETE FROM memory_fts_uni`,
@@ -171,18 +405,24 @@ func (s *Store) Reindex(ctx context.Context) (SyncStats, error) {
 			return SyncStats{}, err
 		}
 	}
+
+	for _, doc := range docs {
+		if err := ctx.Err(); err != nil {
+			return SyncStats{}, err
+		}
+		if err := upsertParsedDocTx(ctx, tx, doc, preserved, false); err != nil {
+			return SyncStats{}, err
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return SyncStats{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return SyncStats{}, err
 	}
-
-	stats, err := s.syncFromDiskLocked(ctx)
-	if err != nil {
-		return stats, err
-	}
-	cfg, embedClient := s.runtimeConfig()
-	if embedClient != nil && cfg.Semantic.Enabled {
-		_, _ = s.syncEmbeddingsLocked(ctx)
-	}
+	s.invalidateVecCache()
+	s.diskCache.Store(snap)
 	return stats, nil
 }
 
@@ -190,6 +430,7 @@ func (s *Store) syncSingleFileLocked(ctx context.Context, absPath string) error 
 	if s.db == nil {
 		return nil
 	}
+	s.diskCache.Store(nil)
 	info, err := os.Stat(absPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -217,28 +458,95 @@ func (s *Store) syncSingleFileLocked(ctx context.Context, absPath string) error 
 	return s.upsertParsedDocLocked(ctx, doc)
 }
 
-func (s *Store) discoverMemoryFiles() ([]diskFileMeta, error) {
-	if strings.TrimSpace(s.workspacesDir) == "" {
-		return nil, nil
+func isConflictFileName(name string) bool {
+	return strings.Contains(strings.ToLower(name), ".conflict-")
+}
+
+func isSymlinkWithinDir(jailDir, absPath string) bool {
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return false
 	}
+	resolved = filepath.Clean(resolved)
+	if strings.EqualFold(filepath.Base(resolved), "AGENTS.md") {
+		return false
+	}
+	return isWithinDir(jailDir, resolved) && resolved != filepath.Clean(jailDir)
+}
+
+func (s *Store) discoverMemoryFiles() ([]diskFileMeta, error) {
+	files, _, err := s.discoverMemoryFilesWithDirs()
+	return files, err
+}
+
+func (s *Store) discoverMemoryFilesWithDirs() ([]diskFileMeta, *diskSyncSnapshot, error) {
+	if strings.TrimSpace(s.workspacesDir) == "" {
+		return nil, nil, nil
+	}
+	beforeWalk := time.Now().UnixNano()
+	racyWin := int64(racyMtimeWindow())
+	racy := false
+	checkRacy := func(mtimeNano int64) {
+		if racyWin > 0 && mtimeNano >= beforeWalk-racyWin && mtimeNano <= beforeWalk+int64(time.Second) {
+			racy = true
+		}
+	}
+
+	rootInfo, rootStatErr := os.Lstat(s.workspacesDir)
+	if rootStatErr != nil {
+		if os.IsNotExist(rootStatErr) {
+			return nil, &diskSyncSnapshot{rootPath: s.workspacesDir, rootExists: false}, nil
+		}
+		return nil, nil, rootStatErr
+	}
+	if !rootInfo.IsDir() {
+		return nil, nil, nil
+	}
+	checkRacy(rootInfo.ModTime().UnixNano())
+
 	entries, err := os.ReadDir(s.workspacesDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, &diskSyncSnapshot{rootPath: s.workspacesDir, rootExists: false}, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
+	rootResolved, rErr := filepath.EvalSymlinks(s.workspacesDir)
+	if rErr != nil {
+		rootResolved = s.workspacesDir
+	}
+	rootResolved = filepath.Clean(rootResolved)
+
+	dirs := make([]trackedDir, 0, len(entries)*4+1)
+	dirs = append(dirs, trackedDir{absPath: s.workspacesDir, mtimeNano: rootInfo.ModTime().UnixNano()})
 
 	var out []diskFileMeta
+	var trackedFiles []trackedFile
 	for _, ent := range entries {
 		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
 			continue
 		}
 		name := ent.Name()
-		memDir := filepath.Join(s.workspacesDir, name, "memory")
-		if st, err := os.Stat(memDir); err != nil || !st.IsDir() {
+		wsPath := filepath.Join(s.workspacesDir, name)
+		if wsInfo, wsErr := ent.Info(); wsErr == nil && wsInfo.IsDir() {
+			wsMtime := wsInfo.ModTime().UnixNano()
+			checkRacy(wsMtime)
+			dirs = append(dirs, trackedDir{absPath: wsPath, mtimeNano: wsMtime})
+		}
+
+		memDir := filepath.Join(wsPath, "memory")
+		memLInfo, lMemErr := os.Lstat(memDir)
+		if lMemErr != nil || !memLInfo.IsDir() {
 			continue
 		}
+		expectedMemDir := filepath.Join(rootResolved, name, "memory")
+		if memRes, mErr := filepath.EvalSymlinks(memDir); mErr != nil || filepath.Clean(memRes) != expectedMemDir {
+			continue
+		}
+		memMtime := memLInfo.ModTime().UnixNano()
+		checkRacy(memMtime)
+		dirs = append(dirs, trackedDir{absPath: memDir, mtimeNano: memMtime})
+
 		scope := ScopeBot
 		botID := name
 		if name == "_shared" {
@@ -247,16 +555,39 @@ func (s *Store) discoverMemoryFiles() ([]diskFileMeta, error) {
 		}
 
 		idxPath := filepath.Join(memDir, "MEMORY.md")
-		if info, err := os.Stat(idxPath); err == nil && !info.IsDir() {
-			out = append(out, diskFileMeta{
-				absPath: idxPath,
-				relPath: filepath.ToSlash(filepath.Join(name, "memory", "MEMORY.md")),
-				scope:   scope,
-				botID:   botID,
-				docType: DocTypeIndex,
-				mtime:   info.ModTime().UnixNano(),
-				size:    info.Size(),
-			})
+		if linfo, lerr := os.Lstat(idxPath); lerr == nil {
+			isLink := linfo.Mode()&os.ModeSymlink != 0
+			okIdx := !linfo.IsDir()
+			if isLink {
+				okIdx = isSymlinkWithinDir(expectedMemDir, idxPath)
+			}
+			if okIdx {
+				info := linfo
+				var sErr error
+				if isLink {
+					info, sErr = os.Stat(idxPath)
+				}
+				if sErr == nil && !info.IsDir() {
+					mtime := info.ModTime().UnixNano()
+					size := info.Size()
+					checkRacy(mtime)
+					out = append(out, diskFileMeta{
+						absPath: idxPath,
+						relPath: filepath.ToSlash(filepath.Join(name, "memory", "MEMORY.md")),
+						scope:   scope,
+						botID:   botID,
+						docType: DocTypeIndex,
+						mtime:   mtime,
+						size:    size,
+					})
+					trackedFiles = append(trackedFiles, trackedFile{
+						absPath:   idxPath,
+						mtimeNano: mtime,
+						size:      size,
+						isSymlink: isLink,
+					})
+				}
+			}
 		}
 
 		for _, spec := range []struct{ sub, docType string }{
@@ -265,32 +596,95 @@ func (s *Store) discoverMemoryFiles() ([]diskFileMeta, error) {
 			{"dreams", DocTypeDream},
 		} {
 			subDir := filepath.Join(memDir, spec.sub)
+			subLInfo, subLErr := os.Lstat(subDir)
+			if subLErr != nil || !subLInfo.IsDir() {
+				continue
+			}
 			subEntries, err := os.ReadDir(subDir)
 			if err != nil {
 				continue
 			}
+			if subRes, sErr := filepath.EvalSymlinks(subDir); sErr != nil || !isWithinDir(expectedMemDir, filepath.Clean(subRes)) {
+				continue
+			}
+			subMtime := subLInfo.ModTime().UnixNano()
+			checkRacy(subMtime)
+			dirs = append(dirs, trackedDir{absPath: subDir, mtimeNano: subMtime})
+
 			for _, subEnt := range subEntries {
-				if subEnt.IsDir() || strings.HasPrefix(subEnt.Name(), ".") || !strings.HasSuffix(strings.ToLower(subEnt.Name()), ".md") {
+				entName := subEnt.Name()
+				if subEnt.IsDir() || strings.HasPrefix(entName, ".") || isConflictFileName(entName) || !strings.HasSuffix(strings.ToLower(entName), ".md") {
+					continue
+				}
+				fullPath := filepath.Join(subDir, entName)
+				if subEnt.Type()&os.ModeSymlink != 0 {
+					if !isSymlinkWithinDir(expectedMemDir, fullPath) {
+						continue
+					}
+					info, err := os.Stat(fullPath)
+					if err != nil || info.IsDir() {
+						continue
+					}
+					mtime := info.ModTime().UnixNano()
+					size := info.Size()
+					checkRacy(mtime)
+					out = append(out, diskFileMeta{
+						absPath: fullPath,
+						relPath: filepath.ToSlash(filepath.Join(name, "memory", spec.sub, entName)),
+						scope:   scope,
+						botID:   botID,
+						docType: spec.docType,
+						mtime:   mtime,
+						size:    size,
+					})
+					trackedFiles = append(trackedFiles, trackedFile{
+						absPath:   fullPath,
+						mtimeNano: mtime,
+						size:      size,
+						isSymlink: true,
+					})
 					continue
 				}
 				info, err := subEnt.Info()
 				if err != nil {
 					continue
 				}
+				mtime := info.ModTime().UnixNano()
+				size := info.Size()
+				checkRacy(mtime)
 				out = append(out, diskFileMeta{
-					absPath: filepath.Join(subDir, subEnt.Name()),
-					relPath: filepath.ToSlash(filepath.Join(name, "memory", spec.sub, subEnt.Name())),
+					absPath: fullPath,
+					relPath: filepath.ToSlash(filepath.Join(name, "memory", spec.sub, entName)),
 					scope:   scope,
 					botID:   botID,
 					docType: spec.docType,
-					mtime:   info.ModTime().UnixNano(),
-					size:    info.Size(),
+					mtime:   mtime,
+					size:    size,
+				})
+				trackedFiles = append(trackedFiles, trackedFile{
+					absPath:   fullPath,
+					mtimeNano: mtime,
+					size:      size,
 				})
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].relPath < out[j].relPath })
-	return out, nil
+	sort.Slice(out, func(i, j int) bool {
+		if (out[i].scope == ScopeGlobal) != (out[j].scope == ScopeGlobal) {
+			return out[i].scope == ScopeGlobal
+		}
+		return out[i].relPath < out[j].relPath
+	})
+	var snap *diskSyncSnapshot
+	if !racy {
+		snap = &diskSyncSnapshot{
+			rootPath:   s.workspacesDir,
+			rootExists: true,
+			dirs:       dirs,
+			files:      trackedFiles,
+		}
+	}
+	return out, snap, nil
 }
 
 func (s *Store) classifyMemoryFile(absPath string, info os.FileInfo) (diskFileMeta, bool) {
@@ -301,6 +695,10 @@ func (s *Store) classifyMemoryFile(absPath string, info os.FileInfo) (diskFileMe
 	rel = filepath.ToSlash(rel)
 	parts := strings.Split(rel, "/")
 	if len(parts) < 3 || parts[1] != "memory" {
+		return diskFileMeta{}, false
+	}
+	base := parts[len(parts)-1]
+	if strings.HasPrefix(base, ".") || isConflictFileName(base) {
 		return diskFileMeta{}, false
 	}
 	scope := ScopeBot
@@ -334,7 +732,7 @@ func (s *Store) classifyMemoryFile(absPath string, info os.FileInfo) (diskFileMe
 }
 
 func (s *Store) loadExistingDocStates(ctx context.Context) (map[string]existingDocState, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, path, mtime_unix, size, sha256 FROM memory_docs`)
+	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, path, scope, bot_id, mtime_unix, size, sha256 FROM memory_docs`)
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +742,7 @@ func (s *Store) loadExistingDocStates(ctx context.Context) (map[string]existingD
 	for rows.Next() {
 		var path string
 		var st existingDocState
-		if err := rows.Scan(&st.docID, &path, &st.mtime, &st.size, &st.sha); err != nil {
+		if err := rows.Scan(&st.docID, &path, &st.scope, &st.botID, &st.mtime, &st.size, &st.sha); err != nil {
 			return nil, err
 		}
 		out[path] = st
@@ -352,27 +750,70 @@ func (s *Store) loadExistingDocStates(ctx context.Context) (map[string]existingD
 	return out, rows.Err()
 }
 
-// recordAccess updates SQLite-only memory_stats; never touches Markdown files.
+// recordAccess updates SQLite-only memory_stats in a single batched UPSERT;
+// never touches Markdown files and never acquires Store.mu.
 func (s *Store) recordAccess(ctx context.Context, docIDs []string) {
 	if s == nil || s.db == nil || len(docIDs) == 0 {
 		return
 	}
-	now := s.now().UTC().Format(time.RFC3339)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	seen := make(map[string]bool, len(docIDs))
-	for _, id := range docIDs {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			continue
+	unique := make([]string, 0, len(docIDs))
+	if len(docIDs) == 1 {
+		if id := strings.TrimSpace(docIDs[0]); id != "" {
+			unique = append(unique, id)
 		}
-		seen[id] = true
-		_, _ = s.db.ExecContext(ctx, `
-			INSERT INTO memory_stats(doc_id, access_count, last_accessed_at)
-			VALUES (?, 1, ?)
-			ON CONFLICT(doc_id) DO UPDATE SET
-				access_count = memory_stats.access_count + 1,
-				last_accessed_at = excluded.last_accessed_at
-		`, id, now)
+	} else {
+		seen := make(map[string]struct{}, len(docIDs))
+		for _, id := range docIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
 	}
+	if len(unique) == 0 {
+		return
+	}
+	now := s.now().UTC().Format(time.RFC3339)
+
+	execBatch := func(execer interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+	}, batch []string) error {
+		var b strings.Builder
+		b.Grow(128 + len(batch)*10)
+		b.WriteString(`INSERT INTO memory_stats(doc_id, access_count, last_accessed_at) VALUES `)
+		args := make([]any, 0, len(batch)*2)
+		for i, id := range batch {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`(?,1,?)`)
+			args = append(args, id, now)
+		}
+		b.WriteString(` ON CONFLICT(doc_id) DO UPDATE SET access_count = memory_stats.access_count + 1, last_accessed_at = excluded.last_accessed_at`)
+		_, err := execer.ExecContext(ctx, b.String(), args...)
+		return err
+	}
+
+	const maxBatch = 200
+	if len(unique) <= maxBatch {
+		_ = execBatch(s.db, unique)
+		return
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	for start := 0; start < len(unique); start += maxBatch {
+		end := min(start+maxBatch, len(unique))
+		if err := execBatch(tx, unique[start:end]); err != nil {
+			return
+		}
+	}
+	_ = tx.Commit()
 }

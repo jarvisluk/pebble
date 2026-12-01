@@ -17,6 +17,8 @@ import (
 	"time"
 )
 
+const maxIdleRemoteBridges = 64
+
 type remoteTaskBridge struct {
 	mu           sync.Mutex
 	taskID       string
@@ -24,6 +26,7 @@ type remoteTaskBridge struct {
 	permMode     string
 	nodeID       string
 	sawNodeStart bool
+	idleAt       time.Time
 	queue        []node.AgentEvent
 	notifyCh     chan struct{}
 }
@@ -42,6 +45,7 @@ func (b *remoteTaskBridge) setTurnContext(bot config.BotConfig, permMode string)
 	b.mu.Lock()
 	b.bot = bot
 	b.permMode = permMode
+	b.idleAt = time.Time{}
 	b.queue = nil
 	b.mu.Unlock()
 }
@@ -135,6 +139,59 @@ func (h *Hub) removeRemoteBridge(taskID string) {
 	h.tasksMu.Lock()
 	delete(h.remoteTasks, taskID)
 	h.tasksMu.Unlock()
+	if h.nodes != nil {
+		h.nodes.RemoveAgentTask(taskID)
+	}
+}
+
+func (h *Hub) markRemoteBridgeIdle(taskID string) {
+	now := time.Now()
+	var evicted []string
+	h.tasksMu.Lock()
+	if b, ok := h.remoteTasks[taskID]; ok {
+		b.mu.Lock()
+		b.idleAt = now
+		b.mu.Unlock()
+	}
+	type idleEntry struct {
+		id     string
+		idleAt time.Time
+	}
+	var idleList []idleEntry
+	for tid, b := range h.remoteTasks {
+		if _, running := h.taskRuns[tid]; running {
+			continue
+		}
+		b.mu.Lock()
+		at := b.idleAt
+		b.mu.Unlock()
+		if !at.IsZero() {
+			idleList = append(idleList, idleEntry{id: tid, idleAt: at})
+		}
+	}
+	if len(idleList) > maxIdleRemoteBridges {
+		// Evict oldest idle completed bridges so h.remoteTasks stays bounded.
+		slices.SortFunc(idleList, func(a, b idleEntry) int {
+			if a.idleAt.Before(b.idleAt) {
+				return -1
+			}
+			if a.idleAt.After(b.idleAt) {
+				return 1
+			}
+			return strings.Compare(a.id, b.id)
+		})
+		drop := len(idleList) - maxIdleRemoteBridges
+		for i := 0; i < drop; i++ {
+			delete(h.remoteTasks, idleList[i].id)
+			evicted = append(evicted, idleList[i].id)
+		}
+	}
+	h.tasksMu.Unlock()
+	if h.nodes != nil {
+		for _, tid := range evicted {
+			h.nodes.RemoveAgentTask(tid)
+		}
+	}
 }
 
 func (h *Hub) buildRemoteContextSummary(bot config.BotConfig) string {
@@ -227,15 +284,12 @@ func (h *Hub) executeRemoteBotTaskTurn(
 	}
 
 	var dispatchErr error
-	if isFollowUp && existed && bridge.hasStartedOnNode() {
-		dispatchErr = h.nodes.SendAgentTask(turnCtx, task.DeviceID, node.AgentSendRequest{
-			TaskID:         task.ID,
-			Prompt:         prompt,
-			PermissionMode: permMode,
-			TimeoutSec:     bot.TimeoutSec,
-		})
-	} else {
-		dispatchErr = h.nodes.StartAgentTask(turnCtx, task.DeviceID, node.AgentStartRequest{
+	contextSummary := ""
+	if !isFollowUp && strings.TrimSpace(task.RuntimeSessionID) == "" {
+		contextSummary = h.buildRemoteContextSummary(bot)
+	}
+	startRemote := func() error {
+		return h.nodes.StartAgentTask(turnCtx, task.DeviceID, node.AgentStartRequest{
 			TaskID:         task.ID,
 			BotID:          bot.ID,
 			BotName:        bot.Name,
@@ -247,11 +301,25 @@ func (h *Hub) executeRemoteBotTaskTurn(
 			Workdir:        task.Workdir,
 			WorkspaceID:    task.WorkspaceID,
 			Prompt:         prompt,
-			ContextSummary: h.buildRemoteContextSummary(bot),
+			ContextSummary: contextSummary,
 			MCPHubURL:      hubURL,
 			TimeoutSec:     bot.TimeoutSec,
 			ExtraEnv:       extraEnv,
 		}, callbacks)
+	}
+	if isFollowUp && existed && bridge.hasStartedOnNode() {
+		dispatchErr = h.nodes.SendAgentTask(turnCtx, task.DeviceID, node.AgentSendRequest{
+			TaskID:         task.ID,
+			Prompt:         prompt,
+			PermissionMode: permMode,
+			TimeoutSec:     bot.TimeoutSec,
+			ExtraEnv:       extraEnv,
+		})
+		if dispatchErr != nil && strings.Contains(dispatchErr.Error(), "unknown remote agent task") {
+			dispatchErr = startRemote()
+		}
+	} else {
+		dispatchErr = startRemote()
 	}
 	if dispatchErr != nil {
 		return nil, dispatchErr
@@ -334,21 +402,34 @@ func (h *Hub) executeRemoteBotTaskTurn(
 
 			case node.AgentEventStatus:
 				st := strings.TrimSpace(evt.Status)
-				if st != "" && h.store != nil {
-					if cur, ok, err := h.store.GetBotTask(task.ID); err == nil && ok &&
-						!state.IsTaskTerminalStatus(cur.Status) &&
-						cur.Status != st &&
-						cur.Status != state.TaskStatusWaitingApproval &&
-						cur.Status != state.TaskStatusWaitingQuestion {
-						cur.Status = st
-						_ = h.store.UpdateBotTask(cur)
+				if (st == state.TaskStatusRunning || st == state.TaskStatusQueued) && h.store != nil {
+					var (
+						updatedTask state.BotTask
+						didUpdate   bool
+					)
+					h.tasksMu.Lock()
+					run := h.taskRuns[task.ID]
+					if run != nil && !run.isCancelled() {
+						if cur, ok, gErr := h.store.GetBotTask(task.ID); gErr == nil && ok &&
+							!state.IsTaskTerminalStatus(cur.Status) &&
+							cur.Status != st &&
+							cur.Status != state.TaskStatusWaitingApproval &&
+							cur.Status != state.TaskStatusWaitingQuestion {
+							cur.Status = st
+							_ = h.store.UpdateBotTask(cur)
+							updatedTask = cur
+							didUpdate = true
+						}
+					}
+					h.tasksMu.Unlock()
+					if didUpdate {
 						_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventStatus, map[string]any{
 							"status": st,
 						})
 						h.broadcast(Event{
 							Type:    "task_updated",
 							BotID:   task.BotID,
-							Payload: cur,
+							Payload: updatedTask,
 						})
 					}
 				}
@@ -409,6 +490,7 @@ func (h *Hub) handleRemoteNodeOffline(nodeID string, activeTaskIDs []string) {
 		if b.nodeID == nodeID || seen[tid] {
 			seen[tid] = true
 			bridges = append(bridges, b)
+			delete(h.remoteTasks, tid)
 		}
 	}
 	h.tasksMu.Unlock()
@@ -463,14 +545,27 @@ func (h *Hub) handleRemoteNodeOffline(nodeID string, activeTaskIDs []string) {
 
 func (h *Hub) handleRemoteNodeReconnected(nodeID string, info node.NodeInfo, activeTaskIDs []string) {
 	log.Printf("[tasks] remote node %s (%s) reconnected (activeTaskIds=%v)", nodeID, info.Name, activeTaskIDs)
-	if h.store == nil {
-		return
-	}
 	activeSet := make(map[string]bool, len(activeTaskIDs))
 	for _, tid := range activeTaskIDs {
 		if tid != "" {
 			activeSet[tid] = true
 		}
+	}
+	// Evict any cached bridges for this node whose tasks are no longer active on the
+	// reconnected node so future SendToTask follow-ups re-start cleanly with SessionID
+	// instead of hitting "unknown remote task" via SendAgentTask.
+	h.tasksMu.Lock()
+	for tid, b := range h.remoteTasks {
+		if b.nodeID == nodeID && !activeSet[tid] {
+			if _, hasRun := h.taskRuns[tid]; !hasRun {
+				delete(h.remoteTasks, tid)
+			}
+		}
+	}
+	h.tasksMu.Unlock()
+
+	if h.store == nil {
+		return
 	}
 	for _, status := range []string{
 		state.TaskStatusQueued,
@@ -501,8 +596,14 @@ func (h *Hub) settleOrphanedRemoteTask(taskID, errMsg string) {
 	if h.store == nil {
 		return
 	}
+	h.tasksMu.Lock()
+	if _, hasRun := h.taskRuns[taskID]; hasRun {
+		h.tasksMu.Unlock()
+		return
+	}
 	t, ok, err := h.store.GetBotTask(taskID)
 	if err != nil || !ok || state.IsTaskTerminalStatus(t.Status) {
+		h.tasksMu.Unlock()
 		return
 	}
 	t.Status = state.TaskStatusFailed
@@ -511,6 +612,8 @@ func (h *Hub) settleOrphanedRemoteTask(taskID, errMsg string) {
 		t.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	_ = h.store.UpdateBotTask(t)
+	h.tasksMu.Unlock()
+
 	_, _ = h.store.AppendBotTaskEvent(t.ID, t.BotID, state.TaskEventError, map[string]any{
 		"error": errMsg,
 	})

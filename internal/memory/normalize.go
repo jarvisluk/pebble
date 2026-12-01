@@ -22,9 +22,6 @@ func NormalizeScope(scope, botID string) (string, error) {
 		}
 		return ScopeGlobal, nil
 	case ScopeGlobal:
-		if b != "" && b != "*" {
-			return ScopeBot, nil
-		}
 		return ScopeGlobal, nil
 	case ScopeBot, "project":
 		return ScopeBot, nil

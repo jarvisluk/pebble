@@ -130,6 +130,7 @@ fun DesktopScreen(
     var showChatSidebarCompact by remember { mutableStateOf(false) }
     var showHiddenFiles by remember { mutableStateOf(false) }
     var filesRefreshSeq by remember { mutableIntStateOf(0) }
+    var retrySeq by remember { mutableIntStateOf(0) }
 
     var streamMode by remember { mutableStateOf(preferredDesktopStreamMode(store, target)) }
     val initCodec = if (streamMode == DesktopStreamMode.WS_HEVC) "hevc" else "h264"
@@ -261,11 +262,11 @@ fun DesktopScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            scope.launch { store.reportViewerFocus(clientId = viewerClientId, clear = true) }
+            store.scope.launch { store.reportViewerFocus(clientId = viewerClientId, clear = true) }
         }
     }
 
-    LaunchedEffect(target, streaming, activeKind, isStarted, streamMode) {
+    LaunchedEffect(target, streaming, activeKind, isStarted, streamMode, retrySeq) {
         if (activeKind != StageKind.DESKTOP || !isStarted) return@LaunchedEffect
         delay(80)
         while (isActive && streaming && activeKind == StageKind.DESKTOP && isStarted) {
@@ -282,7 +283,7 @@ fun DesktopScreen(
         }
     }
 
-    LaunchedEffect(target, streaming, activeKind, isStarted, streamMode) {
+    LaunchedEffect(target, streaming, activeKind, isStarted, streamMode, retrySeq) {
         if (activeKind != StageKind.DESKTOP || !streaming || !isStarted || streamMode != DesktopStreamMode.FRAME_POLLING) {
             return@LaunchedEffect
         }
@@ -747,6 +748,7 @@ fun DesktopScreen(
                                     preset = preset,
                                     streaming = streaming,
                                     isStarted = isStarted,
+                                    reconnectGen = retrySeq,
                                     streamMode = streamMode,
                                     wsUrl = wsUrl,
                                     wsStreamKey = wsStreamKey,
@@ -796,8 +798,8 @@ fun DesktopScreen(
                                         streamErr = ""
                                         fallbackBitmap = null
                                         streamMode = preferredDesktopStreamMode(store, target)
-                                        streaming = false
                                         streaming = true
+                                        retrySeq += 1
                                     },
                                 )
                                 StageKind.TASK -> StageTaskView(

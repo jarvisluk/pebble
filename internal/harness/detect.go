@@ -2,6 +2,8 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +37,9 @@ func defaultRunAuthCheck(ctx context.Context, bin string, args ...string) (int, 
 	cmd.Env = augmentedEnv(nil)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if cctx.Err() != nil {
+			return 1, string(out), cctx.Err()
+		}
 		if ee, ok := err.(*exec.ExitError); ok {
 			return ee.ExitCode(), string(out), err
 		}
@@ -203,14 +208,40 @@ func resolveBinaryFor(envKey, defaultName, configured string) (string, bool) {
 	return findBinary(defaultName)
 }
 
+func harnessBinEnvKey(kind string) string {
+	switch kind {
+	case "opencode":
+		return "OPENCODE_BIN"
+	case "claude":
+		return "CLAUDE_BIN"
+	case "codex":
+		return "CODEX_BIN"
+	case "pi":
+		return "PI_BIN"
+	case "dsh":
+		return "DSH_BIN"
+	case "agy":
+		return "AGY_BIN"
+	case "codebuddy":
+		return "CODEBUDDY_BIN"
+	case "qoder":
+		return "QODER_BIN"
+	case "trae":
+		return "TRAE_BIN"
+	case "grok":
+		return "GROK_BIN"
+	default:
+		return ""
+	}
+}
+
 // DetectHarness checks whether the CLI binary for kind is installed on this machine.
 func DetectHarness(kind string) (installed bool, binPath string) {
-	if kind == "agy" {
-		if v := strings.TrimSpace(os.Getenv("AGY_BIN")); v != "" {
-			if info, err := os.Stat(v); err == nil && !info.IsDir() {
-				return true, v
-			}
+	if envKey := harnessBinEnvKey(kind); envKey != "" && strings.TrimSpace(os.Getenv(envKey)) != "" {
+		if p, ok := resolveBinaryFor(envKey, "", ""); ok {
+			return true, p
 		}
+		return false, ""
 	}
 	meta := HarnessInstallMeta(kind)
 	candidates := meta.Binaries
@@ -256,8 +287,16 @@ func InvalidateAuthCache() {
 	authCacheMu.Unlock()
 }
 
+func isTransientAuthCheckErr(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
 // DetectHarnessAuthCached returns a briefly cached auth status for kind so
 // repeated /api/settings loads stay fast without spawning CLI subprocesses.
+// Transient timeouts/cancellations and "unknown" results are never cached.
 func DetectHarnessAuthCached(ctx context.Context, kind string) (string, string) {
 	authCacheMu.Lock()
 	if ent, ok := authCache[kind]; ok && time.Since(ent.fetched) < authCacheTTL {
@@ -267,6 +306,9 @@ func DetectHarnessAuthCached(ctx context.Context, kind string) (string, string) 
 	authCacheMu.Unlock()
 
 	status, detail := DetectHarnessAuth(ctx, kind)
+	if (ctx != nil && ctx.Err() != nil) || status == "unknown" {
+		return status, detail
+	}
 
 	authCacheMu.Lock()
 	authCache[kind] = authCacheEntry{status: status, detail: detail, fetched: time.Now()}
@@ -292,14 +334,15 @@ func DetectHarnessAuth(ctx context.Context, kind string) (status string, detail 
 		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
 			return "ready", "API Key"
 		}
-		if home != "" && nonEmptyFile(filepath.Join(home, ".claude", ".credentials.json")) {
+		if cfgDir := claudeConfigDir(); cfgDir != "" && nonEmptyFile(filepath.Join(cfgDir, ".credentials.json")) {
 			return "ready", "Signed in"
 		}
 		if code, out, err := runAuthCheckFunc(ctx, binPath, "auth", "status"); err == nil && code == 0 {
-			low := strings.ToLower(out)
-			if !strings.Contains(low, "not logged in") && !strings.Contains(low, `"loggedin":false`) && !strings.Contains(low, `"loggedIn": false`) {
+			if claudeAuthOutputLoggedIn(out) {
 				return "ready", "Signed in"
 			}
+		} else if isTransientAuthCheckErr(ctx, err) {
+			return "unknown", "Auth check timed out"
 		}
 		return "needs_login", "Sign in to Claude account"
 
@@ -307,7 +350,7 @@ func DetectHarnessAuth(ctx context.Context, kind string) (status string, detail 
 		if strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "" {
 			return "ready", "API Key"
 		}
-		if home != "" && nonEmptyFile(filepath.Join(home, ".codex", "auth.json")) {
+		if cfgDir := codexConfigDir(); cfgDir != "" && nonEmptyFile(filepath.Join(cfgDir, "auth.json")) {
 			return "ready", "Signed in"
 		}
 		if code, out, err := runAuthCheckFunc(ctx, binPath, "login", "status"); err == nil && code == 0 {
@@ -315,6 +358,8 @@ func DetectHarnessAuth(ctx context.Context, kind string) (status string, detail 
 			if !strings.Contains(low, "not logged in") {
 				return "ready", "Signed in"
 			}
+		} else if isTransientAuthCheckErr(ctx, err) {
+			return "unknown", "Auth check timed out"
 		}
 		return "needs_login", "Sign in to ChatGPT account"
 
@@ -339,6 +384,8 @@ func DetectHarnessAuth(ctx context.Context, kind string) (status string, detail 
 			if !strings.Contains(low, "not logged in") && !strings.Contains(low, "unauthenticated") {
 				return "ready", "Signed in"
 			}
+		} else if isTransientAuthCheckErr(ctx, err) {
+			return "unknown", "Auth check timed out"
 		}
 		return "needs_login", "Sign in to Qoder account"
 
@@ -354,6 +401,25 @@ func DetectHarnessAuth(ctx context.Context, kind string) (status string, detail 
 	default:
 		return "ready", ""
 	}
+}
+
+func claudeAuthOutputLoggedIn(out string) bool {
+	trimmed := strings.TrimSpace(out)
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed struct {
+			LoggedIn *bool `json:"loggedIn"`
+		}
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil && parsed.LoggedIn != nil {
+			return *parsed.LoggedIn
+		}
+	}
+	low := strings.ToLower(out)
+	if strings.Contains(low, "not logged in") ||
+		strings.Contains(low, `"loggedin":false`) ||
+		strings.Contains(low, `"loggedin": false`) {
+		return false
+	}
+	return true
 }
 
 func nonEmptyFile(path string) bool {

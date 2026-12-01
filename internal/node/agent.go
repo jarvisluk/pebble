@@ -145,7 +145,7 @@ type Agent struct {
 func NewAgent(opts AgentOptions) *Agent {
 	defID, defName := DefaultIdentity()
 	id := strings.TrimSpace(opts.NodeID)
-	if id == "" || !validNodeIDRe.MatchString(id) {
+	if !IsValidNodeID(id) {
 		id = defID
 	}
 	name := strings.TrimSpace(opts.Name)
@@ -829,7 +829,7 @@ func (a *Agent) runCommand(parentCtx context.Context, cmd Command) {
 }
 
 func (a *Agent) execute(ctx context.Context, cmd Command) Result {
-	reqPerm, err := RequiredPerm(cmd.Action)
+	reqPerm, err := RequiredPermForCall(cmd.Action, cmd.Args)
 	if err != nil {
 		return Result{OK: false, Error: err.Error()}
 	}
@@ -854,7 +854,7 @@ func (a *Agent) execute(ctx context.Context, cmd Command) Result {
 		return a.openTarget(ctx, cmd.Args)
 	case "desktop_status", "desktop_permissions", "desktop_permission_request",
 		"desktop_windows", "desktop_focus",
-		"desktop_frame", "desktop_input", "desktop_stream_offer",
+		"desktop_frame", "desktop_thumb", "desktop_input", "desktop_stream_offer",
 		"desktop_stream_close", "desktop_stream_set_input",
 		"desktop_setup", "desktop_power":
 		return a.execDesktop(ctx, cmd.Action, cmd.Args)

@@ -29,6 +29,8 @@ type PiHarness struct {
 
 type piProc struct {
 	*lineProc
+	binary    string
+	workspace string
 	model     string
 	sessionID string
 	seq       int
@@ -84,6 +86,19 @@ type piEventMessage struct {
 }
 
 var errPiCommandHandled = errors.New("prompt was handled by a pi command, no run started")
+
+// piRPCError represents a synchronous protocol-level error response returned
+// by `pi --mode rpc` (stream remains synchronized).
+type piRPCError struct {
+	msg string
+}
+
+func (e *piRPCError) Error() string { return e.msg }
+
+func isPiRPCError(err error) bool {
+	var rpcErr *piRPCError
+	return errors.As(err, &rpcErr)
+}
 
 func NewPiHarness() *PiHarness {
 	return &PiHarness{
@@ -268,22 +283,36 @@ func (h *PiHarness) drop(botID string, p *piProc) {
 	h.pool.drop(botID, p)
 }
 
+func (h *PiHarness) effectiveBinary() string {
+	if bin, ok := h.resolveBinary(); ok {
+		return bin
+	}
+	if strings.TrimSpace(h.binary) != "" {
+		return h.binary
+	}
+	return envOr("PI_BIN", "pi")
+}
+
 func (h *PiHarness) proc(opts RunOptions, sessionID string) (*piProc, func(), error) {
 	bot := opts.Bot
+	bin := h.effectiveBinary()
 	return h.pool.acquire(
 		bot.ID,
 		func(p *piProc) bool {
-			return p.sessionID == sessionID
+			return p.binary == bin &&
+				p.workspace == bot.Workspace &&
+				sessionID != "" &&
+				p.sessionID == sessionID
 		},
 		func() (*piProc, error) {
-			return h.startProc(opts, sessionID, false)
+			return h.startProc(bin, opts, sessionID, false)
 		},
 	)
 }
 
-func (h *PiHarness) startProc(opts RunOptions, sessionID string, ephemeral bool) (*piProc, error) {
+func (h *PiHarness) startProc(bin string, opts RunOptions, sessionID string, ephemeral bool) (*piProc, error) {
 	bot := opts.Bot
-	if !opts.ProbeMode {
+	if !opts.ProbeMode && !opts.Ephemeral && !opts.NoPool {
 		if err := h.writePiMCPConfig(bot.Workspace, opts); err != nil {
 			return nil, err
 		}
@@ -309,20 +338,24 @@ func (h *PiHarness) startProc(opts RunOptions, sessionID string, ephemeral bool)
 			args = append(args, "--append-system-prompt", opts.PlatformInstructionsPath)
 		}
 	}
-	cmd := exec.Command(h.binary, args...)
+	cmd := exec.Command(bin, args...)
 	cmd.Dir = bot.Workspace
-	cmd.Env = append(procEnv(cmd, opts), "PWD="+bot.Workspace)
+	cmd.Env = setEnvVar(procEnv(cmd, opts), "PWD", bot.Workspace)
 	lp, err := startLineProc(cmd)
 	if err != nil {
 		return nil, err
 	}
-	return &piProc{lineProc: lp, model: bot.Model, sessionID: sessionID}, nil
+	return &piProc{lineProc: lp, binary: bin, workspace: bot.Workspace, model: bot.Model, sessionID: sessionID}, nil
 }
 
 // writePiMCPConfig exposes the bot-hub MCP server through the workspace's
 // .pi/mcp.json while preserving any user-configured servers. It may hold the
-// hub API token, so it is written with 0600 permissions.
+// hub API token, so it is written with 0600 permissions. Ephemeral/NoPool/Probe
+// runs never overwrite the shared workspace config.
 func (h *PiHarness) writePiMCPConfig(workspace string, opts RunOptions) error {
+	if opts.Ephemeral || opts.NoPool || opts.ProbeMode {
+		return nil
+	}
 	return upsertMCPConfig(filepath.Join(workspace, ".pi", "mcp.json"), opts)
 }
 
@@ -334,31 +367,37 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 	var (
 		sessionID string
 		p         *piProc
+		release   func()
 		err       error
 		unpooled  = opts.Ephemeral || opts.NoPool
 	)
 	if opts.Ephemeral {
-		p, err = h.startProc(opts, "", true)
+		bin := h.effectiveBinary()
+		p, release, err = h.pool.acquireUnpooled(func() (*piProc, error) {
+			return h.startProc(bin, opts, "", true)
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer p.kill()
+		defer release()
 	} else if opts.NoPool {
+		bin := h.effectiveBinary()
 		sessionID = opts.SessionID
 		if sessionID == "" {
 			sessionID = newUUID()
 		}
-		p, err = h.startProc(opts, sessionID, false)
+		p, release, err = h.pool.acquireUnpooled(func() (*piProc, error) {
+			return h.startProc(bin, opts, sessionID, false)
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
 		sessionID = opts.SessionID
 		if sessionID == "" {
 			sessionID = newUUID()
 		}
-		var release func()
 		p, release, err = h.proc(opts, sessionID)
 		if err != nil {
 			return nil, err
@@ -367,7 +406,7 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 	}
 	dropProc := func() {
 		if unpooled {
-			p.kill()
+			release()
 		} else {
 			h.drop(bot.ID, p)
 		}
@@ -383,6 +422,10 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 	if bot.Model != "" && bot.Model != p.model {
 		provider, id := splitModel(bot.Model)
 		if _, err := h.call(ctx, p, map[string]any{"type": "set_model", "provider": provider, "modelId": id}); err != nil {
+			dropProc()
+			if ctx.Err() != nil {
+				return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			return partial, fmt.Errorf("pi set_model %q: %w", bot.Model, err)
 		}
 		p.model = bot.Model
@@ -392,7 +435,16 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 	_, hasCachedCmds := h.commands[bot.ID]
 	h.mu.Unlock()
 	if !hasCachedCmds && !opts.Ephemeral {
-		if evt, err := h.call(ctx, p, map[string]any{"type": "get_commands"}); err == nil && evt != nil {
+		evt, err := h.call(ctx, p, map[string]any{"type": "get_commands"})
+		if err != nil {
+			if !isPiRPCError(err) {
+				dropProc()
+				if ctx.Err() != nil {
+					return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+				}
+				return partial, fmt.Errorf("pi get_commands for bot %q: %w", bot.ID, err)
+			}
+		} else if evt != nil {
 			var list []SlashCommand
 			for _, c := range evt.Data.Commands {
 				src := "harness"
@@ -421,6 +473,10 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 		}
 		evt, err := h.call(ctx, p, req)
 		if err != nil {
+			dropProc()
+			if ctx.Err() != nil {
+				return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			return partial, fmt.Errorf("pi compact for bot %q: %w", bot.ID, err)
 		}
 		text := "Session context compacted."
@@ -448,6 +504,10 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 		if errors.Is(err, errPiCommandHandled) {
 			return finish(partial, "Command executed.", Usage{}, started), nil
 		}
+		dropProc()
+		if ctx.Err() != nil {
+			return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+		}
 		return partial, fmt.Errorf("pi failed for bot %q: %w", bot.ID, err)
 	}
 
@@ -457,11 +517,11 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 	interrupted := false
 	var abortDeadline <-chan time.Time
 	var formMu sync.Mutex
-	activeForms := make(map[string]context.CancelFunc)
+	activeForms := make(map[string]*activePermEntry)
 	cancelAllForms := func() {
 		formMu.Lock()
-		for id, cancel := range activeForms {
-			cancel()
+		for id, entry := range activeForms {
+			entry.cancel()
 			delete(activeForms, id)
 		}
 		formMu.Unlock()
@@ -473,7 +533,14 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 		case <-ctxDone(ctx, interrupted):
 			interrupted = true
 			cancelAllForms()
-			_ = p.send(map[string]any{"type": "abort"})
+			if err := p.send(map[string]any{"type": "abort"}); err != nil {
+				partial.Text = strings.Join(texts, "\n")
+				dropProc()
+				if lastErr != "" {
+					return partial, &InterruptedAfterError{Cause: fmt.Sprintf("pi interrupted after error for bot %q: %s", bot.ID, lastErr)}
+				}
+				return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+			}
 			abortDeadline = time.After(10 * time.Second)
 		case <-abortDeadline:
 			partial.Text = strings.Join(texts, "\n")
@@ -557,18 +624,30 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 					qCtx, qCancel := context.WithCancel(ctx)
 					reqID := evt.ID
 					method := evt.Method
+					formEntry := &activePermEntry{cancel: qCancel}
 					formMu.Lock()
 					if prev, exists := activeForms[reqID]; exists {
-						prev()
+						prev.cancel()
 					}
-					activeForms[reqID] = qCancel
+					activeForms[reqID] = formEntry
 					formMu.Unlock()
 					go func() {
 						defer qCancel()
 						resp, err := opts.OnQuestion(qCtx, req)
 						formMu.Lock()
-						delete(activeForms, reqID)
+						if activeForms[reqID] == formEntry {
+							delete(activeForms, reqID)
+						}
 						formMu.Unlock()
+						// If cancelled by turn end or superseded by a duplicate reqID while
+						// the turn ctx is still active, suppress stale UI replies into a live
+						// pooled process.
+						if qCtx.Err() != nil && ctx.Err() == nil {
+							return
+						}
+						if !p.alive() {
+							return
+						}
 						if qCtx.Err() != nil && ctx.Err() != nil {
 							_ = p.send(map[string]any{"type": "extension_ui_response", "id": reqID, "cancelled": true})
 							return
@@ -623,6 +702,9 @@ func ctxDone(ctx context.Context, sent bool) <-chan struct{} {
 // call sends one command and waits for its response, ignoring events that
 // arrive meanwhile (none matter before a prompt is accepted).
 func (h *PiHarness) call(ctx context.Context, p *piProc, cmd map[string]any) (*piEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p.seq++
 	id := fmt.Sprintf("hub-%d", p.seq)
 	cmd["id"] = id
@@ -642,7 +724,7 @@ func (h *PiHarness) call(ctx context.Context, p *piProc, cmd map[string]any) (*p
 				continue
 			}
 			if !evt.Success {
-				return nil, fmt.Errorf("%s", evt.Error)
+				return nil, &piRPCError{msg: evt.Error}
 			}
 			if evt.Data.Disposition == "handled" {
 				return nil, errPiCommandHandled

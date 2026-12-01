@@ -240,7 +240,7 @@ fun ModelsSettingsTab(
                 var st = store.startHarnessLogin(id)
                 loginTasks[id] = st
                 st.loginUrl?.takeIf { it.isNotEmpty() }?.let { url ->
-                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    ai.pebble.android.data.openExternalHttpUrl(context, url)
                 }
                 while (st.state == "running" && st.authStatus != "ready") {
                     delay(1400)
@@ -648,7 +648,7 @@ fun ModelsSettingsTab(
                                     if (!loginTask?.loginUrl.isNullOrEmpty()) {
                                         OutlinedButton(
                                             onClick = {
-                                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(loginTask?.loginUrl))) }
+                                                ai.pebble.android.data.openExternalHttpUrl(context, loginTask?.loginUrl)
                                             },
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                         ) {
@@ -791,7 +791,7 @@ fun ModelsSettingsTab(
                                     if (urlStr.isNotEmpty()) {
                                         TextButton(
                                             onClick = {
-                                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(urlStr))) }
+                                                ai.pebble.android.data.openExternalHttpUrl(context, urlStr)
                                             },
                                             contentPadding = PaddingValues(0.dp),
                                         ) {

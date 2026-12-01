@@ -40,6 +40,7 @@ func (h *Hub) ResetSession(botID string) (state.SessionRecord, bool, error) {
 
 	prev, existed, err := h.store.ArchiveActive(botID, "reset", "", "")
 	if err == nil {
+		h.InvalidateBotStatusCache(botID)
 		_ = h.store.DismissPendingReceipts(botID)
 	}
 	if err == nil && existed {
@@ -85,6 +86,7 @@ func (h *Hub) RotateSession(botID, handoffNote string, deferUntilTurnEnd bool) (
 	if err != nil {
 		return nil, err
 	}
+	h.InvalidateBotStatusCache(botID)
 	if h.store != nil {
 		_ = h.store.DismissPendingReceipts(botID)
 	}
@@ -125,6 +127,12 @@ func (h *Hub) isPrivateFor(targetBotID, callerBotID string) bool {
 	}
 	b, ok := h.GetBot(targetBotID)
 	return ok && b.PrivateSessions
+}
+
+// IsPrivateFor reports whether targetBotID has PrivateSessions enabled and
+// should be hidden from callerBotID.
+func (h *Hub) IsPrivateFor(targetBotID, callerBotID string) bool {
+	return h.isPrivateFor(strings.TrimSpace(targetBotID), strings.TrimSpace(callerBotID))
 }
 
 // ListSessions lists archived and active sessions visible to callerBotID.

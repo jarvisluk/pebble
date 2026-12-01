@@ -12,6 +12,12 @@ import (
 )
 
 func TestDesktopStreamWSAuthAndUpgrade(t *testing.T) {
+	// Prevent the desktop engine from discovering and spawning a real host
+	// bot-host binary during unit tests.
+	t.Setenv("BOT_HOST_BIN", "")
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+
 	srv, _ := newTestServer(t, `{"http":{"apiToken":"ws-secret"},"bots":[{"id":"a","name":"A"}]}`)
 	ts := httptest.NewServer(srv.srv.Handler)
 	defer ts.Close()

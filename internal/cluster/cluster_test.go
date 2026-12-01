@@ -92,10 +92,10 @@ func TestEvaluateOwnershipPartialPartitionAndOfflineLocal(t *testing.T) {
 		t.Fatalf("airplane mode = %+v, want offline_local", d)
 	}
 
-	// 3. 3-host partial partition: #3 cannot reach #1, but #2 reports activeHostId=#1 -> #3 MUST stay STANDBY!
+	// 3. 3-host partial partition: #3 cannot reach #1, but #2 directly observes #1 online -> #3 MUST stay STANDBY!
 	d = EvaluateOwnership("h3", 30, []PeerObservation{
 		{HostID: "h1", Priority: 10, Online: false, LastSeenAt: now.Add(-5 * time.Minute)},
-		{HostID: "h2", Priority: 20, Online: true, ActiveHostID: "h1", LastSeenAt: now},
+		{HostID: "h2", Priority: 20, Online: true, RoleState: RoleStandby, ActiveHostID: "h1", ActiveHostOnline: true, LastSeenAt: now},
 	}, now, grace)
 	if d.State != RoleStandby || d.ActiveHostID != "h1" {
 		t.Fatalf("partial partition = %+v, want standby respecting h1", d)
@@ -133,5 +133,101 @@ func TestLoadOrCreateIdentityPersists(t *testing.T) {
 	}
 	if id1.PublicKeyBase64() == "" || id1.PublicKeyBase64() != id2.PublicKeyBase64() {
 		t.Fatalf("expected persisted identity public key, got %q vs %q", id1.PublicKeyBase64(), id2.PublicKeyBase64())
+	}
+}
+
+func TestEvaluateOwnershipBreaksThreeHostStandbyDeadlock(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	grace := 25 * time.Second
+
+	// A (P=10) died > grace ago. Both B (P=20) and C (P=30) were in standby echoing ActiveHostID="A"
+	// without directly observing A online (ActiveHostOnline=false, RoleState=RoleStandby).
+	// B MUST promote to ACTIVE instead of deadlocking forever in STANDBY(A).
+	dB := EvaluateOwnership("host-b", 20, []PeerObservation{
+		{HostID: "host-a", Priority: 10, Online: false, LastSeenAt: now.Add(-60 * time.Second)},
+		{HostID: "host-c", Priority: 30, Online: true, RoleState: RoleStandby, ActiveHostID: "host-a", ActiveHostOnline: false, LastSeenAt: now},
+	}, now, grace)
+	if dB.State != RoleActive || dB.ActiveHostID != "host-b" {
+		t.Fatalf("host-b deadlocked instead of promoting: got %+v, want active(host-b)", dB)
+	}
+
+	// Once host-b is active, host-c converges cleanly to STANDBY(host-b).
+	dC := EvaluateOwnership("host-c", 30, []PeerObservation{
+		{HostID: "host-a", Priority: 10, Online: false, LastSeenAt: now.Add(-60 * time.Second)},
+		{HostID: "host-b", Priority: 20, Online: true, RoleState: RoleActive, ActiveHostID: "host-b", LastSeenAt: now},
+	}, now, grace)
+	if dC.State != RoleStandby || dC.ActiveHostID != "host-b" {
+		t.Fatalf("host-c = %+v, want standby(host-b)", dC)
+	}
+
+	// Partial-partition protection still holds when host-c directly observes host-a online.
+	dBPartition := EvaluateOwnership("host-b", 20, []PeerObservation{
+		{HostID: "host-a", Priority: 10, Online: false, LastSeenAt: now.Add(-60 * time.Second)},
+		{HostID: "host-c", Priority: 30, Online: true, RoleState: RoleStandby, ActiveHostID: "host-a", ActiveHostOnline: true, LastSeenAt: now},
+	}, now, grace)
+	if dBPartition.State != RoleStandby || dBPartition.ActiveHostID != "host-a" {
+		t.Fatalf("partial partition guard failed: got %+v, want standby(host-a)", dBPartition)
+	}
+}
+
+func TestEvaluateOwnershipEqualPriorityDeterminism(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	grace := 25 * time.Second
+
+	// Three equal-priority hosts (all P=10) evaluated under reversed peer orders MUST
+	// strictly converge on host-a (smallest HostID).
+	orders := [][]PeerObservation{
+		{
+			{HostID: "host-b", Priority: 10, Online: true, LastSeenAt: now},
+			{HostID: "host-a", Priority: 10, Online: true, LastSeenAt: now},
+		},
+		{
+			{HostID: "host-a", Priority: 10, Online: true, LastSeenAt: now},
+			{HostID: "host-b", Priority: 10, Online: true, LastSeenAt: now},
+		},
+	}
+	for i, peers := range orders {
+		dC := EvaluateOwnership("host-c", 10, peers, now, grace)
+		if dC.State != RoleStandby || dC.ActiveHostID != "host-a" {
+			t.Fatalf("order %d: host-c = %+v, want standby(host-a)", i, dC)
+		}
+	}
+
+	dA := EvaluateOwnership("host-a", 10, []PeerObservation{
+		{HostID: "host-c", Priority: 10, Online: true, LastSeenAt: now},
+		{HostID: "host-b", Priority: 10, Online: true, LastSeenAt: now},
+	}, now, grace)
+	if dA.State != RoleActive || dA.ActiveHostID != "host-a" {
+		t.Fatalf("host-a = %+v, want active(host-a)", dA)
+	}
+
+	dB := EvaluateOwnership("host-b", 10, []PeerObservation{
+		{HostID: "host-c", Priority: 10, Online: true, LastSeenAt: now},
+		{HostID: "host-a", Priority: 10, Online: true, LastSeenAt: now},
+	}, now, grace)
+	if dB.State != RoleStandby || dB.ActiveHostID != "host-a" {
+		t.Fatalf("host-b = %+v, want standby(host-a)", dB)
+	}
+
+	// Equal-priority failover grace also breaks ties by HostID.
+	dBGrace := EvaluateOwnership("host-b", 10, []PeerObservation{
+		{HostID: "host-a", Priority: 10, Online: false, LastSeenAt: now.Add(-5 * time.Second)},
+		{HostID: "host-c", Priority: 10, Online: true, LastSeenAt: now},
+	}, now, grace)
+	if dBGrace.State != RoleStandby || dBGrace.ActiveHostID != "host-a" || dBGrace.Reason != "failover_grace_wait" {
+		t.Fatalf("equal-priority grace = %+v, want standby(host-a, failover_grace_wait)", dBGrace)
+	}
+
+	// FleetRuntime.Yield holds handing_back during yield window, then evaluates normally.
+	rt := NewFleetRuntime("host-a", true)
+	rt.Yield(30*time.Second, now)
+	peers := []PeerObservation{{HostID: "host-b", Priority: 20, Online: true, LastSeenAt: now}}
+	if dec := rt.Evaluate("host-a", 10, peers, now.Add(10*time.Second), grace); dec.State != RoleHandingBack {
+		t.Fatalf("expected handing_back during yield window, got %+v", dec)
+	}
+	if dec := rt.Evaluate("host-a", 10, peers, now.Add(35*time.Second), grace); dec.State != RoleActive {
+		t.Fatalf("expected active after yield window expires, got %+v", dec)
 	}
 }

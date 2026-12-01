@@ -184,6 +184,7 @@ func (b BotConfig) ShouldAutoApprove() bool {
 // DeviceTokenConfig defines a scoped per-device bearer credential for remote nodes.
 type DeviceTokenConfig struct {
 	ID        string   `json:"id"`
+	NodeID    string   `json:"nodeId,omitempty"`
 	Name      string   `json:"name,omitempty"`
 	Token     string   `json:"token,omitempty"`
 	TokenHash string   `json:"tokenHash,omitempty"`

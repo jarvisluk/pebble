@@ -296,12 +296,15 @@ fun ChatScreen(
     }
 
     fun submit() {
+        if (sending || pendingAttachments.any { it.uploading }) return
         val text = input
-        val readyMediaIds = pendingAttachments.mapNotNull { if (!it.uploading && it.error == null) it.media?.id else null }
+        val readyAttachments = pendingAttachments.filter { !it.uploading && it.error == null && it.media != null }
+        val readyMediaIds = readyAttachments.mapNotNull { it.media?.id }
         val trimmed = text.trim()
-        if ((trimmed.isEmpty() && readyMediaIds.isEmpty()) || sending) return
+        if (trimmed.isEmpty() && readyMediaIds.isEmpty()) return
+        val sentIds = readyAttachments.map { it.id }.toSet()
         input = ""
-        pendingAttachments.clear()
+        pendingAttachments.removeAll { it.id in sentIds }
         sendErr = ""
         sending = true
         scope.launch {
@@ -310,7 +313,9 @@ fun ChatScreen(
             } catch (e: Throwable) {
                 val msg = errText(e, store.t("sendFailed"))
                 if (!msg.endsWith("interrupted")) {
-                    input = text
+                    if (input.isEmpty()) input = text
+                    val existingIds = pendingAttachments.map { it.id }.toSet()
+                    pendingAttachments.addAll(0, readyAttachments.filter { it.id !in existingIds })
                     sendErr = msg
                 }
             } finally {

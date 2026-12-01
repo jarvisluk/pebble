@@ -3,6 +3,7 @@ package push
 import (
 	"bot-hub/internal/config"
 	"bot-hub/internal/state"
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -42,6 +43,9 @@ type Manager struct {
 	eventCh            chan rawEvent
 	stopCh             chan struct{}
 	stopOnce           sync.Once
+	ctx                context.Context
+	cancel             context.CancelFunc
+	wg                 sync.WaitGroup
 }
 
 type rawEvent struct {
@@ -73,6 +77,7 @@ func NewManager(cfg *config.HubConfig, store *state.Store) *Manager {
 }
 
 func NewManagerWithSender(store *state.Store, sender Sender) *Manager {
+	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
 		store:              store,
 		sender:             sender,
@@ -84,16 +89,36 @@ func NewManagerWithSender(store *state.Store, sender Sender) *Manager {
 		botNames:           make(map[string]string),
 		eventCh:            make(chan rawEvent, eventQueueSize),
 		stopCh:             make(chan struct{}),
+		ctx:                ctx,
+		cancel:             cancel,
 	}
-	go m.worker()
+	if sender != nil {
+		m.wg.Add(1)
+		go m.worker()
+	}
 	return m
+}
+
+func (m *Manager) parentContext() context.Context {
+	if m != nil && m.ctx != nil {
+		return m.ctx
+	}
+	return context.Background()
 }
 
 func (m *Manager) Close() {
 	if m == nil {
 		return
 	}
-	m.stopOnce.Do(func() { close(m.stopCh) })
+	m.stopOnce.Do(func() {
+		if m.cancel != nil {
+			m.cancel()
+		}
+		if m.stopCh != nil {
+			close(m.stopCh)
+		}
+	})
+	m.wg.Wait()
 }
 
 func (m *Manager) Status() Status {
@@ -128,11 +153,17 @@ func (m *Manager) EnqueueEvent(evtType, botID string, payload any) {
 }
 
 func (m *Manager) worker() {
+	defer m.wg.Done()
 	for {
 		select {
+		case <-m.ctx.Done():
+			return
 		case <-m.stopCh:
 			return
 		case evt := <-m.eventCh:
+			if m.ctx.Err() != nil {
+				return
+			}
 			m.processEvent(evt)
 		}
 	}
@@ -240,7 +271,7 @@ func (m *Manager) handleToolUse(botID string, payload any) {
 	if botID == "" {
 		return
 	}
-	toolName := strings.TrimSpace(p.Tool)
+	toolName := compactPreview(p.Tool, 64)
 	if toolName == "" {
 		return
 	}
@@ -252,7 +283,7 @@ func (m *Manager) handleToolUse(botID string, payload any) {
 		name = botID
 	}
 	run, exists := m.botRuns[botID]
-	if !exists {
+	if !exists || !run.Busy {
 		run = &botRunState{
 			BotID:     botID,
 			BotName:   name,
@@ -293,7 +324,7 @@ func (m *Manager) handleMessage(botID string, payload any) {
 	if botID == "" {
 		botID = msg.BotID
 	}
-	if botID == "" || !strings.EqualFold(msg.Role, "assistant") {
+	if botID == "" || (!strings.EqualFold(msg.Role, "assistant") && !strings.EqualFold(msg.Role, "agent_reply")) {
 		return
 	}
 
@@ -309,8 +340,12 @@ func (m *Manager) handleMessage(botID string, payload any) {
 	}
 	m.mu.Unlock()
 
-	isRoutine := strings.HasPrefix(msg.From, "schedule") || strings.HasPrefix(msg.From, "webhook")
-	if dur < alertMinRunDuration && !isRoutine {
+	from := strings.ToLower(strings.TrimSpace(msg.From))
+	isAutomatedReceipt := strings.HasPrefix(from, "routine:") ||
+		strings.HasPrefix(from, "task:") ||
+		strings.HasPrefix(from, "schedule") ||
+		strings.HasPrefix(from, "webhook")
+	if dur < alertMinRunDuration && !isAutomatedReceipt {
 		return
 	}
 	preview := compactPreview(msg.Text, 120)

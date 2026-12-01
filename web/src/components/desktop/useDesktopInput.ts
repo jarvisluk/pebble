@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import type React from 'react';
 import type { DesktopFrame, DesktopHostStatus, DesktopWindow } from '../../types';
 import { api } from '../../lib/api';
@@ -41,6 +41,9 @@ export function useDesktopInput(opts: UseDesktopInputOpts) {
     wheelTimerRef,
   } = opts;
 
+  const pressedButtonsRef = useRef<Set<string>>(new Set());
+  const lastCoordsRef = useRef<{ x: number; y: number } | null>(null);
+
   const sendInput = useCallback((ev: Record<string, unknown>, ephemeral = false) => {
     if (!openRef.current) return;
     const dc = dcRef.current;
@@ -72,60 +75,160 @@ export function useDesktopInput(opts: UseDesktopInputOpts) {
     }).catch(() => {});
   }, []);
 
-  const mapCoords = (e: React.MouseEvent<HTMLElement>): { x: number; y: number } | null => {
-    const el = mode === 'webrtc' ? videoRef.current : canvasRef.current;
-    if (!el) return null;
-    const mw =
-      el instanceof HTMLVideoElement
-        ? el.videoWidth
-        : frameRef.current?.imageWidth || (el as HTMLCanvasElement).width;
-    const mh =
-      el instanceof HTMLVideoElement
-        ? el.videoHeight
-        : frameRef.current?.imageHeight || (el as HTMLCanvasElement).height;
-    if (!mw || !mh) return null;
-    const r = el.getBoundingClientRect();
-    if (!r.width || !r.height) return null;
-    const scale = Math.min(r.width / mw, r.height / mh);
-    const w = mw * scale;
-    const h = mh * scale;
-    const rx = (e.clientX - r.left - (r.width - w) / 2) / w;
-    const ry = (e.clientY - r.top - (r.height - h) / 2) / h;
-    if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return null;
-    const f = frameRef.current;
-    const s = hostStatusRef.current;
-    const b =
-      f && (f.logicalWidth || 0) > 0
-        ? { x: f.logicalX || 0, y: f.logicalY || 0, w: f.logicalWidth || 1440, h: f.logicalHeight || 900 }
-        : s && (s.logicalWidth || 0) > 0
-          ? { x: s.logicalX || 0, y: s.logicalY || 0, w: s.logicalWidth || 1440, h: s.logicalHeight || 900 }
-          : { x: 0, y: 0, w: 1440, h: 900 };
-    return { x: b.x + rx * b.w, y: b.y + ry * b.h };
-  };
+  const mapClientPoint = useCallback(
+    (clientX: number, clientY: number, clamp = false): { x: number; y: number } | null => {
+      const activeMode = modeRef.current;
+      const el = activeMode === 'webrtc' ? videoRef.current : canvasRef.current;
+      if (!el) return null;
+      const mw =
+        el instanceof HTMLVideoElement
+          ? el.videoWidth
+          : frameRef.current?.imageWidth || (el as HTMLCanvasElement).width;
+      const mh =
+        el instanceof HTMLVideoElement
+          ? el.videoHeight
+          : frameRef.current?.imageHeight || (el as HTMLCanvasElement).height;
+      if (!mw || !mh) return null;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      const scale = Math.min(r.width / mw, r.height / mh);
+      const w = mw * scale;
+      const h = mh * scale;
+      let rx = (clientX - r.left - (r.width - w) / 2) / w;
+      let ry = (clientY - r.top - (r.height - h) / 2) / h;
+      if (rx < 0 || rx > 1 || ry < 0 || ry > 1) {
+        if (!clamp) return null;
+        rx = Math.max(0, Math.min(1, rx));
+        ry = Math.max(0, Math.min(1, ry));
+      }
+      // WebRTC does not populate frameRef; prefer live hostStatusRef in WebRTC mode
+      // so stale frame bounds from a previous ws-h264/frame target cannot skew mapping.
+      const f = activeMode === 'webrtc' ? null : frameRef.current;
+      const s = hostStatusRef.current;
+      const b =
+        f && (f.logicalWidth || 0) > 0
+          ? { x: f.logicalX || 0, y: f.logicalY || 0, w: f.logicalWidth || 1440, h: f.logicalHeight || 900 }
+          : s && (s.logicalWidth || 0) > 0
+            ? { x: s.logicalX || 0, y: s.logicalY || 0, w: s.logicalWidth || 1440, h: s.logicalHeight || 900 }
+            : { x: 0, y: 0, w: 1440, h: 900 };
+      return { x: b.x + rx * b.w, y: b.y + ry * b.h };
+    },
+    []
+  );
+
+  const mapCoords = (e: React.MouseEvent<HTMLElement>, clamp = false): { x: number; y: number } | null =>
+    mapClientPoint(e.clientX, e.clientY, clamp);
 
   const btnName = (b: number) => (b === 2 ? 'right' : b === 1 ? 'middle' : 'left');
+
+  const releaseHeldButtons = useCallback(
+    (clientX?: number, clientY?: number, specificButton?: string) => {
+      const held = pressedButtonsRef.current;
+      if (held.size === 0) return;
+      const buttons =
+        specificButton !== undefined
+          ? held.has(specificButton)
+            ? [specificButton]
+            : []
+          : Array.from(held);
+      if (buttons.length === 0) return;
+      for (const b of buttons) held.delete(b);
+      if (modeRef.current !== 'webrtc' && modeRef.current !== 'ws-h264') return;
+      const p =
+        (clientX !== undefined && clientY !== undefined
+          ? mapClientPoint(clientX, clientY, true)
+          : null) ?? lastCoordsRef.current;
+      if (!p) return;
+      lastCoordsRef.current = p;
+      for (const button of buttons) {
+        sendInput({ kind: 'up', x: p.x, y: p.y, button });
+      }
+    },
+    [mapClientPoint, sendInput]
+  );
+
+  const releaseAllInputs = useCallback(() => {
+    releaseHeldButtons();
+    const ws = wsRef.current;
+    if (modeRef.current === 'ws-h264' && ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: 'blur' }));
+      } catch {}
+    }
+  }, [releaseHeldButtons]);
+
+  useEffect(() => {
+    if (mode !== 'webrtc' && mode !== 'ws-h264') {
+      pressedButtonsRef.current.clear();
+      return;
+    }
+    const onWindowMouseUp = (e: MouseEvent) => {
+      releaseHeldButtons(e.clientX, e.clientY, btnName(e.button));
+    };
+    const onWindowPointerCancel = (e: PointerEvent) => {
+      releaseHeldButtons(e.clientX, e.clientY);
+    };
+    const onWindowBlur = () => {
+      releaseAllInputs();
+    };
+    const onVisibility = () => {
+      if (document.hidden) releaseAllInputs();
+    };
+    window.addEventListener('mouseup', onWindowMouseUp);
+    window.addEventListener('pointercancel', onWindowPointerCancel);
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('mouseup', onWindowMouseUp);
+      window.removeEventListener('pointercancel', onWindowPointerCancel);
+      window.removeEventListener('blur', onWindowBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+      releaseHeldButtons();
+    };
+  }, [mode, releaseAllInputs, releaseHeldButtons]);
 
   const mediaHandlers = {
     onMouseDown: (e: React.MouseEvent<HTMLElement>) => {
       e.currentTarget.focus();
       if (mode !== 'webrtc' && mode !== 'ws-h264') return;
       e.preventDefault();
-      const p = mapCoords(e);
-      if (p) sendInput({ kind: 'down', x: p.x, y: p.y, button: btnName(e.button) });
+      const p = mapCoords(e, false);
+      if (p) {
+        const button = btnName(e.button);
+        pressedButtonsRef.current.add(button);
+        lastCoordsRef.current = p;
+        sendInput({ kind: 'down', x: p.x, y: p.y, button });
+      }
     },
     onMouseUp: (e: React.MouseEvent<HTMLElement>) => {
       if (mode !== 'webrtc' && mode !== 'ws-h264') return;
       e.preventDefault();
-      const p = mapCoords(e);
-      if (p) sendInput({ kind: 'up', x: p.x, y: p.y, button: btnName(e.button) });
+      const button = btnName(e.button);
+      const wasHeld = pressedButtonsRef.current.delete(button);
+      const p = mapCoords(e, wasHeld) ?? (wasHeld ? lastCoordsRef.current : null);
+      if (p) {
+        lastCoordsRef.current = p;
+        sendInput({ kind: 'up', x: p.x, y: p.y, button });
+      }
     },
     onMouseMove: (e: React.MouseEvent<HTMLElement>) => {
       if (mode !== 'webrtc' && mode !== 'ws-h264') return;
       const now = performance.now();
       if (now - lastMoveRef.current < 16) return;
       lastMoveRef.current = now;
-      const p = mapCoords(e);
-      if (p) sendInput({ kind: 'move', x: p.x, y: p.y }, true);
+      const dragging = pressedButtonsRef.current.size > 0;
+      const p = mapCoords(e, dragging);
+      if (p) {
+        lastCoordsRef.current = p;
+        sendInput({ kind: 'move', x: p.x, y: p.y }, true);
+      }
+    },
+    onPointerCancel: (e: React.PointerEvent<HTMLElement>) => {
+      if (mode !== 'webrtc' && mode !== 'ws-h264') return;
+      releaseHeldButtons(e.clientX, e.clientY);
+    },
+    onBlur: () => {
+      releaseAllInputs();
     },
     onClick: (e: React.MouseEvent<HTMLElement>) => {
       if (mode === 'webrtc' || mode === 'ws-h264') return;

@@ -1,3 +1,4 @@
+import ImageIO
 import LocalAuthentication
 import Observation
 import SwiftUI
@@ -102,10 +103,52 @@ func readClipboardString() -> String {
 }
 
 func openExternalURL(_ url: URL) {
+    guard isAllowedExternalWebURL(url) else { return }
     #if canImport(UIKit)
     UIApplication.shared.open(url)
     #elseif canImport(AppKit)
     NSWorkspace.shared.open(url)
+    #endif
+}
+
+func openSystemSettingsURL(_ url: URL) {
+    guard let scheme = url.scheme?.lowercased() else { return }
+    #if canImport(UIKit)
+    guard scheme == "app-settings" || url.absoluteString == UIApplication.openSettingsURLString else { return }
+    UIApplication.shared.open(url)
+    #elseif canImport(AppKit)
+    guard scheme == "x-apple.systempreferences" else { return }
+    NSWorkspace.shared.open(url)
+    #endif
+}
+
+func decodePlatformImage(from data: Data, maxPixelSize: Int? = nil) async -> PlatformImage? {
+    guard !data.isEmpty else { return nil }
+    let cgImage: CGImage? = await Task.detached(priority: .userInitiated) {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        var opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let maxPixelSize, maxPixelSize > 0 {
+            opts[kCGImageSourceThumbnailMaxPixelSize] = maxPixelSize
+        } else if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                  let w = props[kCGImagePropertyPixelWidth] as? Int,
+                  let h = props[kCGImagePropertyPixelHeight] as? Int,
+                  max(w, h) > 0 {
+            opts[kCGImageSourceThumbnailMaxPixelSize] = max(w, h)
+        }
+        if let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            return thumb
+        }
+        return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+    }.value
+    guard let cgImage else { return nil }
+    #if canImport(UIKit)
+    return UIImage(cgImage: cgImage)
+    #elseif canImport(AppKit)
+    return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     #endif
 }
 

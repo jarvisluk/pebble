@@ -609,7 +609,7 @@ fun NetworkSettingsTab(
                 if (auth.isNotEmpty()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(auth))) } },
+                            onClick = { ai.pebble.android.data.openExternalHttpUrl(context, auth) },
                             colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                         ) {

@@ -41,11 +41,12 @@ extension HubStore {
     }
 
     func fetchMediaData(_ path: String) async throws -> Data {
-        let key = (baseURL + path) as NSString
+        let target = try api.resolveRequestTarget(path, requireSameOrigin: true)
+        let key = target.url.absoluteString as NSString
         if let cached = mediaCache.object(forKey: key) {
             return Data(referencing: cached)
         }
-        let data = try await rawAPI(path)
+        let data = try await rawAPI(path, requireSameOrigin: true)
         mediaCache.setObject(data as NSData, forKey: key)
         return data
     }
@@ -56,8 +57,7 @@ extension HubStore {
     }
 
     func fetchMentions(_ botId: String, query: String) async throws -> [MentionCandidate] {
-        let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-        let resp: MentionsResp = try await callAPI("/api/bots/\(enc(botId))/mentions?q=\(q)")
+        let resp: MentionsResp = try await callAPI("/api/bots/\(enc(botId))/mentions?q=\(enc(query))")
         return resp.items ?? []
     }
 

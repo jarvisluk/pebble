@@ -26,15 +26,17 @@ Always inspect live state before changing anything; **never guess model IDs or h
 ```sh
 pebble bot get                       # Current bot's id, name, harness, model, modelInherited, instructions
 pebble bot list                      # All bots in the hub and their status
-pebble settings get                  # Global defaults (defaultHarness, defaultModel, defaultModels, desktop*, harnesses)
-pebble settings get --fresh          # Refresh cached harness auth status
 pebble settings models               # Available models for the current bot's harness
 pebble settings models --harness <h> # Available models for a specific harness
+pebble settings get                  # [Admin-only] Global defaults (defaultHarness, defaultModel, defaultModels, desktop*, harnesses)
+pebble settings get --fresh          # [Admin-only] Refresh cached harness auth status
 ```
+
+> **Scoped Bot Token vs Admin CLI**: Inside bot turns, Pebble injects a hub-issued bot-scoped token (`pbl_s_...`). Bot-scoped tokens can read bots, models (`pebble settings models`), desktop focus/targets (`pebble desktop focus`, `pebble desktop targets`), memory, sessions, tasks, and manage the bot's own routines. Commands that mutate hub/bot configuration (`pebble settings get|set`, `pebble bot create|update|delete`, `pebble memory dream|reindex|embed`, `pebble cache probe|cancel|delete`, `pebble desktop setup|power`, and `pebble update ...`) are **admin-only** (they require operator credentials / master `http.apiToken` and return `403` under a `pbl_s_` bot token). When running inside a bot turn, guide the user or provide the exact operator command rather than bypassing `403`.
 
 ## Safety & Risk Guardrails
 
-1. **Minimum Scope**: When asked to switch "my model" or "your model", change **only the current bot** via `pebble bot update --model ...`. Only touch global defaults (`pebble settings set`) when the user explicitly asks to change global/default settings for the whole hub.
+1. **Minimum Scope**: When asked to switch "my model" or "your model", change **only the current bot** via `pebble bot update --model ...` (admin-only). Only touch global defaults (`pebble settings set`, admin-only) when the user explicitly asks to change global/default settings for the whole hub.
 2. **Pre-Flight Validation & Dry-Run Preview**:
    - `pebble bot create`, `pebble bot update`, and `pebble settings set` send `validate=1` by default so the hub verifies the target harness is installed/authenticated and the model ID exists in that harness's catalog before mutating config.
    - **Always run `--dry-run` first** before changing global defaults (check `affectedBots`) or switching a bot's `harness` (check `sessionWillArchive` and resulting `model`).
@@ -58,20 +60,20 @@ pebble settings models --harness <h> # Available models for a specific harness
 - **Respect strict `computer_use` allowlist (`PEBBLE_MCP_ROLE=computer_use`)**: Inside a computer-use worker (overrides `PEBBLE_MCP_TOOLSET`), MCP allows **only** `node_exec`, `node_file`, and `request_takeover`, and CLI allows **only** `pebble node exec`, `pebble node file`, and `pebble desktop takeover`. Never attempt to mutate bot/global config or call other subcommands from a `computer_use` worker or unattended background routines.
 - **Never call `POST /api/bots/{id}/reset` on yourself** (cancels the in-flight turn immediately). To start a fresh session cleanly, use `pebble session rotate --handoff "..."` (defaults to `--defer=true`, archiving after the turn finishes).
 
-## Switch Own Model or Harness
+## Switch Own Model or Harness (Admin-Only Mutations)
 
 ```sh
-# 1. Inspect current bot and valid models
+# 1. Inspect current bot and valid models (allowed for bot-scoped tokens)
 pebble bot get
 pebble settings models
 
-# 2. Switch only this bot's model (takes effect on the next turn; keeps active session)
+# 2. Switch only this bot's model (admin-only; takes effect on the next turn; keeps active session)
 pebble bot update --model <model-id>
 
-# 3. Revert this bot to inherit the hub default model
+# 3. Revert this bot to inherit the hub default model (admin-only)
 pebble bot update --inherit-model
 
-# 4. Preview switching harness (ALWAYS dry-run first; archives current session!)
+# 4. Preview switching harness (admin-only; ALWAYS dry-run first; archives current session!)
 pebble bot update --harness <harness> --inherit-model --dry-run
 pebble bot update --harness <harness> --model <model-id> --dry-run
 pebble bot update --harness <harness> --inherit-model
@@ -85,13 +87,14 @@ pebble bot update --harness <harness> --inherit-model
 - **Empty Inherited Fallback**: On `opencode` and `pi`, using `--inherit-model` when the hub default resolves to `""` preserves the existing session's current model until the session rotates or restarts.
 - **Harness Switch Archives Session**: Changing `harness` via `pebble bot update --harness <h>` immediately archives the active session (`reason=harness_changed`) and starts a fresh session on the next turn; use `recall_session` on the next turn if prior context is needed.
 
-## Global Settings
+## Global Settings (Admin-Only)
 
 Model inheritance precedence: **bot explicit `model` > `defaultModels[harness]` > `defaultModel` > harness CLI default**.
 When resolving `defaultModel` (without a per-harness override): bare IDs/aliases apply to all harnesses; `provider/model` applies only to `opencode` and `pi`.
+(`pebble settings get` and `pebble settings set` require admin credentials and return `403` under scoped `pbl_s_` bot tokens.)
 
 ```sh
-# Read current global settings
+# Read current global settings (admin-only)
 pebble settings get
 pebble settings get --fresh
 
@@ -211,12 +214,13 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
   - `pebble desktop takeover --reason <reason> [--node <target>] [--app <app>] [--timeout N]` (auto-propagates `PEBBLE_TASK_ID` and `PEBBLE_DEVICE_ID`)
   - `pebble desktop setup [--node local|<id>]`
   - `pebble desktop power [--node <target>] --action wake|freeze|stop|keep_awake|allow_sleep`
-- **Updates & Self-Replacement**:
+- **Updates & Self-Replacement (Admin-Only)**:
   - `pebble update status [--json]`
   - `pebble update check [--channel stable|prerelease] [--proxy <url>] [--json]`
   - `pebble update apply [--version <v>] [--from <path>] [--when-idle <duration>] [--timeout N] [--no-wait] [--force] [--json]`
   - `pebble update cancel [--json]`
-  - **Developing Pebble on Pebble (safe bot self-replacement)**: Never overwrite the running `bin/Pebble.app` or `bin/pebble` in place. Build to a separate staging path (`make app APP=build/stage/Pebble.app` or `make build BIN=build/stage/pebble`), then run `pebble update apply --from build/stage/Pebble.app --when-idle 30s` (or `--when-idle 0` to drain and restart as soon as the current turn ends). When `PEBBLE_BOT_ID` is set, `pebble update apply` verifies the staged artifact synchronously and returns immediately (`--no-wait`) so the current bot turn finishes without deadlocking or being interrupted; `--from` is restricted to local loopback requests.
+  - **Admin-only guardrail**: All `pebble update ...` commands require operator/admin credentials (master `http.apiToken`) and are rejected under hub-issued `pbl_s_` bot tokens (never fall back to offline disk apply).
+  - **Developing Pebble on Pebble (operator self-replacement)**: Never overwrite the running `bin/Pebble.app` or `bin/pebble` in place. Build to a separate staging path (`make app APP=build/stage/Pebble.app` or `make build BIN=build/stage/pebble`), then run `pebble update apply --from build/stage/Pebble.app --when-idle 30s` (or `--when-idle 0` to drain and restart as soon as the current turn ends) with admin credentials; `--from` is restricted to local loopback requests.
 
 ### 3. Workspace, Memory & Automation Conventions
 

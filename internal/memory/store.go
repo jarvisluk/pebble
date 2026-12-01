@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -17,13 +18,31 @@ type Store struct {
 	workspacesDir string
 	stateStore    *state.Store
 	db            *sql.DB
+	readDB        *sql.DB
 
 	cfgMu       sync.RWMutex
 	cfg         Config
 	embedClient *EmbeddingClient
 	localLlama  *LocalLlamaManager
 
-	mu          sync.Mutex
+	mu            sync.Mutex
+	embedMu       sync.Mutex
+	embedInFlight atomic.Bool
+
+	vecCacheMu  sync.RWMutex
+	vecCache    *vecCacheSnapshot
+	metaCache   *metaCacheSnapshot
+	vecCacheGen uint64
+
+	diskCache atomic.Pointer[diskSyncSnapshot]
+
+	bgMu          sync.Mutex
+	bgCtx         context.Context
+	bgCancel      context.CancelFunc
+	bgWG          sync.WaitGroup
+	bgEmbedActive bool
+	closed        bool
+
 	magpieCache *magpieDetectCache
 	clock       func() time.Time
 }
@@ -54,9 +73,10 @@ func NewStore(workspacesDir string, st *state.Store, cfg Config) (*Store, error)
 	if err != nil {
 		return nil, err
 	}
-	var db *sql.DB
+	var db, readDB *sql.DB
 	if st != nil {
 		db = st.DB()
+		readDB = st.ReadDB()
 	}
 	var localMgr *LocalLlamaManager
 	if dir := strings.TrimSpace(cfg.LocalEmbedDir); dir != "" {
@@ -71,6 +91,7 @@ func NewStore(workspacesDir string, st *state.Store, cfg Config) (*Store, error)
 		workspacesDir: absWS,
 		stateStore:    st,
 		db:            db,
+		readDB:        readDB,
 		cfg:           cfg,
 		localLlama:    localMgr,
 		magpieCache:   newMagpieDetectCache(30 * time.Second),
@@ -78,6 +99,16 @@ func NewStore(workspacesDir string, st *state.Store, cfg Config) (*Store, error)
 	}
 	s.embedClient = buildStoreEmbedClient(localMgr, cfg.Semantic)
 	return s, nil
+}
+
+func (s *Store) readerDB() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
 }
 
 // LocalLlama returns the managed local llama-server runtime manager (nil if no LocalEmbedDir configured).
@@ -88,11 +119,22 @@ func (s *Store) LocalLlama() *LocalLlamaManager {
 	return s.localLlama
 }
 
-// Close releases background resources owned by the memory store (such as managed llama-server).
+// Close releases background resources owned by the memory store (such as background
+// embedding sync goroutines and managed llama-server).
 func (s *Store) Close() {
 	if s == nil {
 		return
 	}
+	s.bgMu.Lock()
+	s.closed = true
+	cancel := s.bgCancel
+	s.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.bgWG.Wait()
+	s.invalidateVecCache()
+	s.diskCache.Store(nil)
 	if s.localLlama != nil {
 		s.localLlama.Close()
 	}
@@ -111,9 +153,14 @@ func (s *Store) UpdateConfig(cfg Config) {
 	if s == nil {
 		return
 	}
-	s.cfgMu.RLock()
+	s.cfgMu.Lock()
 	localMgr := s.localLlama
-	s.cfgMu.RUnlock()
+	cfg.LocalEmbedDir = s.cfg.LocalEmbedDir
+	nextClient := buildStoreEmbedClient(localMgr, cfg.Semantic)
+	s.cfg = cfg
+	s.embedClient = nextClient
+	s.cfgMu.Unlock()
+	s.invalidateVecCache()
 
 	if localMgr != nil {
 		activeLocal := ""
@@ -125,13 +172,6 @@ func (s *Store) UpdateConfig(cfg Config) {
 			localMgr.StopServer()
 		}
 	}
-
-	nextClient := buildStoreEmbedClient(localMgr, cfg.Semantic)
-	s.cfgMu.Lock()
-	cfg.LocalEmbedDir = s.cfg.LocalEmbedDir
-	s.cfg = cfg
-	s.embedClient = nextClient
-	s.cfgMu.Unlock()
 	if s.magpieCache != nil {
 		s.magpieCache.invalidate()
 	}
@@ -271,7 +311,10 @@ func (s *Store) appendDailyEntry(ctx context.Context, scope, botID string, req S
 
 	s.mu.Lock()
 	var existing string
-	if raw, err := os.ReadFile(absPath); err == nil {
+	if safeAbs, _, safeErr := s.resolveSafeReadPath(relPath, scope, botID); safeErr != nil {
+		s.mu.Unlock()
+		return nil, safeErr
+	} else if raw, err := os.ReadFile(safeAbs); err == nil {
 		existing = strings.ReplaceAll(string(raw), "\r\n", "\n")
 	}
 	next := fmt.Sprintf("# Daily Log %s\n\n%s", dateStr, entry.String())
@@ -468,6 +511,7 @@ func (s *Store) Forget(ctx context.Context, id string, opts ForgetOpts) (*Forget
 			_ = s.deleteDocFromIndexLocked(ctx, fm.ID)
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_stats WHERE doc_id = ?`, fm.ID)
 		}
+		s.diskCache.Store(nil)
 		s.mu.Unlock()
 		return &ForgetResult{ID: fm.ID, Action: "deleted", Dismissed: opts.Dismiss, Path: relPath}, nil
 	}

@@ -1,4 +1,4 @@
-.PHONY: worktree-bootstrap web build desktop verify-wails app app-fast app-ui app-wails serve chat status test test-fast check-i18n check-native test-web e2e-remote ios-tunnel ios-sim android-tunnel android-native android-native-debug android-fast regress-sandbox regress-ui version version-check version-sync release-prepare release-cli release-macos release-android release-ios release-checksums
+.PHONY: worktree-bootstrap web build desktop verify-wails app app-fast app-ui app-wails serve chat status vet test test-fast check-i18n check-native test-web e2e-remote ios-tunnel ios-sim android-tunnel android-native android-native-debug android-fast regress-sandbox regress-ui version version-check version-sync release-prepare release-cli release-macos release-android release-ios release-checksums
 
 VERSION ?= $(shell python3 scripts/version.py show --field version)
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -16,6 +16,9 @@ PEBBLE_ABIS ?=
 FAST_ABIS := $(or $(strip $(PEBBLE_ABIS)),arm64-v8a)
 REBUILD_SIDECAR ?= 0
 CODESIGN_RUNTIME ?= 0
+AGENT_DESKTOP_VERSION ?= 1.0.2
+AGENT_BROWSER_VERSION ?= 0.41.0
+VERIFY_HELPER_VERSIONS ?= 0
 
 worktree-bootstrap:
 	./scripts/worktree-bootstrap.sh $(BOOTSTRAP_ARGS)
@@ -71,12 +74,12 @@ CODESIGN_IDENTITY ?=
 # Native SwiftUI macOS app (PebbleMac target + Go sidecar pebble).
 app:
 	@set -e; \
-	arch=$$(uname -m); \
-	dest_args=""; arch_args=""; dsym_args=""; swift_args=""; cas_path="$(XCODE_CAS_PATH)"; \
-	if [ "$(UNIVERSAL)" != "1" ]; then \
-		dest_args="-destination platform=macOS,arch=$$arch"; \
-		arch_args="ONLY_ACTIVE_ARCH=YES"; \
+	if [ "$(UNIVERSAL)" = "1" ]; then \
+		echo "ERROR: UNIVERSAL=1 is unsupported because the Go sidecar and bundled helpers are single-arch; build per-architecture packages instead" >&2; \
+		exit 1; \
 	fi; \
+	arch=$$(uname -m); \
+	dest_args="-destination platform=macOS,arch=$$arch"; arch_args="ONLY_ACTIVE_ARCH=YES"; dsym_args=""; swift_args=""; cas_path="$(XCODE_CAS_PATH)"; \
 	if [ "$(DSYM)" != "1" ]; then \
 		dsym_args="DEBUG_INFORMATION_FORMAT=dwarf"; \
 	fi; \
@@ -97,6 +100,12 @@ app:
 	else \
 		mkdir -p bin; \
 	fi; \
+	go_pid=""; xcode_pid=""; \
+	cleanup() { \
+		if [ -n "$$go_pid" ]; then kill "$$go_pid" 2>/dev/null || true; fi; \
+		if [ -n "$$xcode_pid" ]; then kill "$$xcode_pid" 2>/dev/null || true; fi; \
+	}; \
+	trap cleanup EXIT INT TERM; \
 	(go build -trimpath $(GO_TAG_FLAGS) -ldflags="$(GO_LDFLAGS)" -o "$$sidecar_out" ./cmd/pebble && if [ "$$sidecar_out" = "bin/pebble" ]; then ln -sf pebble bin/bot-hub; fi) & \
 	go_pid=$$!; \
 	xcodebuild -project apps/apple/Pebble.xcodeproj -scheme PebbleMac -configuration "$(APP_CONFIG)" -derivedDataPath build/apple-mac \
@@ -106,8 +115,9 @@ app:
 		COMPILATION_CACHE_CAS_PATH="$$cas_path" \
 		CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build & \
 	xcode_pid=$$!; \
-	wait "$$go_pid"; \
-	wait "$$xcode_pid"
+	wait "$$go_pid"; go_pid=""; \
+	wait "$$xcode_pid"; xcode_pid=""; \
+	trap - EXIT INT TERM
 	rm -rf "$(APP)" && mkdir -p "$(dir $(APP))"
 	cp -R "build/apple-mac/Build/Products/$(APP_CONFIG)/Pebble.app" "$(APP)"
 	mkdir -p "$(RES_BIN)"
@@ -134,14 +144,23 @@ app:
 			exit 1; \
 		fi; \
 		real=$$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$$src"); \
+		if [ "$(VERIFY_HELPER_VERSIONS)" = "1" ]; then \
+			want_ver=""; \
+			if [ "$$tool" = "agent-desktop" ]; then want_ver="$(AGENT_DESKTOP_VERSION)"; fi; \
+			if [ "$$tool" = "agent-browser" ]; then want_ver="$(AGENT_BROWSER_VERSION)"; fi; \
+			got_ver=$$("$$real" --version 2>&1 || true); \
+			case "$$got_ver" in \
+				*"$$want_ver"*) ;; \
+				*) echo "ERROR: $$tool version mismatch: got '$$got_ver', expected '$$want_ver'" >&2; exit 1 ;; \
+			esac; \
+		fi; \
 		cp "$$real" "$(RES_BIN)/$$tool"; \
 		chmod +x "$(RES_BIN)/$$tool"; \
 	done
 	@arch=$$(uname -m); if [ "$$arch" = "x86_64" ]; then arch="x64"; fi; \
 	bh=""; \
 	for cand in "$$BOT_HOST_BIN" "$$(command -v bot-host 2>/dev/null || true)" \
-		"$$HOME/.cache/opencode-bot/bin/bot-host-darwin-$$arch" \
-		"$$HOME/codespace/opencode-bot/dist/bin/bot-host-darwin-$$arch"; do \
+		"$$HOME/.cache/opencode-bot/bin/bot-host-darwin-$$arch"; do \
 		if [ -n "$$cand" ] && [ -f "$$cand" ]; then \
 			bh=$$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$$cand"); \
 			break; \
@@ -152,7 +171,8 @@ app:
 	else \
 		echo "note: bot-host not found; $(APP) will use OS fallback for remote desktop"; \
 	fi
-	@IDENTITY="$(CODESIGN_IDENTITY)"; \
+	@set -e; \
+	IDENTITY="$(CODESIGN_IDENTITY)"; \
 	if [ -z "$$IDENTITY" ]; then \
 		IDENTITY=$$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ {print $$2; exit}'); \
 	fi; \
@@ -173,7 +193,9 @@ app:
 		RUNTIME_FLAGS="--options runtime --timestamp"; \
 	fi; \
 	for f in "$(RES_BIN)"/*; do \
-		[ -f "$$f" ] && [ ! -L "$$f" ] && codesign --force $$RUNTIME_FLAGS --sign "$$IDENTITY" "$$f"; \
+		if [ -f "$$f" ] && [ ! -L "$$f" ]; then \
+			codesign --force $$RUNTIME_FLAGS --sign "$$IDENTITY" "$$f"; \
+		fi; \
 	done; \
 	codesign --force $$RUNTIME_FLAGS --sign "$$IDENTITY" --entitlements apps/apple/Pebble/PebbleMac.entitlements "$(APP)"
 	codesign --verify --deep --strict "$(APP)"
@@ -201,6 +223,12 @@ app-ui:
 		mkdir -p bin; \
 	fi; \
 	need_sidecar=0; \
+	go_pid=""; xcode_pid=""; \
+	cleanup() { \
+		if [ -n "$$go_pid" ]; then kill "$$go_pid" 2>/dev/null || true; fi; \
+		if [ -n "$$xcode_pid" ]; then kill "$$xcode_pid" 2>/dev/null || true; fi; \
+	}; \
+	trap cleanup EXIT INT TERM; \
 	if [ "$(REBUILD_SIDECAR)" = "1" ] || [ ! -x "$(RES_BIN)/pebble" ]; then \
 		need_sidecar=1; \
 		(go build -trimpath $(GO_TAG_FLAGS) -ldflags="$(GO_LDFLAGS)" -o "$$sidecar_out" ./cmd/pebble && if [ "$$sidecar_out" = "bin/pebble" ]; then ln -sf pebble bin/bot-hub; fi) & \
@@ -214,8 +242,9 @@ app-ui:
 		COMPILATION_CACHE_CAS_PATH="$$cas_path" \
 		CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build & \
 	xcode_pid=$$!; \
-	if [ "$$need_sidecar" = "1" ]; then wait "$$go_pid"; fi; \
-	wait "$$xcode_pid"; \
+	if [ "$$need_sidecar" = "1" ]; then wait "$$go_pid"; go_pid=""; fi; \
+	wait "$$xcode_pid"; xcode_pid=""; \
+	trap - EXIT INT TERM; \
 	mkdir -p "$(APP)" "$(RES_BIN)"; \
 	rsync -a --delete --exclude '/Contents/Resources/bin' --exclude '/Contents/_CodeSignature' \
 		"build/apple-mac/Build/Products/Debug/Pebble.app/" "$(APP)/"; \
@@ -253,8 +282,7 @@ app-ui:
 	bh_arch=$$(uname -m); if [ "$$bh_arch" = "x86_64" ]; then bh_arch="x64"; fi; \
 	bh=""; \
 	for cand in "$$BOT_HOST_BIN" "$$(command -v bot-host 2>/dev/null || true)" \
-		"$$HOME/.cache/opencode-bot/bin/bot-host-darwin-$$bh_arch" \
-		"$$HOME/codespace/opencode-bot/dist/bin/bot-host-darwin-$$bh_arch"; do \
+		"$$HOME/.cache/opencode-bot/bin/bot-host-darwin-$$bh_arch"; do \
 		if [ -n "$$cand" ] && [ -f "$$cand" ]; then \
 			bh=$$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$$cand"); \
 			break; \
@@ -320,8 +348,7 @@ app-wails: desktop
 	@arch=$$(uname -m); if [ "$$arch" = "x86_64" ]; then arch="x64"; fi; \
 	bh=""; \
 	for cand in "$$BOT_HOST_BIN" "$$(command -v bot-host 2>/dev/null || true)" \
-		"$$HOME/.cache/opencode-bot/bin/bot-host-darwin-$$arch" \
-		"$$HOME/codespace/opencode-bot/dist/bin/bot-host-darwin-$$arch"; do \
+		"$$HOME/.cache/opencode-bot/bin/bot-host-darwin-$$arch"; do \
 		if [ -n "$$cand" ] && [ -f "$$cand" ]; then \
 			bh=$$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$$cand"); \
 			break; \
@@ -332,7 +359,8 @@ app-wails: desktop
 	else \
 		echo "note: bot-host not found; $(APP) will use OS fallback for remote desktop"; \
 	fi
-	@IDENTITY="$(CODESIGN_IDENTITY)"; \
+	@set -e; \
+	IDENTITY="$(CODESIGN_IDENTITY)"; \
 	if [ -z "$$IDENTITY" ]; then \
 		IDENTITY=$$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ {print $$2; exit}'); \
 	fi; \
@@ -348,7 +376,9 @@ app-wails: desktop
 	fi; \
 	echo "Signing $(APP) with identity: $$IDENTITY"; \
 	for f in "$(RES_BIN)"/*; do \
-		[ -f "$$f" ] && [ ! -L "$$f" ] && codesign --force --sign "$$IDENTITY" "$$f"; \
+		if [ -f "$$f" ] && [ ! -L "$$f" ]; then \
+			codesign --force --sign "$$IDENTITY" "$$f"; \
+		fi; \
 	done; \
 	codesign --force --sign "$$IDENTITY" "$(APP)"
 	codesign --verify --deep --strict "$(APP)"
@@ -362,11 +392,14 @@ chat:
 status:
 	go run ./cmd/pebble status
 
+vet:
+	go vet $(GO_TAG_FLAGS) ./...
+
 test:
 	go test $(GO_TAG_FLAGS) ./...
 
 test-fast:
-	go test $(GO_TAG_FLAGS) ./internal/... ./cmd/pebble
+	go test $(GO_TAG_FLAGS) ./internal/... ./cmd/pebble ./cmd/libbothub
 
 check-i18n:
 	go test -v ./internal/i18ncheck

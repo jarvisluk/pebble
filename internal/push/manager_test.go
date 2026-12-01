@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"bot-hub/internal/state"
 )
@@ -282,5 +283,320 @@ func TestManagerApprovalsAndQuestionTitle(t *testing.T) {
 	qPl, _ := reqsQ[0].Payload.(APNSPayload)
 	if qPl.APS.Alert == nil || qPl.APS.Alert.Body != "Confirm branch name" {
 		t.Fatalf("expected alert body from Title, got %+v", qPl.APS.Alert)
+	}
+}
+
+func TestManagerMessageAgentReplyAndRoutineTaskReceipts(t *testing.T) {
+	t.Parallel()
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPushDevice(state.PushDevice{
+		DeviceID:  "iphone-1",
+		Platform:  "ios",
+		Env:       "sandbox",
+		BundleID:  "local.pebble.mobile",
+		PushToken: "push-tok",
+		Enabled:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sender := &mockSender{}
+	mgr := NewManagerWithSender(store, sender)
+	defer mgr.Close()
+
+	// Normal agent_reply after >= 5s run must trigger alert.
+	mgr.mu.Lock()
+	mgr.botNames["alpha"] = "Alpha"
+	mgr.botRuns["alpha"] = &botRunState{
+		BotID:     "alpha",
+		BotName:   "Alpha",
+		StartedAt: time.Now().Add(-10 * time.Second),
+		Busy:      true,
+	}
+	mgr.mu.Unlock()
+
+	mgr.processEvent(rawEvent{
+		Type:  "message",
+		BotID: "alpha",
+		Payload: map[string]any{
+			"botId": "alpha",
+			"role":  "agent_reply",
+			"from":  "bot:alpha",
+			"text":  "Task finished cleanly",
+		},
+	})
+	if len(sender.list()) != 1 {
+		t.Fatalf("expected 1 alert for long agent_reply, got %d", len(sender.list()))
+	}
+
+	// Short routine:, task:, schedule, webhook receipts must trigger alerts even with no long active run.
+	mgr.mu.Lock()
+	delete(mgr.botRuns, "alpha")
+	mgr.mu.Unlock()
+
+	for i, tc := range []struct {
+		role string
+		from string
+		text string
+	}{
+		{"assistant", "routine:Morning Brief", "Daily summary"},
+		{"assistant", "task:Build PR", "Build succeeded"},
+		{"agent_reply", "schedule:nightly", "Nightly report"},
+		{"assistant", "webhook:github", "Webhook handled"},
+	} {
+		before := len(sender.list())
+		mgr.processEvent(rawEvent{
+			Type:  "message",
+			BotID: "alpha",
+			Payload: map[string]any{
+				"botId": "alpha",
+				"role":  tc.role,
+				"from":  tc.from,
+				"text":  tc.text,
+			},
+		})
+		if len(sender.list()) != before+1 {
+			t.Fatalf("case %d (%s/%s): expected alert sent, got %d total", i, tc.role, tc.from, len(sender.list()))
+		}
+	}
+
+	// User role messages must remain ignored.
+	beforeUser := len(sender.list())
+	mgr.processEvent(rawEvent{
+		Type:  "message",
+		BotID: "alpha",
+		Payload: map[string]any{
+			"botId": "alpha",
+			"role":  "user",
+			"from":  "routine:fake",
+			"text":  "should not notify",
+		},
+	})
+	if len(sender.list()) != beforeUser {
+		t.Fatalf("user message should not send push alert")
+	}
+}
+
+type blockingSender struct {
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (b *blockingSender) Mode() string { return "direct" }
+
+func (b *blockingSender) Send(ctx context.Context, _ SendRequest) error {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case b.canceled <- struct{}{}:
+	default:
+	}
+	return ctx.Err()
+}
+
+func TestManagerCloseCancelsInFlightSendAndWaits(t *testing.T) {
+	t.Parallel()
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPushDevice(state.PushDevice{
+		DeviceID:  "iphone-1",
+		Platform:  "ios",
+		Env:       "sandbox",
+		BundleID:  "local.pebble.mobile",
+		PushToken: "push-tok",
+		Enabled:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sender := &blockingSender{
+		started:  make(chan struct{}, 1),
+		canceled: make(chan struct{}, 1),
+	}
+	mgr := NewManagerWithSender(store, sender)
+
+	mgr.EnqueueEvent("message", "alpha", map[string]any{
+		"botId": "alpha",
+		"role":  "assistant",
+		"from":  "routine:daily",
+		"text":  "in-flight test",
+	})
+
+	select {
+	case <-sender.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for worker to start Send")
+	}
+
+	closeStart := time.Now()
+	mgr.Close()
+	if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
+		t.Fatalf("Close() took too long (%v); expected prompt cancel", elapsed)
+	}
+
+	select {
+	case <-sender.canceled:
+	default:
+		t.Fatal("expected in-flight Send context to be canceled before Close() returned")
+	}
+
+	// Closing the SQLite store immediately after Manager.Close() must never race.
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close after mgr.Close: %v", err)
+	}
+
+	// Nil sender manager must also close cleanly without spawning a worker.
+	nilMgr := NewManagerWithSender(nil, nil)
+	nilMgr.Close()
+}
+
+func TestCompactPreviewNestedLatexRunsInLinearTime(t *testing.T) {
+	t.Parallel()
+	// Construct a ~120 KB pathological nested superscript expression that previously triggered O(D^2) multi-GB OOM.
+	const depth = 30000
+	var b strings.Builder
+	b.Grow(depth*3 + 16)
+	b.WriteString("$$")
+	for i := 0; i < depth; i++ {
+		b.WriteString("^{")
+	}
+	b.WriteByte('x')
+	for i := 0; i < depth; i++ {
+		b.WriteByte('}')
+	}
+	b.WriteString("$$")
+	input := b.String()
+
+	start := time.Now()
+	out := compactPreview(input, 120)
+	elapsed := time.Since(start)
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("compactPreview took too long on nested LaTeX (%v); expected linear time", elapsed)
+	}
+	if len([]rune(out)) > 120 {
+		t.Fatalf("compactPreview output exceeded maxRunes=120: len=%d", len([]rune(out)))
+	}
+	// Direct latexToPlain call on deeply nested input must also stay bounded & fast.
+	startDirect := time.Now()
+	plain := latexToPlain(strings.Repeat("^{", 20000) + "y" + strings.Repeat("}", 20000))
+	if d := time.Since(startDirect); d > 250*time.Millisecond {
+		t.Fatalf("latexToPlain took too long (%v)", d)
+	}
+	if len(plain) > maxLatexOutputBytes {
+		t.Fatalf("latexToPlain exceeded output cap: %d", len(plain))
+	}
+}
+
+func TestLiveActivityUpdateVsStartNoToolStormAndNonIOSTokenPreserved(t *testing.T) {
+	t.Parallel()
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPushDevice(state.PushDevice{
+		DeviceID:               "iphone-1",
+		Platform:               "ios",
+		Env:                    "sandbox",
+		BundleID:               "local.pebble.mobile",
+		PushToken:              "aabbccdd",
+		LiveActivityStartToken: "11223344",
+		Enabled:                true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPushDevice(state.PushDevice{
+		DeviceID:  "pixel-1",
+		Platform:  "android",
+		Env:       "production",
+		BundleID:  "com.pebble.android",
+		PushToken: "fcm-android-token-keep-me",
+		Enabled:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sender := &mockSender{}
+	mgr := NewManagerWithSender(store, sender)
+	defer mgr.Close()
+
+	// 1. Without an activity token, periodic tool_use updates must NEVER trigger Push-to-Start storm.
+	mgr.processEvent(rawEvent{
+		Type:    "tool_use",
+		BotID:   "alpha",
+		Payload: map[string]any{"botId": "alpha", "tool": "bash"},
+	})
+	if len(sender.list()) != 0 {
+		t.Fatalf("tool_use with no activity token must not send Push-to-Start, got %+v", sender.list())
+	}
+
+	// 2. When an activity token IS registered, a "start" event must be downgraded to event="update" without attributes.
+	if err := store.SetPushActivityToken("iphone-1", "bot:alpha", "act-tok-hex"); err != nil {
+		t.Fatal(err)
+	}
+	// Reset bot run to idle so bot_status=busy fires "start".
+	mgr.mu.Lock()
+	delete(mgr.botRuns, "alpha")
+	mgr.mu.Unlock()
+	mgr.processEvent(rawEvent{
+		Type:    "bot_status",
+		BotID:   "alpha",
+		Payload: map[string]any{"id": "alpha", "name": "Alpha", "status": "busy"},
+	})
+	reqs := sender.list()
+	if len(reqs) != 1 || reqs[0].Token != "act-tok-hex" {
+		t.Fatalf("expected 1 Live Activity send to act-tok-hex, got %+v", reqs)
+	}
+	laPayload, ok := reqs[0].Payload.(APNSPayload)
+	if !ok || laPayload.APS.Event != "update" || laPayload.APS.Attributes != nil || laPayload.APS.AttributesType != "" {
+		t.Fatalf("existing activity token must receive event=update with nil attributes, got %+v", laPayload.APS)
+	}
+
+	// 3. Direct APNs alert must ONLY target iOS devices and NEVER send to or wipe Android tokens.
+	sender.mu.Lock()
+	sender.err = ErrInvalidToken // even if APNs returned ErrInvalidToken, Android device must never be touched
+	sender.mu.Unlock()
+
+	before := len(sender.list())
+	mgr.processEvent(rawEvent{
+		Type:  "message",
+		BotID: "alpha",
+		Payload: map[string]any{
+			"botId": "alpha",
+			"role":  "assistant",
+			"from":  "routine:daily",
+			"text":  "Done",
+		},
+	})
+	alertReqs := sender.list()[before:]
+	if len(alertReqs) != 1 || alertReqs[0].Platform != "ios" {
+		t.Fatalf("expected alert sent only to ios device, got %+v", alertReqs)
+	}
+	devices, err := store.ListPushDevices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundAndroid bool
+	for _, d := range devices {
+		if d.DeviceID == "pixel-1" {
+			foundAndroid = true
+			if d.PushToken != "fcm-android-token-keep-me" {
+				t.Fatalf("Android push token was unexpectedly wiped or modified: %q", d.PushToken)
+			}
+		}
+	}
+	if !foundAndroid {
+		t.Fatal("Android device missing from store")
 	}
 }

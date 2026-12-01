@@ -3,7 +3,6 @@ import SwiftUI
 struct SettingsGeneralTab: View {
     @Environment(HubStore.self) private var hub
     @Environment(\.palette) private var p
-    @Environment(\.openURL) private var openURL
 
     @State private var notesExpanded = false
 
@@ -48,12 +47,12 @@ struct SettingsGeneralTab: View {
                 set: { next in
                     if next {
                         if pm.authStatus == .denied {
-                            if let u = platformNotificationSettingsURL { openURL(u) }
+                            if let u = platformNotificationSettingsURL { openSystemSettingsURL(u) }
                         } else {
                             Task { await pm.requestPermissionAndRegister() }
                         }
                     } else {
-                        if let u = platformNotificationSettingsURL { openURL(u) }
+                        if let u = platformNotificationSettingsURL { openSystemSettingsURL(u) }
                     }
                 }
             ))
@@ -138,7 +137,7 @@ struct SettingsGeneralTab: View {
                 .tint(p.accent)
             }
 
-            if hasUpdate, let latest, let url = URL(string: latest.url) {
+            if hasUpdate, let latest, let url = validatedExternalWebURL(latest.url) {
                 Link(destination: url) {
                     HStack {
                         Text(hub.t("updateViewRelease"))

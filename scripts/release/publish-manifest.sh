@@ -49,8 +49,10 @@ if ! command -v gh >/dev/null 2>&1; then
   exit 1
 fi
 
-TMP_JSON="$(mktemp "${TMPDIR:-/tmp}/pebble-update-manifest.XXXXXX.json")"
-trap 'rm -f "$TMP_JSON"' EXIT
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pebble-update-manifest.XXXXXX")"
+chmod 700 "$TMP_DIR"
+trap 'rm -rf "$TMP_DIR"' EXIT
+TMP_JSON="$TMP_DIR/update.json"
 
 python3 "$ROOT/scripts/release/update-manifest.py" \
   --repo "$REPO" \

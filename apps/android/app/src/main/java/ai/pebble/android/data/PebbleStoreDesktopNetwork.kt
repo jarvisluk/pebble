@@ -23,6 +23,7 @@ private fun PebbleStore.applyRotatedAPIToken(newTok: String?) {
 }
 
 internal suspend fun PebbleStore.refreshTailcatImpl() {
+    if (baseURL.isBlank()) return
     tailcat = api.call("/api/tailcat")
 }
 
@@ -39,6 +40,7 @@ internal suspend fun PebbleStore.setTailcatImpl(body: Map<String, Any?>): Tailca
 internal suspend fun PebbleStore.fetchTailcatQRImpl(): ByteArray = api.rawBytes("/api/tailcat/qr.png")
 
 internal suspend fun PebbleStore.refreshHostTailscaleImpl() {
+    if (baseURL.isBlank()) return
     hostTailscale = api.call("/api/tailscale")
 }
 

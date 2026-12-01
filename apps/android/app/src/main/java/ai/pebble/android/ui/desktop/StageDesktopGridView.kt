@@ -101,7 +101,7 @@ internal fun StageDesktopGridView(
     }
 
     DisposableEffect(Unit) {
-        onDispose { client.disconnect() }
+        onDispose { client.dispose() }
     }
 
     BoxWithConstraints(
@@ -173,6 +173,7 @@ internal fun StageDesktopGridView(
                                 store = store,
                                 target = target,
                                 thumb = client.thumbs[target.id],
+                                liveState = client.targetStates[target.id],
                                 takeover = takeover,
                                 waking = wakingTarget == target.id,
                                 onFocus = { onFocusTarget(target.id, target.displayName) },
@@ -228,6 +229,7 @@ private fun DesktopGridTile(
     store: PebbleStore,
     target: DesktopTarget,
     thumb: ImageBitmap?,
+    liveState: String?,
     takeover: TakeoverRequest?,
     waking: Boolean,
     onFocus: () -> Unit,
@@ -236,14 +238,17 @@ private fun DesktopGridTile(
 ) {
     val p = LocalPalette.current
     val shape = RoundedCornerShape(14.dp)
+    val isSleeping = liveState == "frozen" || liveState == "stopped" || target.isSleeping
+    val isOffline = !target.isOnline || liveState == "offline"
+    val isPermDenied = liveState == "permission_denied"
     val botAccentHex = remember(target.screen?.botId, store.bots) {
         val bid = target.screen?.botId
         if (bid.isNullOrBlank()) null else store.bots.firstOrNull { it.id == bid }?.color
     }
-    val dotColor = remember(target, takeover, botAccentHex, p) {
+    val dotColor = remember(target, liveState, takeover, botAccentHex, p) {
         when {
-            takeover != null || !target.isOnline -> p.danger
-            target.isSleeping -> p.stageMute
+            takeover != null || isOffline || isPermDenied -> p.danger
+            isSleeping -> p.stageMute
             !botAccentHex.isNullOrBlank() -> colorFromHex(botAccentHex)
             target.screen?.owner == "ai" -> p.sageInk
             else -> p.stageText.copy(alpha = 0.72f)
@@ -263,10 +268,10 @@ private fun DesktopGridTile(
                     Modifier
                 }
             )
-            .clickable(enabled = target.isOnline && !target.isSleeping, onClick = onFocus),
+            .clickable(enabled = !isOffline && !isSleeping, onClick = onFocus),
     ) {
         when {
-            thumb != null && target.isOnline && !target.isSleeping -> {
+            thumb != null && !isOffline && !isSleeping && !isPermDenied -> {
                 Image(
                     bitmap = thumb,
                     contentDescription = target.displayName,
@@ -274,7 +279,7 @@ private fun DesktopGridTile(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-            target.isSleeping -> {
+            isSleeping -> {
                 Column(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -305,7 +310,15 @@ private fun DesktopGridTile(
                     }
                 }
             }
-            !target.isOnline -> {
+            isPermDenied -> {
+                Text(
+                    text = store.t("deskScreenRecordingDenied"),
+                    color = p.stageMute,
+                    fontSize = PebbleFont.secondary,
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 12.dp),
+                )
+            }
+            isOffline -> {
                 Text(
                     text = store.t("offline"),
                     color = p.stageMute,

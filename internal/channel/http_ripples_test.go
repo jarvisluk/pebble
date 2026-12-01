@@ -124,3 +124,152 @@ func TestHTTPRippleEndToEnd(t *testing.T) {
 		t.Fatalf("expected completed ripple, got %s", closed.Status)
 	}
 }
+
+func TestHTTPRippleScopedTokenIsolation(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := harness.NewRegistry()
+	reg.Register(&taskHTTPHarness{
+		fn: func(ctx context.Context, opts harness.RunOptions) (*harness.TurnResult, error) {
+			return &harness.TurnResult{BotID: opts.Bot.ID, SessionID: "s1", Text: "ok"}, nil
+		},
+	})
+
+	cfg := &config.HubConfig{
+		ProjectRoot: tmp,
+		SharedDir:   filepath.Join(tmp, "workspaces", "_shared"),
+		StateFile:   filepath.Join(tmp, "sessions.json"),
+		MessagesDir: filepath.Join(tmp, "messages"),
+		Bots: []config.BotConfig{
+			{ID: "alpha", Name: "Alpha", Workspace: filepath.Join(tmp, "workspaces", "alpha"), Harness: "opencode"},
+			{ID: "beta", Name: "Beta", Workspace: filepath.Join(tmp, "workspaces", "beta"), Harness: "opencode"},
+			{ID: "secret", Name: "Secret", Workspace: filepath.Join(tmp, "workspaces", "secret"), Harness: "opencode", PrivateSessions: true},
+		},
+	}
+	h := hub.New(cfg, store, nil, reg)
+	defer h.Close()
+
+	srv := NewHTTPServer(h, config.HTTPConfig{Host: "127.0.0.1", APIToken: "master-secret"})
+	defer srv.Shutdown(t.Context())
+	handler := srv.srv.Handler
+
+	doReq := func(method, path, tok, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Host = "127.0.0.1:3789"
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	alphaTok := h.GetOrIssueBotToken("alpha")
+	cuTok := h.IssueScopedToken(hub.ScopedTokenClaims{BotID: "alpha", TaskID: "tsk_cu", DeviceID: "remote-1", Role: "computer_use"})
+	defer h.RevokeScopedToken(cuTok)
+
+	// 1. Scoped bot alpha can create, read, add members, post, and close its own ripple.
+	crRec := doReq(http.MethodPost, "/api/bots/alpha/ripples", alphaTok, `{"title":"Own","goal":"Work","openStage":false}`)
+	if crRec.Code != http.StatusCreated {
+		t.Fatalf("alpha create own ripple = %d (%s), want 201", crRec.Code, crRec.Body.String())
+	}
+	var alphaRipple state.Ripple
+	if err := json.Unmarshal(crRec.Body.Bytes(), &alphaRipple); err != nil || alphaRipple.ID == "" {
+		t.Fatalf("decode alpha ripple: %v %s", err, crRec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/api/bots/alpha/ripples", alphaTok, ""); rec.Code != http.StatusOK {
+		t.Fatalf("alpha list own ripples = %d, want 200", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/api/ripples/"+alphaRipple.ID, alphaTok, ""); rec.Code != http.StatusOK {
+		t.Fatalf("alpha get own ripple = %d, want 200", rec.Code)
+	}
+	mRec := doReq(http.MethodPost, "/api/ripples/"+alphaRipple.ID+"/members", alphaTok, `{"alias":"w1","role":"worker","brief":"Do slice"}`)
+	if mRec.Code != http.StatusCreated {
+		t.Fatalf("alpha add member = %d (%s), want 201", mRec.Code, mRec.Body.String())
+	}
+	var mDoc struct {
+		Members []state.BotTask `json:"members"`
+	}
+	_ = json.Unmarshal(mRec.Body.Bytes(), &mDoc)
+	if len(mDoc.Members) != 1 {
+		t.Fatalf("expected 1 member, got %d", len(mDoc.Members))
+	}
+
+	// Worker scoped token cannot spoof coordinator authorship on board posts.
+	workerTok := h.IssueScopedToken(hub.ScopedTokenClaims{BotID: "alpha", TaskID: mDoc.Members[0].ID})
+	defer h.RevokeScopedToken(workerTok)
+	wpRec := doReq(http.MethodPost, "/api/ripples/"+alphaRipple.ID+"/posts", workerTok, `{"authorKind":"coordinator","authorAlias":"coordinator","body":"@all spoof attempt"}`)
+	if wpRec.Code != http.StatusCreated {
+		t.Fatalf("worker post = %d (%s), want 201", wpRec.Code, wpRec.Body.String())
+	}
+	var wp state.RipplePost
+	_ = json.Unmarshal(wpRec.Body.Bytes(), &wp)
+	if wp.AuthorKind != state.RippleAuthorWorker || wp.AuthorID != mDoc.Members[0].ID {
+		t.Fatalf("expected forced worker authorship, got kind=%q id=%q", wp.AuthorKind, wp.AuthorID)
+	}
+	for _, m := range wp.Mentions {
+		if m == "all" {
+			t.Fatalf("worker post must not retain @all mention: %+v", wp.Mentions)
+		}
+	}
+
+	// 2. computer_use scoped token is strictly blocked from all ripple routes.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/bots/alpha/ripples", ""},
+		{http.MethodPost, "/api/bots/alpha/ripples", `{"goal":"nope"}`},
+		{http.MethodGet, "/api/ripples/" + alphaRipple.ID, ""},
+		{http.MethodPost, "/api/ripples/" + alphaRipple.ID + "/posts", `{"body":"nope"}`},
+	} {
+		if rec := doReq(tc.method, tc.path, cuTok, tc.body); rec.Code != http.StatusForbidden {
+			t.Fatalf("computer_use %s %s = %d (%s), want 403", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Scoped bot alpha cannot create or mutate ripples belonging to beta or read private secret's ripples.
+	if rec := doReq(http.MethodPost, "/api/bots/beta/ripples", alphaTok, `{"goal":"hijack"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("alpha create beta ripple = %d, want 403", rec.Code)
+	}
+	betaRippleRec := doReq(http.MethodPost, "/api/bots/beta/ripples", "master-secret", `{"title":"Beta","goal":"Work","openStage":false}`)
+	var betaRipple state.Ripple
+	_ = json.Unmarshal(betaRippleRec.Body.Bytes(), &betaRipple)
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPatch, "/api/ripples/" + betaRipple.ID, `{"status":"cancelled"}`},
+		{http.MethodPost, "/api/ripples/" + betaRipple.ID + "/members", `{"alias":"x","brief":"y"}`},
+		{http.MethodPost, "/api/ripples/" + betaRipple.ID + "/posts", `{"body":"pwn"}`},
+		{http.MethodPost, "/api/ripples/" + betaRipple.ID + "/members/x/retire", `{}`},
+		{http.MethodPost, "/api/ripples/" + betaRipple.ID + "/members/x/land", `{}`},
+		{http.MethodPost, "/api/ripples/" + betaRipple.ID + "/members/x/model", `{"model":"m"}`},
+	} {
+		if rec := doReq(tc.method, tc.path, alphaTok, tc.body); rec.Code != http.StatusForbidden {
+			t.Fatalf("alpha %s %s = %d (%s), want 403", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	secretRippleRec := doReq(http.MethodPost, "/api/bots/secret/ripples", "master-secret", `{"title":"Secret","goal":"Private","openStage":false}`)
+	var secretRipple state.Ripple
+	_ = json.Unmarshal(secretRippleRec.Body.Bytes(), &secretRipple)
+	for _, p := range []string{
+		"/api/bots/secret/ripples",
+		"/api/ripples/" + secretRipple.ID,
+		"/api/ripples/" + secretRipple.ID + "/posts",
+	} {
+		if rec := doReq(http.MethodGet, p, alphaTok, ""); rec.Code != http.StatusForbidden {
+			t.Fatalf("alpha GET private %s = %d (%s), want 403", p, rec.Code, rec.Body.String())
+		}
+	}
+}

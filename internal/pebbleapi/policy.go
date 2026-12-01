@@ -54,19 +54,25 @@ func ComputerUseCapabilities() []Capability {
 	}
 }
 
+const ScopedTokenPrefix = "pbl_s_"
+
 // Policy enforces unified role and approval boundaries across MCP and CLI.
 type Policy struct {
 	Role                  string
 	CoordinatorCanApprove bool
 	SelfBotID             string
+	ScopedToken           bool
 }
 
 // PolicyFromEnv constructs a Policy from process environment variables.
 func PolicyFromEnv(selfBotID string) Policy {
+	tok := strings.TrimSpace(config.LookupEnv("PEBBLE_API_TOKEN", "BOT_HUB_API_TOKEN"))
+	taskID := strings.TrimSpace(config.LookupEnv("PEBBLE_TASK_ID", ""))
 	return Policy{
 		Role:                  strings.TrimSpace(config.LookupEnv("PEBBLE_MCP_ROLE", "BOT_HUB_MCP_ROLE")),
 		CoordinatorCanApprove: config.LookupEnv("PEBBLE_COORDINATOR_CAN_APPROVE", "") == "1",
 		SelfBotID:             strings.TrimSpace(selfBotID),
+		ScopedToken:           strings.HasPrefix(tok, ScopedTokenPrefix) || taskID != "",
 	}
 }
 
@@ -76,11 +82,15 @@ func (p Policy) IsComputerUse() bool {
 }
 
 // CanApproveTasks reports whether task approval is permitted under this policy.
-// Admin CLI invocations (empty SelfBotID) are permitted unless restricted by
-// computer_use role; bot invocations require CoordinatorCanApprove=true.
+// Admin CLI invocations (empty SelfBotID and non-scoped token) are permitted
+// unless restricted by computer_use role; bot/scoped invocations require
+// CoordinatorCanApprove=true (and are also re-verified server-side).
 func (p Policy) CanApproveTasks() bool {
 	if p.IsComputerUse() {
 		return false
+	}
+	if p.ScopedToken {
+		return p.CoordinatorCanApprove
 	}
 	if strings.TrimSpace(p.SelfBotID) == "" {
 		return true

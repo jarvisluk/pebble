@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"database/sql"
 	"math"
 	"sort"
 	"strings"
@@ -17,7 +18,7 @@ func (s *Store) rankAndRerank(ctx context.Context, cands map[string]*searchCandi
 
 	var lexList, vecList []*searchCandidate
 	for _, c := range cands {
-		c.accessCount = statsMap[c.item.ID]
+		c.accessCount = statsMap[c.docID]
 		if c.lexScore > 0 {
 			lexList = append(lexList, c)
 		}
@@ -29,39 +30,39 @@ func (s *Store) rankAndRerank(ctx context.Context, cands map[string]*searchCandi
 		if lexList[i].lexScore != lexList[j].lexScore {
 			return lexList[i].lexScore > lexList[j].lexScore
 		}
-		return lexList[i].item.UpdatedAt > lexList[j].item.UpdatedAt
+		return lexList[i].updatedAt > lexList[j].updatedAt
 	})
 	sort.Slice(vecList, func(i, j int) bool {
 		if vecList[i].vecScore != vecList[j].vecScore {
 			return vecList[i].vecScore > vecList[j].vecScore
 		}
-		return vecList[i].item.UpdatedAt > vecList[j].item.UpdatedAt
+		return vecList[i].updatedAt > vecList[j].updatedAt
 	})
 
 	const rrfK = 60.0
 	rrf := make(map[string]float64, len(cands))
 	for i, c := range lexList {
-		rrf[c.item.ID] += 1.0 / (rrfK + float64(i+1))
+		rrf[c.docID] += 1.0 / (rrfK + float64(i+1))
 	}
 	if vecActive {
 		for i, c := range vecList {
-			rrf[c.item.ID] += 1.0 / (rrfK + float64(i+1))
+			rrf[c.docID] += 1.0 / (rrfK + float64(i+1))
 		}
 	}
 
 	now := s.now().UTC()
 	pool := make([]*searchCandidate, 0, len(cands))
 	for _, c := range cands {
-		base := rrf[c.item.ID]
+		base := rrf[c.docID]
 		if !vecActive && c.lexScore > 0 {
 			base *= 1.0 + 0.25*math.Log1p(c.lexScore)
 		}
 		if vecActive && c.vecScore > 0 {
 			base *= 1.0 + 0.15*c.vecScore
 		}
-		recency := recencyFactor(c.item, now)
+		recency := recencyFactorFields(c.pin, c.kind, c.updatedAt, c.createdAt, now)
 		pinBoost := 1.0
-		if c.item.Pin {
+		if c.pin {
 			pinBoost = 1.20
 		}
 		freqBoost := math.Min(1.40, 1.0+0.08*math.Log1p(float64(c.accessCount)))
@@ -73,12 +74,16 @@ func (s *Store) rankAndRerank(ctx context.Context, cands map[string]*searchCandi
 		if pool[i].finalScore != pool[j].finalScore {
 			return pool[i].finalScore > pool[j].finalScore
 		}
-		return pool[i].item.UpdatedAt > pool[j].item.UpdatedAt
+		return pool[i].updatedAt > pool[j].updatedAt
 	})
 
 	if len(pool) <= 1 {
 		return pool
 	}
+	// If any candidate in the MMR pool lacks a vector, load title+body only for those
+	// candidates so lexical n-gram MMR remains exact without hydrating vectors-backed docs.
+	s.hydrateTextForLexicalMMR(ctx, pool)
+
 	const lambda = 0.75
 	maxScore := pool[0].finalScore
 	if maxScore <= 0 {
@@ -121,7 +126,7 @@ func (s *Store) rankAndRerank(ctx context.Context, cands map[string]*searchCandi
 
 func (s *Store) loadAccessCounts(ctx context.Context, cands map[string]*searchCandidate) map[string]int {
 	out := make(map[string]int, len(cands))
-	if s.db == nil || len(cands) == 0 {
+	if s.readerDB() == nil || len(cands) == 0 {
 		return out
 	}
 	placeholders := make([]string, 0, len(cands))
@@ -130,7 +135,7 @@ func (s *Store) loadAccessCounts(ctx context.Context, cands map[string]*searchCa
 		placeholders = append(placeholders, "?")
 		args = append(args, id)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, access_count FROM memory_stats WHERE doc_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	rows, err := s.readerDB().QueryContext(ctx, `SELECT doc_id, access_count FROM memory_stats WHERE doc_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
 	if err != nil {
 		return out
 	}
@@ -146,13 +151,13 @@ func (s *Store) loadAccessCounts(ctx context.Context, cands map[string]*searchCa
 }
 
 func (s *Store) searchSessions(ctx context.Context, opts SearchOpts, query string, limit int) []Item {
-	if s.db == nil || limit <= 0 {
+	if s.readerDB() == nil || limit <= 0 || opts.Scope == ScopeGlobal {
 		return nil
 	}
-	where := []string{"m.text != ''"}
+	where := []string{"m.text != ''", "m.role NOT IN ('internal', 'context_rotation')"}
 	var args []any
 
-	if opts.Scope == ScopeBot && opts.BotID != "" && opts.BotID != "*" {
+	if opts.BotID != "" && opts.BotID != "*" {
 		where = append(where, "m.bot_id = ?")
 		args = append(args, opts.BotID)
 	}
@@ -165,22 +170,31 @@ func (s *Store) searchSessions(ctx context.Context, opts SearchOpts, query strin
 		where = append(where, "m.bot_id NOT IN ("+strings.Join(ph, ",")+")")
 	}
 
-	if triQ := buildTrigramMatchQuery(query); triQ != "" && !hasShortToken(query) {
-		where = append(where, `m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`)
-		args = append(args, triQ)
-	} else {
-		where = append(where, `LOWER(m.text) LIKE ? ESCAPE '\'`)
-		args = append(args, "%"+escapeLike(strings.ToLower(query))+"%")
+	runQuery := func(textCond string, textArg any) (*sql.Rows, error) {
+		w := append(append([]string(nil), where...), textCond)
+		a := append(append([]any(nil), args...), textArg, limit)
+		return s.readerDB().QueryContext(ctx, `
+			SELECT m.msg_uid, m.session_id, m.bot_id, m.role, m.text, m.created_at
+			FROM messages m
+			WHERE `+strings.Join(w, " AND ")+`
+			ORDER BY m.id DESC
+			LIMIT ?
+		`, a...)
 	}
-	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT m.msg_uid, m.session_id, m.bot_id, m.role, m.text, m.created_at
-		FROM messages m
-		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY m.id DESC
-		LIMIT ?
-	`, args...)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	usedFTS := false
+	if triQ := buildTrigramMatchQuery(query); triQ != "" && !hasShortToken(query) {
+		usedFTS = true
+		rows, err = runQuery(`m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`, triQ)
+	}
+	if !usedFTS || err != nil {
+		like := "%" + escapeLike(strings.ToLower(query)) + "%"
+		rows, err = runQuery(`LOWER(m.text) LIKE ? ESCAPE '\'`, like)
+	}
 	if err != nil {
 		return nil
 	}
@@ -216,7 +230,7 @@ func (s *Store) FindSimilar(ctx context.Context, scope, botID, title, text strin
 	if s == nil || s.db == nil {
 		return nil, nil
 	}
-	if _, err := s.SyncFromDisk(ctx); err != nil {
+	if err := s.ensureSynced(ctx); err != nil {
 		return nil, err
 	}
 	if limit <= 0 {
@@ -233,7 +247,7 @@ func (s *Store) FindSimilar(ctx context.Context, scope, botID, title, text strin
 		where = append(where, "bot_id = ?")
 		args = append(args, botID)
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readerDB().QueryContext(ctx, `
 		SELECT `+docSelectCols+`
 		FROM memory_docs
 		WHERE `+strings.Join(where, " AND ")+`
@@ -274,69 +288,57 @@ func (s *Store) FindSimilar(ctx context.Context, scope, botID, title, text strin
 
 func (s *Store) queryCounts(ctx context.Context, scope, botID string, excludedBotIDs []string) (Counts, error) {
 	var c Counts
-	if s.db == nil {
-		return c, nil
-	}
-	where := []string{"1=1"}
-	var args []any
-	if scope == ScopeGlobal {
-		where = append(where, "scope = ?")
-		args = append(args, ScopeGlobal)
-	} else if scope == ScopeBot && botID != "" && botID != "*" {
-		where = append(where, "scope = ? AND bot_id = ?")
-		args = append(args, ScopeBot, botID)
-	}
-	if len(excludedBotIDs) > 0 {
-		ph := make([]string, len(excludedBotIDs))
-		for i, id := range excludedBotIDs {
-			ph[i] = "?"
-			args = append(args, id)
-		}
-		where = append(where, "(scope = 'global' OR bot_id NOT IN ("+strings.Join(ph, ",")+"))")
-	}
-
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT doc_type, scope, status, COUNT(*)
-		FROM memory_docs
-		WHERE `+strings.Join(where, " AND ")+`
-		GROUP BY doc_type, scope, status
-	`, args...)
-	if err != nil {
+	snap, err := s.getOrLoadMetaCache(ctx)
+	if err != nil || snap == nil {
 		return c, err
 	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var docType, sc, st string
-		var n int
-		if rows.Scan(&docType, &sc, &st, &n) != nil {
-			continue
+	var excluded map[string]struct{}
+	if len(excludedBotIDs) > 0 {
+		excluded = make(map[string]struct{}, len(excludedBotIDs))
+		for _, id := range excludedBotIDs {
+			excluded[id] = struct{}{}
 		}
-		switch docType {
-		case DocTypeDaily:
-			c.Daily += n
-		case DocTypeDream:
-			c.Dream += n
-		case DocTypeItem:
-			c.Total += n
-			switch st {
-			case StatusActive:
-				c.Active += n
-			case StatusCandidate:
-				c.Candidate += n
-			case StatusSuperseded:
-				c.Superseded += n
-			case StatusArchived:
-				c.Archived += n
+	}
+	for _, b := range snap.buckets {
+		if scope == ScopeGlobal {
+			if b.scope != ScopeGlobal {
+				continue
 			}
-			if sc == ScopeGlobal {
-				c.Global += n
+		} else if scope == ScopeBot && botID != "" && botID != "*" {
+			if b.scope != ScopeBot || b.botID != botID {
+				continue
+			}
+		}
+		if len(excluded) > 0 && b.scope != ScopeGlobal {
+			if _, skip := excluded[b.botID]; skip {
+				continue
+			}
+		}
+		switch b.docType {
+		case DocTypeDaily:
+			c.Daily += b.count
+		case DocTypeDream:
+			c.Dream += b.count
+		case DocTypeItem:
+			c.Total += b.count
+			switch b.status {
+			case StatusActive:
+				c.Active += b.count
+			case StatusCandidate:
+				c.Candidate += b.count
+			case StatusSuperseded:
+				c.Superseded += b.count
+			case StatusArchived:
+				c.Archived += b.count
+			}
+			if b.scope == ScopeGlobal {
+				c.Global += b.count
 			} else {
-				c.Bot += n
+				c.Bot += b.count
 			}
 		}
 	}
-	return c, rows.Err()
+	return c, nil
 }
 
 func buildDocFilterSQL(alias string, opts SearchOpts) ([]string, []any) {
@@ -405,14 +407,75 @@ func buildDocFilterSQL(alias string, opts SearchOpts) ([]string, []any) {
 			}
 		}
 	}
+	if reqTags := NormalizeTags(opts.Tags); len(reqTags) > 0 {
+		for _, tag := range reqTags {
+			where = append(where, "EXISTS (SELECT 1 FROM json_each("+alias+".tags_json) je WHERE LOWER(LTRIM(TRIM(je.value), '#')) = ?)")
+			args = append(args, strings.ToLower(tag))
+		}
+	}
 	return where, args
 }
 
+func (s *Store) hydrateTextForLexicalMMR(ctx context.Context, pool []*searchCandidate) {
+	rdb := s.readerDB()
+	if rdb == nil || len(pool) <= 1 {
+		return
+	}
+	vecDim := len(pool[0].vec)
+	needLexical := vecDim == 0
+	if !needLexical {
+		for _, c := range pool[1:] {
+			if len(c.vec) != vecDim {
+				needLexical = true
+				break
+			}
+		}
+	}
+	if !needLexical {
+		return
+	}
+	byID := make(map[string]*searchCandidate, len(pool))
+	ph := make([]string, 0, len(pool))
+	args := make([]any, 0, len(pool))
+	for _, c := range pool {
+		if c.item.Title != "" || c.item.Text != "" {
+			continue
+		}
+		if _, dup := byID[c.docID]; dup {
+			continue
+		}
+		byID[c.docID] = c
+		ph = append(ph, "?")
+		args = append(args, c.docID)
+	}
+	if len(args) == 0 {
+		return
+	}
+	rows, err := rdb.QueryContext(ctx, `SELECT doc_id, title, body FROM memory_docs WHERE doc_id IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, title, body string
+		if rows.Scan(&id, &title, &body) == nil {
+			if c, ok := byID[id]; ok {
+				c.item.Title = title
+				c.item.Text = body
+			}
+		}
+	}
+}
+
 func recencyFactor(it Item, now time.Time) float64 {
-	if IsRecencyExempt(it.Pin, it.Kind) {
+	return recencyFactorFields(it.Pin, it.Kind, it.UpdatedAt, it.CreatedAt, now)
+}
+
+func recencyFactorFields(pin bool, kind, updatedAt, createdAt string, now time.Time) float64 {
+	if IsRecencyExempt(pin, kind) {
 		return 1.0
 	}
-	ts, err := time.Parse(time.RFC3339, firstNonEmpty(it.UpdatedAt, it.CreatedAt))
+	ts, err := time.Parse(time.RFC3339, firstNonEmpty(updatedAt, createdAt))
 	if err != nil {
 		return 0.85
 	}
@@ -425,7 +488,16 @@ func recencyFactor(it Item, now time.Time) float64 {
 
 func candidateSimilarity(a, b *searchCandidate) float64 {
 	if len(a.vec) > 0 && len(a.vec) == len(b.vec) {
+		if a.vecNorm > 0 && b.vecNorm > 0 {
+			return math.Max(0, cosineSimilarityWithNorms(a.vec, a.vecNorm, b.vec, b.vecNorm))
+		}
 		return math.Max(0, CosineSimilarity(a.vec, b.vec))
 	}
-	return jaccardSets(textNgrams(a.item.Title+" "+a.item.Text), textNgrams(b.item.Title+" "+b.item.Text))
+	if a.ngrams == nil {
+		a.ngrams = textNgrams(a.item.Title + " " + a.item.Text)
+	}
+	if b.ngrams == nil {
+		b.ngrams = textNgrams(b.item.Title + " " + b.item.Text)
+	}
+	return jaccardSets(a.ngrams, b.ngrams)
 }
