@@ -71,6 +71,7 @@
   2. 隔离打包：`make web && make app-wails APP=<tmp>/Pebble-wails.app`（**严禁覆盖 `bin/Pebble.app`**）；
   3. 后台无焦点启动并截屏：`open -g -n <tmp>/Pebble-wails.app` 配合 `agent-desktop` 截取窗口（或 `./scripts/ui-regress.sh --targets wails --wails-app <tmp>/Pebble-wails.app ...`），重点核对 `/desktop-setup` 引导向导、`DragBar` 与 macOS 红绿灯安全区，以及系统托盘图标状态；
   4. 收尾时**仅终止该临时 Wails 进程**并删除 `<tmp>` 目录。
+- **Windows & Linux 按需 Parallels VM 回归**：涉及 Windows/Linux 跨平台改动、Wails（WebView2 / GTK4+WebKitGTK）桌面壳或 `internal/desktop/` 跨平台捕获链路时，使用 [`scripts/parallels-regress.sh`](../../scripts/parallels-regress.sh)（`make regress-parallels`）按需唤醒宿主机 Parallels VM（默认 `Windows 11` 与 `Pebble Linux`），在 VM 内隔离临时目录与随机端口实测单测、`pebble` 服务、桌面捕获（Windows `fallback-win32`、Linux 原生 X11 `fallback_linux.go` 与虚拟 `Xvfb` `virtual_linux.go`）及 Wails 窗口截屏，并在结束/异常时自动清理临时进程并将 VM 恢复原挂起状态（`suspended`）。
 
 ### macOS 原生端（`apps/apple` UI 改动）
 
