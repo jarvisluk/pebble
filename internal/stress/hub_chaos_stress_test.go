@@ -1,0 +1,449 @@
+package stress
+
+import (
+	"bot-hub/internal/config"
+	"bot-hub/internal/harness"
+	"bot-hub/internal/hub"
+	"bot-hub/internal/state"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestHubMultiBotLaneScopedTokensTasksAndShutdownChaos(t *testing.T) {
+	heavy := isHeavy()
+	botCount := 8
+	turnWorkers := 8
+	tokenWorkers := 8
+	taskWorkers := 6
+	cycleWorkers := 4
+	steadyDur := 1500 * time.Millisecond
+	chaosTail := 250 * time.Millisecond
+	if heavy {
+		botCount = 18
+		turnWorkers = 18
+		tokenWorkers = 16
+		taskWorkers = 12
+		cycleWorkers = 8
+		steadyDur = 3500 * time.Millisecond
+		chaosTail = 400 * time.Millisecond
+	}
+
+	baseGoroutines := goroutineBaseline()
+	memBefore := readMemSnap()
+
+	tmp := t.TempDir()
+	sharedDir := filepath.Join(tmp, "workspaces", "_shared")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.NewStore(filepath.Join(tmp, "state", "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgStore, err := state.NewMessageStore(filepath.Join(tmp, "state", "messages"))
+	if err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+
+	bots := make([]config.BotConfig, 0, botCount)
+	botIDs := make([]string, 0, botCount)
+	for i := range botCount {
+		id := fmt.Sprintf("chaos-bot-%02d", i+1)
+		wsDir := filepath.Join(tmp, "workspaces", id)
+		if err := os.MkdirAll(wsDir, 0o755); err != nil {
+			_ = store.Close()
+			t.Fatal(err)
+		}
+		bots = append(bots, config.BotConfig{
+			ID:        id,
+			Name:      fmt.Sprintf("Chaos Bot %02d", i+1),
+			Workspace: wsDir,
+			Harness:   "stress-mock",
+		})
+		botIDs = append(botIDs, id)
+	}
+
+	var (
+		h                  *hub.Hub
+		cycleRejects       atomic.Int64
+		cycleUnexpectedOK  atomic.Int64
+		cycleRejectLat     = newLatencyRecorder(500)
+	)
+
+	mockH := &stressMockHarness{
+		kind:      "stress-mock",
+		baseDelay: 2 * time.Millisecond,
+		jitter:    4 * time.Millisecond,
+		chunks:    3,
+		tools:     []string{"bash", "read_file"},
+		onTurn: func(ctx context.Context, opts harness.RunOptions) (string, error) {
+			// Intentional synchronous AB-BA cycle trigger: when B receives a prompt with
+			// [CYCLE_BACK:<A>], B synchronously calls MessageBot back to A inside its lane.
+			const marker = "[CYCLE_BACK:"
+			if idx := strings.Index(opts.Prompt, marker); idx >= 0 {
+				rest := opts.Prompt[idx+len(marker):]
+				if end := strings.IndexByte(rest, ']'); end > 0 {
+					target := rest[:end]
+					t0 := time.Now()
+					_, cerr := h.MessageBot(ctx, opts.Bot.ID, target, "cycle rebound", 0)
+					dur := time.Since(t0)
+					if cerr != nil && strings.Contains(cerr.Error(), "cycle detected") {
+						cycleRejects.Add(1)
+						cycleRejectLat.Record(dur)
+						return "cycle-rejected-cleanly", nil
+					}
+					if cerr == nil {
+						cycleUnexpectedOK.Add(1)
+						return "unexpected-cycle-ok", nil
+					}
+					// During shutdown, ctx cancellation or ErrHubClosed is acceptable.
+					return "cycle-aborted-on-close", nil
+				}
+			}
+			return "", nil
+		},
+	}
+
+	reg := harness.NewRegistry()
+	reg.Register(mockH)
+	cfg := &config.HubConfig{
+		ProjectRoot: tmp,
+		SharedDir:   sharedDir,
+		StateFile:   filepath.Join(tmp, "state", "hub.db"),
+		MessagesDir: filepath.Join(tmp, "state", "messages"),
+		Bots:        bots,
+	}
+	h = hub.New(cfg, store, msgStore, reg)
+
+	// Drain hub SSE events with one subscriber to also exercise broadcast under chaos.
+	subID, subCh := h.Subscribe()
+	var subEvents atomic.Int64
+	subDone := make(chan struct{})
+	go func() {
+		defer close(subDone)
+		for range subCh {
+			subEvents.Add(1)
+		}
+	}()
+
+	var (
+		closing        atomic.Bool
+		turnLat        = newLatencyRecorder(2000)
+		tokenOps       atomic.Int64
+		tokenBadClaims atomic.Int64
+		turnsOK        atomic.Int64
+		turnsAsyncOK   atomic.Int64
+		turnsErrPre    atomic.Int64
+		turnsErrClose  atomic.Int64
+		botMsgOK       atomic.Int64
+		tasksSpawned   atomic.Int64
+		tasksSent      atomic.Int64
+		tasksCancelled atomic.Int64
+		taskErrPre     atomic.Int64
+		unexpectedMu   sync.Mutex
+		unexpectedErrs []string
+	)
+
+	recordUnexpected := func(where string, err error) {
+		if err == nil {
+			return
+		}
+		if closing.Load() || errors.Is(err, hub.ErrHubClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			turnsErrClose.Add(1)
+			return
+		}
+		unexpectedMu.Lock()
+		if len(unexpectedErrs) < 12 {
+			unexpectedErrs = append(unexpectedErrs, fmt.Sprintf("%s: %v", where, err))
+		}
+		unexpectedMu.Unlock()
+	}
+
+	stormCtx, cancelStorm := context.WithCancel(context.Background())
+	defer cancelStorm()
+
+	var wg sync.WaitGroup
+	stormStart := time.Now()
+
+	// 1. User turns storm (Send + SendAsync across all bots).
+	for w := range turnWorkers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(uint64(worker+1)*1009, uint64(worker+5)*4999))
+			for iter := 0; stormCtx.Err() == nil; iter++ {
+				botID := botIDs[(worker+iter)%len(botIDs)]
+				if iter%4 == 0 {
+					_, err := h.SendAsync(botID, fmt.Sprintf("async turn w=%d i=%d", worker, iter), hub.SendOptions{Source: "stress"})
+					if err == nil {
+						turnsAsyncOK.Add(1)
+					} else if !errors.Is(err, hub.ErrBotQueueFull) && !errors.Is(err, hub.ErrHubClosed) {
+						if !closing.Load() {
+							turnsErrPre.Add(1)
+							recordUnexpected("SendAsync", err)
+						}
+					}
+					continue
+				}
+
+				tctx, tcancel := context.WithTimeout(stormCtx, 4*time.Second)
+				t0 := time.Now()
+				res, err := h.Send(tctx, botID, fmt.Sprintf("sync turn w=%d i=%d", worker, iter), hub.SendOptions{Source: "stress"})
+				dur := time.Since(t0)
+				tcancel()
+				if err != nil {
+					if !closing.Load() && !errors.Is(err, hub.ErrHubClosed) && !errors.Is(err, context.Canceled) {
+						turnsErrPre.Add(1)
+						recordUnexpected("Send", err)
+					}
+				} else if res != nil {
+					turnsOK.Add(1)
+					turnLat.Record(dur)
+				}
+				if rng.IntN(8) == 0 {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}(w)
+	}
+
+	// 2. Bot-to-bot MessageBot storm including intentional AB-BA synchronous cycles!
+	for w := range cycleWorkers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for iter := 0; stormCtx.Err() == nil; iter++ {
+				fromBot := botIDs[(worker*2)%len(botIDs)]
+				toBot := botIDs[(worker*2+1)%len(botIDs)]
+				tctx, tcancel := context.WithTimeout(stormCtx, 4*time.Second)
+				if iter%2 == 0 {
+					// Intentional AB-BA cycle: fromBot -> toBot -> fromBot.
+					prompt := fmt.Sprintf("check cycle [CYCLE_BACK:%s] iter=%d", fromBot, iter)
+					_, err := h.MessageBot(tctx, fromBot, toBot, prompt, 0)
+					if err != nil && !strings.Contains(err.Error(), "cycle detected") {
+						recordUnexpected("MessageBot(cycle)", err)
+					}
+				} else {
+					// Normal bot-to-bot exchange.
+					_, err := h.MessageBot(tctx, fromBot, toBot, fmt.Sprintf("collab ping %d", iter), 0)
+					if err != nil {
+						if !strings.Contains(err.Error(), "cycle detected") {
+							recordUnexpected("MessageBot(normal)", err)
+						} else {
+							cycleRejects.Add(1)
+						}
+					} else {
+						botMsgOK.Add(1)
+					}
+				}
+				tcancel()
+			}
+		}(w)
+	}
+
+	// 3. Task Spawn + SendToTask + CancelTask race storm.
+	for w := range taskWorkers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(uint64(worker+31)*8191, uint64(worker+7)*27449))
+			for iter := 0; stormCtx.Err() == nil; iter++ {
+				botID := botIDs[(worker+iter)%len(botIDs)]
+				task, err := h.SpawnTask(stormCtx, hub.TaskSpawnRequest{
+					BotID:    botID,
+					Kind:     state.TaskKindWorker,
+					Title:    fmt.Sprintf("ChaosTask w%d-%d", worker, iter),
+					Prompt:   fmt.Sprintf("execute worker task %d-%d", worker, iter),
+					Delivery: state.TaskDeliverySilent,
+				})
+				if err != nil {
+					if !closing.Load() && !errors.Is(err, hub.ErrHubClosed) {
+						taskErrPre.Add(1)
+						recordUnexpected("SpawnTask", err)
+					}
+					continue
+				}
+				tasksSpawned.Add(1)
+
+				// Exercise both ordered SendToTask -> CancelTask (confirming follow-up queuing
+				// / reactivation) AND simultaneous SendToTask vs CancelTask races!
+				if iter%2 == 1 {
+					if _, serr := h.SendToTask(stormCtx, task.ID, "follow-up ordered"); serr == nil {
+						tasksSent.Add(1)
+					}
+					if _, cerr := h.CancelTask(task.ID); cerr == nil {
+						tasksCancelled.Add(1)
+					}
+					continue
+				}
+				sendDelay := time.Duration(rng.IntN(2)) * time.Millisecond
+				cancelDelay := time.Duration(2+rng.IntN(6)) * time.Millisecond
+				if iter%4 == 0 {
+					sendDelay = 0
+					cancelDelay = 0
+				}
+				var raceWG sync.WaitGroup
+				raceWG.Add(2)
+				go func(tid string, d time.Duration) {
+					defer raceWG.Done()
+					if d > 0 {
+						time.Sleep(d)
+					}
+					if _, serr := h.SendToTask(stormCtx, tid, "follow-up race"); serr == nil {
+						tasksSent.Add(1)
+					}
+				}(task.ID, sendDelay)
+				go func(tid string, d time.Duration) {
+					defer raceWG.Done()
+					if d > 0 {
+						time.Sleep(d)
+					}
+					if _, cerr := h.CancelTask(tid); cerr == nil {
+						tasksCancelled.Add(1)
+					}
+				}(task.ID, cancelDelay)
+				raceWG.Wait()
+			}
+		}(w)
+	}
+
+	// 4. Scoped token storm: Issue + Lookup + Revoke + GetOrIssueBotToken + RotateBotToken + expiry pruning.
+	for w := range tokenWorkers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for iter := 0; stormCtx.Err() == nil; iter++ {
+				botID := botIDs[(worker+iter)%len(botIDs)]
+				ttl := 5 * time.Minute
+				if iter%16 == 0 {
+					// Already-expired token to exercise pruning path under contention.
+					ttl = -time.Millisecond
+				}
+				tok := h.IssueScopedToken(hub.ScopedTokenClaims{
+					BotID:     botID,
+					TaskID:    fmt.Sprintf("tsk_%d_%d", worker, iter),
+					Role:      "",
+					ExpiresAt: time.Now().Add(ttl),
+				})
+				tokenOps.Add(1)
+
+				claims, ok := h.LookupScopedToken(tok)
+				tokenOps.Add(1)
+				if ttl > 0 {
+					if !ok || claims.BotID != botID {
+						tokenBadClaims.Add(1)
+					}
+				} else if ok {
+					tokenBadClaims.Add(1)
+				}
+
+				h.RevokeScopedToken(tok)
+				tokenOps.Add(1)
+				if _, stillOK := h.LookupScopedToken(tok); stillOK {
+					tokenBadClaims.Add(1)
+				}
+				tokenOps.Add(1)
+
+				if iter%10 == 0 {
+					btok := h.GetOrIssueBotToken(botID)
+					if c, ok := h.LookupScopedToken(btok); ok && c.BotID != botID {
+						tokenBadClaims.Add(1)
+					}
+					tokenOps.Add(2)
+				}
+				if iter%25 == 0 {
+					_ = h.RotateBotToken(botID)
+					tokenOps.Add(1)
+				}
+			}
+		}(w)
+	}
+
+	// Let steady-state storm run, then trigger Hub.Close() WHILE all traffic is still active!
+	time.Sleep(steadyDur)
+	steadyElapsed := time.Since(stormStart)
+	steadyTurns := turnsOK.Load() + turnsAsyncOK.Load()
+	steadyTokens := tokenOps.Load()
+
+	// Brief chaos tail, then trigger Hub.Close() under full in-flight load.
+	time.Sleep(chaosTail)
+	closing.Store(true)
+	closeStart := time.Now()
+	closeDone := make(chan struct{})
+	go func() {
+		h.Close()
+		close(closeDone)
+	}()
+
+	// Keep workers firing briefly into closing Hub, then cancel stormCtx so callers stop looping.
+	time.Sleep(80 * time.Millisecond)
+	cancelStorm()
+
+	var closeDur time.Duration
+	select {
+	case <-closeDone:
+		closeDur = time.Since(closeStart)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Hub.Close() deadlocked / exceeded 10s under active load!")
+	}
+
+	workersDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(workersDone)
+	}()
+	select {
+	case <-workersDone:
+	case <-time.After(8 * time.Second):
+		t.Fatal("storm workers did not unblock after Hub.Close()")
+	}
+
+	h.Unsubscribe(subID)
+	<-subDone
+
+	finalGoroutines, goroutineDelta := waitGoroutinesSettle(baseGoroutines, 6, 3*time.Second)
+	memAfter := readMemSnap()
+
+	t.Logf("[Hub Chaos Stress] heavy=%v bots=%d steady=%s", heavy, botCount, steadyElapsed.Round(time.Millisecond))
+	t.Logf("  Turns: syncOK=%d asyncOK=%d botMsgOK=%d (%.1f turns/s) mockCompleted=%d mockCancelled=%d | syncTurnLat: %s",
+		turnsOK.Load(), turnsAsyncOK.Load(), botMsgOK.Load(),
+		float64(steadyTurns)/steadyElapsed.Seconds(), mockH.completed.Load(), mockH.cancelled.Load(), turnLat.Summary())
+	t.Logf("  Cycles: rejected=%d unexpectedOK=%d rejectLat: %s",
+		cycleRejects.Load(), cycleUnexpectedOK.Load(), cycleRejectLat.Summary())
+	t.Logf("  Tasks: spawned=%d followUpsSent=%d cancelled=%d | ScopedTokens: %d ops (%.0f ops/s) badClaims=%d | SSE events=%d",
+		tasksSpawned.Load(), tasksSent.Load(), tasksCancelled.Load(),
+		tokenOps.Load(), float64(steadyTokens)/steadyElapsed.Seconds(), tokenBadClaims.Load(), subEvents.Load())
+	t.Logf("  Shutdown-Under-Load: Hub.Close()=%s | preCloseErrs(turns=%d,tasks=%d) closeErrs=%d | goroutines: base=%d final=%d delta=%+d | heap=%s->%s (totalAlloc +%s)",
+		closeDur.Round(time.Millisecond), turnsErrPre.Load(), taskErrPre.Load(), turnsErrClose.Load(),
+		baseGoroutines, finalGoroutines, goroutineDelta,
+		formatMB(memBefore.HeapAlloc), formatMB(memAfter.HeapAlloc), formatMB(memAfter.TotalAlloc-memBefore.TotalAlloc))
+
+	if cycleUnexpectedOK.Load() > 0 {
+		t.Errorf("AB-BA cycle was NOT rejected %d times", cycleUnexpectedOK.Load())
+	}
+	if cycleRejects.Load() == 0 {
+		t.Errorf("expected AB-BA cycles to be triggered and rejected, got 0")
+	}
+	if tokenBadClaims.Load() > 0 {
+		t.Errorf("scoped token claim/revocation violation count = %d, want 0", tokenBadClaims.Load())
+	}
+	if len(unexpectedErrs) > 0 {
+		t.Errorf("unexpected pre-close errors: %s", strings.Join(unexpectedErrs, " | "))
+	}
+	if closeDur >= 5*time.Second {
+		t.Errorf("Hub.Close() under load took %s (>= 5s)", closeDur)
+	}
+	if goroutineDelta > 10 {
+		t.Errorf("goroutine leak suspected after Hub.Close(): base=%d final=%d delta=%+d", baseGoroutines, finalGoroutines, goroutineDelta)
+	}
+}
