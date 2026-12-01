@@ -66,11 +66,13 @@ internal suspend fun PebbleStore.loadCollabMessagesImpl(botId: String, peerId: S
 }
 
 internal suspend fun PebbleStore.fetchMediaBytesImpl(path: String): ByteArray {
-    val key = "$baseURL$path"
+    val client = api
+    val target = client.resolveRequestTarget(path, requireSameOrigin = true)
+    val key = target.url
     synchronized(mediaCache) {
         mediaCache[key]?.let { return it }
     }
-    val bytes = api.rawBytes(path)
+    val bytes = client.rawBytes(target.url, requireSameOrigin = true)
     val maxEntries = 64
     val maxBytes = 32L * 1024L * 1024L
     synchronized(mediaCache) {

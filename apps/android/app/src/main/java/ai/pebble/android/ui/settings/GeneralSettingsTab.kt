@@ -300,9 +300,7 @@ fun GeneralSettingsTab(store: PebbleStore) {
                             .fillMaxWidth()
                             .clip(PebbleDimens.rowShape)
                             .clickable {
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(latest.url)))
-                                }
+                                ai.pebble.android.data.openExternalHttpUrl(context, latest.url)
                             }
                             .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -448,9 +446,7 @@ fun GeneralSettingsTab(store: PebbleStore) {
                     .fillMaxWidth()
                     .clip(PebbleDimens.rowShape)
                     .clickable {
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/jarvisluk/pebble")))
-                        }
+                        ai.pebble.android.data.openExternalHttpUrl(context, "https://github.com/jarvisluk/pebble")
                     }
                     .padding(vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,

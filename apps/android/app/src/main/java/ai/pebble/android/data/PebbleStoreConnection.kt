@@ -186,19 +186,54 @@ internal suspend fun PebbleStore.resumeImpl() {
     if (baseURL.isEmpty()) return
     val url = baseURL
     val tok = authToken
+    val seq = connSeq
     try {
-        val d = api.call<BotsResp>("/api/bots")
+        val client = ApiClient(url, tok)
+        val d = client.call<BotsResp>("/api/bots")
+        if (seq != connSeq) return
         serverInfo = d.server
-        bots = d.bots.orEmpty()
+        val botList = d.bots.orEmpty()
+        bots = botList
         startStream(url, tok)
         activeChat?.let { bid ->
-            val m = api.call<MessagesResp>("/api/bots/${encodeURIComponent(bid)}/messages?limit=200")
+            val m = client.call<MessagesResp>("/api/bots/${encodeURIComponent(bid)}/messages?limit=200")
+            if (seq != connSeq) return
             val list = m.messages.orEmpty()
             msgs[bid] = list
             pickLastPreviewMessage(list)?.let { last[bid] = it }
         }
+        for (b in botList) {
+            scope.launch {
+                runCatching { client.call<TasksResp>("/api/bots/${encodeURIComponent(b.id)}/tasks?limit=50") }
+                    .getOrNull()?.tasks?.let { t ->
+                        if (seq == connSeq) tasks[b.id] = t
+                    }
+            }
+            if (b.id != activeChat) {
+                scope.launch {
+                    runCatching { client.call<MessagesResp>("/api/bots/${encodeURIComponent(b.id)}/messages?limit=10") }
+                        .getOrNull()?.messages?.let { pickLastPreviewMessage(it) }?.let { m ->
+                            if (seq == connSeq) last[b.id] = m
+                        }
+                }
+            }
+        }
+        scope.launch { runCatching { client.call<ApprovalsResp>("/api/approvals") }.getOrNull()?.items?.let { if (seq == connSeq) approvals = it } }
+        scope.launch { runCatching { client.call<QuestionsResp>("/api/questions") }.getOrNull()?.items?.let { if (seq == connSeq) questions = it } }
+        scope.launch { runCatching { client.call<TakeoversResp>("/api/desktop/takeovers") }.getOrNull()?.items?.let { if (seq == connSeq) takeovers = it } }
+        scope.launch { runCatching { client.call<NodesResp>("/api/nodes") }.getOrNull()?.nodes?.let { if (seq == connSeq) nodes = it } }
+        scope.launch {
+            runCatching { client.call<TargetsResp>("/api/desktop/targets") }.getOrNull()?.let { t ->
+                if (seq == connSeq) {
+                    desktopTargets = t.targets.orEmpty()
+                    t.activeTarget?.let { activeDesktopTarget = it }
+                }
+            }
+        }
     } catch (_: Throwable) {
-        connectProfile(cur)
+        if (seq == connSeq) {
+            connectProfile(cur)
+        }
     }
 }
 

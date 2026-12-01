@@ -550,8 +550,12 @@ private fun FileAttachmentRow(
                         try {
                             val data = store.fetchMediaBytes(file.url)
                             val uri = withContext(Dispatchers.IO) {
-                                val dir = File(context.cacheDir, "pebble-files-${file.id}").apply { mkdirs() }
-                                val safeName = File(displayName).name.ifEmpty { file.id }
+                                val rootDir = File(context.cacheDir, "pebble-files")
+                                val dir = File(rootDir, ai.pebble.android.data.sanitizeTempFileName(file.id, "media")).apply { mkdirs() }
+                                val safeName = ai.pebble.android.data.sanitizeTempFileName(
+                                    displayName,
+                                    ai.pebble.android.data.sanitizeTempFileName(file.id, "file"),
+                                )
                                 val dst = File(dir, safeName)
                                 dst.writeBytes(data)
                                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dst)

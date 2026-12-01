@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <cache-path name="pebble_cache" path="." />
-    <files-path name="pebble_files" path="." />
+    <cache-path name="pebble_shared_files" path="pebble-files/" />
 </paths>

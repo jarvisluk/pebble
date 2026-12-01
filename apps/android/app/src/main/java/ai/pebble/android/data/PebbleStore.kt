@@ -1,6 +1,7 @@
 package ai.pebble.android.data
 
 import android.content.Context
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -9,6 +10,7 @@ import androidx.compose.runtime.setValue
 import ai.pebble.android.i18n.L
 import ai.pebble.android.notify.BotActivityService
 import ai.pebble.android.notify.NotificationHelper
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -20,7 +22,10 @@ class PebbleStore(context: Context) {
     internal val appContext = context.applicationContext
     internal val prefs = appContext.getSharedPreferences("pebble_prefs", Context.MODE_PRIVATE)
     private val secureStore = SecureStore(appContext)
-    internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, err ->
+        runCatching { Log.e("PebbleStore", "Unhandled coroutine exception", err) }
+    }
+    internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + scopeExceptionHandler)
     internal val stream = EventStream()
     internal val mediaCache = LinkedHashMap<String, ByteArray>(64, 0.75f, true)
     internal var mediaCacheBytes = 0L
@@ -223,8 +228,10 @@ class PebbleStore(context: Context) {
         activeServerId = target?.id
         if (tsBound) {
             scope.launch {
-                PebbleTunnel.tailscaleStart(appContext, controlUrl = tsControlUrl)
-                refreshMobileTailscale(includePeers = true)
+                runCatching {
+                    PebbleTunnel.tailscaleStart(appContext, controlUrl = tsControlUrl)
+                    refreshMobileTailscale(includePeers = true)
+                }
             }
         }
         if (target != null) {
@@ -581,13 +588,13 @@ class PebbleStore(context: Context) {
     suspend fun refreshTailcat() = refreshTailcatImpl()
     suspend fun revealTailcatToken() : String = revealTailcatTokenImpl()
     suspend fun setTailcat(body: Map<String, Any?>) : TailcatStatus = setTailcatImpl(body)
-    suspend fun fetchTailcatQR() : ByteArray = api.rawBytes("/api/tailcat/qr.png")
+    suspend fun fetchTailcatQR(): ByteArray = fetchTailcatQRImpl()
 
-    suspend fun refreshHostTailscale() = fetchTailcatQRImpl()
-    suspend fun setHostTailscale(body: Map<String, Any?>) : HostTailscaleStatus = setHostTailscaleImpl(body)
-    suspend fun fetchHostTailscaleQR() : ByteArray = api.rawBytes("/api/tailscale/qr.png")
+    suspend fun refreshHostTailscale() = refreshHostTailscaleImpl()
+    suspend fun setHostTailscale(body: Map<String, Any?>): HostTailscaleStatus = setHostTailscaleImpl(body)
+    suspend fun fetchHostTailscaleQR(): ByteArray = fetchHostTailscaleQRImpl()
 
-    suspend fun refreshMobileTailscale(includePeers: Boolean = true) = fetchHostTailscaleQRImpl()
+    suspend fun refreshMobileTailscale(includePeers: Boolean = true) = refreshMobileTailscaleImpl(includePeers)
     suspend fun bindTailscale(authKey: String = "", controlUrl: String = "") = bindTailscaleImpl(authKey, controlUrl)
     suspend fun logoutTailscale() = logoutTailscaleImpl()
     suspend fun refreshDesktopTargets() : List<DesktopTarget> = refreshDesktopTargetsImpl()

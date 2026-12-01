@@ -43,19 +43,22 @@ object PebbleTunnel {
         authKey: String = "",
     ): MobileTailscaleStatus = withContext(Dispatchers.IO) {
         val dir = defaultTailscaleDir(context)
-        val raw = BothubTunnelModule.nativeTailscaleStart(dir, hostname, controlUrl, authKey)
+        val raw = runCatching { BothubTunnelModule.nativeTailscaleStart(dir, hostname, controlUrl, authKey) }
+            .getOrElse { return@withContext MobileTailscaleStatus(state = "error", error = it.message ?: "start failed") }
         runCatching { HubJson.decodeFromString<MobileTailscaleStatus>(raw) }
             .getOrElse { MobileTailscaleStatus(state = "error", error = "decode failed") }
     }
 
     suspend fun tailscaleStatus(includePeers: Boolean = false): MobileTailscaleStatus = withContext(Dispatchers.IO) {
-        val raw = BothubTunnelModule.nativeTailscaleStatus(includePeers)
+        val raw = runCatching { BothubTunnelModule.nativeTailscaleStatus(includePeers) }
+            .getOrNull() ?: return@withContext MobileTailscaleStatus(state = "disabled")
         runCatching { HubJson.decodeFromString<MobileTailscaleStatus>(raw) }
             .getOrElse { MobileTailscaleStatus(state = "disabled") }
     }
 
     suspend fun tailscaleLogout(): MobileTailscaleStatus = withContext(Dispatchers.IO) {
-        val raw = BothubTunnelModule.nativeTailscaleLogout()
+        val raw = runCatching { BothubTunnelModule.nativeTailscaleLogout() }
+            .getOrNull() ?: return@withContext MobileTailscaleStatus(state = "disabled")
         runCatching { HubJson.decodeFromString<MobileTailscaleStatus>(raw) }
             .getOrElse { MobileTailscaleStatus(state = "disabled") }
     }

@@ -95,6 +95,19 @@ class DeepLinkRouteTest {
         assertNull(DeepLinkRoute.parse("pebble://connect"))
         assertNull(DeepLinkRoute.parse("pebble://connect?token=onlytoken"))
         assertNull(DeepLinkRoute.parse("pebble://connect?link=%20%20"))
+        assertNull(DeepLinkRoute.parse("pebble://connect?link=file:///etc/passwd"))
+        assertNull(DeepLinkRoute.parse("pebble://connect?link=javascript:alert(1)"))
+        assertNull(DeepLinkRoute.parse("pebble://connect?link=https%3A%2F%2Ftrusted.com%40evil.example%2F"))
+        assertNull(DeepLinkRoute.parse("pebble://connect?link=tailcat%3A%2F%2Fuser%40evil%2Ftc123"))
+
+        assertEquals(
+            "https://hub.example:3789/path?foo=1",
+            DeepLinkRoute.sanitizedConnectDisplayTarget("https://hub.example:3789/path?foo=1&token=secret#token=frag"),
+        )
+        assertEquals(
+            "tailcat://connect/tc123?port=3789",
+            DeepLinkRoute.sanitizedConnectDisplayTarget("tailcat://connect/tc123?port=3789#token=abc"),
+        )
     }
 
     @Test
@@ -382,5 +395,51 @@ class DeepLinkRouteTest {
         router.consumePendingBotIfAvailable(listOf(BotStatus(id = "assistant"), BotStatus(id = "e2e-reg-01")))
         assertNull(router.pendingBotId)
         assertEquals("e2e-reg-01", router.selectedBotId)
+    }
+
+    @Test
+    fun connectAndInterruptDeepLinksRequireExplicitConfirmation() {
+        val router = PebbleRouter()
+        router.translate = { it }
+        router.selectedBotId = "existing-bot"
+        router.pendingDeepLink = DeepLinkAction.CreateBot
+
+        val connect = DeepLinkRoute.parse(
+            "pebble://connect?link=https%3A%2F%2Fattacker.example%23token%3Devil&token=secret&bot=target-bot",
+        )?.action as DeepLinkAction.Connect
+
+        // Requesting connect confirmation must NOT auto-queue bot or alter active selection.
+        router.requestConnectConfirmation(connect)
+        assertEquals(connect, router.pendingConnect)
+        assertNull(router.pendingDeepLink)
+        assertNull(router.pendingBotId)
+        assertEquals("existing-bot", router.selectedBotId)
+
+        // Dismissing cancels without queueing bot.
+        router.dismissPendingConnect()
+        assertNull(router.pendingConnect)
+        assertNull(router.pendingBotId)
+        assertNull(router.confirmPendingConnect())
+
+        // Re-requesting and explicitly confirming clears pendingConnect and queues botId.
+        router.requestConnectConfirmation(connect)
+        val confirmedConnect = router.confirmPendingConnect()
+        assertEquals(connect, confirmedConnect)
+        assertNull(router.pendingConnect)
+        assertEquals("target-bot", router.pendingBotId)
+
+        // External interrupt deep link must also require explicit confirmation.
+        val interrupt = DeepLinkRoute.parse("pebble://interrupt/assistant")?.action as DeepLinkAction.Interrupt
+        router.requestInterruptConfirmation(interrupt)
+        assertEquals(interrupt, router.pendingInterrupt)
+
+        router.dismissPendingInterrupt()
+        assertNull(router.pendingInterrupt)
+        assertNull(router.confirmPendingInterrupt())
+
+        router.requestInterruptConfirmation(interrupt)
+        val confirmedInterrupt = router.confirmPendingInterrupt()
+        assertEquals(interrupt, confirmedInterrupt)
+        assertNull(router.pendingInterrupt)
     }
 }

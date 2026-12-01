@@ -111,6 +111,9 @@ fun CreateBotSheet(
 
     LaunchedEffect(Unit) {
         if (store.settings == null) runCatching { store.loadSettings() }
+    }
+
+    LaunchedEffect(harnesses, store.settings?.defaultHarness, store.settings?.defaultPermissionMode) {
         if (!harnessTouched) {
             val preferred = store.settings?.defaultHarness.orEmpty()
             harness = if (preferred.isNotEmpty() && harnesses.any { it.id == preferred }) {

@@ -260,7 +260,7 @@ fun DesktopScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            scope.launch { store.reportViewerFocus(clientId = viewerClientId, clear = true) }
+            store.scope.launch { store.reportViewerFocus(clientId = viewerClientId, clear = true) }
         }
     }
 

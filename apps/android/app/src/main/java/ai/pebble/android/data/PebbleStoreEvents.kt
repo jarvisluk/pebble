@@ -8,20 +8,28 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 
 internal fun PebbleStore.startStreamImpl(url: String, tok: String) {
+    val seq = connSeq
     stream.start(
         scope = scope,
         base = url,
         token = tok,
-        onStatus = { ok -> online = ok },
+        onStatus = { ok ->
+            if (seq != connSeq) return@start
+            online = ok
+        },
         onUnauthorized = {
+            if (seq != connSeq) return@start
             connState = ConnState.UNAUTHORIZED
             connError = L.t("needsToken")
         },
-        onEvent = { type, payload -> handleEvent(type, payload, url, tok) },
+        onEvent = { type, payload ->
+            if (seq != connSeq) return@start
+            handleEvent(type, payload, url, tok, seq)
+        },
     )
 }
 
-private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, tok: String) {
+private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, tok: String, seq: Int) {
     when (type) {
         "message" -> {
             val bid = p["botId"]?.asDisplayString() ?: return
@@ -165,7 +173,7 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
             val bid = p["botId"]?.asDisplayString() ?: return
             scope.launch {
                 runCatching { ApiClient(url, tok).call<RoutinesResp>("/api/bots/${encodeURIComponent(bid)}/routines") }
-                    .getOrNull()?.routines?.let { routines[bid] = it }
+                    .getOrNull()?.routines?.let { if (seq == connSeq) routines[bid] = it }
             }
         }
         "task_created" -> {
@@ -205,7 +213,9 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
             upsertCacheProbeJob(job)
             if (job.isTerminal) {
                 scope.launch {
-                    runCatching { loadCacheWindows() }
+                    if (seq == connSeq) {
+                        runCatching { loadCacheWindows() }
+                    }
                 }
             }
         }

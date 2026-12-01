@@ -1,6 +1,7 @@
 package ai.pebble.android.ui.nav
 
 import ai.pebble.android.ui.settings.SettingsTab
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 
@@ -88,7 +89,7 @@ data class DeepLinkRoute(
             val action: DeepLinkAction = when (host) {
                 "connect" -> {
                     val link = query["link"]?.trim().orEmpty()
-                    if (link.isEmpty()) return null
+                    if (link.isEmpty() || !isAllowedConnectLink(link)) return null
                     val token = query["token"]?.trim().orEmpty()
                     val botId = query["bot"]?.trim()?.takeIf { it.isNotEmpty() }
                     DeepLinkAction.Connect(link = link, token = token, botId = botId)
@@ -130,6 +131,40 @@ data class DeepLinkRoute(
                 theme = theme,
                 lang = lang,
             )
+        }
+
+        fun isAllowedConnectLink(raw: String): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.isISOControl() || it.isWhitespace() }) return false
+            val withoutFragment = trimmed.substringBefore('#')
+            val lower = withoutFragment.lowercase(Locale.ROOT)
+            return when {
+                lower.startsWith("http://") || lower.startsWith("https://") -> {
+                    val parsed = withoutFragment.toHttpUrlOrNull() ?: return false
+                    parsed.host.isNotBlank() && parsed.username.isEmpty() && parsed.password.isEmpty()
+                }
+                lower.startsWith("tailcat://") || lower.startsWith("tailscale://") -> {
+                    val rest = withoutFragment.substringAfter("://")
+                    val authority = rest.substringBefore('/').substringBefore('?')
+                    authority.isNotBlank() && !authority.contains('@')
+                }
+                else -> false
+            }
+        }
+
+        fun sanitizedConnectDisplayTarget(raw: String): String {
+            val noFragment = raw.trim().substringBefore('#').trim()
+            val qIdx = noFragment.indexOf('?')
+            if (qIdx < 0) return noFragment
+            val basePart = noFragment.substring(0, qIdx)
+            val keptParams = noFragment.substring(qIdx + 1)
+                .split('&')
+                .filter { part ->
+                    if (part.isEmpty()) return@filter false
+                    val key = percentDecode(part.substringBefore('=')).trim().lowercase(Locale.ROOT)
+                    key != "token"
+                }
+            return if (keptParams.isEmpty()) basePart else "$basePart?${keptParams.joinToString("&")}"
         }
 
         internal fun parseQuery(rawQuery: String): Map<String, String> {

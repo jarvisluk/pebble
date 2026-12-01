@@ -13,6 +13,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import okhttp3.Call
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -151,6 +153,29 @@ object SharedHttp {
         .build()
 }
 
+internal fun sanitizeTempFileName(raw: String?, fallback: String = "file"): String {
+    val base = raw.orEmpty()
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .replace('\u0000', '_')
+        .trim()
+    if (base.isEmpty() || base == "." || base == ".." || base.all { it == '.' }) {
+        val fb = fallback
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace('\u0000', '_')
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trim()
+        return if (fb.isEmpty() || fb == "." || fb == ".." || fb.all { it == '.' }) "file" else fb
+    }
+    return base.replace('/', '_').replace('\\', '_')
+}
+
+internal data class ResolvedRequestTarget(
+    val url: String,
+    val attachAuth: Boolean,
+)
+
 class ApiClient(
     val base: String,
     val token: String,
@@ -161,6 +186,65 @@ class ApiClient(
                 .header("X-Pebble-Protocol", CLIENT_PROTOCOL.toString())
                 .header("X-Pebble-Client", "android")
                 .header("X-Pebble-Version", BuildConfig.VERSION_NAME)
+
+        internal fun isSameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
+            a.scheme == b.scheme && a.host == b.host && a.port == b.port
+    }
+
+    internal fun resolveRequestTarget(path: String, requireSameOrigin: Boolean = false): ResolvedRequestTarget {
+        val trimmedBase = base.trim().trimEnd('/')
+        if (trimmedBase.isEmpty()) throw HubException(L.t("enterValidAddr"))
+        val baseHttp = trimmedBase.toHttpUrlOrNull() ?: throw HubException(L.t("enterValidAddr"))
+        val trimmedPath = path.trim()
+        if (trimmedPath.isEmpty()) throw HubException(L.t("enterValidAddr"))
+
+        val lower = trimmedPath.lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            val targetHttp = trimmedPath.toHttpUrlOrNull() ?: throw HubException(L.t("enterValidAddr"))
+            val sameOrigin = isSameOrigin(baseHttp, targetHttp)
+            if (requireSameOrigin && !sameOrigin) {
+                throw HubException("Cross-origin URL rejected", status = 403, code = "cross_origin_rejected")
+            }
+            return ResolvedRequestTarget(url = targetHttp.toString(), attachAuth = sameOrigin)
+        }
+        if (trimmedPath.startsWith("//") || trimmedPath.contains("://")) {
+            throw HubException(L.t("enterValidAddr"))
+        }
+        val rel = if (trimmedPath.startsWith("/")) trimmedPath else "/$trimmedPath"
+        val full = "$trimmedBase$rel"
+        val targetHttp = full.toHttpUrlOrNull() ?: throw HubException(L.t("enterValidAddr"))
+        val sameOrigin = isSameOrigin(baseHttp, targetHttp)
+        if (!sameOrigin) {
+            throw HubException("Cross-origin URL rejected", status = 403, code = "cross_origin_rejected")
+        }
+        return ResolvedRequestTarget(url = full, attachAuth = true)
+    }
+
+    internal fun buildRequest(
+        path: String,
+        method: String = "GET",
+        body: Map<String, Any?>? = null,
+        requireSameOrigin: Boolean = false,
+    ): Request {
+        val target = resolveRequestTarget(path, requireSameOrigin = requireSameOrigin)
+        val builder = attachClientHeaders(Request.Builder().url(target.url))
+        if (token.isNotEmpty() && target.attachAuth) {
+            builder.header("Authorization", "Bearer $token")
+        }
+        val reqBody = if (body != null) {
+            val jsonText = mapToJsonObject(body).toString()
+            jsonText.toRequestBody("application/json; charset=utf-8".toMediaType())
+        } else if (method == "POST" || method == "PUT" || method == "PATCH") {
+            "{}".toRequestBody("application/json; charset=utf-8".toMediaType())
+        } else {
+            null
+        }
+        when (method) {
+            "GET" -> builder.get()
+            "DELETE" -> builder.delete(reqBody)
+            else -> builder.method(method, reqBody)
+        }
+        return builder.build()
     }
 
     suspend fun rawBytes(
@@ -168,28 +252,12 @@ class ApiClient(
         method: String = "GET",
         body: Map<String, Any?>? = null,
         longTimeout: Boolean = false,
+        requireSameOrigin: Boolean = false,
     ): ByteArray =
         withContext(Dispatchers.IO) {
-            val url = resolveUrl(path)
-            val builder = attachClientHeaders(Request.Builder().url(url))
-            if (token.isNotEmpty()) {
-                builder.header("Authorization", "Bearer $token")
-            }
-            val reqBody = if (body != null) {
-                val jsonText = mapToJsonObject(body).toString()
-                jsonText.toRequestBody("application/json; charset=utf-8".toMediaType())
-            } else if (method == "POST" || method == "PUT" || method == "PATCH") {
-                "{}".toRequestBody("application/json; charset=utf-8".toMediaType())
-            } else {
-                null
-            }
-            when (method) {
-                "GET" -> builder.get()
-                "DELETE" -> builder.delete(reqBody)
-                else -> builder.method(method, reqBody)
-            }
+            val request = buildRequest(path, method = method, body = body, requireSameOrigin = requireSameOrigin)
             val httpClient = if (longTimeout) SharedHttp.longApiClient else SharedHttp.apiClient
-            httpClient.newCall(builder.build()).execute().use { resp ->
+            httpClient.newCall(request).execute().use { resp ->
                 val code = resp.code
                 val bytes = resp.body?.bytes() ?: ByteArray(0)
                 if (code == 401) {
@@ -227,7 +295,7 @@ class ApiClient(
         filename: String,
         mimeType: String,
     ): InboundAttachmentResponse = withContext(Dispatchers.IO) {
-        val url = resolveUrl(path)
+        val target = resolveRequestTarget(path, requireSameOrigin = true)
         val safeName = filename.replace("\"", "_")
         val fileBody = bytes.toRequestBody(mimeType.toMediaType())
         val multipart = MultipartBody.Builder()
@@ -236,10 +304,10 @@ class ApiClient(
             .build()
         val builder = attachClientHeaders(
             Request.Builder()
-                .url(url)
+                .url(target.url)
                 .post(multipart),
         )
-        if (token.isNotEmpty()) {
+        if (token.isNotEmpty() && target.attachAuth) {
             builder.header("Authorization", "Bearer $token")
         }
         val uploadClient = SharedHttp.apiClient.newBuilder()
@@ -291,17 +359,17 @@ class ApiClient(
     ): java.io.File = withContext(Dispatchers.IO) {
         val tk = issueWorkspaceFileTicket(botId, path)
         val url = workspaceFileRawUrl(botId, path, tk.ticket, download = true)
-        val bytes = rawBytes(url)
+        val bytes = rawBytes(url, requireSameOrigin = true)
         val destDir = java.io.File(cacheDir, "pebble-files").apply { mkdirs() }
-        val safeName = fileName.replace('/', '_').replace('\\', '_').ifBlank { "file" }
+        val safeName = sanitizeTempFileName(fileName, fallback = "file")
         val dest = java.io.File(destDir, safeName)
+        val destDirCanon = destDir.canonicalPath
+        val destCanon = dest.canonicalPath
+        if (!destCanon.startsWith("$destDirCanon${java.io.File.separator}")) {
+            throw IOException("Invalid temp file path")
+        }
         dest.writeBytes(bytes)
         dest
-    }
-
-    private fun resolveUrl(path: String): String {
-        if (base.isBlank()) throw HubException(L.t("enterValidAddr"))
-        return if (path.startsWith("http://") || path.startsWith("https://")) path else "$base$path"
     }
 
     private fun extractErrorDetails(bytes: ByteArray): Pair<String?, String> = runCatching {
@@ -313,9 +381,11 @@ class ApiClient(
 }
 
 class EventStream {
+    private val lock = Any()
     private var job: Job? = null
-    @Volatile
     private var activeCall: Call? = null
+    @Volatile
+    private var streamGen: Long = 0L
 
     fun start(
         scope: CoroutineScope,
@@ -327,10 +397,12 @@ class EventStream {
     ) {
         stop()
         if (base.isBlank()) return
-        job = scope.launch(Dispatchers.IO) {
+        val myGen = synchronized(lock) { ++streamGen }
+        val newJob = scope.launch(Dispatchers.IO) {
             var delayMs = 1000L
             var lastSeq = 0L
-            while (isActive) {
+            while (isActive && streamGen == myGen) {
+                var call: Call? = null
                 try {
                     val eventPath = if (lastSeq > 0L) "/api/events?since=$lastSeq" else "/api/events"
                     val reqBuilder = ApiClient.attachClientHeaders(
@@ -344,14 +416,28 @@ class EventStream {
                     if (token.isNotEmpty()) {
                         reqBuilder.header("Authorization", "Bearer $token")
                     }
-                    val call = SharedHttp.sseClient.newCall(reqBuilder.build())
-                    activeCall = call
-                    call.execute().use { resp ->
+                    val created = SharedHttp.sseClient.newCall(reqBuilder.build())
+                    val registered = synchronized(lock) {
+                        if (streamGen == myGen && isActive) {
+                            activeCall = created
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!registered) {
+                        created.cancel()
+                        break
+                    }
+                    call = created
+                    created.execute().use { resp ->
                         val code = resp.code
                         if (code == 401) {
-                            withContext(Dispatchers.Main) {
-                                onStatus(false)
-                                onUnauthorized()
+                            if (streamGen == myGen) {
+                                withContext(Dispatchers.Main) {
+                                    onStatus(false)
+                                    onUnauthorized()
+                                }
                             }
                             return@launch
                         }
@@ -361,16 +447,20 @@ class EventStream {
                         val source = resp.body?.source() ?: throw IOException("empty sse stream")
                         readSseLoop(
                             source = source,
-                            isStillActive = { isActive },
+                            isStillActive = { isActive && streamGen == myGen },
                             onReady = {
                                 delayMs = 1000L
-                                withContext(Dispatchers.Main) { onStatus(true) }
+                                if (streamGen == myGen) {
+                                    withContext(Dispatchers.Main) { onStatus(true) }
+                                }
                             },
                             onSeq = { seq ->
                                 if (seq > 0L) lastSeq = seq
                             },
                             onEvent = { ev, obj ->
-                                withContext(Dispatchers.Main) { onEvent(ev, obj) }
+                                if (streamGen == myGen) {
+                                    withContext(Dispatchers.Main) { onEvent(ev, obj) }
+                                }
                             },
                         )
                     }
@@ -379,13 +469,30 @@ class EventStream {
                 } catch (_: Throwable) {
                     // fall through to reconnect
                 } finally {
-                    activeCall = null
+                    if (call != null) {
+                        synchronized(lock) {
+                            if (activeCall === call) {
+                                activeCall = null
+                            }
+                        }
+                    }
                 }
-                if (!isActive) break
+                if (!isActive || streamGen != myGen) break
                 withContext(Dispatchers.Main) { onStatus(false) }
                 delay(delayMs)
                 delayMs = min((delayMs * 1.8).toLong(), 12_000L)
             }
+        }
+        val keep = synchronized(lock) {
+            if (streamGen == myGen) {
+                job = newJob
+                true
+            } else {
+                false
+            }
+        }
+        if (!keep) {
+            newJob.cancel()
         }
     }
 
@@ -436,9 +543,16 @@ class EventStream {
     }
 
     fun stop() {
-        job?.cancel()
-        job = null
-        activeCall?.cancel()
-        activeCall = null
+        val prevJob: Job?
+        val prevCall: Call?
+        synchronized(lock) {
+            streamGen += 1
+            prevJob = job
+            job = null
+            prevCall = activeCall
+            activeCall = null
+        }
+        prevJob?.cancel()
+        prevCall?.cancel()
     }
 }

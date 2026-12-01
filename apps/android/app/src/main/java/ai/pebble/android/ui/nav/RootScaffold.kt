@@ -12,10 +12,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -42,6 +45,8 @@ import ai.pebble.android.data.ConnState
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.StageKind
 import ai.pebble.android.data.StageOpenEvent
+import ai.pebble.android.data.normalizeAddress
+import ai.pebble.android.data.stripLinkFragment
 import ai.pebble.android.ui.bots.BotDetailScreen
 import ai.pebble.android.ui.bots.BotInfoSheet
 import ai.pebble.android.ui.bots.BotListScreen
@@ -53,6 +58,7 @@ import ai.pebble.android.ui.settings.SettingsDetailScreen
 import ai.pebble.android.ui.settings.SettingsSidebar
 import ai.pebble.android.ui.settings.SettingsTab
 import ai.pebble.android.ui.theme.LocalPalette
+import ai.pebble.android.ui.theme.MonoFont
 import ai.pebble.android.ui.theme.PebbleFont
 import androidx.compose.ui.res.painterResource
 import ai.pebble.android.ui.theme.PebbleIcons
@@ -89,7 +95,40 @@ class PebbleRouter {
     var settingsDiscardAction: (() -> Unit)? = null
     var isCompact: Boolean = false
     var pendingDeepLink by mutableStateOf<DeepLinkAction?>(null)
+    var pendingConnect by mutableStateOf<DeepLinkAction.Connect?>(null)
+    var pendingInterrupt by mutableStateOf<DeepLinkAction.Interrupt?>(null)
     val desktopStream = DesktopStreamHub()
+
+    fun requestConnectConfirmation(action: DeepLinkAction.Connect) {
+        if (!DeepLinkRoute.isAllowedConnectLink(action.link)) return
+        pendingDeepLink = null
+        pendingConnect = action
+    }
+
+    fun dismissPendingConnect() {
+        pendingConnect = null
+    }
+
+    fun confirmPendingConnect(): DeepLinkAction.Connect? {
+        val action = pendingConnect ?: return null
+        pendingConnect = null
+        action.botId?.let { queueOpenBot(it) }
+        return action
+    }
+
+    fun requestInterruptConfirmation(action: DeepLinkAction.Interrupt) {
+        pendingInterrupt = action
+    }
+
+    fun dismissPendingInterrupt() {
+        pendingInterrupt = null
+    }
+
+    fun confirmPendingInterrupt(): DeepLinkAction.Interrupt? {
+        val action = pendingInterrupt ?: return null
+        pendingInterrupt = null
+        return action
+    }
 
     fun queueOpenBot(id: String) {
         val trimmed = id.trim()
@@ -428,9 +467,7 @@ internal fun dispatchConnectedDeepLink(
 ) {
     when (action) {
         is DeepLinkAction.Interrupt -> {
-            store.scope.launch {
-                runCatching { store.interruptBot(action.botId) }
-            }
+            router.requestInterruptConfirmation(action)
         }
         is DeepLinkAction.Bot -> {
             if (action.panel == DeepLinkBotPanel.CHAT && store.bots.none { it.id == action.botId }) {
@@ -479,6 +516,7 @@ fun RootScaffold(
         if (showGate) {
             router.sheet = null
             router.desktop = null
+            router.pendingInterrupt = null
             router.desktopStream.stopNow()
             router.desktopStream.clearFallbackCache()
             router.closeBot()
@@ -820,6 +858,102 @@ fun RootScaffold(
                 initialTarget = pres.target,
                 initialBotId = pres.botId ?: router.selectedBotId,
                 onClose = { router.desktop = null },
+            )
+        }
+
+        // Confirmation dialog for external pebble://connect deep links
+        router.pendingConnect?.let { pending ->
+            val displayTarget = DeepLinkRoute.sanitizedConnectDisplayTarget(pending.link).ifEmpty {
+                stripLinkFragment(pending.link).ifEmpty {
+                    normalizeAddress(pending.link).cleanAddress.ifEmpty { pending.link }
+                }
+            }
+            AlertDialog(
+                onDismissRequest = { router.dismissPendingConnect() },
+                containerColor = p.card,
+                titleContentColor = p.text,
+                textContentColor = p.text2,
+                title = {
+                    Text(
+                        text = store.t("connectHost"),
+                        fontSize = PebbleFont.title,
+                        fontWeight = FontWeight.Bold,
+                    )
+                },
+                text = {
+                    Text(
+                        text = displayTarget,
+                        fontSize = PebbleFont.body,
+                        fontFamily = MonoFont,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val confirmed = router.confirmPendingConnect() ?: return@TextButton
+                            store.scope.launch {
+                                runCatching {
+                                    store.addAndConnectServer(
+                                        label = "",
+                                        address = confirmed.link,
+                                        token = confirmed.token,
+                                    )
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.textButtonColors(contentColor = p.accent),
+                    ) {
+                        Text(store.t("connect"), fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { router.dismissPendingConnect() }) {
+                        Text(store.t("cancel"), color = p.text2)
+                    }
+                },
+            )
+        }
+
+        // Confirmation dialog for external pebble://interrupt deep links
+        router.pendingInterrupt?.let { pending ->
+            val botLabel = store.bots.firstOrNull { it.id == pending.botId }?.displayName
+                ?.takeIf { it.isNotBlank() } ?: pending.botId
+            AlertDialog(
+                onDismissRequest = { router.dismissPendingInterrupt() },
+                containerColor = p.card,
+                titleContentColor = p.text,
+                textContentColor = p.text2,
+                title = {
+                    Text(
+                        text = store.t("stopOutput"),
+                        fontSize = PebbleFont.title,
+                        fontWeight = FontWeight.Bold,
+                    )
+                },
+                text = {
+                    Text(
+                        text = botLabel,
+                        fontSize = PebbleFont.body,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val confirmed = router.confirmPendingInterrupt() ?: return@TextButton
+                            store.scope.launch {
+                                runCatching { store.interruptBot(confirmed.botId) }
+                            }
+                        },
+                        colors = ButtonDefaults.textButtonColors(contentColor = p.danger),
+                    ) {
+                        Text(store.t("confirm"), fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { router.dismissPendingInterrupt() }) {
+                        Text(store.t("cancel"), color = p.text2)
+                    }
+                },
             )
         }
     }
