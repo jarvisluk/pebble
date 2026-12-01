@@ -36,6 +36,7 @@ type OpenCodeHarness struct {
 	server    *ocServer
 	isolated  map[*ocServer]struct{}
 	reloadGen uint64
+	reloadCh  chan struct{}
 	closed    bool
 	closeCh   chan struct{}
 
@@ -136,6 +137,7 @@ func NewOpenCodeHarnessWithDB(externalURL, dbPath string) *OpenCodeHarness {
 		httpClient:       &http.Client{Timeout: 60 * time.Second},
 		modelsCache:      ttlCache[[]string]{ttl: time.Minute},
 		isolated:         make(map[*ocServer]struct{}),
+		reloadCh:         make(chan struct{}),
 		closeCh:          make(chan struct{}),
 		pendingInterrupt: make(map[string]time.Time),
 	}
@@ -366,6 +368,16 @@ func terminateProcessGroup(cmd *exec.Cmd, exited <-chan struct{}, grace time.Dur
 	}
 }
 
+func (h *OpenCodeHarness) ensureChannelsLocked() (closeCh, reloadCh <-chan struct{}, gen uint64) {
+	if h.closeCh == nil {
+		h.closeCh = make(chan struct{})
+	}
+	if h.reloadCh == nil {
+		h.reloadCh = make(chan struct{})
+	}
+	return h.closeCh, h.reloadCh, h.reloadGen
+}
+
 // ensure returns a ready server (started on first use) with its event stream connected.
 func (h *OpenCodeHarness) ensure(ctx context.Context) (*ocServer, error) {
 	h.mu.Lock()
@@ -397,11 +409,7 @@ func (h *OpenCodeHarness) ensure(ctx context.Context) (*ocServer, error) {
 		h.mu.Unlock()
 		return srv, nil
 	}
-	if h.closeCh == nil {
-		h.closeCh = make(chan struct{})
-	}
-	closeCh := h.closeCh
-	startGen := h.reloadGen
+	closeCh, reloadCh, startGen := h.ensureChannelsLocked()
 	h.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
@@ -473,6 +481,8 @@ func (h *OpenCodeHarness) ensure(ctx context.Context) (*ocServer, error) {
 			cancelHealth()
 		case <-closeCh:
 			cancelHealth()
+		case <-reloadCh:
+			cancelHealth()
 		case <-healthCtx.Done():
 		}
 	}()
@@ -483,6 +493,8 @@ func (h *OpenCodeHarness) ensure(ctx context.Context) (*ocServer, error) {
 		select {
 		case <-closeCh:
 			return nil, errors.New("opencode harness closed")
+		case <-reloadCh:
+			return nil, errors.New("opencode harness reloaded during startup")
 		default:
 		}
 		if ctx.Err() != nil {
@@ -509,6 +521,9 @@ func (h *OpenCodeHarness) ensure(ctx context.Context) (*ocServer, error) {
 	case <-closeCh:
 		cleanupFailedStart()
 		return nil, errors.New("opencode harness closed")
+	case <-reloadCh:
+		cleanupFailedStart()
+		return nil, errors.New("opencode harness reloaded during startup")
 	case <-srv.down:
 		cleanupFailedStart()
 		return nil, errors.New("opencode server exited before event stream connected")
@@ -763,6 +778,10 @@ func (h *OpenCodeHarness) Reload() {
 		return
 	}
 	h.reloadGen++
+	if h.reloadCh != nil {
+		close(h.reloadCh)
+		h.reloadCh = make(chan struct{})
+	}
 	srv := h.server
 	h.resetLocked()
 	h.mu.Unlock()

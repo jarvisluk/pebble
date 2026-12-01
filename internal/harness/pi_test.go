@@ -514,3 +514,82 @@ done
 		t.Fatalf("expected isolated MCPEnv passed to child process env, got:\n%s", envStr)
 	}
 }
+
+func TestPiWorkspacePoolKeyAndStaleUIReplySuppressed(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	dir := t.TempDir()
+	ws1 := filepath.Join(dir, "ws1")
+	ws2 := filepath.Join(dir, "ws2")
+	for _, d := range []string{ws1, ws2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rxLog := filepath.Join(dir, "rx.log")
+	script := filepath.Join(dir, "fake-pi-p2.sh")
+	sh := fmt.Sprintf(`#!/bin/sh
+printf 'SPAWN PWD=%%s\n' "$PWD" >> %q
+while IFS= read -r line; do
+  printf 'RX:%%s\n' "$line" >> %q
+  id=$(printf '%%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_commands"'*)
+      printf '{"type":"response","id":"%%s","command":"get_commands","success":true,"data":{"commands":[]}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%%s","command":"prompt","success":true}\n' "$id"
+      case "$line" in
+        *'"message":"hi"'*)
+          printf '{"type":"extension_ui_request","id":"ui-1","method":"confirm","title":"Confirm?"}\n'
+          sleep 0.05
+          ;;
+      esac
+      printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"settled"}]}}\n'
+      printf '{"type":"agent_settled"}\n'
+      ;;
+  esac
+done
+`, rxLog, rxLog)
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &PiHarness{binary: script, commands: make(map[string][]SlashCommand)}
+	defer h.Close()
+
+	// 1. Stale UI reply must be suppressed when agent_settled cancels qCtx before handler returns.
+	res, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "pi-p2", Workspace: ws1},
+		SessionID: "sess-p2",
+		Prompt:    "hi",
+		OnQuestion: func(qctx context.Context, req QuestionRequest) (QuestionResponse, error) {
+			<-qctx.Done()
+			return QuestionResponse{Cancelled: true}, nil
+		},
+	})
+	if err != nil || res.Text != "settled" {
+		t.Fatalf("RunTurn ws1 failed: res=%+v err=%v", res, err)
+	}
+
+	// 2. Switching workspace with same bot ID + sessionID must spawn a new process in ws2.
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "pi-p2", Workspace: ws2},
+		SessionID: "sess-p2",
+		Prompt:    "hi2",
+	}); err != nil {
+		t.Fatalf("RunTurn ws2 failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(rxLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	if strings.Contains(s, `"extension_ui_response"`) {
+		t.Fatalf("stale extension_ui_response should have been suppressed after agent_settled, got:\n%s", s)
+	}
+	if !strings.Contains(s, "SPAWN PWD="+ws1) || !strings.Contains(s, "SPAWN PWD="+ws2) {
+		t.Fatalf("expected separate pi spawns for ws1 and ws2, got:\n%s", s)
+	}
+}

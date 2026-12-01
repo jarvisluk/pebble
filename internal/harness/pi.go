@@ -29,6 +29,8 @@ type PiHarness struct {
 
 type piProc struct {
 	*lineProc
+	binary    string
+	workspace string
 	model     string
 	sessionID string
 	seq       int
@@ -281,20 +283,34 @@ func (h *PiHarness) drop(botID string, p *piProc) {
 	h.pool.drop(botID, p)
 }
 
+func (h *PiHarness) effectiveBinary() string {
+	if bin, ok := h.resolveBinary(); ok {
+		return bin
+	}
+	if strings.TrimSpace(h.binary) != "" {
+		return h.binary
+	}
+	return envOr("PI_BIN", "pi")
+}
+
 func (h *PiHarness) proc(opts RunOptions, sessionID string) (*piProc, func(), error) {
 	bot := opts.Bot
+	bin := h.effectiveBinary()
 	return h.pool.acquire(
 		bot.ID,
 		func(p *piProc) bool {
-			return p.sessionID == sessionID
+			return p.binary == bin &&
+				p.workspace == bot.Workspace &&
+				sessionID != "" &&
+				p.sessionID == sessionID
 		},
 		func() (*piProc, error) {
-			return h.startProc(opts, sessionID, false)
+			return h.startProc(bin, opts, sessionID, false)
 		},
 	)
 }
 
-func (h *PiHarness) startProc(opts RunOptions, sessionID string, ephemeral bool) (*piProc, error) {
+func (h *PiHarness) startProc(bin string, opts RunOptions, sessionID string, ephemeral bool) (*piProc, error) {
 	bot := opts.Bot
 	if !opts.ProbeMode && !opts.Ephemeral && !opts.NoPool {
 		if err := h.writePiMCPConfig(bot.Workspace, opts); err != nil {
@@ -322,14 +338,14 @@ func (h *PiHarness) startProc(opts RunOptions, sessionID string, ephemeral bool)
 			args = append(args, "--append-system-prompt", opts.PlatformInstructionsPath)
 		}
 	}
-	cmd := exec.Command(h.binary, args...)
+	cmd := exec.Command(bin, args...)
 	cmd.Dir = bot.Workspace
-	cmd.Env = append(procEnv(cmd, opts), "PWD="+bot.Workspace)
+	cmd.Env = setEnvVar(procEnv(cmd, opts), "PWD", bot.Workspace)
 	lp, err := startLineProc(cmd)
 	if err != nil {
 		return nil, err
 	}
-	return &piProc{lineProc: lp, model: bot.Model, sessionID: sessionID}, nil
+	return &piProc{lineProc: lp, binary: bin, workspace: bot.Workspace, model: bot.Model, sessionID: sessionID}, nil
 }
 
 // writePiMCPConfig exposes the bot-hub MCP server through the workspace's
@@ -356,20 +372,22 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 		unpooled  = opts.Ephemeral || opts.NoPool
 	)
 	if opts.Ephemeral {
+		bin := h.effectiveBinary()
 		p, release, err = h.pool.acquireUnpooled(func() (*piProc, error) {
-			return h.startProc(opts, "", true)
+			return h.startProc(bin, opts, "", true)
 		})
 		if err != nil {
 			return nil, err
 		}
 		defer release()
 	} else if opts.NoPool {
+		bin := h.effectiveBinary()
 		sessionID = opts.SessionID
 		if sessionID == "" {
 			sessionID = newUUID()
 		}
 		p, release, err = h.pool.acquireUnpooled(func() (*piProc, error) {
-			return h.startProc(opts, sessionID, false)
+			return h.startProc(bin, opts, sessionID, false)
 		})
 		if err != nil {
 			return nil, err
@@ -499,11 +517,11 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 	interrupted := false
 	var abortDeadline <-chan time.Time
 	var formMu sync.Mutex
-	activeForms := make(map[string]context.CancelFunc)
+	activeForms := make(map[string]*activePermEntry)
 	cancelAllForms := func() {
 		formMu.Lock()
-		for id, cancel := range activeForms {
-			cancel()
+		for id, entry := range activeForms {
+			entry.cancel()
 			delete(activeForms, id)
 		}
 		formMu.Unlock()
@@ -606,18 +624,30 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 					qCtx, qCancel := context.WithCancel(ctx)
 					reqID := evt.ID
 					method := evt.Method
+					formEntry := &activePermEntry{cancel: qCancel}
 					formMu.Lock()
 					if prev, exists := activeForms[reqID]; exists {
-						prev()
+						prev.cancel()
 					}
-					activeForms[reqID] = qCancel
+					activeForms[reqID] = formEntry
 					formMu.Unlock()
 					go func() {
 						defer qCancel()
 						resp, err := opts.OnQuestion(qCtx, req)
 						formMu.Lock()
-						delete(activeForms, reqID)
+						if activeForms[reqID] == formEntry {
+							delete(activeForms, reqID)
+						}
 						formMu.Unlock()
+						// If cancelled by turn end or superseded by a duplicate reqID while
+						// the turn ctx is still active, suppress stale UI replies into a live
+						// pooled process.
+						if qCtx.Err() != nil && ctx.Err() == nil {
+							return
+						}
+						if !p.alive() {
+							return
+						}
 						if qCtx.Err() != nil && ctx.Err() != nil {
 							_ = p.send(map[string]any{"type": "extension_ui_response", "id": reqID, "cancelled": true})
 							return

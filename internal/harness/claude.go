@@ -28,6 +28,7 @@ type ClaudeHarness struct {
 
 type claudeProc struct {
 	*lineProc
+	binary         string
 	workspace      string
 	model          string
 	sessionID      string
@@ -199,14 +200,30 @@ func (h *ClaudeHarness) Reload() {
 	h.pool.clear()
 }
 
+func (h *ClaudeHarness) resolveBinary() (string, bool) {
+	return resolveBinaryFor("CLAUDE_BIN", "claude", h.binary)
+}
+
+func (h *ClaudeHarness) effectiveBinary() string {
+	if bin, ok := h.resolveBinary(); ok {
+		return bin
+	}
+	if strings.TrimSpace(h.binary) != "" {
+		return h.binary
+	}
+	return envOr("CLAUDE_BIN", "claude")
+}
+
 func (h *ClaudeHarness) proc(opts RunOptions) (*claudeProc, func(), error) {
 	bot := opts.Bot
+	bin := h.effectiveBinary()
 	mode := EffectivePermissionMode(opts)
 	needPromptTool := mode != config.PermissionModeAuto && !opts.ProbeMode
 	return h.pool.acquire(
 		bot.ID,
 		func(p *claudeProc) bool {
-			return p.workspace == bot.Workspace &&
+			return p.binary == bin &&
+				p.workspace == bot.Workspace &&
 				p.model == bot.Model &&
 				opts.SessionID != "" &&
 				p.sessionID == opts.SessionID &&
@@ -214,7 +231,7 @@ func (h *ClaudeHarness) proc(opts RunOptions) (*claudeProc, func(), error) {
 				p.hasPromptTool == needPromptTool
 		},
 		func() (*claudeProc, error) {
-			return h.startProc(opts, false)
+			return h.startProc(bin, opts, false)
 		},
 	)
 }
@@ -252,7 +269,7 @@ func (h *ClaudeHarness) CleanupSession(_ context.Context, sessionID string) erro
 	return nil
 }
 
-func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc, error) {
+func (h *ClaudeHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*claudeProc, error) {
 	bot := opts.Bot
 	mode := EffectivePermissionMode(opts)
 	needPromptTool := mode != config.PermissionModeAuto && !opts.ProbeMode
@@ -295,12 +312,13 @@ func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc,
 		args = append(args, "--mcp-config", string(mcp))
 	}
 
-	cmd := exec.Command(h.binary, args...)
+	cmd := exec.Command(bin, args...)
 	cmd.Dir = bot.Workspace
 	// Drop a parent Claude Code session's variables (pebble may run inside
-	// one) so they do not override the bot's own env or Claude CLI config.
+	// one) so they do not override the bot's own env or Claude CLI config,
+	// while preserving augmented PATH entries for GUI/launchd environments.
 	cmd.Env = nil
-	for _, kv := range cmd.Environ() {
+	for _, kv := range augmentedEnv(nil) {
 		if !strings.HasPrefix(kv, "ANTHROPIC_") && !strings.HasPrefix(kv, "CLAUDECODE=") &&
 			!strings.HasPrefix(kv, "CLAUDE_CODE_") && !strings.HasPrefix(kv, "CLAUDE_AGENT_SDK_") {
 			cmd.Env = append(cmd.Env, kv)
@@ -313,6 +331,7 @@ func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc,
 	}
 	return &claudeProc{
 		lineProc:       lp,
+		binary:         bin,
 		workspace:      bot.Workspace,
 		model:          bot.Model,
 		sessionID:      opts.SessionID,
@@ -338,8 +357,9 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 		unpooled = opts.Ephemeral || opts.NoPool
 	)
 	if unpooled {
+		bin := h.effectiveBinary()
 		p, release, err = h.pool.acquireUnpooled(func() (*claudeProc, error) {
-			return h.startProc(opts, opts.Ephemeral)
+			return h.startProc(bin, opts, opts.Ephemeral)
 		})
 		if err != nil {
 			return nil, err

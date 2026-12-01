@@ -425,3 +425,26 @@ func TestProcPoolAcquireUnpooledRespectsCloseAndKillsOnClose(t *testing.T) {
 		t.Fatal("acquireUnpooled on closed pool must not invoke start()")
 	}
 }
+
+func TestStartLineProcEnforcesMaxLineBytesCap(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+
+	// Child emits a single 16 KiB line while cap is 1 KiB -> must terminate cleanly without OOM/hang.
+	cmd := exec.Command("/bin/sh", "-c", `awk 'BEGIN { for (i=0; i<16384; i++) printf "a"; printf "\n" }'`)
+	lp, err := startLineProcWithLimit(cmd, 1024)
+	if err != nil {
+		t.Fatalf("startLineProcWithLimit: %v", err)
+	}
+	for range lp.lines {
+	}
+	select {
+	case <-lp.done:
+	case <-time.After(3 * time.Second):
+		lp.kill()
+		t.Fatal("startLineProcWithLimit hung on oversized stdout line")
+	}
+	if !strings.Contains(lp.stderr.String(), "stdout line exceeded") {
+		t.Fatalf("expected stderr to record oversized line termination, got %q", lp.stderr.String())
+	}
+}

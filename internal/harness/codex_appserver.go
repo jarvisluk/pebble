@@ -16,6 +16,28 @@ import (
 
 var errCodexAppServerInit = errors.New("codex app-server initialize failed")
 
+func isCodexAppServerUnsupportedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"unknown subcommand",
+		"unrecognized subcommand",
+		"no such subcommand",
+		"unknown command",
+		"unexpected argument",
+		"unknown option",
+		"unknown flag",
+		"found argument '--stdio' which wasn't expected",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 type codexAppProc struct {
 	*lineProc
 	acpTurnState
@@ -71,8 +93,11 @@ func (h *CodexHarness) startAppServerProc(ctx context.Context, bin string, opts 
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		h.setAppServerSupported(bin, false)
-		return nil, fmt.Errorf("%w: %w", errCodexAppServerInit, err)
+		if !h.isAppServerConfirmed(bin) && isCodexAppServerUnsupportedErr(err) {
+			h.setAppServerSupported(bin, false)
+			return nil, fmt.Errorf("%w: %w", errCodexAppServerInit, err)
+		}
+		return nil, err
 	}
 	h.setAppServerSupported(bin, true)
 	if err := ap.openThread(ctx, opts, ephemeral); err != nil {

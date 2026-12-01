@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -279,5 +280,41 @@ func TestClaudeHarnessMigratesLegacyClaudeMD(t *testing.T) {
 	}
 	if string(gotCustom) != customContent {
 		t.Fatalf("expected custom CLAUDE.md untouched, got %q", gotCustom)
+	}
+}
+
+func TestClassifyError429Boundary(t *testing.T) {
+	t.Parallel()
+
+	// Arbitrary occurrences of "429" must NOT be misclassified as usage_limit.
+	nonLimit := []string{
+		"syntax error on line 429 of server.go",
+		"processed 429 items before crash",
+		"received 429000 tokens in response",
+		"offset 1429 out of range",
+		"listen tcp :4290: bind: address already in use",
+		"query returned 429 rows with null field",
+	}
+	for _, msg := range nonLimit {
+		c := ClassifyError(errors.New(msg), "")
+		if c.Kind != ErrorKindRuntime {
+			t.Fatalf("ClassifyError(%q) = %q, want %q (false 429 match)", msg, c.Kind, ErrorKindRuntime)
+		}
+	}
+
+	// Genuine HTTP/API 429 signals MUST classify as ErrorKindUsageLimit.
+	limit := []string{
+		"HTTP/2 429",
+		"upstream returned status_code=429",
+		`{"error":{"status":429,"message":"slow down"}}`,
+		"request failed (429)",
+		"API error 429: try again later",
+		"429 Too Many Requests",
+	}
+	for _, msg := range limit {
+		c := ClassifyError(errors.New(msg), "")
+		if c.Kind != ErrorKindUsageLimit || !c.Retryable {
+			t.Fatalf("ClassifyError(%q) = %+v, want retryable usage_limit", msg, c)
+		}
 	}
 }

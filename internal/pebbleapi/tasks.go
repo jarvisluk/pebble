@@ -213,7 +213,7 @@ func (c *Client) CancelTask(ctx context.Context, taskID string) ([]byte, error) 
 }
 
 func (c *Client) ApproveTask(ctx context.Context, req TaskApproveRequest) ([]byte, error) {
-	if err := c.Check(CapTaskApprove, "task_approve"); err != nil {
+	if err := c.CheckLive(ctx, CapTaskApprove, "task_approve"); err != nil {
 		return nil, err
 	}
 	aid := strings.TrimSpace(req.ApprovalID)

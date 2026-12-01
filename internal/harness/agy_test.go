@@ -562,26 +562,42 @@ done
 	h.binary = fakeAgy
 	defer h.Close()
 
-	res, err := h.RunTurn(context.Background(), RunOptions{
+	// 1. Legacy stream-json fallback must fail closed for ask/edit mode (never silently map to --mode auto).
+	if _, err := h.RunTurn(context.Background(), RunOptions{
 		Bot: config.BotConfig{
 			ID:             "dev",
 			Workspace:      ws,
 			PermissionMode: "edit",
 		},
 		Prompt: "hi",
+	}); err == nil || !strings.Contains(err.Error(), "ask permission mode") {
+		t.Fatalf("expected legacy stream-json fallback to reject edit/ask mode fail-closed, got err=%v", err)
+	}
+	if raw, _ := os.ReadFile(argsLog); strings.Contains(string(raw), "--mode auto") {
+		t.Fatalf("legacy stream-json must never map ask/edit to --mode auto, got:\n%s", raw)
+	}
+
+	// 2. Plan mode succeeds via stream-json fallback with --mode plan.
+	res, err := h.RunTurn(context.Background(), RunOptions{
+		Bot: config.BotConfig{
+			ID:             "dev",
+			Workspace:      ws,
+			PermissionMode: config.PermissionModePlan,
+		},
+		Prompt: "hi",
 	})
 	if err != nil {
-		t.Fatalf("fallback RunTurn failed: %v", err)
+		t.Fatalf("fallback plan RunTurn failed: %v", err)
 	}
 	if res.Text != "fallback ok" || res.SessionID != "fallback-1" {
 		t.Fatalf("unexpected fallback result: %+v", res)
 	}
 	raw, _ := os.ReadFile(argsLog)
-	if !strings.Contains(string(raw), "--mode auto") {
-		t.Fatalf("expected fallback stream-json for legacy edit (-> ask) to pass --mode auto, got:\n%s", raw)
+	if !strings.Contains(string(raw), "--mode plan") {
+		t.Fatalf("expected fallback stream-json for plan mode to pass --mode plan, got:\n%s", raw)
 	}
-	if strings.Contains(string(raw), "accept-edits") {
-		t.Fatalf("unexpected legacy accept-edits flag:\n%s", raw)
+	if strings.Contains(string(raw), "accept-edits") || strings.Contains(string(raw), "--mode auto") {
+		t.Fatalf("unexpected auto/accept-edits flag in plan fallback:\n%s", raw)
 	}
 }
 
@@ -814,4 +830,201 @@ done
 		!strings.Contains(string(streamRaw), "TOK=pbl_s_stream_wrk ROLE=computer_use") {
 		t.Fatalf("expected legacy stream-json child env to carry per-run MCPEnv, got:\n%s", streamRaw)
 	}
+}
+
+func TestAgyStreamPermissionModeMappingAndPoolKeys(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+
+	// 1. Unit-check agyStreamModeArgs mapping for every permission mode.
+	for _, tc := range []struct {
+		mode    string
+		want    string
+		wantErr bool
+	}{
+		{mode: "", want: "--dangerously-skip-permissions"},
+		{mode: config.PermissionModeAuto, want: "--dangerously-skip-permissions"},
+		{mode: config.PermissionModePlan, want: "--mode plan"},
+		{mode: config.PermissionModeAsk, wantErr: true},
+		{mode: "edit", wantErr: true},
+	} {
+		args, err := agyStreamModeArgs(tc.mode)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("agyStreamModeArgs(%q) = %v, want error", tc.mode, args)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("agyStreamModeArgs(%q) unexpected err: %v", tc.mode, err)
+		}
+		if got := strings.Join(args, " "); got != tc.want {
+			t.Fatalf("agyStreamModeArgs(%q) = %q, want %q", tc.mode, got, tc.want)
+		}
+	}
+
+	// 2. Pool key must separate processes by workspace and must not reuse across empty SessionID.
+	tmp := t.TempDir()
+	ws1 := filepath.Join(tmp, "ws1")
+	ws2 := filepath.Join(tmp, "ws2")
+	for _, d := range []string{ws1, ws2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pwdLog := filepath.Join(tmp, "pwd.log")
+	fakeStream := filepath.Join(tmp, "agy-pool")
+	script := `#!/bin/sh
+printf 'PID=%d PWD=%s\n' "$$" "$PWD" >> "` + pwdLog + `"
+while IFS= read -r line; do
+  echo '{"event":"result","result":{"conversation_id":"conv-shared","status":"SUCCESS","response":"ok"}}'
+done
+`
+	if err := os.WriteFile(fakeStream, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := &AgyHarness{binary: fakeStream, acpSupported: map[string]bool{fakeStream: false}}
+	defer h.Close()
+
+	// Turn 1 in ws1 with sessionID "conv-shared".
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "b1", Workspace: ws1, PermissionMode: config.PermissionModeAuto},
+		SessionID: "conv-shared",
+		Prompt:    "hi",
+	}); err != nil {
+		t.Fatalf("ws1 turn failed: %v", err)
+	}
+	// Turn 2 with same bot ID + same sessionID but different workspace must spawn a fresh proc in ws2.
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "b1", Workspace: ws2, PermissionMode: config.PermissionModeAuto},
+		SessionID: "conv-shared",
+		Prompt:    "hi",
+	}); err != nil {
+		t.Fatalf("ws2 turn failed: %v", err)
+	}
+	// Turn 3 with empty SessionID must spawn a fresh proc (never reuse pooled proc with non-empty sessionID).
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: ws2, PermissionMode: config.PermissionModeAuto},
+		Prompt: "fresh",
+	}); err != nil {
+		t.Fatalf("empty-session turn failed: %v", err)
+	}
+
+	raw, _ := os.ReadFile(pwdLog)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 separate process spawns across workspace/session boundaries, got %d:\n%s", len(lines), raw)
+	}
+	if !strings.Contains(lines[0], ws1) || !strings.Contains(lines[1], ws2) {
+		t.Fatalf("expected spawns in ws1 then ws2, got:\n%s", raw)
+	}
+}
+
+func TestAgyACPSetModelDeMorganFix(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+
+	runCase := func(t *testing.T, setModelResp, setConfigResp string) (error, string) {
+		t.Helper()
+		tmp := t.TempDir()
+		ws := filepath.Join(tmp, "ws")
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeAgy := filepath.Join(tmp, "agy-model")
+		script := `#!/bin/sh
+if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then
+  echo "Agent Client Protocol"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-1"}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" '` + setModelResp + `'
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" '` + setConfigResp + `'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h := NewAgyHarness()
+		h.binary = fakeAgy
+		defer h.Close()
+
+		p, err := h.startACPProc(context.Background(), fakeAgy, RunOptions{
+			Bot: config.BotConfig{ID: "b1", Workspace: ws},
+		}, true)
+		if err != nil {
+			t.Fatalf("startACPProc failed: %v", err)
+		}
+		defer p.kill()
+		setErr := p.setModel(context.Background(), "claude-opus-4-6")
+		return setErr, p.appliedModel
+	}
+
+	t.Run("set_model unsupported + set_config_option real error must return error", func(t *testing.T) {
+		err, applied := runCase(t,
+			`"error":{"code":-32601,"message":"Method not found"}`,
+			`"error":{"code":-32602,"message":"invalid model option"}`,
+		)
+		if err == nil || !strings.Contains(err.Error(), "invalid model option") {
+			t.Fatalf("expected set_config_option error to propagate, got err=%v", err)
+		}
+		if applied != "" {
+			t.Fatalf("appliedModel must remain empty on error, got %q", applied)
+		}
+	})
+
+	t.Run("set_model real error + set_config_option unsupported must return set_model error", func(t *testing.T) {
+		err, applied := runCase(t,
+			`"error":{"code":-32000,"message":"unknown model"}`,
+			`"error":{"code":-32601,"message":"Method not found"}`,
+		)
+		if err == nil || !strings.Contains(err.Error(), "unknown model") {
+			t.Fatalf("expected set_model error to propagate, got err=%v", err)
+		}
+		if applied != "" {
+			t.Fatalf("appliedModel must remain empty on error, got %q", applied)
+		}
+	})
+
+	t.Run("both unsupported returns nil without caching appliedModel", func(t *testing.T) {
+		err, applied := runCase(t,
+			`"error":{"code":-32601,"message":"Method not found"}`,
+			`"error":{"code":-32601,"message":"Method not found"}`,
+		)
+		if err != nil {
+			t.Fatalf("expected nil when both methods unsupported, got %v", err)
+		}
+		if applied != "" {
+			t.Fatalf("appliedModel must not be cached when model was not applied, got %q", applied)
+		}
+	})
+
+	t.Run("set_model unsupported + set_config_option succeeds caches appliedModel", func(t *testing.T) {
+		err, applied := runCase(t,
+			`"error":{"code":-32601,"message":"Method not found"}`,
+			`"result":{"ok":true}`,
+		)
+		if err != nil {
+			t.Fatalf("expected nil when set_config_option succeeds, got %v", err)
+		}
+		if applied != "claude-opus-4-6" {
+			t.Fatalf("appliedModel = %q, want claude-opus-4-6", applied)
+		}
+	})
 }

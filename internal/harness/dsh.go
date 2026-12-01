@@ -39,28 +39,59 @@ type DshHarness struct {
 type dshConn struct {
 	proc *lineProc
 
-	mu      sync.Mutex
-	seq     int
-	pending map[int]chan acpResponse
-	subs    map[string]chan acpSessionUpdate // sessionID → turn listener
-	open    map[string]*dshSession           // sessions live on this proc
-	closed  bool
-	exitErr error
+	mu          sync.Mutex
+	seq         int
+	pending     map[int]chan acpResponse
+	subs        map[string]chan acpSessionUpdate // sessionID → turn listener
+	open        map[string]*dshSession           // sessions live on this proc
+	pendingCmds map[string][]SlashCommand        // early available_commands_update before sessionToBot is registered
+	closed      bool
+	exitErr     error
 }
 
 func newDshConn(p *lineProc) *dshConn {
 	return &dshConn{
-		proc:    p,
-		pending: make(map[int]chan acpResponse),
-		subs:    make(map[string]chan acpSessionUpdate),
-		open:    make(map[string]*dshSession),
+		proc:        p,
+		pending:     make(map[int]chan acpResponse),
+		subs:        make(map[string]chan acpSessionUpdate),
+		open:        make(map[string]*dshSession),
+		pendingCmds: make(map[string][]SlashCommand),
 	}
 }
 
 type dshSession struct {
 	acpTurnState
-	mu    sync.Mutex
-	model string
+	mu       sync.Mutex
+	model    string
+	turnLock chan struct{} // buffered(1) semaphore serializing turns on this session
+}
+
+func newDshSession() *dshSession {
+	return &dshSession{
+		turnLock: make(chan struct{}, 1),
+	}
+}
+
+func (s *dshSession) acquireTurn(ctx context.Context) error {
+	if s.turnLock == nil {
+		return nil
+	}
+	select {
+	case s.turnLock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *dshSession) releaseTurn() {
+	if s.turnLock == nil {
+		return
+	}
+	select {
+	case <-s.turnLock:
+	default:
+	}
 }
 
 type acpResponse struct {
@@ -79,6 +110,20 @@ type acpConfigOption struct {
 
 func NewDshHarness() *DshHarness {
 	return &DshHarness{binary: envOr("DSH_BIN", "dsh")}
+}
+
+func (h *DshHarness) resolveBinary() (string, bool) {
+	return resolveBinaryFor("DSH_BIN", "dsh", h.binary)
+}
+
+func (h *DshHarness) effectiveBinary() string {
+	if bin, ok := h.resolveBinary(); ok {
+		return bin
+	}
+	if strings.TrimSpace(h.binary) != "" {
+		return h.binary
+	}
+	return envOr("DSH_BIN", "dsh")
 }
 
 func (h *DshHarness) Kind() string  { return "dsh" }
@@ -144,6 +189,7 @@ func (h *DshHarness) Close() {
 	}
 	c := h.conn
 	h.conn = nil
+	h.sessionToBot = nil
 	h.mu.Unlock()
 	if c != nil {
 		c.proc.kill()
@@ -161,6 +207,7 @@ func (h *DshHarness) Reload() {
 	c := h.conn
 	h.conn = nil
 	h.models = nil
+	h.sessionToBot = nil
 	h.mu.Unlock()
 	if c != nil {
 		c.proc.kill()
@@ -212,7 +259,8 @@ func (h *DshHarness) ensure(ctx context.Context) (*dshConn, error) {
 		return nil, err
 	}
 
-	cmd := exec.Command(h.binary, "--profile", "acp")
+	cmd := exec.Command(h.effectiveBinary(), "--profile", "acp")
+	cmd.Env = augmentedEnv(nil)
 	p, err := startLineProc(cmd)
 	if err != nil {
 		return nil, err
@@ -282,6 +330,14 @@ func (h *DshHarness) readLoop(c *dshConn) {
 			h.mu.Unlock()
 			c.mu.Lock()
 			ch := c.subs[params.SessionID]
+			if params.Update.SessionUpdate == "available_commands_update" && botID == "" && params.SessionID != "" {
+				if c.pendingCmds == nil {
+					c.pendingCmds = make(map[string][]SlashCommand)
+				}
+				if len(c.pendingCmds) < 64 {
+					c.pendingCmds[params.SessionID] = parseACPCommands(params.Update.AvailableCommands)
+				}
+			}
 			c.mu.Unlock()
 			if params.Update.SessionUpdate == "available_commands_update" && botID != "" {
 				h.commands.set(botID, parseACPCommands(params.Update.AvailableCommands))
@@ -327,14 +383,20 @@ func (h *DshHarness) readLoop(c *dshConn) {
 		ch <- acpResponse{Err: exitErr}
 		delete(c.pending, id)
 	}
-	for _, s := range c.open {
+	var closedSIDs []string
+	for sid, s := range c.open {
 		s.cancelAllPerms()
+		closedSIDs = append(closedSIDs, sid)
 	}
+	c.pendingCmds = nil
 	c.mu.Unlock()
 
 	h.mu.Lock()
 	if h.conn == c {
 		h.conn = nil
+		for _, sid := range closedSIDs {
+			delete(h.sessionToBot, sid)
+		}
 	}
 	h.mu.Unlock()
 }
@@ -430,9 +492,15 @@ func (h *DshHarness) openSession(ctx context.Context, c *dshConn, opts RunOption
 	if res.SessionID != "" {
 		sid = res.SessionID
 	}
-	s = &dshSession{}
+	s = newDshSession()
 	c.mu.Lock()
-	c.open[sid] = s
+	if existing := c.open[sid]; existing != nil {
+		s = existing
+	} else {
+		c.open[sid] = s
+	}
+	earlyCmds := c.pendingCmds[sid]
+	delete(c.pendingCmds, sid)
 	c.mu.Unlock()
 
 	h.mu.Lock()
@@ -444,6 +512,9 @@ func (h *DshHarness) openSession(ctx context.Context, c *dshConn, opts RunOption
 		h.models = m
 	}
 	h.mu.Unlock()
+	if len(earlyCmds) > 0 {
+		h.commands.set(opts.Bot.ID, earlyCmds)
+	}
 	return sid, s, nil
 }
 
@@ -505,6 +576,11 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 		Model:     initModel,
 	}
 
+	if err := s.acquireTurn(ctx); err != nil {
+		return nil, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+	}
+	defer s.releaseTurn()
+
 	s.mu.Lock()
 	curModel := s.model
 	s.mu.Unlock()
@@ -556,6 +632,7 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 	var contextUsed, contextSize int
 	cancelled := false
 	sawToolCall := false
+	seenToolIDs := make(map[string]bool)
 	applyUpdate := func(u acpSessionUpdate, notifyTool bool) {
 		switch u.SessionUpdate {
 		case "usage_update":
@@ -574,6 +651,12 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 			}
 		case "tool_call":
 			sawToolCall = true
+			if u.ToolCallID != "" {
+				if seenToolIDs[u.ToolCallID] {
+					return
+				}
+				seenToolIDs[u.ToolCallID] = true
+			}
 			if notifyTool && opts.OnToolUse != nil {
 				opts.OnToolUse(u.Title)
 			}

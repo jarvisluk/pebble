@@ -445,6 +445,7 @@ type acpSessionUpdateParams struct {
 
 type acpSessionUpdate struct {
 	SessionUpdate     string                `json:"sessionUpdate"`
+	ToolCallID        string                `json:"toolCallId"`
 	Title             string                `json:"title"`
 	Kind              string                `json:"kind"`
 	ToolName          string                `json:"toolName"`
@@ -512,6 +513,7 @@ type acpTurnAccumulator struct {
 	onCommands  func([]SlashCommand)
 	textBuf     strings.Builder
 	tools       []string
+	seenToolIDs map[string]bool
 	contextUsed int
 	contextSize int
 }
@@ -546,6 +548,15 @@ func (a *acpTurnAccumulator) applyUpdate(u acpSessionUpdate) {
 		}
 	case "tool_call", "tool_call_update":
 		if toolName := u.toolDisplayName(); toolName != "" {
+			if u.ToolCallID != "" {
+				if a.seenToolIDs == nil {
+					a.seenToolIDs = make(map[string]bool)
+				}
+				if a.seenToolIDs[u.ToolCallID] {
+					return
+				}
+				a.seenToolIDs[u.ToolCallID] = true
+			}
 			a.tools = append(a.tools, toolName)
 			if a.opts.OnToolUse != nil {
 				a.opts.OnToolUse(toolName)
@@ -571,6 +582,7 @@ type acpUsagePayload struct {
 	TotalTokens         int `json:"totalTokens"`
 	InputTokens         int `json:"inputTokens"`
 	OutputTokens        int `json:"outputTokens"`
+	ThoughtTokens       int `json:"thoughtTokens"`
 	CachedReadTokens    int `json:"cachedReadTokens"`
 	CachedWriteTokens   int `json:"cachedWriteTokens"`
 	CacheCreationTokens int `json:"cacheCreationTokens"`
@@ -603,6 +615,7 @@ func (r acpPromptResult) toUsage(contextUsed, contextSize int, sawTools bool) Us
 			usage.OutputTokens,
 			usage.CacheReadTokens,
 			usage.CacheWriteTokens,
+			r.Usage.ThoughtTokens,
 		)
 	}
 	if contextUsed > 0 {

@@ -251,6 +251,24 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 				} `json:"tokenUsage"`
 			}
 			if json.Unmarshal(msg.Params, &tu) == nil && tu.TokenUsage != nil {
+				if tot := tu.TokenUsage.Total; tot != nil {
+					if hasLatestTotal &&
+						tot.InputTokens == latestTotalIn &&
+						tot.OutputTokens == latestTotalOut &&
+						tot.CachedInputTokens == latestTotalCached {
+						// Duplicate tokenUsage notification with unchanged Total: skip to prevent
+						// double-counting Last into stepSum* and Steps.
+						break
+					}
+					if !hasLatestTotal && hasTotalBaseline &&
+						(baseTotalIn > 0 || baseTotalOut > 0 || baseTotalCached > 0) &&
+						tot.InputTokens == baseTotalIn &&
+						tot.OutputTokens == baseTotalOut &&
+						tot.CachedInputTokens == baseTotalCached {
+						// Re-emitted baseline Total from previous turn before any new tokens accrued.
+						break
+					}
+				}
 				if tu.TokenUsage.Last != nil {
 					last := tu.TokenUsage.Last
 					if last.InputTokens > 0 || last.OutputTokens > 0 || last.CachedInputTokens > 0 {
@@ -514,12 +532,22 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 	var lastText string
 	var texts []string
 	var tools []string
+	seenToolIDs := make(map[string]bool)
 	usage := Usage{InputIncludesCache: true}
 	var errMsg string
 
 	r := bufio.NewReaderSize(stdout, 64*1024)
 	for {
-		line, readErr := r.ReadBytes('\n')
+		line, readErr := readBoundedLine(r, maxLineProcBytes)
+		if errors.Is(readErr, errLineTooLong) {
+			errMsg = fmt.Sprintf("stdout line exceeded %d bytes limit", maxLineProcBytes)
+			killMu.Lock()
+			if !reaped && cmd.Process != nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+			killMu.Unlock()
+			break
+		}
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
 			var evt codexEvent
@@ -550,11 +578,23 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 								lastText = evt.Item.Text
 							}
 						case "command_execution":
+							if evt.Item.ID != "" {
+								if seenToolIDs[evt.Item.ID] {
+									break
+								}
+								seenToolIDs[evt.Item.ID] = true
+							}
 							tools = append(tools, "shell")
 							if opts.OnToolUse != nil {
 								opts.OnToolUse("shell")
 							}
 						case "mcp_tool_call":
+							if evt.Item.ID != "" {
+								if seenToolIDs[evt.Item.ID] {
+									break
+								}
+								seenToolIDs[evt.Item.ID] = true
+							}
 							name := evt.Item.Tool
 							if name == "" {
 								name = "mcp"

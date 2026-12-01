@@ -701,3 +701,86 @@ printf '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":10,"
 		}
 	})
 }
+
+func TestCodexTransientInitializeDoesNotPoisonAndDuplicateUsageNotInflated(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+
+	dir := t.TempDir()
+	failOnce := filepath.Join(dir, "fail-once")
+	if err := os.WriteFile(failOnce, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "fake-codex-p2.sh")
+	body := `#!/bin/sh
+if [ "$1" = "app-server" ] && [ "$2" = "--help" ]; then
+  echo "Usage: codex app-server --stdio"
+  exit 0
+fi
+if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+      *'"method":"initialize"'*)
+        if [ -f "` + failOnce + `" ]; then
+          rm -f "` + failOnce + `"
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"temporary busy"}}\n' "$id"
+          exit 1
+        fi
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"userAgent":"codex-test"}}\n' "$id"
+        ;;
+      *'"method":"thread/start"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"th-p2"}}}\n' "$id"
+        ;;
+      *'"method":"turn/start"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"tu-p2"}}}\n' "$id"
+        printf '{"method":"item/agentMessage/delta","params":{"delta":"ok"}}\n'
+        printf '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":20,"outputTokens":30},"last":{"inputTokens":100,"cachedInputTokens":20,"outputTokens":30}}}}\n'
+        printf '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":20,"outputTokens":30},"last":{"inputTokens":100,"cachedInputTokens":20,"outputTokens":30}}}}\n'
+        printf '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}\n'
+        ;;
+    esac
+  done
+  exit 0
+fi
+echo "EXEC_SHOULD_NOT_RUN" >&2
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewCodexHarness()
+	h.binary = script
+	defer h.Close()
+
+	// 1. First turn hits transient initialize error -> must NOT poison appServerSupported[script]=false
+	// and must NOT fall back to codex exec.
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "cx-p2", Workspace: dir, PermissionMode: config.PermissionModeAuto},
+		Prompt: "first",
+	}); err == nil {
+		t.Fatal("expected first turn to fail on transient initialize error")
+	}
+	if ok, supErr := h.supportsAppServer(context.Background(), script); !ok || supErr != nil {
+		t.Fatalf("transient initialize error poisoned appServerSupported=false: ok=%v err=%v", ok, supErr)
+	}
+
+	// 2. Second turn succeeds via app-server and deduplicates identical thread/tokenUsage/updated notifications.
+	res, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "cx-p2", Workspace: dir, PermissionMode: config.PermissionModeAuto},
+		Prompt: "second",
+	})
+	if err != nil {
+		t.Fatalf("second turn failed: %v", err)
+	}
+	if res.Text != "ok" {
+		t.Fatalf("res.Text = %q, want ok", res.Text)
+	}
+	if res.Usage.Steps != 1 {
+		t.Fatalf("duplicate tokenUsage notification inflated Steps=%d, want 1 (usage=%+v)", res.Usage.Steps, res.Usage)
+	}
+	if res.Usage.InputTokens != 100 || res.Usage.OutputTokens != 30 {
+		t.Fatalf("duplicate tokenUsage inflated tokens: %+v", res.Usage)
+	}
+}

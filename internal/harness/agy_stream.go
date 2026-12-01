@@ -4,6 +4,7 @@ import (
 	"bot-hub/internal/config"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -20,7 +21,10 @@ func (h *AgyHarness) proc(bin string, opts RunOptions) (*agyProc, func(), error)
 	return h.pool.acquire(
 		bot.ID,
 		func(p *agyProc) bool {
-			return p.model == bot.Model &&
+			return p.binary == bin &&
+				p.workspace == bot.Workspace &&
+				p.model == bot.Model &&
+				opts.SessionID != "" &&
 				p.sessionID == opts.SessionID &&
 				p.permissionMode == mode
 		},
@@ -30,20 +34,27 @@ func (h *AgyHarness) proc(bin string, opts RunOptions) (*agyProc, func(), error)
 	)
 }
 
-func agyStreamModeArgs(mode string) []string {
+func agyStreamModeArgs(mode string) ([]string, error) {
+	if norm, err := config.NormalizePermissionMode(mode); err == nil && norm != "" {
+		mode = norm
+	}
 	switch mode {
 	case config.PermissionModePlan:
-		return []string{"--mode", "plan"}
+		return []string{"--mode", "plan"}, nil
 	case config.PermissionModeAsk:
-		return []string{"--mode", "auto"}
+		return nil, errors.New("agy legacy stream-json does not support interactive ask permission mode; upgrade agy for ACP support or use auto/plan mode")
 	default:
-		return []string{"--dangerously-skip-permissions"}
+		return []string{"--dangerously-skip-permissions"}, nil
 	}
 }
 
 func (h *AgyHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*agyProc, error) {
 	bot := opts.Bot
 	mode := EffectivePermissionMode(opts)
+	modeArgs, err := agyStreamModeArgs(mode)
+	if err != nil {
+		return nil, err
+	}
 	if err := writeAgyWorkspaceFiles(bot.Workspace, opts); err != nil {
 		return nil, err
 	}
@@ -55,7 +66,7 @@ func (h *AgyHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*ag
 	if !ephemeral && opts.SessionID != "" {
 		args = append(args, "--conversation", opts.SessionID)
 	}
-	args = append(args, agyStreamModeArgs(mode)...)
+	args = append(args, modeArgs...)
 
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = bot.Workspace
@@ -67,6 +78,8 @@ func (h *AgyHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*ag
 	}
 	return &agyProc{
 		lineProc:       lp,
+		binary:         bin,
+		workspace:      bot.Workspace,
 		model:          bot.Model,
 		sessionID:      opts.SessionID,
 		permissionMode: mode,
@@ -75,6 +88,9 @@ func (h *AgyHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*ag
 
 func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOptions, started time.Time) (*TurnResult, error) {
 	bot := opts.Bot
+	if _, err := agyStreamModeArgs(EffectivePermissionMode(opts)); err != nil {
+		return nil, err
+	}
 	var (
 		p        *agyProc
 		release  func()
@@ -192,6 +208,7 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 						msg = res.Status
 					}
 					partial.Text = strings.TrimSpace(textBuf.String())
+					dropProc()
 					return partial, fmt.Errorf("agy failed for bot %q: %s", bot.ID, msg)
 				}
 				text := strings.TrimSpace(res.Response)

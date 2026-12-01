@@ -1532,3 +1532,121 @@ func TestOpenCodeResyncIdleRequiresActivityAndFetchesFinalMessage(t *testing.T) 
 		}
 	})
 }
+
+func TestOpenCodeAgentSwitchErrorAndFormRepliedNestedID(t *testing.T) {
+	t.Parallel()
+
+	t.Run("non-404 /agent error propagates and is not cached in appliedAgent", func(t *testing.T) {
+		t.Parallel()
+		var agentCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/info":
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				_, _ = w.Write([]byte("data: {\"type\":\"server.connected\",\"data\":{}}\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				<-r.Context().Done()
+			case r.Method == http.MethodGet && r.URL.Path == "/api/session/ses_ag":
+				_, _ = w.Write([]byte(`{"data":{"id":"ses_ag"}}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_ag/agent":
+				agentCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"agent switch boom"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		h := NewOpenCodeHarness(srv.URL)
+		defer h.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := h.RunTurn(ctx, RunOptions{
+			Bot:       config.BotConfig{ID: "oc-ag", Workspace: t.TempDir(), Agent: "plan"},
+			SessionID: "ses_ag",
+			Prompt:    "hi",
+		})
+		if err == nil || !strings.Contains(err.Error(), "switch agent") {
+			t.Fatalf("expected /agent 500 error to propagate, got %v", err)
+		}
+		if agentCalls.Load() != 1 {
+			t.Fatalf("expected 1 /agent call, got %d", agentCalls.Load())
+		}
+		if cached, ok := h.appliedAgent.Load("ses_ag"); ok && cached != "" {
+			t.Fatalf("failed agent switch must not cache appliedAgent, got %q", cached)
+		}
+	})
+
+	t.Run("form.replied with nested form.id cancels active form handler", func(t *testing.T) {
+		t.Parallel()
+		prompted := make(chan struct{}, 1)
+		formCancelled := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/info":
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/api/event":
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				_, _ = w.Write([]byte("data: {\"type\":\"server.connected\",\"data\":{}}\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				<-prompted
+				_, _ = w.Write([]byte("data: {\"type\":\"form.created\",\"data\":{\"sessionID\":\"ses_frm\",\"form\":{\"id\":\"frm_nested_1\",\"title\":\"Confirm\",\"fields\":[{\"key\":\"ok\",\"title\":\"Proceed?\",\"type\":\"confirm\"}]}}}\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				time.Sleep(40 * time.Millisecond)
+				_, _ = w.Write([]byte("data: {\"type\":\"form.replied\",\"data\":{\"sessionID\":\"ses_frm\",\"form\":{\"id\":\"frm_nested_1\"}}}\n\n"))
+				_, _ = w.Write([]byte("data: {\"type\":\"session.text.ended\",\"data\":{\"sessionID\":\"ses_frm\",\"text\":\"done\"}}\n\n"))
+				_, _ = w.Write([]byte("data: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_frm\"}}\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				<-r.Context().Done()
+			case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+				_, _ = w.Write([]byte(`{"data":{"id":"ses_frm"}}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_frm/prompt":
+				_, _ = w.Write([]byte(`{}`))
+				prompted <- struct{}{}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		h := NewOpenCodeHarness(srv.URL)
+		defer h.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res, err := h.RunTurn(ctx, RunOptions{
+			Bot:    config.BotConfig{ID: "oc-frm", Workspace: t.TempDir()},
+			Prompt: "ask form",
+			OnQuestion: func(qctx context.Context, req QuestionRequest) (QuestionResponse, error) {
+				<-qctx.Done()
+				select {
+				case formCancelled <- struct{}{}:
+				default:
+				}
+				return QuestionResponse{}, qctx.Err()
+			},
+		})
+		if err != nil || res.Text != "done" {
+			t.Fatalf("RunTurn failed: res=%+v err=%v", res, err)
+		}
+		select {
+		case <-formCancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("form.replied with nested form.id did not cancel active OnQuestion context")
+		}
+	})
+}

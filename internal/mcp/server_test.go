@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"bot-hub/internal/protocol"
 )
 
 func parseListedToolNames(t *testing.T, line string) []string {
@@ -689,5 +691,149 @@ func TestMCPTaskToolsAndCoordinatorApproval(t *testing.T) {
 	}
 	if gotAsyncMsg["async"] != true {
 		t.Fatalf("unexpected async message_bot payload: %#v", gotAsyncMsg)
+	}
+}
+
+func TestMCPPanicRecoveryAndOversizedFrameHandling(t *testing.T) {
+	srv := NewServer("http://127.0.0.1:1", "assistant")
+	srv.toolHandler = func(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool) {
+		if name == "boom_tool" {
+			panic("unexpected nil deref")
+		}
+		return "ok:" + name, false
+	}
+
+	// 1. Panic during tool dispatch returns clean JSON-RPC -32603 and keeps ServeStdio alive.
+	// 2. Oversized (>8 MiB) JSON-RPC frame returns clean JSON-RPC -32600 with "id":null and keeps ServeStdio alive.
+	// 3. Invalid JSON parse error returns -32700 with "id":null.
+	// 4. Subsequent initialize & normal tool call succeed cleanly.
+	oversized := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ok_tool","arguments":{"pad":"` +
+		strings.Repeat("x", defaultMaxRPCFrameBytes+128) + `"}}}`
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"boom_tool","arguments":{}}}`,
+		oversized,
+		`{invalid json`,
+		`{"jsonrpc":"2.0","id":4,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ok_tool","arguments":{}}}`,
+		"",
+	}, "\n")
+
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("ServeStdio failed instead of recovering: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 responses, got %d:\n%s", len(lines), out.String())
+	}
+
+	var r1, r2, r3 struct {
+		ID    json.RawMessage `json:"id"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &r1); err != nil || r1.Error == nil || r1.Error.Code != -32603 || string(r1.ID) != "1" || !strings.Contains(r1.Error.Message, "unexpected nil deref") {
+		t.Fatalf("expected -32603 panic recovery for id=1, got: %s", lines[0])
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &r2); err != nil || r2.Error == nil || r2.Error.Code != -32600 || string(r2.ID) != "null" || !strings.Contains(r2.Error.Message, "maximum frame size") {
+		t.Fatalf("expected -32600 oversized frame error with id:null, got: %s", lines[1])
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &r3); err != nil || r3.Error == nil || r3.Error.Code != -32700 || string(r3.ID) != "null" {
+		t.Fatalf("expected -32700 parse error with id:null, got: %s", lines[2])
+	}
+
+	var initResp struct {
+		Result struct {
+			ServerInfo struct {
+				Version string `json:"version"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[3]), &initResp); err != nil {
+		t.Fatalf("decode initialize response: %v", err)
+	}
+	wantVer := strings.TrimSpace(protocol.AppVersion)
+	if wantVer == "" {
+		wantVer = "0.1.0"
+	}
+	if initResp.Result.ServerInfo.Version != wantVer {
+		t.Fatalf("serverInfo.version = %q, want %q", initResp.Result.ServerInfo.Version, wantVer)
+	}
+	if !strings.Contains(lines[4], `"ok:ok_tool"`) || strings.Contains(lines[4], `"isError":true`) {
+		t.Fatalf("expected subsequent tool call to succeed after panic & oversized frame, got: %s", lines[4])
+	}
+}
+
+func TestMCPLiveCoordinatorApproveToggleWithoutRestart(t *testing.T) {
+	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "")
+	t.Setenv("PEBBLE_MCP_ROLE", "")
+
+	var canApprove atomic.Bool
+	var approveCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/bots/coord-bot":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                    "coord-bot",
+				"coordinatorCanApprove": canApprove.Load(),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/approvals/apr_dyn/reply":
+			approveCalls.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	// Single long-lived Server created while PEBBLE_COORDINATOR_CAN_APPROVE is empty.
+	srv := NewServerWithOptions(ServerOptions{
+		HubURL:    api.URL,
+		SelfBotID: "coord-bot",
+		Toolset:   ToolsetFull,
+	})
+
+	runRPC := func(line string) string {
+		var out bytes.Buffer
+		if err := srv.ServeStdio(context.Background(), strings.NewReader(line+"\n"), &out); err != nil {
+			t.Fatalf("ServeStdio failed: %v", err)
+		}
+		return strings.TrimSpace(out.String())
+	}
+
+	// 1. Initially disabled on Hub -> task_approve absent from tools/list and rejected in tools/call.
+	listOff := runRPC(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	if strings.Contains(listOff, `"task_approve"`) {
+		t.Fatalf("expected task_approve hidden when Hub coordinatorCanApprove=false:\n%s", listOff)
+	}
+	callOff := runRPC(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_approve","arguments":{"approvalId":"apr_dyn","decision":"allow_once"}}}`)
+	if !strings.Contains(callOff, `"isError":true`) || approveCalls.Load() != 0 {
+		t.Fatalf("expected task_approve blocked when Hub coordinatorCanApprove=false, got %s (calls=%d)", callOff, approveCalls.Load())
+	}
+
+	// 2. Enable dynamically on Hub -> SAME Server immediately exposes & permits task_approve.
+	canApprove.Store(true)
+	listOn := runRPC(`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`)
+	if !strings.Contains(listOn, `"task_approve"`) {
+		t.Fatalf("expected task_approve exposed after Hub enables coordinatorCanApprove:\n%s", listOn)
+	}
+	callOn := runRPC(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_approve","arguments":{"approvalId":"apr_dyn","decision":"allow_once"}}}`)
+	if strings.Contains(callOn, `"isError":true`) || approveCalls.Load() != 1 {
+		t.Fatalf("expected task_approve to succeed after Hub enables coordinatorCanApprove, got %s (calls=%d)", callOn, approveCalls.Load())
+	}
+
+	// 3. Disable again on Hub -> SAME Server immediately hides & blocks task_approve again.
+	canApprove.Store(false)
+	listOffAgain := runRPC(`{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}`)
+	if strings.Contains(listOffAgain, `"task_approve"`) {
+		t.Fatalf("expected task_approve hidden again after Hub disables coordinatorCanApprove:\n%s", listOffAgain)
+	}
+	callOffAgain := runRPC(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"task_approve","arguments":{"approvalId":"apr_dyn","decision":"allow_once"}}}`)
+	if !strings.Contains(callOffAgain, `"isError":true`) || approveCalls.Load() != 1 {
+		t.Fatalf("expected task_approve blocked again after Hub disables coordinatorCanApprove, got %s (calls=%d)", callOffAgain, approveCalls.Load())
 	}
 }

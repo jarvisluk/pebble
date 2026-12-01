@@ -226,7 +226,7 @@ func runTaskCmd(ctx context.Context, args []string, cwd string, stdout, stderr i
 			return err
 		}
 		c := resolveClient(co, cwd)
-		if err := c.Check(pebbleapi.CapTaskApprove, "task approve"); err != nil {
+		if err := c.CheckLive(ctx, pebbleapi.CapTaskApprove, "task approve"); err != nil {
 			return err
 		}
 		if *id == "" && fs.NArg() > 0 {

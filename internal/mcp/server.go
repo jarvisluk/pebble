@@ -2,20 +2,27 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 
 	"bot-hub/internal/config"
 	"bot-hub/internal/pebbleapi"
+	"bot-hub/internal/protocol"
 )
 
 const (
 	ToolsetCore = "core"
 	ToolsetFull = "full"
+
+	defaultMaxRPCFrameBytes = 8 * 1024 * 1024
 )
+
+var errRPCFrameTooLarge = errors.New("JSON-RPC frame exceeds maximum size")
 
 // ServerOptions configures the stdio MCP server.
 type ServerOptions struct {
@@ -28,8 +35,10 @@ type ServerOptions struct {
 }
 
 type Server struct {
-	client  *pebbleapi.Client
-	toolset string
+	client        *pebbleapi.Client
+	toolset       string
+	maxFrameBytes int
+	toolHandler   func(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool)
 }
 
 func NewServer(hubURL, selfBotID string) *Server {
@@ -144,25 +153,90 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+func readRPCFrame(br *bufio.Reader, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxRPCFrameBytes
+	}
+	var buf []byte
+	overflow := false
+	for {
+		chunk, err := br.ReadSlice('\n')
+		part := chunk
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			part = bytes.TrimRight(chunk, "\r\n")
+		}
+		if !overflow {
+			if len(buf)+len(part) > maxBytes {
+				overflow = true
+				buf = nil
+			} else if len(part) > 0 {
+				buf = append(buf, part...)
+			}
+		}
+		if err == nil {
+			if overflow {
+				return nil, errRPCFrameTooLarge
+			}
+			return buf, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if overflow {
+				return nil, errRPCFrameTooLarge
+			}
+			if len(buf) > 0 {
+				return buf, nil
+			}
+			return nil, io.EOF
+		}
+		return nil, err
+	}
+}
+
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	maxBytes := s.maxFrameBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxRPCFrameBytes
+	}
+	br := bufio.NewReaderSize(r, 64*1024)
 	enc := json.NewEncoder(w)
 
-	for sc.Scan() {
+	for {
+		rawLine, err := readRPCFrame(br, maxBytes)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		line := strings.TrimSpace(sc.Text())
+		if errors.Is(err, errRPCFrameTooLarge) {
+			if encErr := enc.Encode(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("request exceeds maximum frame size (%d bytes)", maxBytes)},
+			}); encErr != nil {
+				return encErr
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		line := strings.TrimSpace(string(rawLine))
 		if line == "" {
 			continue
 		}
 		var req rpcRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(rpcResponse{
+			if encErr := enc.Encode(rpcResponse{
 				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32700, Message: "parse error"},
-			})
+			}); encErr != nil {
+				return encErr
+			}
 			continue
 		}
 
@@ -176,12 +250,32 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 			return err
 		}
 	}
-	return sc.Err()
 }
 
-func (s *Server) handle(ctx context.Context, req rpcRequest) rpcResponse {
+func (s *Server) handle(ctx context.Context, req rpcRequest) (resp rpcResponse) {
+	defer func() {
+		if r := recover(); r != nil {
+			id := req.ID
+			if len(id) == 0 {
+				id = json.RawMessage("null")
+			}
+			resp = rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error: &rpcError{
+					Code:    -32603,
+					Message: fmt.Sprintf("internal error: %v", r),
+				},
+			}
+		}
+	}()
+
 	switch req.Method {
 	case "initialize":
+		ver := strings.TrimSpace(protocol.AppVersion)
+		if ver == "" {
+			ver = "0.1.0"
+		}
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -192,7 +286,7 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) rpcResponse {
 				},
 				"serverInfo": map[string]any{
 					"name":    config.MCPServerName,
-					"version": "0.1.0",
+					"version": ver,
 				},
 			},
 		}
@@ -204,7 +298,7 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) rpcResponse {
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": s.visibleTools()},
+			Result:  map[string]any{"tools": s.visibleTools(ctx)},
 		}
 
 	case "tools/call":
@@ -740,6 +834,9 @@ func toolDefinitions() []map[string]any {
 }
 
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool) {
+	if s.toolHandler != nil {
+		return s.toolHandler(ctx, name, rawArgs)
+	}
 	if s.client.Policy().IsComputerUse() && !isComputerUseTool(name) {
 		return name + " cannot be called from inside a computer-use worker", true
 	}
@@ -1135,7 +1232,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		return pebbleapi.PrettyJSON(body), false
 
 	case "task_approve":
-		if err := s.client.Check(pebbleapi.CapTaskApprove, "task_approve"); err != nil {
+		if err := s.client.CheckLive(ctx, pebbleapi.CapTaskApprove, "task_approve"); err != nil {
 			return err.Error(), true
 		}
 		if s.client.SelfBotID() == "" {
@@ -1175,7 +1272,7 @@ func isComputerUseTool(name string) bool {
 	return false
 }
 
-func (s *Server) visibleTools() []map[string]any {
+func (s *Server) visibleTools(ctx context.Context) []map[string]any {
 	all := toolDefinitions()
 	byName := make(map[string]map[string]any, len(all))
 	for _, t := range all {
@@ -1203,7 +1300,7 @@ func (s *Server) visibleTools() []map[string]any {
 				out = append(out, def)
 			}
 		}
-		if s.client.Policy().CoordinatorCanApprove {
+		if s.client.LiveCoordinatorCanApprove(ctx) {
 			if def, ok := byName["task_approve"]; ok {
 				out = append(out, def)
 			}

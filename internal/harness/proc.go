@@ -38,7 +38,58 @@ type lineProc struct {
 	reaped  bool
 }
 
+const maxLineProcBytes = 16 * 1024 * 1024
+
+var errLineTooLong = errors.New("stdout line exceeded maximum allowed length")
+
+// readBoundedLine reads one LF-delimited line (preserving U+2028/U+2029 inside
+// JSON strings) capped at maxBytes. If a single line exceeds maxBytes it stops
+// accumulating immediately and returns errLineTooLong so a runaway child process
+// cannot OOM the Hub.
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxLineProcBytes
+	}
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if err == nil {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, errLineTooLong
+			}
+			if len(buf) == 0 {
+				out := make([]byte, len(frag))
+				copy(out, frag)
+				return out, nil
+			}
+			buf = append(buf, frag...)
+			return buf, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, errLineTooLong
+			}
+			buf = append(buf, frag...)
+			continue
+		}
+		if len(frag) > 0 {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, errLineTooLong
+			}
+			buf = append(buf, frag...)
+		}
+		return buf, err
+	}
+}
+
 func startLineProc(cmd *exec.Cmd) (*lineProc, error) {
+	return startLineProcWithLimit(cmd, maxLineProcBytes)
+}
+
+func startLineProcWithLimit(cmd *exec.Cmd, maxLineBytes int) (*lineProc, error) {
+	if maxLineBytes <= 0 {
+		maxLineBytes = maxLineProcBytes
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -70,7 +121,12 @@ func startLineProc(cmd *exec.Cmd) (*lineProc, error) {
 			default:
 			}
 			// Split on LF only: JSON strings may contain U+2028/U+2029.
-			line, err := r.ReadBytes('\n')
+			line, err := readBoundedLine(r, maxLineBytes)
+			if errors.Is(err, errLineTooLong) {
+				_, _ = fmt.Fprintf(p.stderr, "stdout line exceeded %d bytes limit\n", maxLineBytes)
+				p.kill()
+				goto finish
+			}
 			if len(bytes.TrimSpace(line)) > 0 {
 				select {
 				case <-p.stop:
@@ -184,7 +240,12 @@ func newUUID() string {
 }
 
 func procEnv(cmd *exec.Cmd, opts RunOptions) []string {
-	env := cmd.Environ()
+	var env []string
+	if cmd.Env != nil {
+		env = append([]string(nil), cmd.Env...)
+	} else {
+		env = augmentedEnv(nil)
+	}
 	for k, v := range opts.Bot.Env {
 		env = setEnvVar(env, k, v)
 	}

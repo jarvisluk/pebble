@@ -37,6 +37,8 @@ type AgyHarness struct {
 
 type agyProc struct {
 	*lineProc
+	binary         string
+	workspace      string
 	model          string
 	sessionID      string
 	permissionMode string
@@ -296,7 +298,9 @@ func (h *AgyHarness) supportsACP(ctx context.Context, bin string) (bool, error) 
 
 	pctx, cancel := context.WithTimeout(ctx, h.effectiveProbeTimeout())
 	defer cancel()
-	out, err := exec.CommandContext(pctx, bin, "acp", "--help").CombinedOutput()
+	probeCmd := exec.CommandContext(pctx, bin, "acp", "--help")
+	probeCmd.Env = augmentedEnv(nil)
+	out, err := probeCmd.CombinedOutput()
 	if ctx.Err() != nil {
 		// Caller cancelled/timed out: never cache false or fall back to legacy stream-json.
 		return false, ctx.Err()

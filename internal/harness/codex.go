@@ -32,17 +32,18 @@ func NewCodexHarness() *CodexHarness {
 	}
 }
 
+func (h *CodexHarness) resolveBinary() (string, bool) {
+	return resolveBinaryFor("CODEX_BIN", "codex", h.binary)
+}
+
 func (h *CodexHarness) effectiveBinary() string {
-	bin := strings.TrimSpace(h.binary)
-	if bin == "" {
-		bin = envOr("CODEX_BIN", "codex")
+	if bin, ok := h.resolveBinary(); ok {
+		return bin
 	}
-	if bin == "codex" {
-		if resolved, ok := findBinary("codex"); ok {
-			return resolved
-		}
+	if strings.TrimSpace(h.binary) != "" {
+		return h.binary
 	}
-	return bin
+	return envOr("CODEX_BIN", "codex")
 }
 
 func (h *CodexHarness) Kind() string { return "codex" }
@@ -156,7 +157,9 @@ func (h *CodexHarness) supportsAppServer(ctx context.Context, bin string) (bool,
 
 	pctx, cancel := context.WithTimeout(ctx, h.effectiveProbeTimeout())
 	defer cancel()
-	out, err := exec.CommandContext(pctx, bin, "app-server", "--help").CombinedOutput()
+	probeCmd := exec.CommandContext(pctx, bin, "app-server", "--help")
+	probeCmd.Env = augmentedEnv(nil)
+	out, err := probeCmd.CombinedOutput()
 	if ctx.Err() != nil {
 		// Caller cancelled/timed out: never cache false or fall back to codex exec.
 		return false, ctx.Err()
@@ -187,6 +190,12 @@ func (h *CodexHarness) setAppServerSupported(bin string, supported bool) {
 	}
 	h.appServerSupported[bin] = supported
 	h.probeMu.Unlock()
+}
+
+func (h *CodexHarness) isAppServerConfirmed(bin string) bool {
+	h.probeMu.Lock()
+	defer h.probeMu.Unlock()
+	return h.appServerSupported[bin]
 }
 
 func codexPolicies(mode string) (approvalPolicy, sandboxMode, sandboxPolicyType string) {

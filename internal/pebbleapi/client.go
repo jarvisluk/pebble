@@ -19,14 +19,15 @@ import (
 
 // Client talks to a running Pebble HTTP server on behalf of a bot or operator.
 type Client struct {
-	hubURL     string
-	selfBotID  string
-	configPath string
-	httpClient *http.Client
-	policy     Policy
-	hop        int
-	taskID     string
-	deviceID   string
+	hubURL               string
+	selfBotID            string
+	configPath           string
+	httpClient           *http.Client
+	policy               Policy
+	explicitCoordApprove bool
+	hop                  int
+	taskID               string
+	deviceID             string
 
 	mu          sync.Mutex
 	cachedToken string
@@ -35,16 +36,16 @@ type Client struct {
 // NewClient constructs a Pebble Hub API client, resolving unset fields from
 // environment variables and defaults (without scanning workspace files).
 func NewClient(opts Options) *Client {
-	return newClientResolved(ResolveOptions(opts, ""))
+	return newClientResolved(ResolveOptions(opts, ""), opts.CoordinatorCanApprove != nil)
 }
 
 // NewClientFromWorkspace constructs a Pebble Hub API client using full
 // precedence: flags > PEBBLE_* env > .pebble/context.json > legacy MCP configs.
 func NewClientFromWorkspace(explicit Options, cwd string) *Client {
-	return newClientResolved(ResolveOptions(explicit, cwd))
+	return newClientResolved(ResolveOptions(explicit, cwd), explicit.CoordinatorCanApprove != nil)
 }
 
-func newClientResolved(resolved Options) *Client {
+func newClientResolved(resolved Options, explicitCoordApprove bool) *Client {
 	canApprove := false
 	if resolved.CoordinatorCanApprove != nil {
 		canApprove = *resolved.CoordinatorCanApprove
@@ -64,24 +65,74 @@ func newClientResolved(resolved Options) *Client {
 			SelfBotID:             resolved.BotID,
 			ScopedToken:           strings.HasPrefix(strings.TrimSpace(resolved.Token), ScopedTokenPrefix) || strings.TrimSpace(resolved.TaskID) != "",
 		},
-		hop:         hop,
-		taskID:      resolved.TaskID,
-		deviceID:    resolved.DeviceID,
-		cachedToken: resolved.Token,
+		explicitCoordApprove: explicitCoordApprove,
+		hop:                  hop,
+		taskID:               resolved.TaskID,
+		deviceID:             resolved.DeviceID,
+		cachedToken:          resolved.Token,
 	}
 }
 
 func (c *Client) HubURL() string     { return c.hubURL }
 func (c *Client) SelfBotID() string  { return c.selfBotID }
 func (c *Client) ConfigPath() string { return c.configPath }
-func (c *Client) Policy() Policy     { return c.policy }
-func (c *Client) Hop() int           { return c.hop }
-func (c *Client) TaskID() string     { return c.taskID }
-func (c *Client) DeviceID() string   { return c.deviceID }
+func (c *Client) Policy() Policy {
+	p := c.policy
+	if !c.explicitCoordApprove {
+		p.CoordinatorCanApprove = config.LookupEnv("PEBBLE_COORDINATOR_CAN_APPROVE", "") == "1"
+	}
+	return p
+}
+func (c *Client) Hop() int         { return c.hop }
+func (c *Client) TaskID() string   { return c.taskID }
+func (c *Client) DeviceID() string { return c.deviceID }
 
 // Check enforces the client's unified Policy for cap.
 func (c *Client) Check(cap Capability, actionLabel string) error {
-	return c.policy.Check(cap, actionLabel)
+	return c.Policy().Check(cap, actionLabel)
+}
+
+// LiveCoordinatorCanApprove returns the current coordinator approval setting
+// for this client. When connected to a Hub as a bot (and not pinned by an
+// explicit Options.CoordinatorCanApprove), it queries GET /api/bots/{id} so
+// runtime toggles take effect without restarting long-lived MCP servers,
+// falling back to Policy().CoordinatorCanApprove when unreachable or unset.
+func (c *Client) LiveCoordinatorCanApprove(ctx context.Context) bool {
+	p := c.Policy()
+	if p.IsComputerUse() {
+		return false
+	}
+	fallback := p.CoordinatorCanApprove
+	if c.explicitCoordApprove || c.selfBotID == "" || c.hubURL == "" {
+		return fallback
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	qctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	body, err := c.DoJSON(qctx, http.MethodGet, "/api/bots/"+url.PathEscape(c.selfBotID), nil)
+	if err != nil {
+		return fallback
+	}
+	var doc struct {
+		CoordinatorCanApprove *bool `json:"coordinatorCanApprove"`
+	}
+	if json.Unmarshal(body, &doc) == nil && doc.CoordinatorCanApprove != nil {
+		return *doc.CoordinatorCanApprove
+	}
+	return fallback
+}
+
+// CheckLive enforces the client's unified Policy for cap, consulting the Hub's
+// live coordinator approval flag for CapTaskApprove so runtime toggles work
+// without restarting long-lived processes.
+func (c *Client) CheckLive(ctx context.Context, cap Capability, actionLabel string) error {
+	p := c.Policy()
+	if cap == CapTaskApprove && !p.IsComputerUse() && (p.ScopedToken || strings.TrimSpace(p.SelfBotID) != "") {
+		p.CoordinatorCanApprove = c.LiveCoordinatorCanApprove(ctx)
+	}
+	return p.Check(cap, actionLabel)
 }
 
 // ResolveBotID returns explicit when non-empty, otherwise the client's SelfBotID.

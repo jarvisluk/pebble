@@ -534,3 +534,64 @@ done
 		})
 	}
 }
+
+func TestDshEarlyAvailableCommandsAndSessionToBotCleanup(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	tmp := t.TempDir()
+	fakeDsh := filepath.Join(tmp, "dsh-early-cmds")
+	// Emit available_commands_update BEFORE returning the session/new response.
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses-early","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"audit","description":"run audit"}]}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses-early"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses-early","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"early ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeDsh, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &DshHarness{binary: fakeDsh}
+	defer h.Close()
+
+	bot := config.BotConfig{ID: "b-early", Workspace: tmp}
+	res, err := h.RunTurn(context.Background(), RunOptions{Bot: bot, Prompt: "hi"})
+	if err != nil || res.Text != "early ok" {
+		t.Fatalf("RunTurn failed: res=%+v err=%v", res, err)
+	}
+	cmds, err := h.ListCommands(context.Background(), bot)
+	if err != nil {
+		t.Fatalf("ListCommands failed: %v", err)
+	}
+	foundAudit := false
+	for _, c := range cmds {
+		if c.Name == "audit" {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected early available_commands_update 'audit' to be retained, got %+v", cmds)
+	}
+
+	// Reload() must clear sessionToBot so stale session entries do not leak.
+	h.Reload()
+	h.mu.Lock()
+	left := len(h.sessionToBot)
+	h.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("expected sessionToBot empty after Reload(), got %d entries", left)
+	}
+}

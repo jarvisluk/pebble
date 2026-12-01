@@ -108,11 +108,24 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 				agentToApply = "build"
 			}
 			if agentToApply != "" {
-				if code, _ := api.do(ctx, http.MethodPost, "/api/session/"+sid+"/agent", map[string]any{"agent": agentToApply}, nil); code == http.StatusNotFound && !reusedKnown {
-					// Ignore if server does not support /agent or custom agent name.
+				code, err := api.do(ctx, http.MethodPost, "/api/session/"+sid+"/agent", map[string]any{"agent": agentToApply}, nil)
+				if err != nil {
+					if code == http.StatusNotFound && reusedKnown {
+						h.applied.Delete(sid)
+						h.appliedAgent.Delete(sid)
+						sid = ""
+						reusedKnown = false
+					} else if code == http.StatusNotFound && !reusedKnown {
+						// Server may not support /agent or custom agent name; do not cache unapplied agent.
+					} else {
+						return nil, fmt.Errorf("switch agent: %w", err)
+					}
+				} else {
+					h.appliedAgent.Store(sid, targetAgent)
 				}
+			} else {
+				h.appliedAgent.Store(sid, targetAgent)
 			}
-			h.appliedAgent.Store(sid, targetAgent)
 		}
 	}
 	if sid == "" {
@@ -220,11 +233,11 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 	var usage Usage
 	sawTurnActivity := false
 	var formMu sync.Mutex
-	activeForms := make(map[string]context.CancelFunc)
+	activeForms := make(map[string]*activePermEntry)
 	cancelAllForms := func() {
 		formMu.Lock()
-		for id, cancel := range activeForms {
-			cancel()
+		for id, entry := range activeForms {
+			entry.cancel()
 			delete(activeForms, id)
 		}
 		formMu.Unlock()
@@ -232,11 +245,11 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 	defer cancelAllForms()
 
 	var permMu sync.Mutex
-	activePerms := make(map[string]context.CancelFunc)
+	activePerms := make(map[string]*activePermEntry)
 	cancelAllPerms := func() {
 		permMu.Lock()
-		for id, cancel := range activePerms {
-			cancel()
+		for id, entry := range activePerms {
+			entry.cancel()
 			delete(activePerms, id)
 		}
 		permMu.Unlock()
@@ -421,17 +434,20 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 				Options:  StandardPermissionOptions(true),
 			}
 			pCtx, pCancel := context.WithCancel(ctx)
+			permEntry := &activePermEntry{cancel: pCancel}
 			permMu.Lock()
 			if prev, exists := activePerms[permID]; exists {
-				prev()
+				prev.cancel()
 			}
-			activePerms[permID] = pCancel
+			activePerms[permID] = permEntry
 			permMu.Unlock()
 			go func() {
 				defer pCancel()
 				resp := ResolveApprovalDecision(pCtx, opts, req)
 				permMu.Lock()
-				delete(activePerms, permID)
+				if activePerms[permID] == permEntry {
+					delete(activePerms, permID)
+				}
 				permMu.Unlock()
 				if pCtx.Err() != nil && ctx.Err() == nil {
 					// External permission.replied cancelled our pending prompt.
@@ -459,8 +475,8 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 			}
 			if targetID != "" {
 				permMu.Lock()
-				if cancel, ok := activePerms[targetID]; ok {
-					cancel()
+				if entry, ok := activePerms[targetID]; ok {
+					entry.cancel()
 					delete(activePerms, targetID)
 				}
 				permMu.Unlock()
@@ -495,11 +511,12 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 			qCtx, qCancel := context.WithCancel(ctx)
 			formID := d.Form.ID
 			formTitle := d.Form.Title
+			formEntry := &activePermEntry{cancel: qCancel}
 			formMu.Lock()
 			if prev, ok := activeForms[formID]; ok {
-				prev()
+				prev.cancel()
 			}
-			activeForms[formID] = qCancel
+			activeForms[formID] = formEntry
 			formMu.Unlock()
 			go func() {
 				defer qCancel()
@@ -509,7 +526,9 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 					Fields: fields,
 				})
 				formMu.Lock()
-				delete(activeForms, formID)
+				if activeForms[formID] == formEntry {
+					delete(activeForms, formID)
+				}
 				formMu.Unlock()
 				if qCtx.Err() != nil {
 					if ctx.Err() != nil {
@@ -528,10 +547,13 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 			if targetFormID == "" && d.Form != nil {
 				targetFormID = strings.TrimSpace(d.Form.ID)
 			}
+			if targetFormID == "" {
+				targetFormID = strings.TrimSpace(d.RequestID)
+			}
 			if targetFormID != "" {
 				formMu.Lock()
-				if cancel, ok := activeForms[targetFormID]; ok {
-					cancel()
+				if entry, ok := activeForms[targetFormID]; ok {
+					entry.cancel()
 					delete(activeForms, targetFormID)
 				}
 				formMu.Unlock()
