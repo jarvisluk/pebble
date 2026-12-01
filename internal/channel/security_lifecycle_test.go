@@ -329,8 +329,8 @@ func TestScopedTokensServerSideEnforcement(t *testing.T) {
 		return rec
 	}
 
-	// 1. computer_use scoped token: strict server-side allowlist.
-	cuTok := h.IssueScopedToken(hub.ScopedTokenClaims{BotID: "alpha", TaskID: "t-cu", Role: "computer_use", CanApprove: true})
+	// 1. computer_use scoped token: strict server-side allowlist + DeviceID binding.
+	cuTok := h.IssueScopedToken(hub.ScopedTokenClaims{BotID: "alpha", TaskID: "t-cu", DeviceID: "n1", Role: "computer_use", CanApprove: true})
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodGet, "/api/bots", ""},
 		{http.MethodGet, "/api/settings", ""},
@@ -338,12 +338,20 @@ func TestScopedTokensServerSideEnforcement(t *testing.T) {
 		{http.MethodPost, "/api/desktop/task", `{"goal":"recurse"}`},
 		{http.MethodPost, "/api/approvals/apr1/reply", `{"decision":"allow_once"}`},
 		{http.MethodPost, "/api/nodes/n1/call", `{"action":"osascript","args":{"script":"beep"}}`},
+		{http.MethodPost, "/api/nodes/n2/call", `{"action":"exec","args":{"command":"ls"}}`},
 	} {
 		if rec := doReq(tc.method, tc.path, cuTok, tc.body); rec.Code != http.StatusForbidden {
 			t.Fatalf("computer_use token %s %s = %d %s, want 403", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
 	}
-	// computer_use token IS allowed to call node exec (reaches handler, returns 400 "not connected", not 403).
+	// computer_use token bound to local or empty DeviceID must NOT reach any remote node.
+	cuLocalTok := h.IssueScopedToken(hub.ScopedTokenClaims{BotID: "alpha", TaskID: "t-cu-local", DeviceID: "local", Role: "computer_use"})
+	for _, p := range []string{"/api/nodes/n1/call", "/api/nodes/_default/call"} {
+		if rec := doReq(http.MethodPost, p, cuLocalTok, `{"action":"exec","args":{"command":"ls"}}`); rec.Code != http.StatusForbidden {
+			t.Fatalf("local computer_use token POST %s = %d %s, want 403", p, rec.Code, rec.Body.String())
+		}
+	}
+	// computer_use token IS allowed to call node exec on its bound DeviceID (reaches handler, returns 400 "not connected", not 403).
 	if rec := doReq(http.MethodPost, "/api/nodes/n1/call", cuTok, `{"action":"exec","args":{"command":"ls"}}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("computer_use token node exec got %d %s, want 400 (passed authz)", rec.Code, rec.Body.String())
 	}

@@ -145,10 +145,11 @@ func (s *HTTPServer) handleNodeCall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
-		if p.BotID != "" {
-			req.BotID = p.BotID
-		}
+	p := authPrincipalFromRequest(r)
+	isScoped := p.Kind == principalScoped
+	var enforcedSlot string
+	if isScoped {
+		req.BotID = p.BotID
 		if strings.EqualFold(strings.TrimSpace(p.Role), "computer_use") {
 			switch strings.TrimSpace(req.Action) {
 			case "exec", "file_read", "file_write", "file_list":
@@ -156,6 +157,18 @@ func (s *HTTPServer) handleNodeCall(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "action not permitted for computer_use worker"})
 				return
 			}
+			allowedNode, allowedSlot := allowedComputerUseNodeAndSlot(p.DeviceID, s.selfHostID())
+			if allowedNode == "" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "computer_use worker is not authorized for remote nodes"})
+				return
+			}
+			if nodeID == "" {
+				nodeID = allowedNode
+			} else if nodeID != allowedNode {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "computer_use worker is bound to a different device"})
+				return
+			}
+			enforcedSlot = allowedSlot
 		}
 	}
 	timeout := time.Duration(req.TimeoutSec) * time.Second
@@ -184,34 +197,64 @@ func (s *HTTPServer) handleNodeCall(w http.ResponseWriter, r *http.Request) {
 				if m == nil {
 					m = make(map[string]any)
 				}
+				if isScoped {
+					if envMap, ok := m["env"].(map[string]any); ok && envMap != nil {
+						delete(envMap, "AGENT_BROWSER_PROFILE")
+						delete(envMap, "BOT_HUB_BOT_ID")
+					}
+					delete(m, "browserProfileBotId")
+					delete(m, "desktopSlot")
+				}
 				if !hasTargetNode || targetNode.HasCapability(protocol.CapNodeExecEnv) {
 					envMap, _ := m["env"].(map[string]any)
 					if envMap == nil {
 						envMap = make(map[string]any)
 					}
-					if _, hasPebble := envMap["PEBBLE_BOT_ID"]; !hasPebble {
-						if _, hasLegacy := envMap["BOT_HUB_BOT_ID"]; !hasLegacy {
-							envMap["PEBBLE_BOT_ID"] = req.BotID
+					if isScoped {
+						envMap["PEBBLE_BOT_ID"] = req.BotID
+						delete(envMap, "BOT_HUB_BOT_ID")
+						delete(envMap, "AGENT_BROWSER_PROFILE")
+						if session != "" {
+							envMap["AGENT_BROWSER_SESSION"] = session
+						} else {
+							delete(envMap, "AGENT_BROWSER_SESSION")
 						}
-					}
-					if _, ok := envMap["AGENT_BROWSER_SESSION"]; !ok && session != "" {
-						envMap["AGENT_BROWSER_SESSION"] = session
+					} else {
+						if _, hasPebble := envMap["PEBBLE_BOT_ID"]; !hasPebble {
+							if _, hasLegacy := envMap["BOT_HUB_BOT_ID"]; !hasLegacy {
+								envMap["PEBBLE_BOT_ID"] = req.BotID
+							}
+						}
+						if _, ok := envMap["AGENT_BROWSER_SESSION"]; !ok && session != "" {
+							envMap["AGENT_BROWSER_SESSION"] = session
+						}
 					}
 					m["env"] = envMap
 				}
 				if isolated && (!hasTargetNode || targetNode.HasCapability(protocol.CapNodeBrowserProfile)) {
-					if _, ok := m["browserProfileBotId"]; !ok {
+					if isScoped {
+						m["browserProfileBotId"] = req.BotID
+					} else if _, ok := m["browserProfileBotId"]; !ok {
 						m["browserProfileBotId"] = req.BotID
 					}
 				}
-				if boundSlot != "" && (nodeID == "" || nodeID == boundNodeID) && (!hasTargetNode || targetNode.HasCapability(protocol.CapNodeVirtualSlots)) {
-					if _, ok := m["desktopSlot"]; !ok {
-						m["desktopSlot"] = boundSlot
+				effectiveSlot := boundSlot
+				if enforcedSlot != "" {
+					effectiveSlot = enforcedSlot
+				}
+				if effectiveSlot != "" && (enforcedSlot != "" || nodeID == "" || nodeID == boundNodeID) && (!hasTargetNode || targetNode.HasCapability(protocol.CapNodeVirtualSlots)) {
+					if isScoped {
+						m["desktopSlot"] = effectiveSlot
+					} else if _, ok := m["desktopSlot"]; !ok {
+						m["desktopSlot"] = effectiveSlot
 					}
 				}
 				if b, merr := json.Marshal(m); merr == nil {
 					callArgs = b
 				}
+			} else if isScoped {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid exec args"})
+				return
 			}
 		}
 	}

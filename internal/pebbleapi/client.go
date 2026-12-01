@@ -92,10 +92,26 @@ func (c *Client) ResolveBotID(explicit string) string {
 	return c.selfBotID
 }
 
+// HTTPStatusError represents a non-2xx HTTP status returned by a reachable Hub.
+type HTTPStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("HTTP %d", e.StatusCode)
+}
+
 func (c *Client) token() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.cachedToken == "" && c.configPath != "" {
+	// Only operator/admin CLI invocations (no bot/task/role scope) may fall back
+	// to reading the master http.apiToken from configPath when no token was supplied.
+	if c.cachedToken == "" && c.configPath != "" &&
+		c.selfBotID == "" && !c.policy.ScopedToken && !c.policy.IsComputerUse() {
 		c.cachedToken = config.ReadAPIToken(c.configPath)
 	}
 	return c.cachedToken
@@ -142,7 +158,9 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, payload any) (
 	if err != nil {
 		return nil, err
 	}
-	if code == http.StatusUnauthorized && c.configPath != "" && !strings.HasPrefix(strings.TrimSpace(tok), ScopedTokenPrefix) {
+	if code == http.StatusUnauthorized && c.configPath != "" &&
+		tok != "" && !strings.HasPrefix(strings.TrimSpace(tok), ScopedTokenPrefix) &&
+		!c.policy.IsComputerUse() {
 		if fresh := config.ReadAPIToken(c.configPath); fresh != "" && fresh != tok {
 			c.mu.Lock()
 			c.cachedToken = fresh
@@ -158,9 +176,9 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, payload any) (
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(b, &errObj) == nil && errObj.Error != "" {
-			return nil, fmt.Errorf("%s", errObj.Error)
+			return nil, &HTTPStatusError{StatusCode: code, Message: errObj.Error}
 		}
-		return nil, fmt.Errorf("HTTP %d: %s", code, strings.TrimSpace(string(b)))
+		return nil, &HTTPStatusError{StatusCode: code, Message: fmt.Sprintf("HTTP %d: %s", code, strings.TrimSpace(string(b)))}
 	}
 	return b, nil
 }

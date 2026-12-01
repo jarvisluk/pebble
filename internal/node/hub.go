@@ -34,6 +34,12 @@ const (
 
 var validNodeIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
+// IsValidNodeID reports whether id is a valid non-traversal node identifier.
+func IsValidNodeID(id string) bool {
+	id = strings.TrimSpace(id)
+	return id != "" && id != "." && id != ".." && validNodeIDRe.MatchString(id)
+}
+
 // ValidPerms normalizes and filters permissions into canonical order.
 func ValidPerms(in []string) []string {
 	has := make(map[string]bool, len(in))
@@ -75,7 +81,7 @@ func RequiredPerm(action string) (string, error) {
 	case "screenshot", "open",
 		"desktop_status", "desktop_permissions", "desktop_permission_request",
 		"desktop_windows", "desktop_focus",
-		"desktop_frame", "desktop_input", "desktop_stream_offer",
+		"desktop_frame", "desktop_thumb", "desktop_input", "desktop_stream_offer",
 		"desktop_stream_close", "desktop_stream_set_input",
 		"desktop_setup", "desktop_power":
 		return PermDesktop, nil
@@ -94,8 +100,10 @@ func RequiredPermForCall(action string, rawArgs json.RawMessage) (string, error)
 }
 
 // RequiredPermForCallOnOS resolves the required permission scope for an action
-// targeting targetOS.
-func RequiredPermForCallOnOS(action string, rawArgs json.RawMessage, targetOS string) (string, error) {
+// targeting targetOS. Under PermDesktop, "open" is restricted strictly to
+// url.Parse-validated http/https/mailto URLs with app == ""; any local path,
+// explicit app launch, or other scheme requires PermExec.
+func RequiredPermForCallOnOS(action string, rawArgs json.RawMessage, _ string) (string, error) {
 	if action == "open" {
 		var args struct {
 			Target string `json:"target"`
@@ -104,12 +112,11 @@ func RequiredPermForCallOnOS(action string, rawArgs json.RawMessage, targetOS st
 		if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) == nil {
 			target := strings.TrimSpace(args.Target)
 			app := strings.TrimSpace(args.App)
-			osNorm := strings.ToLower(strings.TrimSpace(targetOS))
-			if target == "" || (osNorm != "" && osNorm != "darwin" && app != "") {
-				return PermExec, nil
+			if app == "" && isSafeDesktopOpenURL(target) {
+				return PermDesktop, nil
 			}
 		}
-		return PermDesktop, nil
+		return PermExec, nil
 	}
 	return RequiredPerm(action)
 }
@@ -253,6 +260,7 @@ type Result struct {
 // master/admin credential.
 type NodeAuth struct {
 	TokenID          string
+	AllowedNodeID    string
 	ForbiddenNodeIDs map[string]bool
 }
 
@@ -344,10 +352,13 @@ func (r *Registry) NodeIDForToken(tokenID string) (string, bool) {
 	return id, ok && id != ""
 }
 
-func (r *Registry) authorizeNodeBindingLocked(id string, e *nodeEntry, exists bool, now time.Time, auth NodeAuth) error {
+func (r *Registry) authorizeNodeBindingLocked(id string, e *nodeEntry, exists bool, _ time.Time, auth NodeAuth) error {
 	tokID := strings.TrimSpace(auth.TokenID)
 	if tokID == "" {
 		return nil
+	}
+	if allowed := strings.TrimSpace(auth.AllowedNodeID); allowed != "" && allowed != id {
+		return fmt.Errorf("device token is restricted to node %q and cannot claim %q", allowed, id)
 	}
 	if auth.ForbiddenNodeIDs != nil && auth.ForbiddenNodeIDs[id] {
 		return fmt.Errorf("node id %q belongs to another device credential", id)
@@ -356,11 +367,11 @@ func (r *Registry) authorizeNodeBindingLocked(id string, e *nodeEntry, exists bo
 		return fmt.Errorf("device token is bound to node %q and cannot claim %q", bound, id)
 	}
 	if exists {
-		if e.ownerTokenID != "" && e.ownerTokenID != tokID {
-			return fmt.Errorf("node id %q is already owned by another device credential", id)
+		if e.ownerTokenID == "" {
+			return fmt.Errorf("node id %q is owned by an admin credential and cannot be claimed by a device token", id)
 		}
-		if e.ownerTokenID == "" && (e.ws != nil || e.activePolls > 0 || isConnectedLocked(e, now)) {
-			return fmt.Errorf("node id %q is already active under another credential", id)
+		if e.ownerTokenID != tokID {
+			return fmt.Errorf("node id %q is already owned by another device credential", id)
 		}
 	}
 	return nil
@@ -477,7 +488,7 @@ func (r *Registry) Poll(ctx context.Context, req PollRequest, wait time.Duration
 // waits up to wait for a pending command.
 func (r *Registry) PollWithAuth(ctx context.Context, req PollRequest, wait time.Duration, auth NodeAuth) (*Command, error) {
 	id := strings.TrimSpace(req.ID)
-	if !validNodeIDRe.MatchString(id) {
+	if !IsValidNodeID(id) {
 		return nil, fmt.Errorf("invalid node id %q", req.ID)
 	}
 	name := strings.TrimSpace(req.Name)
@@ -723,8 +734,7 @@ func (r *Registry) Call(ctx context.Context, nodeID, action string, args any, ti
 			rawArgs = b
 		}
 	}
-	reqPerm, err := RequiredPermForCall(action, rawArgs)
-	if err != nil {
+	if _, err := RequiredPerm(action); err != nil {
 		return nil, "", err
 	}
 	if timeout <= 0 {
@@ -734,13 +744,18 @@ func (r *Registry) Call(ctx context.Context, nodeID, action string, args any, ti
 		timeout = 5 * time.Minute
 	}
 
-	targetID, e, err := r.resolveConnectedNodeLocked(nodeID, reqPerm)
+	targetID, e, err := r.resolveConnectedNodeLocked(nodeID, "")
 	if err != nil {
 		return nil, targetID, err
 	}
-	if osPerm, osErr := RequiredPermForCallOnOS(action, rawArgs, e.info.OS); osErr == nil && osPerm != "" && !slices.Contains(e.info.Permissions, osPerm) {
+	reqPerm, permErr := RequiredPermForCallOnOS(action, rawArgs, e.info.OS)
+	if permErr != nil {
 		r.mu.Unlock()
-		return nil, targetID, fmt.Errorf("node %q does not have %q permission enabled", targetID, PermLabel(osPerm))
+		return nil, targetID, permErr
+	}
+	if reqPerm != "" && !slices.Contains(e.info.Permissions, reqPerm) {
+		r.mu.Unlock()
+		return nil, targetID, fmt.Errorf("node %q does not have %q permission enabled", targetID, PermLabel(reqPerm))
 	}
 
 	callID := newCallID()

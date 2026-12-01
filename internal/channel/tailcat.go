@@ -166,6 +166,10 @@ func (s *HTTPServer) handleSetTailcat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.APIToken = strings.TrimSpace(req.APIToken)
+	if req.APIToken != "" && config.ContainsEnvRef(req.APIToken) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "apiToken cannot contain ${VAR} environment references via API; edit config/bots.json or .env directly"})
+		return
+	}
 
 	if (req.ResetToken || req.APIToken != "") && s.hub != nil {
 		if envRef := config.RawAPITokenEnvRef(s.hub.Config().ConfigPath); envRef != "" {

@@ -19,6 +19,7 @@ const defaultScopedTokenTTL = 24 * time.Hour
 type ScopedTokenClaims struct {
 	BotID          string
 	TaskID         string
+	DeviceID       string
 	Role           string // "" (bot/task) | "computer_use"
 	CanApprove     bool
 	DynamicApprove bool // refresh CanApprove from live bot config on lookup (for long-lived bot tokens)
@@ -43,6 +44,7 @@ func (h *Hub) IssueScopedToken(claims ScopedTokenClaims) string {
 	}
 	claims.BotID = strings.TrimSpace(claims.BotID)
 	claims.TaskID = strings.TrimSpace(claims.TaskID)
+	claims.DeviceID = strings.TrimSpace(claims.DeviceID)
 	claims.Role = strings.TrimSpace(claims.Role)
 	if strings.EqualFold(claims.Role, "computer_use") {
 		claims.CanApprove = false
@@ -91,6 +93,35 @@ func (h *Hub) GetOrIssueBotToken(botID string) string {
 	key := hashScopedToken(tok)
 	if h.scopedTokens == nil {
 		h.scopedTokens = make(map[[32]byte]ScopedTokenClaims)
+	}
+	h.scopedTokens[key] = ScopedTokenClaims{
+		BotID:          botID,
+		DynamicApprove: true,
+	}
+	h.botScopedTokens[botID] = tok
+	h.scopedTokensMu.Unlock()
+	return tok
+}
+
+// RotateBotToken revokes any existing pooled session token for botID and issues
+// a fresh hub-managed scoped token (Role: "", non-admin, DynamicApprove: true).
+func (h *Hub) RotateBotToken(botID string) string {
+	botID = strings.TrimSpace(botID)
+	if h == nil || botID == "" {
+		return ""
+	}
+	tok := generateScopedToken()
+	key := hashScopedToken(tok)
+
+	h.scopedTokensMu.Lock()
+	if h.botScopedTokens == nil {
+		h.botScopedTokens = make(map[string]string)
+	}
+	if h.scopedTokens == nil {
+		h.scopedTokens = make(map[[32]byte]ScopedTokenClaims)
+	}
+	if prev := h.botScopedTokens[botID]; prev != "" {
+		delete(h.scopedTokens, hashScopedToken(prev))
 	}
 	h.scopedTokens[key] = ScopedTokenClaims{
 		BotID:          botID,

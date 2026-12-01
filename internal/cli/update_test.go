@@ -275,3 +275,82 @@ func TestParseIdleWaitSeconds(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIUpdateRefusesOfflineFallbackOnAuthErrorOrScopedToken(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetBin := filepath.Join(tmp, "pebble")
+	origTarget := "#!/bin/sh\necho '{\"version\":\"0.1.0\"}'\n"
+	if err := os.WriteFile(targetBin, []byte(origTarget), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stagedBin := filepath.Join(tmp, "staged-pebble")
+	if err := os.WriteFile(stagedBin, []byte("#!/bin/sh\necho '{\"version\":\"9.9.9\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hub responds with HTTP 403 Forbidden (simulating scoped token or unauthorized admin).
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+	}))
+	defer hubSrv.Close()
+
+	t.Setenv("PEBBLE_UPDATE_STATE_DIR", stateDir)
+	t.Setenv("PEBBLE_SELF_UPDATE_TARGET", targetBin)
+	t.Setenv("PEBBLE_URL", hubSrv.URL)
+	t.Setenv("PEBBLE_API_TOKEN", "")
+	t.Setenv("PEBBLE_BOT_ID", "")
+
+	run := func(args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		code := runCommand(context.Background(), args, tmp, &out, &errBuf)
+		return out.String(), errBuf.String(), code
+	}
+
+	// 1. Live Hub returning 403 must fail immediately and NEVER run offline mgr.ApplySync.
+	if _, errOut, code := run("update", "apply", "--hub-url", hubSrv.URL, "--from", stagedBin); code == 0 || !strings.Contains(strings.ToLower(errOut), "forbidden") {
+		t.Fatalf("expected update apply to fail with forbidden, got code=%d err=%s", code, errOut)
+	}
+	if raw, err := os.ReadFile(targetBin); err != nil || string(raw) != origTarget {
+		t.Fatalf("update apply modified target binary offline despite Hub 403: err=%v body=%q", err, string(raw))
+	}
+
+	// 2. Live Hub returning 403 must fail update auto/channel/proxy without writing state/update.json.
+	for _, cmdArgs := range [][]string{
+		{"update", "auto", "--hub-url", hubSrv.URL, "off"},
+		{"update", "channel", "--hub-url", hubSrv.URL, "prerelease"},
+		{"update", "proxy", "--hub-url", hubSrv.URL, "http://127.0.0.1:8080"},
+		{"update", "status", "--hub-url", hubSrv.URL},
+	} {
+		if _, errOut, code := run(cmdArgs...); code == 0 || !strings.Contains(strings.ToLower(errOut), "forbidden") {
+			t.Fatalf("expected %v to fail on Hub 403, got code=%d err=%s", cmdArgs, code, errOut)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "update.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected state/update.json untouched after Hub 403, got err=%v", err)
+	}
+
+	// 3. Scoped bot token (pbl_s_*) must fail immediately even without a reachable Hub.
+	t.Setenv("PEBBLE_API_TOKEN", "pbl_s_bot_scoped_token")
+	t.Setenv("PEBBLE_URL", "http://127.0.0.1:1")
+	for _, cmdArgs := range [][]string{
+		{"update", "apply", "--from", stagedBin},
+		{"update", "auto", "off"},
+		{"update", "channel", "prerelease"},
+		{"update", "proxy", "http://127.0.0.1:8080"},
+		{"update", "check"},
+		{"update", "status"},
+	} {
+		if _, errOut, code := run(cmdArgs...); code == 0 || !strings.Contains(strings.ToLower(errOut), "admin") {
+			t.Fatalf("expected scoped token %v to fail with admin error, got code=%d err=%s", cmdArgs, code, errOut)
+		}
+	}
+	if raw, err := os.ReadFile(targetBin); err != nil || string(raw) != origTarget {
+		t.Fatalf("scoped token modified target binary offline: err=%v body=%q", err, string(raw))
+	}
+}

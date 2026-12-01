@@ -750,8 +750,30 @@ func TestLegacyMigrationLookupEnvAndResolveBinary(t *testing.T) {
 	if _, hasLegacy := ocDoc.MCP.Servers["bot-hub"]; hasLegacy {
 		t.Fatalf("expected legacy bot-hub key deleted from opencode.json:\n%s", ocRaw)
 	}
-	if ocDoc.MCP.Servers["pebble"].Environment["PEBBLE_API_TOKEN"] != "tok-mig" {
-		t.Fatalf("expected pebble server with PEBBLE_API_TOKEN in opencode.json:\n%s", ocRaw)
+	if _, hasPebble := ocDoc.MCP.Servers["pebble"]; !hasPebble {
+		t.Fatalf("expected pebble server in opencode.json:\n%s", ocRaw)
+	}
+	if gotTok := ocDoc.MCP.Servers["pebble"].Environment["PEBBLE_API_TOKEN"]; gotTok != "" {
+		t.Fatalf("opencode.json must NOT contain master apiToken on config.Load, got %q:\n%s", gotTok, ocRaw)
+	}
+	wsCtx, ok := ReadWorkspaceContext(ws)
+	if !ok || wsCtx.BotID != "ops" || wsCtx.APIToken != "" {
+		t.Fatalf("expected .pebble/context.json without master apiToken, got ok=%v ctx=%+v", ok, wsCtx)
+	}
+	// Hub-issued bot-scoped pbl_s_ token IS accepted by EnsureOpenCodeMCPConfig, while raw master tokens are rejected.
+	if err := EnsureOpenCodeMCPConfig(&BotConfig{ID: "ops", Workspace: ws}, &HubConfig{ProjectRoot: root, HTTP: HTTPConfig{Host: "127.0.0.1", Port: 3789, APIToken: "tok-mig"}}, "tok-mig"); err != nil {
+		t.Fatal(err)
+	}
+	ocRawMasterAttempt, _ := os.ReadFile(filepath.Join(ws, "opencode.json"))
+	if strings.Contains(string(ocRawMasterAttempt), "tok-mig") {
+		t.Fatalf("EnsureOpenCodeMCPConfig must refuse non-scoped master token:\n%s", ocRawMasterAttempt)
+	}
+	if err := EnsureOpenCodeMCPConfig(&BotConfig{ID: "ops", Workspace: ws}, &HubConfig{ProjectRoot: root, HTTP: HTTPConfig{Host: "127.0.0.1", Port: 3789, APIToken: "tok-mig"}}, ScopedTokenPrefix+"botscoped123"); err != nil {
+		t.Fatal(err)
+	}
+	ocRawScoped, _ := os.ReadFile(filepath.Join(ws, "opencode.json"))
+	if !strings.Contains(string(ocRawScoped), ScopedTokenPrefix+"botscoped123") || strings.Contains(string(ocRawScoped), "tok-mig") {
+		t.Fatalf("expected hub-issued scoped token in opencode.json without master token:\n%s", ocRawScoped)
 	}
 	if _, hasCustom := ocDoc.MCP.Servers["custom"]; !hasCustom {
 		t.Fatalf("expected custom server preserved in opencode.json:\n%s", ocRaw)

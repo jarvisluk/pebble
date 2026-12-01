@@ -256,9 +256,18 @@ func (h *Hub) captureTaskCheckpoint(ctx context.Context, task *state.BotTask) er
 		return err
 	}
 
-	task.CheckpointRef = refName
 	if h.store != nil {
-		_ = h.store.UpdateBotTask(*task)
+		h.tasksMu.Lock()
+		if cur, ok, gErr := h.store.GetBotTask(task.ID); gErr == nil && ok {
+			if cur.Status != state.TaskStatusCancelled {
+				cur.CheckpointRef = refName
+				_ = h.store.UpdateBotTask(cur)
+				task.CheckpointRef = refName
+			}
+		}
+		h.tasksMu.Unlock()
+	} else {
+		task.CheckpointRef = refName
 	}
 	return nil
 }

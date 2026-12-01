@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"encoding/xml"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,7 +16,15 @@ import (
 // NewWebDAVHandler returns an HTTP handler exposing workspacesDir over minimal WebDAV
 // (OPTIONS, PROPFIND, GET, HEAD, and PUT/MKCOL/DELETE when readOnly is false).
 func NewWebDAVHandler(workspacesDir string, readOnly bool) http.Handler {
+	return NewWebDAVHandlerWithPrefix(workspacesDir, "", readOnly)
+}
+
+// NewWebDAVHandlerWithPrefix is like NewWebDAVHandler and prepends mountPrefix
+// (e.g. "/webdav") to PROPFIND D:href values so mounted clients resolve paths
+// per RFC 4918.
+func NewWebDAVHandlerWithPrefix(workspacesDir, mountPrefix string, readOnly bool) http.Handler {
 	absRoot, _ := filepath.Abs(workspacesDir)
+	prefix := normalizeWebDAVMountPrefix(mountPrefix)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if absRoot == "" {
 			http.Error(w, "webdav root unavailable", http.StatusServiceUnavailable)
@@ -63,7 +72,7 @@ func NewWebDAVHandler(workspacesDir string, readOnly bool) http.Handler {
 			http.ServeFile(w, r, absTarget)
 
 		case "PROPFIND":
-			servePropfind(w, r, absRoot, absTarget, cleanRel)
+			servePropfind(w, r, absRoot, absTarget, cleanRel, prefix)
 
 		case http.MethodPut:
 			if readOnly {
@@ -74,10 +83,8 @@ func NewWebDAVHandler(workspacesDir string, readOnly bool) http.Handler {
 				http.Error(w, "cannot overwrite root", http.StatusBadRequest)
 				return
 			}
-			if err := os.MkdirAll(filepath.Dir(absTarget), 0o755); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
+			// Buffer body BEFORE directory creation and final symlink check so a
+			// slow/large upload cannot widen the TOCTOU window.
 			data, err := io.ReadAll(io.LimitReader(r.Body, MaxSyncFileSize+1))
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -87,10 +94,31 @@ func NewWebDAVHandler(workspacesDir string, readOnly bool) http.Handler {
 				http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 				return
 			}
-			fi, existed := os.Lstat(absTarget)
-			if existed == nil && fi.Mode()&os.ModeSymlink != 0 {
+			absTarget, err = rejectSymlinkComponents(absRoot, relTrim)
+			if err != nil {
 				http.Error(w, "forbidden path", http.StatusForbidden)
 				return
+			}
+			if err := os.MkdirAll(filepath.Dir(absTarget), 0o755); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			// Re-verify full component chain right before atomic write/rename.
+			absTarget, err = rejectSymlinkComponents(absRoot, relTrim)
+			if err != nil {
+				http.Error(w, "forbidden path", http.StatusForbidden)
+				return
+			}
+			fi, existed := os.Lstat(absTarget)
+			if existed == nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					http.Error(w, "forbidden path", http.StatusForbidden)
+					return
+				}
+				if fi.IsDir() {
+					http.Error(w, "cannot overwrite directory", http.StatusConflict)
+					return
+				}
 			}
 			if err := atomicWriteFile(absTarget, data, 0o644, time.Time{}); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -105,6 +133,11 @@ func NewWebDAVHandler(workspacesDir string, readOnly bool) http.Handler {
 		case "MKCOL":
 			if readOnly {
 				http.Error(w, "webdav is read-only", http.StatusForbidden)
+				return
+			}
+			absTarget, err = rejectSymlinkComponents(absRoot, relTrim)
+			if err != nil {
+				http.Error(w, "forbidden path", http.StatusForbidden)
 				return
 			}
 			if err := os.MkdirAll(absTarget, 0o755); err != nil {
@@ -122,7 +155,11 @@ func NewWebDAVHandler(workspacesDir string, readOnly bool) http.Handler {
 				http.Error(w, "cannot delete root", http.StatusForbidden)
 				return
 			}
-			if err := os.RemoveAll(absTarget); err != nil {
+			if err := deleteWebDAVPath(absRoot, relTrim); err != nil {
+				if errors.Is(err, errForbiddenPath) {
+					http.Error(w, "forbidden path", http.StatusForbidden)
+					return
+				}
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
@@ -134,6 +171,75 @@ func NewWebDAVHandler(workspacesDir string, readOnly bool) http.Handler {
 	})
 }
 
+func normalizeWebDAVMountPrefix(mountPrefix string) string {
+	p := strings.TrimSpace(mountPrefix)
+	if p == "" || p == "/" {
+		return ""
+	}
+	p = path.Clean("/" + strings.TrimPrefix(p, "/"))
+	if p == "/" {
+		return ""
+	}
+	return strings.TrimRight(p, "/")
+}
+
+// deleteWebDAVPath deletes only WebDAV-allowed (syncable) files and empty
+// directories beneath relTrim, never calling os.RemoveAll over excluded or
+// sensitive workspace files (such as .pebble/context.json, .env, .git,
+// opencode.json, _shared, or .agents/mcp_config.json).
+func deleteWebDAVPath(absRoot, relTrim string) error {
+	if relTrim == "" || !isWebDAVAllowedRel(relTrim) {
+		return errForbiddenPath
+	}
+	absTarget, err := rejectSymlinkComponents(absRoot, relTrim)
+	if err != nil {
+		return err
+	}
+	fi, err := os.Lstat(absTarget)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return errForbiddenPath
+	}
+	if !fi.IsDir() {
+		if err := os.Remove(absTarget); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	entries, err := os.ReadDir(absTarget)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	preservedExcluded := false
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			preservedExcluded = true
+			continue
+		}
+		childRel := path.Join(relTrim, entry.Name())
+		if !isWebDAVAllowedRel(childRel) {
+			preservedExcluded = true
+			continue
+		}
+		if err := deleteWebDAVPath(absRoot, childRel); err != nil {
+			return err
+		}
+	}
+	if !preservedExcluded {
+		// Only remove the directory itself if it is now empty (never os.RemoveAll).
+		_ = os.Remove(absTarget)
+	}
+	return nil
+}
+
 func isWebDAVAllowedRel(rel string) bool {
 	if rel == "" {
 		return true
@@ -141,7 +247,7 @@ func isWebDAVAllowedRel(rel string) bool {
 	return ShouldSyncPath("workspaces/" + rel)
 }
 
-func servePropfind(w http.ResponseWriter, r *http.Request, absRoot, absTarget, cleanRel string) {
+func servePropfind(w http.ResponseWriter, r *http.Request, absRoot, absTarget, cleanRel, mountPrefix string) {
 	fi, err := os.Lstat(absTarget)
 	if err != nil {
 		http.NotFound(w, r)
@@ -199,7 +305,15 @@ func servePropfind(w http.ResponseWriter, r *http.Request, absRoot, absTarget, c
 		}
 	}
 
-	baseHref := escapeWebDAVPath(cleanRel)
+	joinHref := func(rel string) string {
+		full := path.Join(mountPrefix, rel)
+		if mountPrefix != "" && (rel == "" || rel == "/") {
+			full = mountPrefix + "/"
+		}
+		return escapeWebDAVPath(full)
+	}
+
+	baseHref := joinHref(cleanRel)
 	if baseHref == "" {
 		baseHref = "/"
 	}
@@ -219,7 +333,7 @@ func servePropfind(w http.ResponseWriter, r *http.Request, absRoot, absTarget, c
 			if err != nil {
 				continue
 			}
-			childHref := escapeWebDAVPath(path.Join(cleanRel, entry.Name()))
+			childHref := joinHref(path.Join(cleanRel, entry.Name()))
 			resps = append(resps, buildResp(childHref, info))
 		}
 	}

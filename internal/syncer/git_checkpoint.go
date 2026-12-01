@@ -109,6 +109,12 @@ func EnsureGitIgnore(projectRoot string) error {
 // CheckpointPush exports portable config, ensures .gitignore safety rules, commits
 // changes if any, and pushes to origin when configured.
 func CheckpointPush(ctx context.Context, cfg *config.HubConfig, hostID string) (CheckpointResult, error) {
+	return CheckpointPushWithExport(ctx, cfg, hostID, nil)
+}
+
+// CheckpointPushWithExport behaves like CheckpointPush, calling exportFn under
+// caller locks when provided instead of reading cfg directly.
+func CheckpointPushWithExport(ctx context.Context, cfg *config.HubConfig, hostID string, exportFn ExportPortableFunc) (CheckpointResult, error) {
 	if cfg == nil || strings.TrimSpace(cfg.ProjectRoot) == "" {
 		return CheckpointResult{}, errors.New("hub config with projectRoot is required")
 	}
@@ -121,7 +127,12 @@ func CheckpointPush(ctx context.Context, cfg *config.HubConfig, hostID string) (
 	if err := os.MkdirAll(filepath.Dir(portablePath), 0o755); err != nil {
 		return CheckpointResult{}, err
 	}
-	bundle := config.ExportPortable(cfg, hostID)
+	var bundle config.PortableBundle
+	if exportFn != nil {
+		bundle = exportFn(hostID)
+	} else {
+		bundle = config.ExportPortable(cfg, hostID)
+	}
 	raw, err := json.MarshalIndent(bundle, "", "  ")
 	if err != nil {
 		return CheckpointResult{}, err
@@ -179,6 +190,13 @@ func CheckpointPush(ctx context.Context, cfg *config.HubConfig, hostID string) (
 // CheckpointPull pulls the latest checkpoint from origin (if configured) and applies
 // config/portable.json plus workspace glue.
 func CheckpointPull(ctx context.Context, cfg *config.HubConfig) (PullResult, error) {
+	return CheckpointPullWithApply(ctx, cfg, nil)
+}
+
+// CheckpointPullWithApply behaves like CheckpointPull, routing config/portable.json
+// through applyFn (such as Hub.ApplyPortableBundle) when provided so live bot lanes
+// and schedules stay reconciled under Hub locks.
+func CheckpointPullWithApply(ctx context.Context, cfg *config.HubConfig, applyFn ApplyPortableFunc) (PullResult, error) {
 	if cfg == nil || strings.TrimSpace(cfg.ProjectRoot) == "" {
 		return PullResult{}, errors.New("hub config with projectRoot is required")
 	}
@@ -225,22 +243,37 @@ func CheckpointPull(ctx context.Context, cfg *config.HubConfig) (PullResult, err
 		res.Pulled = true
 	}
 
+	glueCfg := cfg
 	portablePath := filepath.Join(root, "config", "portable.json")
 	if raw, err := os.ReadFile(portablePath); err == nil {
 		var bundle config.PortableBundle
 		if err := json.Unmarshal(raw, &bundle); err != nil {
 			return res, fmt.Errorf("parse portable.json: %w", err)
 		}
-		changed, added, updated, err := config.ApplyPortable(cfg, bundle)
-		if err != nil {
-			return res, err
+		var (
+			changed bool
+			added   []string
+			updated []string
+			aErr    error
+		)
+		if applyFn != nil {
+			var snap *config.HubConfig
+			changed, added, updated, snap, aErr = applyFn(bundle)
+			if snap != nil {
+				glueCfg = snap
+			}
+		} else {
+			changed, added, updated, aErr = config.ApplyPortable(cfg, bundle)
+		}
+		if aErr != nil {
+			return res, aErr
 		}
 		res.ConfigChange = changed
 		res.AddedBots = added
 		res.UpdatedBots = updated
 	}
 
-	if err := RebuildWorkspaceGlue(cfg); err != nil {
+	if err := RebuildWorkspaceGlue(glueCfg); err != nil {
 		return res, err
 	}
 	return res, nil

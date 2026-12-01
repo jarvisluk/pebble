@@ -267,7 +267,9 @@ func (h *Hub) CreateBot(req CreateBotRequest) (*BotStatus, error) {
 	if !harness.CapabilitiesOf(runner).SupportsMode(bot.EffectivePermissionMode()) {
 		bot.PermissionMode = config.PermissionModeAuto
 	}
-	if err := config.EnsureWorkspace(&bot, h.cfg, req.Instructions); err != nil {
+	scopedTok := h.GetOrIssueBotToken(bot.ID)
+	if err := config.EnsureWorkspaceWithToken(&bot, h.cfg, req.Instructions, scopedTok); err != nil {
+		h.RevokeBotToken(bot.ID)
 		h.lanesMu.Unlock()
 		return nil, fmt.Errorf("init workspace for %q: %w", req.ID, err)
 	}
@@ -277,6 +279,7 @@ func (h *Hub) CreateBot(req CreateBotRequest) (*BotStatus, error) {
 		if _, err := config.SaveLocal(h.cfg); err != nil {
 			// Roll back slice entry if persisting fails
 			h.cfg.Bots = h.cfg.Bots[:len(h.cfg.Bots)-1]
+			h.RevokeBotToken(bot.ID)
 			h.lanesMu.Unlock()
 			return nil, fmt.Errorf("save config: %w", err)
 		}

@@ -116,6 +116,7 @@ func (h *Hub) RunIsolated(ctx context.Context, botID, prompt string, opts Isolat
 	role := strings.TrimSpace(opts.MCPRole)
 	scopedTok := h.IssueScopedToken(ScopedTokenClaims{
 		BotID:      bot.ID,
+		DeviceID:   strings.TrimSpace(opts.ExtraEnv["PEBBLE_DEVICE_ID"]),
 		Role:       role,
 		CanApprove: false,
 	})

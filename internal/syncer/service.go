@@ -48,6 +48,13 @@ type SyncStatus struct {
 	LastError       string       `json:"lastError,omitempty"`
 }
 
+// ApplyPortableFunc merges a PortableBundle into live Hub state under Hub locks
+// and returns a detached HubConfig snapshot safe for rebuilding workspace glue.
+type ApplyPortableFunc func(bundle config.PortableBundle) (changed bool, added []string, updated []string, cfgSnap *config.HubConfig, err error)
+
+// ExportPortableFunc snapshots the Hub's portable config under Hub locks.
+type ExportPortableFunc func(sourceHost string) config.PortableBundle
+
 // Syncer coordinates portable config export/import, P2P file sync, DB cursor sync, and Git checkpoints.
 type Syncer struct {
 	cfg    *config.HubConfig
@@ -55,6 +62,8 @@ type Syncer struct {
 	hostID string
 
 	mu               sync.Mutex
+	applyPortableFn  ApplyPortableFunc
+	exportPortableFn ExportPortableFunc
 	lastSync         *SyncSummary
 	lastCheckpoint   string
 	lastCheckpointOK bool
@@ -92,7 +101,61 @@ func (s *Syncer) SetStore(store *state.Store) {
 	s.mu.Unlock()
 }
 
+func (s *Syncer) SetApplyPortableFunc(fn ApplyPortableFunc) {
+	s.mu.Lock()
+	s.applyPortableFn = fn
+	s.mu.Unlock()
+}
+
+func (s *Syncer) SetExportPortableFunc(fn ExportPortableFunc) {
+	s.mu.Lock()
+	s.exportPortableFn = fn
+	s.mu.Unlock()
+}
+
+func (s *Syncer) applyPortable(bundle config.PortableBundle) (bool, []string, []string, *config.HubConfig, error) {
+	s.mu.Lock()
+	fn := s.applyPortableFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(bundle)
+	}
+	changed, added, updated, err := config.ApplyPortable(s.cfg, bundle)
+	return changed, added, updated, s.cfg, err
+}
+
+func (s *Syncer) exportPortable(sourceHost string) config.PortableBundle {
+	s.mu.Lock()
+	fn := s.exportPortableFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(sourceHost)
+	}
+	return config.ExportPortable(s.cfg, sourceHost)
+}
+
+// CheckpointPush runs CheckpointPushWithExport using the Syncer's configured
+// ExportPortableFunc callback when present.
+func (s *Syncer) CheckpointPush(ctx context.Context) (CheckpointResult, error) {
+	s.mu.Lock()
+	exportFn := s.exportPortableFn
+	hostID := s.hostID
+	s.mu.Unlock()
+	return CheckpointPushWithExport(ctx, s.cfg, hostID, exportFn)
+}
+
+// CheckpointPull runs CheckpointPullWithApply using the Syncer's configured
+// ApplyPortableFunc callback when present.
+func (s *Syncer) CheckpointPull(ctx context.Context) (PullResult, error) {
+	s.mu.Lock()
+	applyFn := s.applyPortableFn
+	s.mu.Unlock()
+	return CheckpointPullWithApply(ctx, s.cfg, applyFn)
+}
+
 func (s *Syncer) HostID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.hostID
 }
 
@@ -146,12 +209,15 @@ func (s *Syncer) PullFromPeer(ctx context.Context, client *http.Client, peerBase
 		s.recordErr(err)
 		return SyncSummary{}, fmt.Errorf("fetch peer portable config: %w", err)
 	}
-	changed, _, _, err := config.ApplyPortable(s.cfg, bundle)
+	changed, _, _, cfgSnap, err := s.applyPortable(bundle)
 	if err != nil {
 		s.recordErr(err)
 		return SyncSummary{}, fmt.Errorf("apply portable config: %w", err)
 	}
-	if err := RebuildWorkspaceGlue(s.cfg); err != nil {
+	if cfgSnap == nil {
+		cfgSnap = s.cfg
+	}
+	if err := RebuildWorkspaceGlue(cfgSnap); err != nil {
 		s.recordErr(err)
 		return SyncSummary{}, err
 	}
@@ -243,7 +309,7 @@ func (s *Syncer) PushToPeer(ctx context.Context, client *http.Client, peerBaseUR
 		return SyncSummary{}, errors.New("peerUrl is required")
 	}
 
-	bundle := config.ExportPortable(s.cfg, s.hostID)
+	bundle := s.exportPortable(s.HostID())
 	var applyResp struct {
 		Changed bool `json:"changed"`
 	}

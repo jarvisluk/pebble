@@ -109,12 +109,25 @@ func (h *Hub) SetDefaultModels(defaultModel string, perHarness map[string]string
 		}
 	}
 	h.lanesMu.Lock()
+	prevDefault := h.cfg.DefaultModel
+	prevModels := h.cfg.DefaultModels
 	if h.cfg.ConfigPath != "" {
 		err := config.UpdateRaw(h.cfg, func(raw *config.HubConfig) error {
-			raw.DefaultModel = defaultModel
-			raw.DefaultModels = clean
+			if !(defaultModel == prevDefault && config.ContainsEnvRef(raw.DefaultModel)) {
+				raw.DefaultModel = defaultModel
+			}
 			if len(clean) == 0 {
 				raw.DefaultModels = nil
+			} else {
+				merged := make(map[string]string, len(clean))
+				for k, v := range clean {
+					if raw.DefaultModels != nil && v == prevModels[k] && config.ContainsEnvRef(raw.DefaultModels[k]) {
+						merged[k] = raw.DefaultModels[k]
+					} else {
+						merged[k] = v
+					}
+				}
+				raw.DefaultModels = merged
 			}
 			return nil
 		})

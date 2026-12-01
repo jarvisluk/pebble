@@ -635,8 +635,16 @@ func rejectSymlinkComponents(root, cleanRel string) (string, error) {
 	}
 
 	resolvedRoot := absRoot
-	if rr, err := filepath.EvalSymlinks(absRoot); err == nil {
+	rootExists := false
+	if _, lerr := os.Lstat(absRoot); lerr == nil {
+		rootExists = true
+		rr, rerr := filepath.EvalSymlinks(absRoot)
+		if rerr != nil {
+			return "", fmt.Errorf("%w: %v", errForbiddenPath, rerr)
+		}
 		resolvedRoot = rr
+	} else if !os.IsNotExist(lerr) {
+		return "", lerr
 	}
 
 	cur := absRoot
@@ -659,7 +667,11 @@ func rejectSymlinkComponents(root, cleanRel string) (string, error) {
 		deepestExisting = cur
 	}
 
-	if resolvedExisting, err := filepath.EvalSymlinks(deepestExisting); err == nil {
+	if rootExists || deepestExisting != absRoot {
+		resolvedExisting, rerr := filepath.EvalSymlinks(deepestExisting)
+		if rerr != nil {
+			return "", fmt.Errorf("%w: %v", errForbiddenPath, rerr)
+		}
 		if resolvedExisting != resolvedRoot && !strings.HasPrefix(resolvedExisting, resolvedRoot+string(filepath.Separator)) {
 			return "", fmt.Errorf("%w: path escapes root: %q", errForbiddenPath, cleanRel)
 		}

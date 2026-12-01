@@ -114,10 +114,11 @@ type AgentStartRequest struct {
 
 // AgentSendRequest delivers a follow-up prompt to an existing remote task.
 type AgentSendRequest struct {
-	TaskID         string `json:"taskId"`
-	Prompt         string `json:"prompt"`
-	PermissionMode string `json:"permissionMode,omitempty"`
-	TimeoutSec     int    `json:"timeoutSec,omitempty"`
+	TaskID         string            `json:"taskId"`
+	Prompt         string            `json:"prompt"`
+	PermissionMode string            `json:"permissionMode,omitempty"`
+	TimeoutSec     int               `json:"timeoutSec,omitempty"`
+	ExtraEnv       map[string]string `json:"extraEnv,omitempty"`
 }
 
 // AgentCancelRequest requests cancellation of an active remote task.
@@ -388,7 +389,7 @@ func (r *Registry) ServeWSWithAuth(ctx context.Context, rawConn *websocket.Conn,
 
 func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn, auth NodeAuth) (string, *wsConn, NodeInfo, []*agentTaskEntry, NodeLifecycleHooks, bool, error) {
 	id := strings.TrimSpace(hello.ID)
-	if !validNodeIDRe.MatchString(id) {
+	if !IsValidNodeID(id) {
 		return "", nil, NodeInfo{}, nil, NodeLifecycleHooks{}, false, fmt.Errorf("invalid node id %q", hello.ID)
 	}
 	name := strings.TrimSpace(hello.Name)

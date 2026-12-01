@@ -639,9 +639,15 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 	hubURL := h.cfg.HTTP.BaseURL()
 	cfgPath := h.cfg.ConfigPath
 	mcpCmd := config.MCPCommand(h.cfg, bot.ID)
+	cfgCopy := *h.cfg
 	h.lanesMu.RUnlock()
 
 	scopedTok := h.GetOrIssueBotToken(bot.ID)
+	if bot.Harness == "opencode" && bot.Workspace != "" && scopedTok != "" {
+		if info, statErr := os.Stat(bot.Workspace); statErr == nil && info.IsDir() {
+			_ = config.EnsureOpenCodeMCPConfig(&bot, &cfgCopy, scopedTok)
+		}
+	}
 	platPath := h.platformInstructionsPath()
 	extraEnv := map[string]string{
 		"PEBBLE_URL":    hubURL,

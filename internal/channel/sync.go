@@ -29,6 +29,10 @@ func (s *HTTPServer) syncService() *syncer.Syncer {
 			store = s.hub.Store()
 		}
 		s.syncSvc = syncer.NewWithStore(cfg, store)
+		if s.hub != nil {
+			s.syncSvc.SetApplyPortableFunc(s.hub.ApplyPortableBundle)
+			s.syncSvc.SetExportPortableFunc(s.hub.ExportPortableBundle)
+		}
 	})
 	return s.syncSvc
 }
@@ -181,7 +185,7 @@ func (s *HTTPServer) handleSyncGitCheckpoint(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	svc := s.syncService()
-	res, err := syncer.CheckpointPush(r.Context(), s.hub.Config(), svc.HostID())
+	res, err := svc.CheckpointPush(r.Context())
 	svc.RecordCheckpoint(err == nil, err)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -195,7 +199,7 @@ func (s *HTTPServer) handleSyncGitPull(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "hub unavailable"})
 		return
 	}
-	res, err := syncer.CheckpointPull(r.Context(), s.hub.Config())
+	res, err := s.syncService().CheckpointPull(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -400,7 +404,7 @@ func (s *HTTPServer) mountWebDAVIfEnabled(mux *http.ServeMux) {
 	}
 	prefix := cfg.Sync.WebDAV.EffectivePrefix()
 	wsRoot := filepath.Join(cfg.ProjectRoot, "workspaces")
-	dav := syncer.NewWebDAVHandler(wsRoot, cfg.Sync.WebDAVReadOnly())
+	dav := syncer.NewWebDAVHandlerWithPrefix(wsRoot, prefix, cfg.Sync.WebDAVReadOnly())
 	mux.Handle(prefix+"/", http.StripPrefix(prefix, dav))
 	mux.Handle(prefix, http.StripPrefix(prefix, dav))
 }

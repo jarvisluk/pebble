@@ -13,6 +13,7 @@ const (
 	LegacyMCPServerName                = "bot-hub"
 	PlatformInstructionsFilename       = "PEBBLE.md"
 	LegacyPlatformInstructionsFilename = "BOT_HUB.md"
+	ScopedTokenPrefix                  = "pbl_s_"
 )
 
 // LookupEnv returns the trimmed value of primary when set, falling back to fallback.
@@ -103,6 +104,13 @@ func EnsurePlatformInstructions(sharedDir string) (string, error) {
 }
 
 func EnsureWorkspace(bot *BotConfig, cfg *HubConfig, customInstructions string) error {
+	return EnsureWorkspaceWithToken(bot, cfg, customInstructions, "")
+}
+
+// EnsureWorkspaceWithToken initializes a bot workspace and writes opencode.json
+// using scopedToken (which must be a hub-issued pbl_s_ token; non-scoped/master
+// tokens are never written to bot workspaces).
+func EnsureWorkspaceWithToken(bot *BotConfig, cfg *HubConfig, customInstructions, scopedToken string) error {
 	if _, err := EnsurePlatformInstructions(cfg.SharedDir); err != nil {
 		return err
 	}
@@ -150,8 +158,8 @@ func EnsureWorkspace(bot *BotConfig, cfg *HubConfig, customInstructions string) 
 		return err
 	}
 	// Write workspace-local opencode.json so the bot automatically gets pebble MCP tools
-	// and _shared/PEBBLE.md instructions without touching global configs.
-	if err := ensureOpenCodeMCPConfig(bot, cfg); err != nil {
+	// and _shared/PEBBLE.md instructions without touching global configs or writing the master API token.
+	if err := EnsureOpenCodeMCPConfig(bot, cfg, scopedToken); err != nil {
 		return err
 	}
 	if err := EnsureWorkspaceSkill(bot); err != nil {
@@ -190,7 +198,14 @@ func HasDesktopModel(configPath string) bool {
 	return strings.TrimSpace(expandEnv(doc.DesktopModel)) != ""
 }
 
-func ensureOpenCodeMCPConfig(bot *BotConfig, cfg *HubConfig) error {
+// EnsureOpenCodeMCPConfig writes <bot.Workspace>/opencode.json atomically with
+// 0600 permissions. Only a hub-issued bot-scoped pbl_s_ token is ever written
+// into mcp.servers.pebble.environment.PEBBLE_API_TOKEN; the master apiToken is
+// never persisted into bot workspaces.
+func EnsureOpenCodeMCPConfig(bot *BotConfig, cfg *HubConfig, scopedToken string) error {
+	if bot == nil || cfg == nil || strings.TrimSpace(bot.Workspace) == "" {
+		return nil
+	}
 	ocPath := filepath.Join(bot.Workspace, "opencode.json")
 
 	doc := map[string]any{
@@ -217,9 +232,10 @@ func ensureOpenCodeMCPConfig(bot *BotConfig, cfg *HubConfig) error {
 		"command": MCPCommand(cfg, bot.ID),
 	}
 	// opencode spawns MCP servers from its shared service process, so per-turn env
-	// vars never reach them; the token has to live in the config itself.
-	if cfg.HTTP.APIToken != "" {
-		server["environment"] = map[string]string{"PEBBLE_API_TOKEN": cfg.HTTP.APIToken}
+	// vars never reach them; write ONLY a hub-issued bot-scoped pbl_s_ token (never
+	// the master cfg.HTTP.APIToken) into the workspace config.
+	if tok := strings.TrimSpace(scopedToken); strings.HasPrefix(tok, ScopedTokenPrefix) {
+		server["environment"] = map[string]string{"PEBBLE_API_TOKEN": tok}
 	}
 	servers[MCPServerName] = server
 	mcpMap["servers"] = servers
@@ -253,10 +269,42 @@ func ensureOpenCodeMCPConfig(bot *BotConfig, cfg *HubConfig) error {
 		return err
 	}
 	out = append(out, '\n')
-	if err := os.WriteFile(ocPath, out, 0o600); err != nil {
+	if cur, err := os.ReadFile(ocPath); err == nil && string(cur) == string(out) {
+		if info, serr := os.Stat(ocPath); serr == nil && info.Mode().Perm() != 0o600 {
+			return os.Chmod(ocPath, 0o600)
+		}
+		return nil
+	}
+	tmpFile, err := os.CreateTemp(bot.Workspace, ".opencode-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Chmod(ocPath, 0o600) // WriteFile keeps the mode of an existing file
+	tmp := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmpFile.Write(out); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, ocPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // ResolvePebbleBinary returns the preferred path to the pebble CLI binary.

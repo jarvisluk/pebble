@@ -33,7 +33,10 @@ func (c WorkspaceContext) IsEmpty() bool {
 }
 
 // EnsureWorkspaceContext writes <bot.Workspace>/.pebble/context.json atomically
-// with 0700 directory and 0600 file permissions.
+// with 0700 directory and 0600 file permissions. It deliberately omits the
+// master http.apiToken so bot workspaces never hold admin credentials on disk;
+// bot CLI/MCP processes authenticate via per-turn PEBBLE_API_TOKEN env vars or
+// hub-issued bot-scoped pbl_s_ tokens.
 func EnsureWorkspaceContext(bot *BotConfig, cfg *HubConfig) error {
 	if bot == nil || cfg == nil || strings.TrimSpace(bot.Workspace) == "" {
 		return nil
@@ -49,7 +52,6 @@ func EnsureWorkspaceContext(bot *BotConfig, cfg *HubConfig) error {
 		HubURL:     strings.TrimRight(strings.TrimSpace(cfg.HTTP.BaseURL()), "/"),
 		BotID:      strings.TrimSpace(bot.ID),
 		ConfigPath: strings.TrimSpace(cfg.ConfigPath),
-		APIToken:   strings.TrimSpace(cfg.HTTP.APIToken),
 	}
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -65,11 +67,28 @@ func EnsureWorkspaceContext(bot *BotConfig, cfg *HubConfig) error {
 		return nil
 	}
 
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".context-*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
+	tmp := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmpFile.Write(out); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}

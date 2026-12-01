@@ -13,6 +13,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -280,8 +281,9 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		}
 		return false
 	})
-	for _, bot := range cfg.Bots {
-		h.startLaneLocked(bot)
+	for i := range cfg.Bots {
+		h.startLaneLocked(cfg.Bots[i])
+		h.syncBotWorkspaceTokenLocked(&cfg.Bots[i])
 	}
 	return h
 }
@@ -453,14 +455,35 @@ func (h *Hub) Desktop() *desktop.Coordinator {
 	return h.desktop
 }
 
-// SetAPIToken updates the in-memory API token and re-syncs workspace MCP
-// configs so bots receive the updated token on disk and on subsequent turns.
+func (h *Hub) syncBotWorkspaceTokenLocked(bot *config.BotConfig) {
+	if h == nil || h.cfg == nil || bot == nil || strings.TrimSpace(bot.Workspace) == "" {
+		return
+	}
+	if info, err := os.Stat(bot.Workspace); err != nil || !info.IsDir() {
+		return
+	}
+	// Only refresh existing managed workspace files on startup so bare test repos
+	// or unprovisioned directories passed to hub.New are not dirtied with new files.
+	ctxPath := filepath.Join(bot.Workspace, config.WorkspaceContextDir, config.WorkspaceContextFile)
+	if _, err := os.Stat(ctxPath); err == nil {
+		_ = config.EnsureWorkspaceContext(bot, h.cfg)
+	}
+	ocPath := filepath.Join(bot.Workspace, "opencode.json")
+	if _, err := os.Stat(ocPath); err == nil {
+		_ = config.EnsureOpenCodeMCPConfig(bot, h.cfg, h.GetOrIssueBotToken(bot.ID))
+	}
+}
+
+// SetAPIToken updates the in-memory API token, rotates all per-bot scoped
+// tokens, and re-syncs workspace MCP configs with the rotated bot-scoped
+// pbl_s_ tokens (never writing the master apiToken into bot workspaces).
 func (h *Hub) SetAPIToken(token string) {
 	h.lanesMu.Lock()
 	defer h.lanesMu.Unlock()
 	h.cfg.HTTP.APIToken = token
 	for i := range h.cfg.Bots {
-		_ = config.EnsureWorkspace(&h.cfg.Bots[i], h.cfg, "")
+		newTok := h.RotateBotToken(h.cfg.Bots[i].ID)
+		_ = config.EnsureWorkspaceWithToken(&h.cfg.Bots[i], h.cfg, "", newTok)
 	}
 }
 

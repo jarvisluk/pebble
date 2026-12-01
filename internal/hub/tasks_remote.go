@@ -233,6 +233,7 @@ func (h *Hub) executeRemoteBotTaskTurn(
 			Prompt:         prompt,
 			PermissionMode: permMode,
 			TimeoutSec:     bot.TimeoutSec,
+			ExtraEnv:       extraEnv,
 		})
 	} else {
 		dispatchErr = h.nodes.StartAgentTask(turnCtx, task.DeviceID, node.AgentStartRequest{
@@ -334,21 +335,34 @@ func (h *Hub) executeRemoteBotTaskTurn(
 
 			case node.AgentEventStatus:
 				st := strings.TrimSpace(evt.Status)
-				if st != "" && h.store != nil {
-					if cur, ok, err := h.store.GetBotTask(task.ID); err == nil && ok &&
-						!state.IsTaskTerminalStatus(cur.Status) &&
-						cur.Status != st &&
-						cur.Status != state.TaskStatusWaitingApproval &&
-						cur.Status != state.TaskStatusWaitingQuestion {
-						cur.Status = st
-						_ = h.store.UpdateBotTask(cur)
+				if (st == state.TaskStatusRunning || st == state.TaskStatusQueued) && h.store != nil {
+					var (
+						updatedTask state.BotTask
+						didUpdate   bool
+					)
+					h.tasksMu.Lock()
+					run := h.taskRuns[task.ID]
+					if run != nil && !run.isCancelled() {
+						if cur, ok, gErr := h.store.GetBotTask(task.ID); gErr == nil && ok &&
+							!state.IsTaskTerminalStatus(cur.Status) &&
+							cur.Status != st &&
+							cur.Status != state.TaskStatusWaitingApproval &&
+							cur.Status != state.TaskStatusWaitingQuestion {
+							cur.Status = st
+							_ = h.store.UpdateBotTask(cur)
+							updatedTask = cur
+							didUpdate = true
+						}
+					}
+					h.tasksMu.Unlock()
+					if didUpdate {
 						_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventStatus, map[string]any{
 							"status": st,
 						})
 						h.broadcast(Event{
 							Type:    "task_updated",
 							BotID:   task.BotID,
-							Payload: cur,
+							Payload: updatedTask,
 						})
 					}
 				}
@@ -501,8 +515,14 @@ func (h *Hub) settleOrphanedRemoteTask(taskID, errMsg string) {
 	if h.store == nil {
 		return
 	}
+	h.tasksMu.Lock()
+	if _, hasRun := h.taskRuns[taskID]; hasRun {
+		h.tasksMu.Unlock()
+		return
+	}
 	t, ok, err := h.store.GetBotTask(taskID)
 	if err != nil || !ok || state.IsTaskTerminalStatus(t.Status) {
+		h.tasksMu.Unlock()
 		return
 	}
 	t.Status = state.TaskStatusFailed
@@ -511,6 +531,8 @@ func (h *Hub) settleOrphanedRemoteTask(taskID, errMsg string) {
 		t.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	_ = h.store.UpdateBotTask(t)
+	h.tasksMu.Unlock()
+
 	_, _ = h.store.AppendBotTaskEvent(t.ID, t.BotID, state.TaskEventError, map[string]any{
 		"error": errMsg,
 	})

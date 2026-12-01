@@ -334,7 +334,10 @@ func (s *HTTPServer) fetchGridThumb(
 	}, spec.VirtualSlot), 3500*time.Millisecond, &thumbResp)
 	if rerr != nil {
 		// Backward compatibility for older nodes that don't implement desktop_thumb yet.
-		if strings.Contains(strings.ToLower(rerr.Error()), "unknown desktop action") {
+		errLower := strings.ToLower(rerr.Error())
+		if strings.Contains(errLower, "unknown desktop action") ||
+			strings.Contains(errLower, "unsupported node action") ||
+			strings.Contains(errLower, "unsupported action") {
 			var fr desktop.FrameResult
 			if ferr := s.callRemoteDesktop(ctx, spec.NodeID, "desktop_frame", withSlotArg(map[string]any{
 				"maxDim":  maxDim,

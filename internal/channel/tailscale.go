@@ -222,6 +222,18 @@ func (s *HTTPServer) handleSetTailscale(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	req.APIToken = strings.TrimSpace(req.APIToken)
+	if req.APIToken != "" && config.ContainsEnvRef(req.APIToken) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "apiToken cannot contain ${VAR} environment references via API; edit config/bots.json or .env directly"})
+		return
+	}
+	if req.AuthKey != nil && config.ContainsEnvRef(strings.TrimSpace(*req.AuthKey)) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "authKey cannot contain ${VAR} environment references via API; edit config/bots.json or .env directly"})
+		return
+	}
+	if req.ControlURL != nil && config.ContainsEnvRef(strings.TrimSpace(*req.ControlURL)) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "controlUrl cannot contain ${VAR} environment references via API; edit config/bots.json or .env directly"})
+		return
+	}
 
 	var cfgPath string
 	if s.hub != nil {
@@ -299,10 +311,14 @@ func (s *HTTPServer) handleSetTailscale(w http.ResponseWriter, r *http.Request) 
 			}
 			raw.HTTP.Tailscale.Enabled = enable
 			if req.Hostname != nil {
-				raw.HTTP.Tailscale.Hostname = nextTS.Hostname
+				if !(nextTS.Hostname == prevTS.Hostname && config.ContainsEnvRef(raw.HTTP.Tailscale.Hostname)) {
+					raw.HTTP.Tailscale.Hostname = nextTS.Hostname
+				}
 			}
 			if req.ControlURL != nil {
-				raw.HTTP.Tailscale.ControlURL = nextTS.ControlURL
+				if !(nextTS.ControlURL == prevTS.ControlURL && config.ContainsEnvRef(raw.HTTP.Tailscale.ControlURL)) {
+					raw.HTTP.Tailscale.ControlURL = nextTS.ControlURL
+				}
 			}
 			if req.Logout {
 				if config.RawTailscaleAuthKeyEnvRef(cfgPath) == "" {

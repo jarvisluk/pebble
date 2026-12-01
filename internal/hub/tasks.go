@@ -1073,6 +1073,7 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 	scopedTok := h.IssueScopedToken(ScopedTokenClaims{
 		BotID:      bot.ID,
 		TaskID:     task.ID,
+		DeviceID:   strings.TrimSpace(task.DeviceID),
 		Role:       role,
 		CanApprove: canApprove,
 	})
@@ -1261,7 +1262,15 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 	if res != nil && len(res.Tools) == 0 && len(tools) > 0 {
 		res.Tools = tools
 	}
-	_ = h.captureTaskCheckpoint(context.Background(), task)
+	if ctx.Err() == nil {
+		baseCtx := h.taskBaseCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		ckptCtx, ckptCancel := context.WithTimeout(baseCtx, 15*time.Second)
+		_ = h.captureTaskCheckpoint(ckptCtx, task)
+		ckptCancel()
+	}
 	return res, err
 }
 

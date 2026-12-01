@@ -123,15 +123,31 @@ func isRedactedPlaceholder(s string) bool {
 
 // ValidateMemoryConfigPatch validates a partial memory config update without mutating state.
 func (h *Hub) ValidateMemoryConfigPatch(patch MemoryConfigPatch) error {
+	if err := rejectMemoryPatchEnvRefs(patch); err != nil {
+		return err
+	}
 	h.lanesMu.RLock()
 	merged := mergeMemoryConfigExpanded(h.cfg.Memory, patch)
 	h.lanesMu.RUnlock()
 	return config.ValidateMemoryConfig(merged)
 }
 
+func rejectMemoryPatchEnvRefs(patch MemoryConfigPatch) error {
+	if patch.Embedding != nil && patch.Embedding.APIKey != nil {
+		rawKey := strings.TrimSpace(*patch.Embedding.APIKey)
+		if !isRedactedPlaceholder(rawKey) && config.ContainsEnvRef(rawKey) {
+			return fmt.Errorf("memory.embedding.apiKey cannot contain ${VAR} environment references via API; edit config/bots.json or .env directly")
+		}
+	}
+	return nil
+}
+
 // SetMemoryConfig updates, persists (preserving ${ENV_VAR} references on disk),
 // reloads the runtime memory engine config, and re-arms the Dream scheduler.
 func (h *Hub) SetMemoryConfig(patch MemoryConfigPatch) error {
+	if err := rejectMemoryPatchEnvRefs(patch); err != nil {
+		return err
+	}
 	h.lanesMu.Lock()
 	prevExpanded := cloneMemoryConfig(h.cfg.Memory)
 	nextExpanded := mergeMemoryConfigExpanded(prevExpanded, patch)
@@ -222,7 +238,7 @@ func mergeMemoryConfigExpanded(cur *config.MemoryConfig, patch MemoryConfigPatch
 			next.Dream.DailyAt = strings.TrimSpace(*patch.Dream.DailyAt)
 		}
 		if patch.Dream.Model != nil {
-			next.Dream.Model = strings.TrimSpace(config.ExpandEnv(*patch.Dream.Model))
+			next.Dream.Model = strings.TrimSpace(*patch.Dream.Model)
 		}
 		if patch.Dream.MinNewMessages != nil {
 			next.Dream.MinNewMessages = *patch.Dream.MinNewMessages
@@ -245,20 +261,20 @@ func mergeMemoryConfigExpanded(cur *config.MemoryConfig, patch MemoryConfigPatch
 			next.Embedding.IdleTimeoutSec = *patch.Embedding.IdleTimeoutSec
 		}
 		if patch.Embedding.MirrorURL != nil {
-			next.Embedding.MirrorURL = strings.TrimSpace(config.ExpandEnv(*patch.Embedding.MirrorURL))
+			next.Embedding.MirrorURL = strings.TrimSpace(*patch.Embedding.MirrorURL)
 		}
 		if patch.Embedding.BaseURL != nil {
-			next.Embedding.BaseURL = strings.TrimSpace(config.ExpandEnv(*patch.Embedding.BaseURL))
+			next.Embedding.BaseURL = strings.TrimSpace(*patch.Embedding.BaseURL)
 		}
 		if patch.Embedding.Model != nil {
-			next.Embedding.Model = strings.TrimSpace(config.ExpandEnv(*patch.Embedding.Model))
+			next.Embedding.Model = strings.TrimSpace(*patch.Embedding.Model)
 		}
 		if patch.Embedding.ClearAPIKey != nil && *patch.Embedding.ClearAPIKey {
 			next.Embedding.APIKey = ""
 		} else if patch.Embedding.APIKey != nil {
 			rawKey := strings.TrimSpace(*patch.Embedding.APIKey)
 			if !isRedactedPlaceholder(rawKey) {
-				next.Embedding.APIKey = strings.TrimSpace(config.ExpandEnv(rawKey))
+				next.Embedding.APIKey = rawKey
 			}
 		}
 	}

@@ -150,6 +150,7 @@ func (h *Hub) ApplyPortableBundle(bundle config.PortableBundle) (changed bool, a
 		config.NormalizeBot(&b, h.cfg)
 		h.cfg.Bots[i] = b
 		h.startLaneLocked(b)
+		h.syncBotWorkspaceTokenLocked(&b)
 		if lane := h.lanes[b.ID]; lane != nil {
 			addedStatuses = append(addedStatuses, h.statusOfLocked(lane))
 		}

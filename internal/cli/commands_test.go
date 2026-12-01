@@ -836,6 +836,11 @@ func TestCLIStageAsyncTakeoverContextDiscoveryAndComputerUseAllowlist(t *testing
 	}
 	t.Setenv("PEBBLE_TASK_ID", "tsk_cu_7")
 	t.Setenv("PEBBLE_DEVICE_ID", "mac-studio")
+	// Task workers must NOT inherit workspace tokens from disk when PEBBLE_API_TOKEN is unset.
+	if _, _, code := runIn(ws, "desktop", "takeover", "--reason", "2FA code", "--node", "mac-studio"); code == 0 {
+		t.Fatalf("expected task worker without PEBBLE_API_TOKEN to fail auth rather than inheriting workspace token")
+	}
+	t.Setenv("PEBBLE_API_TOKEN", "tok-ctx")
 	if out, errOut, code := runIn(ws, "desktop", "takeover", "--reason", "2FA code", "--node", "mac-studio", "--app", "Safari", "--timeout", "90"); code != 0 || !strings.Contains(out, "user resumed") {
 		t.Fatalf("desktop takeover failed: code=%d out=%s err=%s", code, out, errOut)
 	}
@@ -844,6 +849,7 @@ func TestCLIStageAsyncTakeoverContextDiscoveryAndComputerUseAllowlist(t *testing
 	}
 
 	// 4. Env overrides .pebble/context.json, and flags override env.
+	t.Setenv("PEBBLE_TASK_ID", "")
 	t.Setenv("PEBBLE_API_TOKEN", "tok-bad-env")
 	if _, _, code := runIn(ws, "desktop", "focus"); code == 0 {
 		t.Fatalf("expected env PEBBLE_API_TOKEN to override .pebble/context.json and fail auth")
@@ -851,11 +857,16 @@ func TestCLIStageAsyncTakeoverContextDiscoveryAndComputerUseAllowlist(t *testing
 	if _, errOut, code := runIn(ws, "desktop", "focus", "--token", "tok-ctx"); code != 0 {
 		t.Fatalf("expected --token flag to override env, got code=%d err=%s", code, errOut)
 	}
-	t.Setenv("PEBBLE_API_TOKEN", "")
 
 	// 5. Strict PEBBLE_MCP_ROLE=computer_use allowlist: ONLY node exec, node file, desktop takeover succeed.
+	// Also verify computer_use never inherits workspace tokens when PEBBLE_API_TOKEN is unset.
 	t.Setenv("PEBBLE_MCP_ROLE", "computer_use")
 	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "1")
+	t.Setenv("PEBBLE_API_TOKEN", "")
+	if _, _, code := runIn(ws, "node", "exec", "--command", "uname"); code == 0 {
+		t.Fatalf("expected computer_use worker without PEBBLE_API_TOKEN to fail auth rather than inheriting workspace token")
+	}
+	t.Setenv("PEBBLE_API_TOKEN", "tok-ctx")
 	allowedCases := [][]string{
 		{"node", "exec", "--command", "uname"},
 		{"node", "file", "--op", "read", "--path", "~/a.txt"},

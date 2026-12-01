@@ -2,6 +2,7 @@ package channel
 
 import (
 	"bot-hub/internal/config"
+	"bot-hub/internal/desktop"
 	"bot-hub/internal/hub"
 	"bot-hub/internal/node"
 	"context"
@@ -24,9 +25,11 @@ const (
 type authPrincipal struct {
 	Kind       principalKind
 	TokenID    string
+	NodeID     string
 	Scopes     []string
 	BotID      string
 	TaskID     string
+	DeviceID   string
 	Role       string
 	CanApprove bool
 }
@@ -81,6 +84,7 @@ func (s *HTTPServer) authenticateRequest(r *http.Request, tunneled bool) (authPr
 					Kind:       principalScoped,
 					BotID:      claims.BotID,
 					TaskID:     claims.TaskID,
+					DeviceID:   claims.DeviceID,
 					Role:       claims.Role,
 					CanApprove: claims.CanApprove,
 				}
@@ -126,6 +130,7 @@ func (s *HTTPServer) authenticateRequest(r *http.Request, tunneled bool) (authPr
 				return authPrincipal{
 					Kind:    principalDevice,
 					TokenID: tokID,
+					NodeID:  strings.TrimSpace(dt.NodeID),
 					Scopes:  append([]string(nil), dt.Scopes...),
 				}, 0, true
 			}
@@ -154,16 +159,20 @@ func (s *HTTPServer) nodeAuthForRequest(r *http.Request) node.NodeAuth {
 		return node.NodeAuth{}
 	}
 	s.cfgMu.RLock()
-	forbidden := make(map[string]bool, len(s.cfg.DeviceTokens))
+	forbidden := make(map[string]bool, len(s.cfg.DeviceTokens)*2)
 	for _, dt := range s.cfg.DeviceTokens {
 		id := strings.TrimSpace(dt.ID)
 		if id != "" && id != p.TokenID {
 			forbidden[id] = true
 		}
+		if nid := strings.TrimSpace(dt.NodeID); nid != "" && id != p.TokenID && nid != p.NodeID {
+			forbidden[nid] = true
+		}
 	}
 	s.cfgMu.RUnlock()
 	return node.NodeAuth{
 		TokenID:          p.TokenID,
+		AllowedNodeID:    p.NodeID,
 		ForbiddenNodeIDs: forbidden,
 	}
 }
@@ -206,18 +215,45 @@ func isNodeAgentRoute(method, reqPath string) bool {
 	}
 }
 
-func isNodeCallRoute(method, reqPath string) bool {
+func nodeCallTargetFromPath(method, reqPath string) (string, bool) {
 	if method != http.MethodPost {
-		return false
+		return "", false
 	}
 	p := cleanAPIPath(reqPath)
 	const prefix = "/api/nodes/"
 	const suffix = "/call"
 	if !strings.HasPrefix(p, prefix) || !strings.HasSuffix(p, suffix) {
-		return false
+		return "", false
 	}
 	nodeID := strings.TrimSuffix(strings.TrimPrefix(p, prefix), suffix)
-	return isSingleSegment(nodeID)
+	if !isSingleSegment(nodeID) {
+		return "", false
+	}
+	return nodeID, true
+}
+
+func isNodeCallRoute(method, reqPath string) bool {
+	_, ok := nodeCallTargetFromPath(method, reqPath)
+	return ok
+}
+
+// allowedComputerUseNodeAndSlot resolves the remote execution node ID (and
+// optional virtual slot) authorized for a computer_use scoped token bound to
+// deviceID. Empty, local, or host-group targets return ("", "").
+func allowedComputerUseNodeAndSlot(deviceID, selfHostID string) (string, string) {
+	raw := strings.TrimSpace(deviceID)
+	if raw == "" {
+		return "", ""
+	}
+	spec := desktop.ParseTarget(raw)
+	if spec.IsLocalFor(selfHostID) || spec.Kind != desktop.TargetKindNode {
+		return "", ""
+	}
+	nodeID := strings.TrimSpace(spec.NodeID)
+	if nodeID == "" || nodeID == "_default" {
+		return "", ""
+	}
+	return nodeID, strings.TrimSpace(spec.VirtualSlot)
 }
 
 func splitBotRoute(reqPath string) (botID string, rest []string, ok bool) {
@@ -372,13 +408,21 @@ func deviceTokenAllowsRequest(scopes []string, method, reqPath string) bool {
 func scopedTokenAllowsRequest(p authPrincipal, method, reqPath string) bool {
 	cp := cleanAPIPath(reqPath)
 
-	// computer_use workers are strictly restricted to remote node exec/file
-	// calls (further action-filtered in handleNodeCall) and takeover requests.
+	// computer_use workers are strictly restricted to their bound remote device's
+	// exec/file calls (further action-filtered in handleNodeCall) and takeover requests.
 	if strings.EqualFold(strings.TrimSpace(p.Role), "computer_use") {
 		if cp == "/api/desktop/takeover/request" && method == http.MethodPost {
 			return true
 		}
-		return isNodeCallRoute(method, cp)
+		targetNode, ok := nodeCallTargetFromPath(method, cp)
+		if !ok {
+			return false
+		}
+		allowedNode, _ := allowedComputerUseNodeAndSlot(p.DeviceID, "")
+		if allowedNode == "" {
+			return false
+		}
+		return targetNode == allowedNode || targetNode == "_default"
 	}
 
 	if isMCPRoute(method, cp) {
@@ -425,7 +469,7 @@ func scopedTokenAllowsRequest(p authPrincipal, method, reqPath string) bool {
 		return true
 	}
 	switch cp {
-	case "/api/desktop/targets", "/api/desktop/state", "/api/desktop/windows",
+	case "/api/desktop/viewer", "/api/desktop/targets", "/api/desktop/state", "/api/desktop/windows",
 		"/api/questions", "/api/models", "/api/cache-windows", "/api/context-stats",
 		"/api/meta", "/api/status":
 		return method == http.MethodGet

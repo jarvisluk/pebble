@@ -56,8 +56,10 @@ func ExportPortable(cfg *HubConfig, sourceHost string) PortableBundle {
 	for _, b := range cfg.Bots {
 		scheds := make([]ScheduleConfig, len(b.Schedules))
 		for i, sc := range b.Schedules {
-			// Never export plaintext routine webhook secrets in portable bundles.
+			// Never export plaintext routine webhook secrets or secret-bearing webhook URLs
+			// (e.g. Slack/Discord/Feishu/DingTalk bearer URLs) in portable bundles.
 			sc.WebhookSecret = ""
+			sc.WebhookURL = ""
 			scheds[i] = sc
 		}
 		out.Bots = append(out.Bots, PortableBotConfig{
@@ -160,22 +162,40 @@ func applyPortableMemory(dst *MemoryConfig, src *PortableMemoryConfig) (*MemoryC
 			v := *src.Dream.Enabled
 			d.Enabled = &v
 		}
+		if next.Dream != nil && ContainsEnvRef(next.Dream.Model) {
+			d.Model = next.Dream.Model
+		}
 		next.Dream = &d
 	}
 	if src.Embedding != nil {
-		existingKey := ""
+		var existingKey, existingMirror, existingBase, existingModel string
 		if next.Embedding != nil {
 			existingKey = next.Embedding.APIKey
+			existingMirror = next.Embedding.MirrorURL
+			existingBase = next.Embedding.BaseURL
+			existingModel = next.Embedding.Model
+		}
+		mirrorURL := strings.TrimSpace(src.Embedding.MirrorURL)
+		if ContainsEnvRef(existingMirror) {
+			mirrorURL = existingMirror
+		}
+		baseURL := strings.TrimSpace(src.Embedding.BaseURL)
+		if ContainsEnvRef(existingBase) {
+			baseURL = existingBase
+		}
+		model := strings.TrimSpace(src.Embedding.Model)
+		if ContainsEnvRef(existingModel) {
+			model = existingModel
 		}
 		next.Embedding = &MemoryEmbedConfig{
 			Enabled:        src.Embedding.Enabled,
 			Provider:       strings.TrimSpace(src.Embedding.Provider),
 			LocalModel:     strings.TrimSpace(src.Embedding.LocalModel),
 			IdleTimeoutSec: src.Embedding.IdleTimeoutSec,
-			MirrorURL:      strings.TrimSpace(src.Embedding.MirrorURL),
-			BaseURL:        strings.TrimSpace(src.Embedding.BaseURL),
+			MirrorURL:      mirrorURL,
+			BaseURL:        baseURL,
 			APIKey:         existingKey, // Strictly preserve local API key / ${ENV_VAR}.
-			Model:          strings.TrimSpace(src.Embedding.Model),
+			Model:          model,
 		}
 	}
 	if reflect.DeepEqual(dst, next) {
@@ -360,11 +380,18 @@ func mergeSchedules(local, remote []ScheduleConfig, deletedIDs []string) []Sched
 			continue
 		}
 		if idx, exists := idxByID[id]; exists {
-			// Strictly preserve local webhook secret / ${ENV_VAR} reference.
+			// Strictly preserve local webhook secrets, local webhook URLs, and ${ENV_VAR} references.
 			s.WebhookSecret = out[idx].WebhookSecret
+			if strings.TrimSpace(s.WebhookURL) == "" || ContainsEnvRef(out[idx].WebhookURL) {
+				s.WebhookURL = out[idx].WebhookURL
+			}
+			if ContainsEnvRef(out[idx].Model) {
+				s.Model = out[idx].Model
+			}
 			out[idx] = s
 		} else {
 			s.WebhookSecret = ""
+			s.WebhookURL = ""
 			idxByID[id] = len(out)
 			out = append(out, s)
 		}

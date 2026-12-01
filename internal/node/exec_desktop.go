@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -347,6 +348,48 @@ func (a *Agent) openTarget(ctx context.Context, raw json.RawMessage) Result {
 	return Result{OK: true, Output: "opened"}
 }
 
+// isSafeDesktopOpenURL reports whether target is a validated http, https, or
+// mailto URL safe to open under PermDesktop without requiring PermExec.
+func isSafeDesktopOpenURL(target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" || strings.HasPrefix(target, "-") || strings.ContainsAny(target, "\x00\r\n\"") {
+		return false
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch scheme {
+	case "http", "https":
+		return strings.HasPrefix(strings.ToLower(target), scheme+"://") && strings.TrimSpace(u.Host) != ""
+	case "mailto":
+		return strings.TrimSpace(u.Opaque) != "" || strings.TrimSpace(u.Path) != ""
+	default:
+		return false
+	}
+}
+
+func hasBlockedOpenScheme(target string) (string, bool) {
+	// Windows drive letters like C:\foo or C:/foo have a 1-letter "scheme" in url.Parse.
+	if len(target) >= 2 && ((target[0] >= 'a' && target[0] <= 'z') || (target[0] >= 'A' && target[0] <= 'Z')) && target[1] == ':' {
+		if len(target) == 2 || target[2] == '\\' || target[2] == '/' {
+			return "", false
+		}
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Scheme == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch scheme {
+	case "http", "https", "mailto":
+		return "", false
+	default:
+		return scheme, true
+	}
+}
+
 // OpenTarget opens a file, URL, or application inside the current GUI session.
 func OpenTarget(ctx context.Context, target, app, homeDir string) error {
 	target = strings.TrimSpace(target)
@@ -364,14 +407,13 @@ func OpenTarget(ctx context.Context, target, app, homeDir string) error {
 		if strings.HasPrefix(target, "-") {
 			return errors.New("target must not start with '-'")
 		}
-		if strings.Contains(target, "://") {
-			scheme := strings.ToLower(strings.SplitN(target, "://", 2)[0])
-			switch scheme {
-			case "http", "https", "mailto":
-			default:
-				return fmt.Errorf("unsupported URL scheme %q", scheme)
+		if scheme, blocked := hasBlockedOpenScheme(target); blocked {
+			return fmt.Errorf("unsupported URL scheme %q", scheme)
+		}
+		if !isSafeDesktopOpenURL(target) {
+			if strings.Contains(target, "://") {
+				return errors.New("invalid URL target")
 			}
-		} else {
 			target = expandHome(target, homeDir)
 		}
 	}
