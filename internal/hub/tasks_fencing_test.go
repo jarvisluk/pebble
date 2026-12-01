@@ -632,4 +632,46 @@ func TestRunBotTaskFencedWriteRejectsStaleCompletionFailureAndBumpsFollowUp(t *t
 			t.Fatalf("expected monotonic dispatch_seq [1 2] across turns, got %v", turnSeqs)
 		}
 	})
+
+	t.Run("fenced finalizeTaskFailed does not touch bridge or OnFinished when newer seq is cancelled", func(t *testing.T) {
+		t.Parallel()
+		th := &taskTestHarness{kind: "fencecancel"}
+		h, store := newTaskTestHub(t, th, nil)
+
+		tk, err := store.CreateBotTask(state.BotTask{
+			BotID:    "ops",
+			Prompt:   "test",
+			Status:   state.TaskStatusCancelled,
+			DeviceID: "remote-1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seq, err := store.BumpBotTaskDispatchSeq(tk.ID); err != nil || seq != 1 {
+			t.Fatalf("bump 1: %d %v", seq, err)
+		}
+		if seq, err := store.BumpBotTaskDispatchSeq(tk.ID); err != nil || seq != 2 {
+			t.Fatalf("bump 2: %d %v", seq, err)
+		}
+		h.getOrCreateRemoteBridge(tk.ID, "remote-1", config.BotConfig{ID: "ops"}, config.PermissionModeAuto, 2)
+
+		var onFinishedCalled atomic.Bool
+		stale := tk
+		stale.DispatchSeq = 1
+		updated := h.finalizeTaskFailed(&stale, "stale err", nil, TaskSpawnRequest{
+			OnFinished: func(_ state.BotTask) { onFinishedCalled.Store(true) },
+		}, 0, 1, 0)
+		if updated {
+			t.Fatal("expected finalizeTaskFailed to return false when fenced out")
+		}
+		if onFinishedCalled.Load() {
+			t.Fatal("fenced finalizeTaskFailed must not invoke OnFinished")
+		}
+		h.tasksMu.Lock()
+		_, bridgeExists := h.remoteTasks[tk.ID]
+		h.tasksMu.Unlock()
+		if !bridgeExists {
+			t.Fatal("fenced finalizeTaskFailed must not delete newer turn's remote bridge")
+		}
+	})
 }

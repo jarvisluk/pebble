@@ -690,8 +690,8 @@ func (r *Registry) StartAgentTask(ctx context.Context, nodeID string, req AgentS
 		if cur, ok := r.agentTasks[taskID]; ok && cur == entry {
 			cur.running = false
 			delete(r.agentTasks, taskID)
+			delete(e.activeTasks, taskID)
 		}
-		delete(e.activeTasks, taskID)
 		r.mu.Unlock()
 		taskCancel()
 		return err

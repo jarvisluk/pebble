@@ -1077,6 +1077,12 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		// so CancelTask's terminal status can never be resurrected back to running.
 		h.tasksMu.Lock()
 		latest, hasLatest, _ := h.store.GetBotTask(task.ID)
+		if hasLatest && latest.DispatchSeq != dispatchSeq {
+			h.tasksMu.Unlock()
+			log.Printf("[tasks] fenced out before turn task=%s dispatchSeq=%d currentSeq=%d", task.ID, dispatchSeq, latest.DispatchSeq)
+			_ = run.markFinishing()
+			return
+		}
 		alreadyCancelled := (hasLatest && latest.Status == state.TaskStatusCancelled)
 		if run.isCancelled() || taskCtx.Err() != nil || alreadyCancelled {
 			h.tasksMu.Unlock()
@@ -1402,9 +1408,16 @@ func (h *Hub) finalizeTaskCancelled(task *state.BotTask, run *activeTaskRun, req
 
 func (h *Hub) finalizeTaskPausedQuota(task *state.BotTask, errMsg string, dispatchSeq int64, droppedFollowUps int) {
 	h.tasksMu.Lock()
-	if cur, ok, _ := h.store.GetBotTask(task.ID); ok && cur.Status == state.TaskStatusCancelled {
-		h.tasksMu.Unlock()
-		return
+	if cur, ok, _ := h.store.GetBotTask(task.ID); ok {
+		if cur.DispatchSeq != dispatchSeq {
+			h.tasksMu.Unlock()
+			log.Printf("[tasks] fenced out persisting paused_quota task=%s dispatchSeq=%d currentSeq=%d", task.ID, dispatchSeq, cur.DispatchSeq)
+			return
+		}
+		if cur.Status == state.TaskStatusCancelled {
+			h.tasksMu.Unlock()
+			return
+		}
 	}
 	task.Status = state.TaskStatusPausedQuota
 	task.Error = errMsg
@@ -1440,15 +1453,22 @@ func (h *Hub) finalizeTaskPausedQuota(task *state.BotTask, errMsg string, dispat
 
 func (h *Hub) finalizeTaskFailed(task *state.BotTask, errMsg string, run *activeTaskRun, req TaskSpawnRequest, hop int, dispatchSeq int64, droppedFollowUps int) bool {
 	h.tasksMu.Lock()
-	if cur, ok, _ := h.store.GetBotTask(task.ID); ok && cur.Status == state.TaskStatusCancelled {
-		h.tasksMu.Unlock()
-		h.removeRemoteBridge(task.ID)
-		if run != nil {
-			run.invokeOnFinished(cur)
-		} else if req.OnFinished != nil {
-			req.OnFinished(cur)
+	if cur, ok, _ := h.store.GetBotTask(task.ID); ok {
+		if cur.DispatchSeq != dispatchSeq {
+			h.tasksMu.Unlock()
+			log.Printf("[tasks] fenced out persisting failed task=%s dispatchSeq=%d currentSeq=%d", task.ID, dispatchSeq, cur.DispatchSeq)
+			return false
 		}
-		return false
+		if cur.Status == state.TaskStatusCancelled {
+			h.tasksMu.Unlock()
+			h.removeRemoteBridge(task.ID)
+			if run != nil {
+				run.invokeOnFinished(cur)
+			} else if req.OnFinished != nil {
+				req.OnFinished(cur)
+			}
+			return false
+		}
 	}
 	task.Status = state.TaskStatusFailed
 	task.Error = errMsg
