@@ -30,7 +30,119 @@ def _write_fake_png(path: Path, size: int = 2048) -> Path:
     return path
 
 
+def _parse_go_version_tuple(raw: str) -> tuple[int, int, int] | None:
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", raw)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+
+
+def _go_mod_required_version(repo_root: Path) -> tuple[int, int, int] | None:
+    go_mod = repo_root / "go.mod"
+    if not go_mod.is_file():
+        return None
+    for line in go_mod.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^\s*go\s+(\d+\.\d+(?:\.\d+)?)\s*$", line)
+        if m:
+            return _parse_go_version_tuple(m.group(1))
+    return None
+
+
+def _installed_go_version(go_bin: str) -> tuple[int, int, int] | None:
+    env = dict(os.environ)
+    env["GOTOOLCHAIN"] = "local"
+    proc = subprocess.run(
+        [go_bin, "version"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    m = re.search(r"\bgo(\d+\.\d+(?:\.\d+)?)\b", proc.stdout)
+    return _parse_go_version_tuple(m.group(1)) if m else None
+
+
+def _resolve_or_build_pebble_bin() -> tuple[str, tempfile.TemporaryDirectory[str] | None]:
+    """Locate bin/pebble (current worktree or main worktree) or build ./cmd/pebble once."""
+    local_bin = REPO_ROOT / "bin" / "pebble"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin), None
+
+    found = rs._find_pebble_binary()
+    if found is not None:
+        return str(found), None
+
+    go_bin = shutil.which("go")
+    if not go_bin:
+        raise unittest.SkipTest("go toolchain and bin/pebble unavailable")
+
+    req_ver = _go_mod_required_version(REPO_ROOT)
+    got_ver = _installed_go_version(go_bin)
+    if req_ver is not None and (got_ver is None or got_ver < req_ver):
+        raise unittest.SkipTest(
+            f"bin/pebble not built and installed Go {got_ver} < go.mod requirement {req_ver}"
+        )
+
+    temp_dir = tempfile.TemporaryDirectory(prefix="pebble-test-bin-")
+    built = Path(temp_dir.name) / "pebble"
+    tags_file = SCRIPTS_DIR / "go-build-tags.txt"
+    cmd = [go_bin, "build"]
+    if tags_file.is_file():
+        tags = [
+            ln.strip()
+            for ln in tags_file.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        if tags:
+            cmd.append(f"-tags={','.join(tags)}")
+    cmd.extend(["-o", str(built), "./cmd/pebble"])
+    env = dict(os.environ)
+    env["GOTOOLCHAIN"] = "local"
+    subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True, capture_output=True, text=True)
+    return str(built), temp_dir
+
+
 class RegressionSeedTests(unittest.TestCase):
+    _temp_bin_dir: tempfile.TemporaryDirectory[str] | None = None
+    _temp_db_dir: tempfile.TemporaryDirectory[str] | None = None
+    _pebble_bin: str = ""
+    _template_db: Path | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._pebble_bin, cls._temp_bin_dir = _resolve_or_build_pebble_bin()
+        # Bootstrap ONE real Go-migrated SQLite hub.db template for fast unit tests.
+        cls._temp_db_dir = tempfile.TemporaryDirectory(prefix="pebble-schema-tpl-")
+        tpl_root = Path(cls._temp_db_dir.name)
+        port = rs.pick_free_port()
+        rs.prepare_sandbox(tpl_root, port=port, preset="chat", token="tok_tpl")
+        rs._bootstrap_db_with_pebble(tpl_root, port=port, pebble_bin=cls._pebble_bin)
+        cls._template_db = tpl_root / "state" / "hub.db"
+        assert cls._template_db.is_file()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._temp_db_dir is not None:
+            cls._temp_db_dir.cleanup()
+        if cls._temp_bin_dir is not None:
+            cls._temp_bin_dir.cleanup()
+
+    def _copy_template_db(self, root: Path) -> Path:
+        assert self._template_db is not None
+        dst = root / "state" / "hub.db"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self._template_db, dst)
+        return dst
+
+    def test_no_hardcoded_ddl_in_seeder(self) -> None:
+        src = (SCRIPTS_DIR / "regression_seed.py").read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"\bCREATE\s+(?:VIRTUAL\s+)?(?:TABLE|INDEX|TRIGGER)\b", src, re.IGNORECASE)
+        )
+        self.assertNotIn("SCHEMA_SQL", src)
+
     def test_pick_free_port_avoids_default_and_non_loopback(self) -> None:
         port = rs.pick_free_port("127.0.0.1")
         self.assertGreater(port, 1024)
@@ -40,21 +152,62 @@ class RegressionSeedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rs.pick_free_port("0.0.0.0")
 
-    def test_seed_rejects_default_port_and_repo_root(self) -> None:
+    def test_prepare_and_seed_reject_default_port_and_repo_root(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                rs.prepare_sandbox(Path(td), port=3789, preset="full")
             with self.assertRaises(ValueError):
                 rs.seed_sandbox(Path(td), port=3789, preset="full")
 
         with self.assertRaises(ValueError):
+            rs.prepare_sandbox(REPO_ROOT, port=41234, preset="full")
+        with self.assertRaises(ValueError):
             rs.seed_sandbox(REPO_ROOT, port=41234, preset="full")
+
+    def test_prepare_writes_config_and_workspaces_without_db(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            port = rs.pick_free_port()
+            summary = rs.prepare_sandbox(root, port=port, preset="full", token="tok_prep")
+            self.assertEqual(summary["port"], port)
+            self.assertEqual(summary["botsCount"], 2)
+            self.assertTrue((root / "config" / "bots.json").is_file())
+            self.assertTrue((root / "workspaces" / "assistant" / "README.md").is_file())
+            self.assertTrue((root / "workspaces" / "assistant" / "docs" / "architecture.md").is_file())
+            self.assertFalse((root / "state" / "hub.db").exists())
+
+    def test_populate_requires_go_migrated_db(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            port = rs.pick_free_port()
+            rs.prepare_sandbox(root, port=port, preset="full")
+            with self.assertRaises(FileNotFoundError):
+                rs.populate_sandbox(root, port=port, preset="full")
+
+            # Empty SQLite file without Go-created tables must fail cleanly
+            empty_db = root / "state" / "hub.db"
+            sqlite3.connect(str(empty_db)).close()
+            with self.assertRaises(RuntimeError) as ctx:
+                rs.populate_sandbox(root, port=port, preset="full")
+            self.assertIn("missing required tables", str(ctx.exception))
 
     def test_seed_full_preset_schema_and_fixtures(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             port = rs.pick_free_port()
-            summary = rs.seed_sandbox(root, port=port, preset="full", token="tok_test_123")
+            self._copy_template_db(root)
+            summary = rs.seed_sandbox(
+                root,
+                port=port,
+                preset="full",
+                token="tok_test_123",
+                db_already_initialized=True,
+            )
             self.assertEqual(summary["port"], port)
-            self.assertGreaterEqual(summary["messagesCount"], 9)
+            self.assertGreaterEqual(summary["messagesCount"], 10)
+            self.assertGreaterEqual(summary["mediaCount"], 2)
+            self.assertGreaterEqual(summary["tasksCount"], 3)
+            self.assertGreaterEqual(summary["ripplesCount"], 1)
             self.assertGreaterEqual(summary["memoryDocsCount"], 5)
 
             # Verify config/bots.json structure and disabled background jobs
@@ -77,7 +230,7 @@ class RegressionSeedTests(unittest.TestCase):
                 for sched in bot.get("schedules", []):
                     self.assertFalse(sched["enabled"])
 
-            # Verify workspace fixtures and memory files
+            # Verify workspace fixtures, memory files, and 2 real PNG media assets
             for bot_id in ("assistant", "coder"):
                 ws = root / "workspaces" / bot_id
                 self.assertTrue((ws / "README.md").is_file())
@@ -89,6 +242,19 @@ class RegressionSeedTests(unittest.TestCase):
                 (root / "workspaces" / "_shared" / "memory" / "MEMORY.md").is_file()
             )
 
+            for mid, fname in (
+                ("med_1733000001001_a1b2c3d4.png", "layout-dark.png"),
+                ("med_1733000001002_e5f60718.png", "layout-light.png"),
+            ):
+                mpath = root / "state" / "media" / mid
+                self.assertTrue(mpath.is_file())
+                raw = mpath.read_bytes()
+                self.assertTrue(raw.startswith(rs.PNG_MAGIC))
+                self.assertIn(b"IHDR", raw[:32])
+                self.assertIn(b"IEND", raw[-16:])
+                upath = root / "workspaces" / "assistant" / ".uploads" / f"{mid}-{fname}"
+                self.assertTrue(upath.is_file())
+
             # Verify SQLite integrity, tables, columns, FTS triggers, and seeded rows
             conn = sqlite3.connect(str(root / "state" / "hub.db"))
             try:
@@ -99,25 +265,6 @@ class RegressionSeedTests(unittest.TestCase):
                     "SELECT value FROM meta WHERE key = 'legacy_imported'"
                 ).fetchone()[0]
                 self.assertEqual(legacy_flag, "1")
-
-                msg_cols = {
-                    row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()
-                }
-                self.assertTrue(
-                    {
-                        "msg_uid",
-                        "session_id",
-                        "bot_id",
-                        "role",
-                        "sender",
-                        "stage_json",
-                        "tools_json",
-                        "cache_hit_rate",
-                        "rotation_json",
-                        "client_msg_id",
-                        "origin_host",
-                    }.issubset(msg_cols)
-                )
 
                 roles = {
                     r[0]
@@ -131,6 +278,18 @@ class RegressionSeedTests(unittest.TestCase):
                     )
                 )
 
+                # User message with [Image #1] and [Image #2] inline references
+                img_msg = conn.execute(
+                    "SELECT text, media_json FROM messages WHERE msg_uid = 'msg_regress_09'"
+                ).fetchone()
+                self.assertIsNotNone(img_msg)
+                self.assertIn("[Image #1]", img_msg[0])
+                self.assertIn("[Image #2]", img_msg[0])
+                media_list = json.loads(img_msg[1])
+                self.assertEqual(len(media_list), 2)
+                self.assertEqual(media_list[0]["url"], "/api/media/med_1733000001001_a1b2c3d4.png")
+                self.assertEqual(media_list[1]["url"], "/api/media/med_1733000001002_e5f60718.png")
+
                 err_row = conn.execute(
                     "SELECT text FROM messages WHERE role = 'system' AND sender = 'error'"
                 ).fetchone()
@@ -142,6 +301,45 @@ class RegressionSeedTests(unittest.TestCase):
                     "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH '\"sandbox\"'"
                 ).fetchone()[0]
                 self.assertGreaterEqual(fts_hits, 1)
+
+                # Sub-bot task tsk_regress_parser & Ripple rpl_regress_1
+                parser_row = conn.execute(
+                    "SELECT bot_id, status, alias, role, ripple_id FROM bot_tasks WHERE id = 'tsk_regress_parser'"
+                ).fetchone()
+                self.assertEqual(
+                    parser_row, ("assistant", "waiting", "parser", "worker", "rpl_regress_1")
+                )
+                parser_ev_types = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT event_type FROM bot_task_events WHERE task_id = 'tsk_regress_parser' ORDER BY seq ASC"
+                    ).fetchall()
+                ]
+                self.assertIn("message", parser_ev_types)
+                self.assertIn("tool_use", parser_ev_types)
+                self.assertIn("status", parser_ev_types)
+                self.assertGreaterEqual(len(parser_ev_types), 6)
+
+                ripple_row = conn.execute(
+                    "SELECT bot_id, status, stall_timeout_sec FROM ripples WHERE id = 'rpl_regress_1'"
+                ).fetchone()
+                self.assertEqual(ripple_row[0], "assistant")
+                self.assertEqual(ripple_row[1], "active")
+                self.assertGreaterEqual(ripple_row[2], 86400)
+
+                member_aliases = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT alias FROM bot_tasks WHERE ripple_id = 'rpl_regress_1' ORDER BY created_at ASC"
+                    ).fetchall()
+                ]
+                self.assertIn("parser", member_aliases)
+                self.assertGreaterEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM ripple_posts WHERE ripple_id = 'rpl_regress_1'"
+                    ).fetchone()[0],
+                    3,
+                )
 
                 # Tasks, routines, context stats, cache windows, stage, and memory
                 self.assertGreaterEqual(
@@ -180,7 +378,7 @@ class RegressionSeedTests(unittest.TestCase):
             finally:
                 conn.close()
 
-            # Verify JSONL mirror files
+            # Verify JSONL mirror files preserve media array
             jsonl_lines = [
                 json.loads(line)
                 for line in (root / "state" / "messages" / "assistant.jsonl")
@@ -188,15 +386,199 @@ class RegressionSeedTests(unittest.TestCase):
                 .splitlines()
                 if line.strip()
             ]
-            self.assertGreaterEqual(len(jsonl_lines), 7)
+            self.assertGreaterEqual(len(jsonl_lines), 9)
+            img_jsonl = [m for m in jsonl_lines if m.get("id") == "msg_regress_09"]
+            self.assertEqual(len(img_jsonl), 1)
+            self.assertEqual(len(img_jsonl[0].get("media") or []), 2)
 
     def test_all_presets_seed_cleanly(self) -> None:
         for preset in rs.VALID_PRESETS:
             with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
                 port = rs.pick_free_port()
-                summary = rs.seed_sandbox(Path(td), port=port, preset=preset)
+                self._copy_template_db(root)
+                summary = rs.seed_sandbox(
+                    root, port=port, preset=preset, db_already_initialized=True
+                )
                 self.assertEqual(summary["preset"], preset)
-                self.assertTrue((Path(td) / "state" / "hub.db").is_file())
+                self.assertTrue((root / "state" / "hub.db").is_file())
+                if preset in ("stage", "full"):
+                    self.assertGreaterEqual(summary["mediaCount"], 2)
+                    self.assertGreaterEqual(summary["ripplesCount"], 1)
+
+    def test_fixture_overlay_bots_files_messages_tasks_ripples(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "sandbox"
+            fixture_path = Path(td) / "overlay.json"
+            fixture_payload = {
+                "bots": [
+                    {
+                        "id": "designer",
+                        "name": "UI Designer",
+                        "description": "Checks visual spacing",
+                        "color": "#e07a5f",
+                    }
+                ],
+                "workspaceFiles": [
+                    {
+                        "botId": "designer",
+                        "path": "spec/tokens.md",
+                        "content": "# Design Tokens\n",
+                    },
+                    {
+                        "path": "_shared/OVERLAY.md",
+                        "content": "Shared overlay doc\n",
+                    },
+                ],
+                "media": [
+                    {
+                        "id": "med_1733000009001_deadbeef.png",
+                        "name": "custom-card.png",
+                        "botId": "designer",
+                        "color": "#3d5a80",
+                    }
+                ],
+                "sessions": [
+                    {
+                        "id": "ses_designer_1",
+                        "botId": "designer",
+                        "title": "Design tokens audit",
+                    }
+                ],
+                "messages": [
+                    {
+                        "id": "msg_designer_01",
+                        "botId": "designer",
+                        "role": "user",
+                        "text": "Inspect [Image #1] card contrast.",
+                        "media": [
+                            {
+                                "id": "med_1733000009001_deadbeef.png",
+                                "kind": "image",
+                                "url": "/api/media/med_1733000009001_deadbeef.png",
+                                "mimeType": "image/png",
+                                "name": "custom-card.png",
+                            }
+                        ],
+                    }
+                ],
+                "tasks": [
+                    {
+                        "id": "tsk_custom_audit",
+                        "botId": "designer",
+                        "title": "Audit tokens",
+                        "prompt": "Check spec/tokens.md",
+                        "status": "waiting",
+                        "alias": "auditor",
+                        "events": [
+                            {"eventType": "status", "payload": {"status": "running"}},
+                            {
+                                "eventType": "message",
+                                "payload": {"role": "assistant", "text": "Tokens look good."},
+                            },
+                            {"eventType": "status", "payload": {"status": "waiting"}},
+                        ],
+                    }
+                ],
+                "ripples": [
+                    {
+                        "id": "rpl_custom_1",
+                        "botId": "designer",
+                        "title": "Token Review",
+                        "goal": "Review token hierarchy",
+                        "members": [
+                            {
+                                "id": "tsk_custom_member",
+                                "alias": "reviewer",
+                                "role": "reviewer",
+                                "title": "Review spacing",
+                                "status": "waiting",
+                            }
+                        ],
+                        "posts": [
+                            {
+                                "authorKind": "coordinator",
+                                "authorAlias": "coordinator",
+                                "mentions": ["reviewer"],
+                                "kind": "brief",
+                                "body": "@reviewer Check spacing tokens.",
+                            }
+                        ],
+                    }
+                ],
+                "stageLatest": {
+                    "designer": {
+                        "id": "stg_designer_1",
+                        "kind": "file",
+                        "title": "tokens.md",
+                        "path": "spec/tokens.md",
+                    }
+                },
+            }
+            fixture_path.write_text(json.dumps(fixture_payload), encoding="utf-8")
+
+            port = rs.pick_free_port()
+            self._copy_template_db(root)
+            rs.seed_sandbox(
+                root,
+                port=port,
+                preset="stage",
+                token="tok_fx",
+                fixture=fixture_path,
+                db_already_initialized=True,
+            )
+
+            cfg = json.loads((root / "config" / "bots.json").read_text(encoding="utf-8"))
+            self.assertEqual([b["id"] for b in cfg["bots"]], ["assistant", "coder", "designer"])
+            self.assertTrue((root / "workspaces" / "designer" / "spec" / "tokens.md").is_file())
+            self.assertTrue((root / "workspaces" / "_shared" / "OVERLAY.md").is_file())
+            self.assertTrue((root / "state" / "media" / "med_1733000009001_deadbeef.png").is_file())
+
+            conn = sqlite3.connect(str(root / "state" / "hub.db"))
+            try:
+                self.assertIsNotNone(
+                    conn.execute(
+                        "SELECT id FROM messages WHERE msg_uid = 'msg_designer_01'"
+                    ).fetchone()
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT alias, status FROM bot_tasks WHERE id = 'tsk_custom_audit'"
+                    ).fetchone(),
+                    ("auditor", "waiting"),
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM bot_task_events WHERE task_id = 'tsk_custom_audit'"
+                    ).fetchone()[0],
+                    3,
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT ripple_id, alias FROM bot_tasks WHERE id = 'tsk_custom_member'"
+                    ).fetchone(),
+                    ("rpl_custom_1", "reviewer"),
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM ripple_posts WHERE ripple_id = 'rpl_custom_1'"
+                    ).fetchone()[0],
+                    1,
+                )
+                self.assertIsNotNone(
+                    conn.execute(
+                        "SELECT stage_json FROM bot_stage_latest WHERE bot_id = 'designer'"
+                    ).fetchone()
+                )
+            finally:
+                conn.close()
+
+            # Path traversal in fixture workspaceFiles must be rejected
+            bad_fixture = {"workspaceFiles": [{"path": "../../escape.txt", "content": "nope"}]}
+            with self.assertRaises(ValueError):
+                rs.prepare_sandbox(
+                    Path(td) / "bad_sandbox", port=port, preset="chat", fixture=bad_fixture
+                )
 
 
 class RouteAndUtilityTests(unittest.TestCase):
@@ -230,6 +612,48 @@ class RouteAndUtilityTests(unittest.TestCase):
             rs.build_web_hash("create-bot", theme="dark", lang="zh-CN"),
             "#/create-bot?theme=dark&lang=zh-CN",
         )
+
+    def test_route_url_preserves_stage_query_params_and_strips_token(self) -> None:
+        task_route = "bot/assistant?panel=stage&kind=task&taskId=tsk_regress_parser&scroll=bottom&token=SECRET"
+        web_task = rs.build_route_url(
+            "web", "http://127.0.0.1:41234", task_route, theme="dark", lang="zh-CN"
+        )
+        self.assertEqual(
+            web_task,
+            "http://127.0.0.1:41234/#/bot/assistant?panel=stage&kind=task&taskId=tsk_regress_parser&scroll=bottom&theme=dark&lang=zh-CN",
+        )
+        self.assertNotIn("SECRET", web_task)
+        self.assertNotIn("token=", web_task)
+
+        for plat in ("macos", "ios", "ipad", "android"):
+            native_task = rs.build_route_url(
+                plat, "http://127.0.0.1:41234", task_route, theme="light", lang="en"
+            )
+            self.assertEqual(
+                native_task,
+                "pebble://bot/assistant?panel=stage&kind=task&taskId=tsk_regress_parser&scroll=bottom&theme=light&lang=en",
+            )
+            self.assertNotIn("SECRET", native_task)
+
+        ripple_route = "bot/assistant?panel=stage&kind=ripple&rippleId=rpl_regress_1&scroll=top&Token=LEAK2"
+        self.assertEqual(
+            rs.build_web_hash(ripple_route, theme="dark", lang="zh-CN"),
+            "#/bot/assistant?panel=stage&kind=ripple&rippleId=rpl_regress_1&scroll=top&theme=dark&lang=zh-CN",
+        )
+        self.assertEqual(
+            rs.build_route_url(
+                "macos", "http://127.0.0.1:41234", ripple_route, theme="dark", lang="zh-CN"
+            ),
+            "pebble://bot/assistant?panel=stage&kind=ripple&rippleId=rpl_regress_1&scroll=top&theme=dark&lang=zh-CN",
+        )
+
+        # File path with space uses RFC 3986 %20 (compatible with Swift URLComponents & Android Uri)
+        file_route = "bot/assistant?panel=stage&kind=file&path=docs/My Notes.md"
+        file_native = rs.build_route_url(
+            "ios", "http://127.0.0.1:41234", file_route, theme="dark", lang="en"
+        )
+        self.assertIn("path=docs%2FMy%20Notes.md", file_native)
+        self.assertNotIn("+", file_native)
 
     def test_native_deeplink_routes_and_connect(self) -> None:
         self.assertEqual(
@@ -275,6 +699,31 @@ class RouteAndUtilityTests(unittest.TestCase):
         self.assertEqual(
             rs.build_connect_url("http://127.0.0.1:41234", "tok_abc"),
             "pebble://connect?link=http%3A%2F%2F127.0.0.1%3A41234&token=tok_abc",
+        )
+        self.assertEqual(
+            rs.build_connect_url("http://127.0.0.1:41234", "tok_abc", ephemeral=True),
+            "pebble://connect?link=http%3A%2F%2F127.0.0.1%3A41234&token=tok_abc&ephemeral=1",
+        )
+
+        # CLI connect-url --ephemeral contract
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "regression_seed.py"),
+                "connect-url",
+                "--base-url",
+                "http://127.0.0.1:41234",
+                "--token",
+                "tok_cli",
+                "--ephemeral",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(
+            proc.stdout.strip(),
+            "pebble://connect?link=http%3A%2F%2F127.0.0.1%3A41234&token=tok_cli&ephemeral=1",
         )
 
     def test_detect_simulator_and_window_ids_and_png_validation(self) -> None:
@@ -338,6 +787,7 @@ class GalleryGeneratorTests(unittest.TestCase):
                 "themes": ["dark", "light"],
                 "lang": "zh-CN",
                 "generatedAt": "2026-11-30T22:00:00Z",
+                "gitCommit": "4d654508",
                 "cleanupStatus": "已终止隔离测试服务（端口 45123 已释放）",
                 "targets": [
                     {
@@ -443,79 +893,13 @@ class GalleryGeneratorTests(unittest.TestCase):
             self.assertIn("iOS", md)
 
 
-def _parse_go_version_tuple(raw: str) -> tuple[int, int, int] | None:
-    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", raw)
-    if not m:
-        return None
-    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
-
-
-def _go_mod_required_version(repo_root: Path) -> tuple[int, int, int] | None:
-    go_mod = repo_root / "go.mod"
-    if not go_mod.is_file():
-        return None
-    for line in go_mod.read_text(encoding="utf-8").splitlines():
-        m = re.match(r"^\s*go\s+(\d+\.\d+(?:\.\d+)?)\s*$", line)
-        if m:
-            return _parse_go_version_tuple(m.group(1))
-    return None
-
-
-def _installed_go_version(go_bin: str) -> tuple[int, int, int] | None:
-    env = dict(os.environ)
-    env["GOTOOLCHAIN"] = "local"
-    proc = subprocess.run(
-        [go_bin, "version"],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return None
-    m = re.search(r"\bgo(\d+\.\d+(?:\.\d+)?)\b", proc.stdout)
-    return _parse_go_version_tuple(m.group(1)) if m else None
-
-
 class SandboxEndToEndTests(unittest.TestCase):
     _temp_bin_dir: tempfile.TemporaryDirectory[str] | None = None
     _pebble_bin: str = ""
 
     @classmethod
     def setUpClass(cls) -> None:
-        existing = REPO_ROOT / "bin" / "pebble"
-        if existing.is_file() and os.access(existing, os.X_OK):
-            cls._pebble_bin = str(existing)
-            return
-
-        go_bin = shutil.which("go")
-        if not go_bin:
-            raise unittest.SkipTest("go toolchain and bin/pebble unavailable")
-
-        req_ver = _go_mod_required_version(REPO_ROOT)
-        got_ver = _installed_go_version(go_bin)
-        if req_ver is not None and (got_ver is None or got_ver < req_ver):
-            raise unittest.SkipTest(
-                f"bin/pebble not built and installed Go {got_ver} < go.mod requirement {req_ver}"
-            )
-
-        cls._temp_bin_dir = tempfile.TemporaryDirectory(prefix="pebble-test-bin-")
-        built = Path(cls._temp_bin_dir.name) / "pebble"
-        tags_file = SCRIPTS_DIR / "go-build-tags.txt"
-        cmd = [go_bin, "build"]
-        if tags_file.is_file():
-            tags = [
-                ln.strip()
-                for ln in tags_file.read_text(encoding="utf-8").splitlines()
-                if ln.strip() and not ln.strip().startswith("#")
-            ]
-            if tags:
-                cmd.append(f"-tags={','.join(tags)}")
-        cmd.extend(["-o", str(built), "./cmd/pebble"])
-        env = dict(os.environ)
-        env["GOTOOLCHAIN"] = "local"
-        subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True, capture_output=True, text=True)
-        cls._pebble_bin = str(built)
+        cls._pebble_bin, cls._temp_bin_dir = _resolve_or_build_pebble_bin()
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -545,6 +929,16 @@ class SandboxEndToEndTests(unittest.TestCase):
         except urllib.error.HTTPError as e:
             raw = e.read().decode("utf-8")
             return e.code, json.loads(raw) if raw else {}, dict(e.headers.items())
+
+    def _http_bytes(
+        self, url: str, *, token: str = ""
+    ) -> tuple[int, bytes, dict[str, str]]:
+        headers: dict[str, str] = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, resp.read(), dict(resp.headers.items())
 
     def test_sandbox_refuses_port_3789(self) -> None:
         proc = subprocess.run(
@@ -590,6 +984,7 @@ class SandboxEndToEndTests(unittest.TestCase):
             self.assertTrue(token.startswith("regress_"))
             self.assertTrue((sdir / "sandbox.pid").is_file())
             self.assertTrue((sdir / "sandbox.json").is_file())
+            self.assertEqual(meta["dbPath"], str(sdir / "state" / "hub.db"))
 
             # /healthz works without auth
             st_h, body_h, _ = self._http_json(f"{url}/healthz")
@@ -615,19 +1010,72 @@ class SandboxEndToEndTests(unittest.TestCase):
             bot_ids = [b["id"] for b in body_bots.get("bots", [])]
             self.assertEqual(bot_ids, ["assistant", "coder"])
 
-            # /api/bots/assistant/messages returns seeded rich turns
+            # /api/bots/assistant/messages returns seeded rich turns + inline images
             st_msgs, body_msgs, _ = self._http_json(
                 f"{url}/api/bots/assistant/messages", token=token
             )
             self.assertEqual(st_msgs, 200)
             msgs = body_msgs.get("messages", [])
-            self.assertGreaterEqual(len(msgs), 7)
+            self.assertGreaterEqual(len(msgs), 9)
             roles = {m.get("role") for m in msgs}
             self.assertTrue(
                 {"user", "assistant", "agent_reply", "context_rotation", "system", "stage"}.issubset(
                     roles
                 )
             )
+            img_msgs = [m for m in msgs if "[Image #1]" in (m.get("text") or "")]
+            self.assertEqual(len(img_msgs), 1)
+            self.assertIn("[Image #2]", img_msgs[0]["text"])
+            media_items = img_msgs[0].get("media") or []
+            self.assertEqual(len(media_items), 2)
+            for item in media_items:
+                st_img, raw_img, hdr_img = self._http_bytes(
+                    f"{url}{item['url']}", token=token
+                )
+                self.assertEqual(st_img, 200)
+                ctype = hdr_img.get("Content-Type") or hdr_img.get("content-type") or ""
+                self.assertIn("image/png", ctype)
+                self.assertTrue(raw_img.startswith(rs.PNG_MAGIC))
+
+            # /api/bots/assistant/tasks returns tsk_regress_parser (waiting) + events
+            st_tasks, body_tasks, _ = self._http_json(
+                f"{url}/api/bots/assistant/tasks", token=token
+            )
+            self.assertEqual(st_tasks, 200)
+            tasks_by_id = {t["id"]: t for t in body_tasks.get("tasks", [])}
+            self.assertIn("tsk_regress_parser", tasks_by_id)
+            parser_task = tasks_by_id["tsk_regress_parser"]
+            self.assertEqual(parser_task["status"], "waiting")
+            self.assertEqual(parser_task["alias"], "parser")
+            self.assertEqual(parser_task["rippleId"], "rpl_regress_1")
+
+            st_evs, body_evs, _ = self._http_json(
+                f"{url}/api/tasks/tsk_regress_parser/events", token=token
+            )
+            self.assertEqual(st_evs, 200)
+            self.assertGreaterEqual(len(body_evs.get("events", [])), 6)
+
+            # /api/bots/assistant/ripples & /api/ripples/rpl_regress_1 & posts
+            st_rpls, body_rpls, _ = self._http_json(
+                f"{url}/api/bots/assistant/ripples", token=token
+            )
+            self.assertEqual(st_rpls, 200)
+            ripples = body_rpls.get("ripples", [])
+            self.assertTrue(any(r.get("id") == "rpl_regress_1" for r in ripples))
+
+            st_rpl, body_rpl, _ = self._http_json(
+                f"{url}/api/ripples/rpl_regress_1", token=token
+            )
+            self.assertEqual(st_rpl, 200)
+            self.assertEqual(body_rpl.get("status"), "active")
+            member_ids = [m.get("id") for m in body_rpl.get("members", [])]
+            self.assertIn("tsk_regress_parser", member_ids)
+
+            st_posts, body_posts, _ = self._http_json(
+                f"{url}/api/ripples/rpl_regress_1/posts", token=token
+            )
+            self.assertEqual(st_posts, 200)
+            self.assertGreaterEqual(len(body_posts.get("posts", [])), 3)
 
             # /api/settings returns onboardingCompleted & showContextStats
             st_set, body_set, _ = self._http_json(f"{url}/api/settings", token=token)
@@ -666,6 +1114,116 @@ class SandboxEndToEndTests(unittest.TestCase):
             os.kill(pid, 0)
         self.assertTrue(rs.wait_port_free(port, timeout=2.0))
         self.assertFalse(sdir.exists())
+
+    def test_sandbox_fixture_and_seed_script_e2e(self) -> None:
+        sandbox_sh = str(SCRIPTS_DIR / "regression-sandbox.sh")
+        with tempfile.TemporaryDirectory() as td:
+            fixture_path = Path(td) / "extra_fixture.json"
+            fixture_path.write_text(
+                json.dumps(
+                    {
+                        "bots": [
+                            {
+                                "id": "qa",
+                                "name": "QA Bot",
+                                "description": "Fixture overlay QA bot",
+                            }
+                        ],
+                        "workspaceFiles": [
+                            {
+                                "botId": "qa",
+                                "path": "checklist.md",
+                                "content": "# QA Checklist\n",
+                            }
+                        ],
+                        "tasks": [
+                            {
+                                "id": "tsk_qa_smoke",
+                                "botId": "qa",
+                                "title": "QA Smoke Check",
+                                "prompt": "Verify fixture overlay",
+                                "status": "waiting",
+                                "alias": "qa-smoke",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            seed_script = Path(td) / "hook_seed.py"
+            seed_script.write_text(
+                "\n".join(
+                    [
+                        "import json, os, sqlite3, urllib.request",
+                        "url = os.environ['PEBBLE_SANDBOX_URL']",
+                        "tok = os.environ['PEBBLE_SANDBOX_TOKEN']",
+                        "sdir = os.environ['PEBBLE_SANDBOX_DIR']",
+                        "db = os.environ['PEBBLE_SANDBOX_DB']",
+                        "assert url.startswith('http://127.0.0.1:')",
+                        "assert tok and os.path.isdir(sdir) and os.path.isfile(db)",
+                        "print('noisy stdout from seed script must not break --json')",
+                        "conn = sqlite3.connect(db)",
+                        "conn.execute(",
+                        "  \"INSERT INTO ripple_posts(ripple_id, bot_id, author_kind, author_id, author_alias, mentions_json, kind, body, attachments_json, hop, created_at) \"",
+                        "  \"VALUES ('rpl_regress_1', 'assistant', 'user', 'user', 'user', '[]', 'decision', 'Seed script verified live DB', '{}', 0, '2026-12-01T12:00:00Z')\"",
+                        ")",
+                        "conn.commit()",
+                        "conn.close()",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            start_proc = subprocess.run(
+                [
+                    sandbox_sh,
+                    "start",
+                    "--preset=stage",
+                    f"--bin={self._pebble_bin}",
+                    f"--fixture={fixture_path}",
+                    f"--seed-script={seed_script}",
+                    "--json",
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            meta = json.loads(start_proc.stdout)
+            url = meta["url"]
+            token = meta["token"]
+            sdir = Path(meta["dir"])
+            try:
+                st_bots, body_bots, _ = self._http_json(f"{url}/api/bots", token=token)
+                self.assertEqual(st_bots, 200)
+                self.assertEqual(
+                    [b["id"] for b in body_bots.get("bots", [])],
+                    ["assistant", "coder", "qa"],
+                )
+
+                st_qa_tasks, body_qa_tasks, _ = self._http_json(
+                    f"{url}/api/bots/qa/tasks", token=token
+                )
+                self.assertEqual(st_qa_tasks, 200)
+                self.assertEqual(
+                    [t["id"] for t in body_qa_tasks.get("tasks", [])],
+                    ["tsk_qa_smoke"],
+                )
+
+                st_posts, body_posts, _ = self._http_json(
+                    f"{url}/api/ripples/rpl_regress_1/posts", token=token
+                )
+                self.assertEqual(st_posts, 200)
+                self.assertTrue(
+                    any(
+                        "Seed script verified live DB" in (p.get("body") or "")
+                        for p in body_posts.get("posts", [])
+                    )
+                )
+            finally:
+                subprocess.run([sandbox_sh, "stop", str(sdir)], cwd=REPO_ROOT, check=True)
 
     def test_ui_regress_orchestrator_skips_missing_target_and_refuses_3789(self) -> None:
         ui_sh = str(SCRIPTS_DIR / "ui-regress.sh")
@@ -770,6 +1328,7 @@ class SandboxEndToEndTests(unittest.TestCase):
                 exports[k] = v.strip("'\"")
         self.assertIn("PEBBLE_SANDBOX_URL", exports)
         self.assertIn("PEBBLE_SANDBOX_DIR", exports)
+        self.assertIn("PEBBLE_SANDBOX_DB", exports)
         self.assertIn("PEBBLE_SANDBOX_PID", exports)
         self.assertEqual(exports.get("PEBBLE_SANDBOX_TOKEN", ""), "")
 

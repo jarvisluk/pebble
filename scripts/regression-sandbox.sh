@@ -16,6 +16,8 @@ Usage:
     --port=<free-port>                  Loopback port (never 3789; default: auto free port)
     --token=<tok>                       API token (default: random ephemeral token; empty disables auth)
     --no-token                          Disable API token auth (loopback only)
+    --fixture=<json>                    Optional declarative JSON fixture overlay
+    --seed-script=<path>                Optional executable / .py / .sh hook run after sandbox is healthy
     --json                              Output sandbox metadata as JSON
 
   scripts/regression-sandbox.sh stop <dir>
@@ -62,6 +64,80 @@ wait_pid_exit() {
   return 1
 }
 
+LAUNCHED_PID=""
+
+start_pebble_isolated() {
+  local sandbox_dir="$1"
+  local bin_path="$2"
+  local web_dir="$3"
+  local log_file="$4"
+
+  (
+    cd "$sandbox_dir"
+    unset PEBBLE_API_TOKEN BOT_HUB_API_TOKEN PEBBLE_HUB_URL BOT_HUB_URL PEBBLE_CONFIG BOT_HUB_CONFIG
+    if [ -n "$web_dir" ]; then
+      export PEBBLE_WEB_DIST_DIR="$web_dir"
+    else
+      unset PEBBLE_WEB_DIST_DIR
+    fi
+    exec "$bin_path" serve -config "$sandbox_dir/config/bots.json" >"$log_file" 2>&1 </dev/null
+  ) &
+  LAUNCHED_PID=$!
+}
+
+stop_pid_and_wait_port() {
+  local pid="$1"
+  local port="$2"
+
+  if [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]]; then
+    if is_pid_alive "$pid"; then
+      kill -TERM "$pid" 2>/dev/null || true
+      if ! wait_pid_exit "$pid" 50; then
+        kill -KILL "$pid" 2>/dev/null || true
+        wait_pid_exit "$pid" 20 || true
+      fi
+    fi
+  fi
+
+  if [ -n "$port" ] && [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ne 3789 ]; then
+    python3 "$SEED_PY" wait-port-free --host 127.0.0.1 --port "$port" --timeout 5.0 || true
+  fi
+}
+
+wait_healthz() {
+  local pid="$1"
+  local url="$2"
+  local log_file="$3"
+  local label="${4:-pebble sandbox}"
+  local max_attempts="${5:-150}"
+
+  local attempt=0
+  while [ "$attempt" -lt "$max_attempts" ]; do
+    if ! is_pid_alive "$pid"; then
+      echo "ERROR: ${label} process (pid $pid) exited prematurely" >&2
+      if [ -f "$log_file" ]; then
+        echo "--- $(basename "$log_file") ---" >&2
+        tail -n 40 "$log_file" >&2 || true
+      fi
+      return 1
+    fi
+    if curl -fsS --max-time 1 "${url}/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+
+  echo "ERROR: ${label} timed out waiting for ${url}/healthz (15s)" >&2
+  if [ -f "$log_file" ]; then
+    echo "--- $(basename "$log_file") ---" >&2
+    tail -n 40 "$log_file" >&2 || true
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+  wait_pid_exit "$pid" 30 || kill -KILL "$pid" 2>/dev/null || true
+  return 1
+}
+
 cmd_start() {
   local preset="full"
   local bin_path=""
@@ -71,6 +147,8 @@ cmd_start() {
   local token=""
   local token_set=0
   local no_token=0
+  local fixture_path=""
+  local seed_script=""
   local out_json=0
   local created_dir=0
 
@@ -89,6 +167,10 @@ cmd_start() {
       --token=*) token="${1#*=}"; token_set=1 ;;
       --token) shift; token="${1:-}"; token_set=1 ;;
       --no-token) no_token=1; token=""; token_set=1 ;;
+      --fixture=*) fixture_path="${1#*=}" ;;
+      --fixture) shift; fixture_path="${1:-}" ;;
+      --seed-script=*) seed_script="${1#*=}" ;;
+      --seed-script) shift; seed_script="${1:-}" ;;
       --json) out_json=1 ;;
       -h|--help) usage; exit 0 ;;
       *) echo "ERROR: unknown start option: $1" >&2; usage; exit 2 ;;
@@ -112,6 +194,26 @@ cmd_start() {
     web_dir="$(resolve_abs_path "$web_dir")"
     if [ ! -d "$web_dir" ]; then
       echo "ERROR: --web-dir does not exist: $web_dir" >&2
+      exit 1
+    fi
+  fi
+
+  if [ -n "$fixture_path" ]; then
+    fixture_path="$(resolve_abs_path "$fixture_path")"
+    if [ ! -f "$fixture_path" ]; then
+      echo "ERROR: --fixture file does not exist: $fixture_path" >&2
+      exit 1
+    fi
+  fi
+
+  if [ -n "$seed_script" ]; then
+    seed_script="$(resolve_abs_path "$seed_script")"
+    if [ ! -f "$seed_script" ]; then
+      echo "ERROR: --seed-script file does not exist: $seed_script" >&2
+      exit 1
+    fi
+    if [ ! -x "$seed_script" ] && [[ "$seed_script" != *.py ]] && [[ "$seed_script" != *.sh ]]; then
+      echo "ERROR: --seed-script must be executable or end with .py / .sh: $seed_script" >&2
       exit 1
     fi
   fi
@@ -143,86 +245,153 @@ cmd_start() {
     exit 1
   fi
 
-  # Seed isolated config, workspaces, SQLite state DB, and messages.
-  python3 "$SEED_PY" seed \
-    --dir "$sandbox_dir" \
-    --port "$port" \
-    --preset "$preset" \
-    --token "$token" >/dev/null
-
+  local bootstrap_log="$sandbox_dir/bootstrap.log"
   local log_file="$sandbox_dir/sandbox.log"
   local pid_file="$sandbox_dir/sandbox.pid"
   local meta_file="$sandbox_dir/sandbox.json"
+  local db_file="$sandbox_dir/state/hub.db"
   local url="http://127.0.0.1:${port}"
 
-  # Start pebble serve in strict isolation from host env/cwd.
-  (
-    cd "$sandbox_dir"
-    unset PEBBLE_API_TOKEN BOT_HUB_API_TOKEN PEBBLE_HUB_URL BOT_HUB_URL PEBBLE_CONFIG BOT_HUB_CONFIG
-    if [ -n "$web_dir" ]; then
-      export PEBBLE_WEB_DIST_DIR="$web_dir"
-    else
-      unset PEBBLE_WEB_DIST_DIR
-    fi
-    exec "$bin_path" serve -config "$sandbox_dir/config/bots.json" >"$log_file" 2>&1 </dev/null
-  ) &
-  local pid=$!
-  echo "$pid" > "$pid_file"
-
-  # Wait up to 15 seconds for /healthz.
-  local ready=0
-  local attempt=0
-  while [ "$attempt" -lt 75 ]; do
-    if ! is_pid_alive "$pid"; then
-      echo "ERROR: pebble sandbox process (pid $pid) exited prematurely" >&2
-      if [ -f "$log_file" ]; then
-        echo "--- sandbox.log ---" >&2
-        tail -n 40 "$log_file" >&2 || true
-      fi
-      if [ "$created_dir" -eq 1 ]; then
-        rm -rf "$sandbox_dir"
-      fi
-      exit 1
-    fi
-    if curl -fsS --max-time 1 "${url}/healthz" >/dev/null 2>&1; then
-      ready=1
-      break
-    fi
-    sleep 0.2
-    attempt=$((attempt + 1))
-  done
-
-  if [ "$ready" -ne 1 ]; then
-    echo "ERROR: pebble sandbox timed out waiting for ${url}/healthz (15s)" >&2
-    if [ -f "$log_file" ]; then
-      echo "--- sandbox.log ---" >&2
-      tail -n 40 "$log_file" >&2 || true
-    fi
-    kill -TERM "$pid" 2>/dev/null || true
-    wait_pid_exit "$pid" 30 || kill -KILL "$pid" 2>/dev/null || true
+  # Phase 1: Prepare isolated config/bots.json and workspace files (no SQLite DB yet).
+  local -a prep_args=(
+    "$SEED_PY" prepare
+    --dir "$sandbox_dir"
+    --port "$port"
+    --preset "$preset"
+    --token "$token"
+  )
+  if [ -n "$fixture_path" ]; then
+    prep_args+=(--fixture "$fixture_path")
+  fi
+  if ! python3 "${prep_args[@]}" >/dev/null; then
     if [ "$created_dir" -eq 1 ]; then
       rm -rf "$sandbox_dir"
     fi
     exit 1
   fi
 
-  python3 - "$meta_file" "$url" "$port" "$token" "$sandbox_dir" "$pid" "$preset" "$bin_path" "$web_dir" <<'PY'
+  # Phase 2: Bootstrap pebble serve once so Go state.NewStore() creates and migrates
+  # state/hub.db with the exact live schema (zero duplicated SQLite DDL in Python).
+  start_pebble_isolated "$sandbox_dir" "$bin_path" "$web_dir" "$bootstrap_log"
+  local boot_pid="$LAUNCHED_PID"
+  echo "$boot_pid" > "$pid_file"
+
+  if ! wait_healthz "$boot_pid" "$url" "$bootstrap_log" "pebble bootstrap"; then
+    if [ "$created_dir" -eq 1 ]; then
+      rm -rf "$sandbox_dir"
+    fi
+    exit 1
+  fi
+
+  stop_pid_and_wait_port "$boot_pid" "$port"
+  rm -f "$pid_file"
+
+  if [ ! -f "$db_file" ]; then
+    echo "ERROR: pebble bootstrap did not initialize $db_file" >&2
+    if [ -f "$bootstrap_log" ]; then
+      echo "--- bootstrap.log ---" >&2
+      tail -n 40 "$bootstrap_log" >&2 || true
+    fi
+    if [ "$created_dir" -eq 1 ]; then
+      rm -rf "$sandbox_dir"
+    fi
+    exit 1
+  fi
+
+  # Phase 3: Populate Go-migrated state/hub.db, media PNGs, memory docs, and JSONL mirror.
+  local -a pop_args=(
+    "$SEED_PY" populate
+    --dir "$sandbox_dir"
+    --port "$port"
+    --preset "$preset"
+  )
+  if [ -n "$fixture_path" ]; then
+    pop_args+=(--fixture "$fixture_path")
+  fi
+  if ! python3 "${pop_args[@]}" >/dev/null; then
+    echo "ERROR: failed to populate sandbox database: $db_file" >&2
+    if [ "$created_dir" -eq 1 ]; then
+      rm -rf "$sandbox_dir"
+    fi
+    exit 1
+  fi
+
+  # Phase 4: Start the real isolated pebble serve instance against the populated DB.
+  start_pebble_isolated "$sandbox_dir" "$bin_path" "$web_dir" "$log_file"
+  local pid="$LAUNCHED_PID"
+  echo "$pid" > "$pid_file"
+
+  if ! wait_healthz "$pid" "$url" "$log_file" "pebble sandbox"; then
+    if [ "$created_dir" -eq 1 ]; then
+      rm -rf "$sandbox_dir"
+    fi
+    exit 1
+  fi
+
+  python3 - "$meta_file" "$url" "$port" "$token" "$sandbox_dir" "$db_file" "$pid" "$preset" "$bin_path" "$web_dir" "$fixture_path" "$seed_script" <<'PY'
 import json, sys
 from pathlib import Path
-meta_path, url, port, token, sdir, pid, preset, bin_path, web_dir = sys.argv[1:]
+(
+    meta_path,
+    url,
+    port,
+    token,
+    sdir,
+    db_file,
+    pid,
+    preset,
+    bin_path,
+    web_dir,
+    fixture_path,
+    seed_script,
+) = sys.argv[1:]
 payload = {
     "url": url,
     "host": "127.0.0.1",
     "port": int(port),
     "token": token,
     "dir": sdir,
+    "dbPath": db_file,
     "pid": int(pid),
     "preset": preset,
     "bin": bin_path,
     "webDir": web_dir,
+    "fixture": fixture_path,
+    "seedScript": seed_script,
 }
 Path(meta_path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 PY
+
+  # Phase 5: Invoke optional --seed-script hook once the sandbox is healthy.
+  if [ -n "$seed_script" ]; then
+    local seed_rc=0
+    (
+      export PEBBLE_SANDBOX_URL="$url"
+      export PEBBLE_SANDBOX_PORT="$port"
+      export PEBBLE_SANDBOX_TOKEN="$token"
+      export PEBBLE_SANDBOX_DIR="$sandbox_dir"
+      export PEBBLE_SANDBOX_DB="$db_file"
+      export PEBBLE_SANDBOX_PID="$pid"
+      if [ -x "$seed_script" ]; then
+        "$seed_script"
+      elif [[ "$seed_script" == *.py ]]; then
+        python3 "$seed_script"
+      elif [[ "$seed_script" == *.sh ]]; then
+        bash "$seed_script"
+      else
+        echo "ERROR: seed script is not executable and has unsupported extension: $seed_script" >&2
+        exit 1
+      fi
+    ) >&2 || seed_rc=$?
+    if [ "$seed_rc" -ne 0 ]; then
+      echo "ERROR: --seed-script exited with code $seed_rc: $seed_script" >&2
+      stop_pid_and_wait_port "$pid" "$port"
+      if [ "$created_dir" -eq 1 ]; then
+        rm -rf "$sandbox_dir"
+      fi
+      exit "$seed_rc"
+    fi
+  fi
 
   if [ "$out_json" -eq 1 ]; then
     cat "$meta_file"
@@ -235,6 +404,7 @@ print(f"export PEBBLE_SANDBOX_URL={shlex.quote(d['url'])}")
 print(f"export PEBBLE_SANDBOX_PORT={shlex.quote(str(d['port']))}")
 print(f"export PEBBLE_SANDBOX_TOKEN={shlex.quote(d['token'])}")
 print(f"export PEBBLE_SANDBOX_DIR={shlex.quote(d['dir'])}")
+print(f"export PEBBLE_SANDBOX_DB={shlex.quote(d['dbPath'])}")
 print(f"export PEBBLE_SANDBOX_PID={shlex.quote(str(d['pid']))}")
 PY
   fi
@@ -291,20 +461,7 @@ PY
     port="$meta_port"
   fi
 
-  if [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]]; then
-    if is_pid_alive "$pid"; then
-      kill -TERM "$pid" 2>/dev/null || true
-      if ! wait_pid_exit "$pid" 50; then
-        kill -KILL "$pid" 2>/dev/null || true
-        wait_pid_exit "$pid" 20 || true
-      fi
-    fi
-  fi
-
-  if [ -n "$port" ] && [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ne 3789 ]; then
-    python3 "$SEED_PY" wait-port-free --host 127.0.0.1 --port "$port" --timeout 5.0 || true
-  fi
-
+  stop_pid_and_wait_port "$pid" "$port"
   rm -rf "$sandbox_dir"
 }
 

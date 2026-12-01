@@ -2,22 +2,31 @@
 """Isolated regression sandbox seeder, route builder, and gallery generator.
 
 Uses Python 3 standard library only (zero third-party dependencies).
-Schema matches internal/state/db.go, internal/config/config.go, and internal/memory/.
+Never duplicates SQLite DDL: `pebble serve` (Go `internal/state`) creates and
+migrates `state/hub.db`, then `populate` inserts deterministic regression data
+and optional `--fixture <json>` overlays into the live schema.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
+import re
 import secrets
+import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -27,356 +36,27 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MIN_PNG_BYTES = 1024
 VALID_PRESETS = ("chat", "settings", "stage", "full")
 
-# Exact SQLite schema matching internal/state/db.go + ensureMessagesSyncColumns.
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS meta (
-  key   TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
+VALID_MEDIA_ID_RE = re.compile(r"^med_[0-9]+_[a-f0-9]+(\.[a-z0-9]{1,12})?$")
 
-CREATE TABLE IF NOT EXISTS sessions (
-  id                         TEXT PRIMARY KEY,
-  bot_id                     TEXT NOT NULL,
-  runtime_session_id         TEXT NOT NULL DEFAULT '',
-  harness                    TEXT NOT NULL DEFAULT '',
-  provider                   TEXT NOT NULL DEFAULT '',
-  model                      TEXT NOT NULL DEFAULT '',
-  status                     TEXT NOT NULL DEFAULT 'active',
-  title                      TEXT NOT NULL DEFAULT '',
-  last_error                 TEXT NOT NULL DEFAULT '',
-  handoff_note               TEXT NOT NULL DEFAULT '',
-  turn_count                 INTEGER NOT NULL DEFAULT 0,
-  total_cost_usd             REAL NOT NULL DEFAULT 0,
-  last_input_tokens          INTEGER NOT NULL DEFAULT 0,
-  last_cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
-  last_cache_write_tokens    INTEGER NOT NULL DEFAULT 0,
-  last_context_tokens        INTEGER NOT NULL DEFAULT 0,
-  last_context_window_tokens INTEGER NOT NULL DEFAULT 0,
-  last_cache_touch_at        TEXT NOT NULL DEFAULT '',
-  created_at                 TEXT NOT NULL,
-  last_active_at             TEXT NOT NULL,
-  ended_at                   TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_sessions_bot_active ON sessions(bot_id, last_active_at DESC);
-CREATE INDEX IF NOT EXISTS idx_sessions_runtime    ON sessions(runtime_session_id);
-
-CREATE TABLE IF NOT EXISTS messages (
-  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-  msg_uid            TEXT NOT NULL UNIQUE,
-  session_id         TEXT NOT NULL DEFAULT '',
-  bot_id             TEXT NOT NULL,
-  turn               INTEGER NOT NULL DEFAULT 0,
-  role               TEXT NOT NULL,
-  sender             TEXT NOT NULL DEFAULT '',
-  recipient          TEXT NOT NULL DEFAULT '',
-  text               TEXT NOT NULL,
-  media_json         TEXT NOT NULL DEFAULT '[]',
-  stage_json         TEXT NOT NULL DEFAULT '',
-  tools_json         TEXT NOT NULL DEFAULT '[]',
-  duration_ms        INTEGER NOT NULL DEFAULT 0,
-  cost_usd           REAL NOT NULL DEFAULT 0,
-  input_tokens       INTEGER NOT NULL DEFAULT 0,
-  output_tokens      INTEGER NOT NULL DEFAULT 0,
-  cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
-  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-  context_tokens     INTEGER NOT NULL DEFAULT 0,
-  cache_hit_rate     REAL NOT NULL DEFAULT -1,
-  rotation_json      TEXT NOT NULL DEFAULT '',
-  created_at         TEXT NOT NULL,
-  client_msg_id      TEXT NOT NULL DEFAULT '',
-  origin_host        TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_messages_session_turn ON messages(session_id, turn, id);
-CREATE INDEX IF NOT EXISTS idx_messages_bot_id       ON messages(bot_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_client_msg   ON messages(bot_id, client_msg_id) WHERE client_msg_id != '';
-
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-  text,
-  content='messages',
-  content_rowid='id',
-  tokenize='trigram'
-);
-
-CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-  INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-  INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF text ON messages BEGIN
-  INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
-  INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
-END;
-
-CREATE TABLE IF NOT EXISTS routine_runs (
-  id            TEXT PRIMARY KEY,
-  bot_id        TEXT NOT NULL,
-  routine_id    TEXT NOT NULL,
-  routine_name  TEXT NOT NULL DEFAULT '',
-  trigger       TEXT NOT NULL DEFAULT 'schedule',
-  status        TEXT NOT NULL DEFAULT 'ok',
-  delivery      TEXT NOT NULL DEFAULT 'receipt',
-  model         TEXT NOT NULL DEFAULT '',
-  output        TEXT NOT NULL DEFAULT '',
-  error         TEXT NOT NULL DEFAULT '',
-  duration_ms   INTEGER NOT NULL DEFAULT 0,
-  cost_usd      REAL NOT NULL DEFAULT 0,
-  input_tokens  INTEGER NOT NULL DEFAULT 0,
-  output_tokens INTEGER NOT NULL DEFAULT 0,
-  started_at    TEXT NOT NULL,
-  finished_at   TEXT NOT NULL,
-  injected_at   TEXT NOT NULL DEFAULT '',
-  slot_key      TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_routine_runs_bot_routine ON routine_runs(bot_id, routine_id, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_routine_runs_pending     ON routine_runs(bot_id, delivery, status, injected_at);
-CREATE INDEX IF NOT EXISTS idx_routine_runs_slot_key    ON routine_runs(slot_key);
-
-CREATE TABLE IF NOT EXISTS push_devices (
-  device_id                 TEXT PRIMARY KEY,
-  platform                  TEXT NOT NULL,
-  env                       TEXT NOT NULL DEFAULT 'production',
-  bundle_id                 TEXT NOT NULL DEFAULT '',
-  push_token                TEXT NOT NULL DEFAULT '',
-  live_activity_start_token TEXT NOT NULL DEFAULT '',
-  activity_tokens_json      TEXT NOT NULL DEFAULT '{}',
-  enabled                   INTEGER NOT NULL DEFAULT 1,
-  updated_at                TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sync_files (
-  path       TEXT PRIMARY KEY,
-  sha256     TEXT NOT NULL DEFAULT '',
-  size       INTEGER NOT NULL DEFAULT 0,
-  mtime_unix INTEGER NOT NULL DEFAULT 0,
-  deleted    INTEGER NOT NULL DEFAULT 0,
-  vc_json    TEXT NOT NULL DEFAULT '{}',
-  updated_by TEXT NOT NULL DEFAULT '',
-  updated_at TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS memory_docs (
-  doc_id         TEXT PRIMARY KEY,
-  path           TEXT NOT NULL UNIQUE,
-  scope          TEXT NOT NULL DEFAULT 'global',
-  bot_id         TEXT NOT NULL DEFAULT '',
-  doc_type       TEXT NOT NULL DEFAULT 'item',
-  kind           TEXT NOT NULL DEFAULT '',
-  title          TEXT NOT NULL DEFAULT '',
-  body           TEXT NOT NULL DEFAULT '',
-  why            TEXT NOT NULL DEFAULT '',
-  tags_json      TEXT NOT NULL DEFAULT '[]',
-  status         TEXT NOT NULL DEFAULT 'active',
-  pin            INTEGER NOT NULL DEFAULT 0,
-  confidence     REAL NOT NULL DEFAULT 0.8,
-  valid_from     TEXT NOT NULL DEFAULT '',
-  valid_until    TEXT NOT NULL DEFAULT '',
-  superseded_by  TEXT NOT NULL DEFAULT '',
-  source_session TEXT NOT NULL DEFAULT '',
-  source_author  TEXT NOT NULL DEFAULT '',
-  created_at     TEXT NOT NULL DEFAULT '',
-  updated_at     TEXT NOT NULL DEFAULT '',
-  mtime_unix     INTEGER NOT NULL DEFAULT 0,
-  size           INTEGER NOT NULL DEFAULT 0,
-  sha256         TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_memory_docs_scope_bot ON memory_docs(scope, bot_id, status);
-CREATE INDEX IF NOT EXISTS idx_memory_docs_type      ON memory_docs(doc_type, updated_at DESC);
-
-CREATE TABLE IF NOT EXISTS memory_chunks (
-  chunk_id    TEXT PRIMARY KEY,
-  doc_id      TEXT NOT NULL,
-  chunk_index INTEGER NOT NULL DEFAULT 0,
-  heading     TEXT NOT NULL DEFAULT '',
-  start_line  INTEGER NOT NULL DEFAULT 1,
-  end_line    INTEGER NOT NULL DEFAULT 1,
-  text        TEXT NOT NULL,
-  sha256      TEXT NOT NULL DEFAULT '',
-  FOREIGN KEY(doc_id) REFERENCES memory_docs(doc_id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_memory_chunks_doc ON memory_chunks(doc_id, chunk_index);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_uni USING fts5(
-  chunk_id UNINDEXED,
-  doc_id UNINDEXED,
-  title,
-  tags,
-  text,
-  tokenize='unicode61 remove_diacritics 2'
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_tri USING fts5(
-  chunk_id UNINDEXED,
-  doc_id UNINDEXED,
-  title,
-  tags,
-  text,
-  tokenize='trigram'
-);
-
-CREATE TABLE IF NOT EXISTS memory_embeddings (
-  chunk_id   TEXT PRIMARY KEY,
-  model      TEXT NOT NULL DEFAULT '',
-  dim        INTEGER NOT NULL DEFAULT 0,
-  vec        BLOB NOT NULL,
-  updated_at TEXT NOT NULL DEFAULT '',
-  FOREIGN KEY(chunk_id) REFERENCES memory_chunks(chunk_id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS memory_stats (
-  doc_id           TEXT PRIMARY KEY,
-  access_count     INTEGER NOT NULL DEFAULT 0,
-  last_accessed_at TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS memory_dismissed (
-  fingerprint  TEXT PRIMARY KEY,
-  scope        TEXT NOT NULL DEFAULT '',
-  bot_id       TEXT NOT NULL DEFAULT '',
-  summary      TEXT NOT NULL DEFAULT '',
-  dismissed_at TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS bot_tasks (
-  id                 TEXT PRIMARY KEY,
-  bot_id             TEXT NOT NULL,
-  kind               TEXT NOT NULL DEFAULT 'worker',
-  title              TEXT NOT NULL DEFAULT '',
-  prompt             TEXT NOT NULL DEFAULT '',
-  status             TEXT NOT NULL DEFAULT 'queued',
-  device_id          TEXT NOT NULL DEFAULT 'local',
-  harness            TEXT NOT NULL DEFAULT '',
-  model              TEXT NOT NULL DEFAULT '',
-  permission_mode    TEXT NOT NULL DEFAULT '',
-  workdir            TEXT NOT NULL DEFAULT '',
-  workspace_id       TEXT NOT NULL DEFAULT '',
-  isolation          TEXT NOT NULL DEFAULT '',
-  worktree_branch    TEXT NOT NULL DEFAULT '',
-  worktree_path      TEXT NOT NULL DEFAULT '',
-  checkpoint_ref     TEXT NOT NULL DEFAULT '',
-  delivery           TEXT NOT NULL DEFAULT 'receipt',
-  depends_on_json    TEXT NOT NULL DEFAULT '[]',
-  parent_task_id     TEXT NOT NULL DEFAULT '',
-  routine_id         TEXT NOT NULL DEFAULT '',
-  routine_name       TEXT NOT NULL DEFAULT '',
-  trigger            TEXT NOT NULL DEFAULT '',
-  slot_key           TEXT NOT NULL DEFAULT '',
-  runtime_session_id TEXT NOT NULL DEFAULT '',
-  output             TEXT NOT NULL DEFAULT '',
-  error              TEXT NOT NULL DEFAULT '',
-  tools_json         TEXT NOT NULL DEFAULT '[]',
-  duration_ms        INTEGER NOT NULL DEFAULT 0,
-  cost_usd           REAL NOT NULL DEFAULT 0,
-  input_tokens       INTEGER NOT NULL DEFAULT 0,
-  output_tokens      INTEGER NOT NULL DEFAULT 0,
-  created_at         TEXT NOT NULL,
-  started_at         TEXT NOT NULL DEFAULT '',
-  finished_at        TEXT NOT NULL DEFAULT '',
-  injected_at        TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_bot_tasks_bot_created ON bot_tasks(bot_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_bot_tasks_status      ON bot_tasks(status);
-CREATE INDEX IF NOT EXISTS idx_bot_tasks_routine     ON bot_tasks(bot_id, routine_id, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_bot_tasks_slot_key    ON bot_tasks(slot_key);
-CREATE INDEX IF NOT EXISTS idx_bot_tasks_pending     ON bot_tasks(bot_id, delivery, status, injected_at);
-
-CREATE TABLE IF NOT EXISTS bot_task_events (
-  seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-  task_id      TEXT NOT NULL,
-  bot_id       TEXT NOT NULL,
-  event_type   TEXT NOT NULL,
-  payload_json TEXT NOT NULL DEFAULT '{}',
-  created_at   TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_bot_task_events_task_seq ON bot_task_events(task_id, seq);
-
-CREATE TABLE IF NOT EXISTS bot_stage_latest (
-  bot_id     TEXT PRIMARY KEY,
-  stage_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sync_conflicts (
-  conflict_id   TEXT PRIMARY KEY,
-  path          TEXT NOT NULL,
-  local_host    TEXT NOT NULL DEFAULT '',
-  remote_host   TEXT NOT NULL DEFAULT '',
-  winner_sha    TEXT NOT NULL DEFAULT '',
-  conflict_sha  TEXT NOT NULL DEFAULT '',
-  conflict_path TEXT NOT NULL DEFAULT '',
-  status        TEXT NOT NULL DEFAULT 'unresolved',
-  resolution    TEXT NOT NULL DEFAULT '',
-  created_at    TEXT NOT NULL,
-  resolved_at   TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status ON sync_conflicts(status, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS cache_window_profiles (
-  profile_key       TEXT PRIMARY KEY,
-  harness           TEXT NOT NULL,
-  provider          TEXT NOT NULL DEFAULT '',
-  model             TEXT NOT NULL DEFAULT '',
-  status            TEXT NOT NULL DEFAULT 'unknown',
-  lower_bound_sec   INTEGER NOT NULL DEFAULT 0,
-  upper_bound_sec   INTEGER NOT NULL DEFAULT 0,
-  estimated_ttl_sec INTEGER NOT NULL DEFAULT 0,
-  confidence        REAL NOT NULL DEFAULT 0,
-  sample_count      INTEGER NOT NULL DEFAULT 0,
-  last_probed_at    TEXT NOT NULL DEFAULT '',
-  last_observed_at  TEXT NOT NULL DEFAULT '',
-  updated_at        TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS cache_window_observations (
-  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-  profile_key        TEXT NOT NULL,
-  bot_id             TEXT NOT NULL DEFAULT '',
-  harness            TEXT NOT NULL,
-  provider           TEXT NOT NULL DEFAULT '',
-  model              TEXT NOT NULL DEFAULT '',
-  source             TEXT NOT NULL,
-  idle_sec           INTEGER NOT NULL,
-  hit                INTEGER NOT NULL,
-  context_tokens     INTEGER NOT NULL DEFAULT 0,
-  cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
-  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-  created_at         TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_cache_window_obs_profile_created
-  ON cache_window_observations(profile_key, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_cache_window_obs_bot_created
-  ON cache_window_observations(bot_id, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS context_rotations (
-  id                               TEXT PRIMARY KEY,
-  bot_id                           TEXT NOT NULL,
-  old_session_id                   TEXT NOT NULL DEFAULT '',
-  new_session_id                   TEXT NOT NULL DEFAULT '',
-  harness                          TEXT NOT NULL DEFAULT '',
-  provider                         TEXT NOT NULL DEFAULT '',
-  model                            TEXT NOT NULL DEFAULT '',
-  reason                           TEXT NOT NULL DEFAULT '',
-  idle_sec                         INTEGER NOT NULL DEFAULT 0,
-  effective_ttl_sec                INTEGER NOT NULL DEFAULT 0,
-  hit_prob                         REAL NOT NULL DEFAULT 0,
-  prev_context_tokens              INTEGER NOT NULL DEFAULT 0,
-  seed_messages                    INTEGER NOT NULL DEFAULT 0,
-  seed_chars                       INTEGER NOT NULL DEFAULT 0,
-  memory_snapshot_chars            INTEGER NOT NULL DEFAULT 0,
-  est_seed_tokens                  INTEGER NOT NULL DEFAULT 0,
-  actual_first_turn_context_tokens INTEGER NOT NULL DEFAULT 0,
-  saved_tokens                     INTEGER NOT NULL DEFAULT 0,
-  divider_msg_uid                  TEXT NOT NULL DEFAULT '',
-  created_at                       TEXT NOT NULL,
-  completed_at                     TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_context_rotations_bot_created
-  ON context_rotations(bot_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_context_rotations_new_session
-  ON context_rotations(new_session_id);
-"""
+REQUIRED_DB_TABLES = (
+    "meta",
+    "sessions",
+    "messages",
+    "messages_fts",
+    "routine_runs",
+    "memory_docs",
+    "memory_chunks",
+    "memory_fts_uni",
+    "memory_fts_tri",
+    "bot_tasks",
+    "bot_task_events",
+    "ripples",
+    "ripple_posts",
+    "bot_stage_latest",
+    "cache_window_profiles",
+    "cache_window_observations",
+    "context_rotations",
+)
 
 
 def iso_utc(dt: datetime) -> str:
@@ -436,7 +116,112 @@ def _write_text_file(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def _build_config(port: int, token: str) -> dict[str, Any]:
+def _write_bytes_file(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _parse_hex_rgb(hex_color: str, default: tuple[int, int, int]) -> tuple[int, int, int]:
+    raw = hex_color.strip().lstrip("#")
+    if len(raw) == 6:
+        try:
+            return (int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16))
+        except ValueError:
+            return default
+    return default
+
+
+def make_png_bytes(
+    width: int = 96,
+    height: int = 64,
+    bg_rgb: tuple[int, int, int] = (30, 58, 76),
+    accent_rgb: tuple[int, int, int] = (122, 170, 152),
+) -> bytes:
+    """Generate a tiny valid RGB PNG image using Python stdlib only."""
+    w = max(8, min(512, int(width)))
+    h = max(8, min(512, int(height)))
+    br, bg, bb = bg_rgb
+    ar, ag, ab = accent_rgb
+
+    rows = bytearray()
+    border = 3
+    for y in range(h):
+        rows.append(0)  # filter type 0 (None)
+        for x in range(w):
+            in_border = x < border or y < border or x >= w - border or y >= h - border
+            in_card = (
+                w // 6 <= x < (5 * w) // 6
+                and h // 4 <= y < (3 * h) // 4
+                and ((x + y) % 12 < 5 or y < h // 3 + 4)
+            )
+            if in_border or in_card:
+                r, g, b = ar, ag, ab
+            else:
+                # Subtle diagonal gradient for crisp thumbnail contrast.
+                delta = ((x * 24) // w) + ((y * 18) // h) - 18
+                r = max(0, min(255, br + delta))
+                g = max(0, min(255, bg + delta))
+                b = max(0, min(255, bb + delta))
+            rows.extend((r, g, b))
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), level=6)
+    return (
+        PNG_MAGIC
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def load_fixture_overlay(fixture: Path | str | dict[str, Any] | None) -> dict[str, Any]:
+    """Load an optional declarative JSON fixture overlay."""
+    if fixture is None or fixture == "":
+        return {}
+    if isinstance(fixture, dict):
+        return dict(fixture)
+    path = Path(fixture)
+    if not path.is_file():
+        raise FileNotFoundError(f"fixture file not found: {path}")
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid fixture JSON in {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"fixture JSON in {path} must be a JSON object")
+    return parsed
+
+
+def _normalize_fixture_bot(raw: dict[str, Any]) -> dict[str, Any]:
+    bot_id = str(raw.get("id", "")).strip()
+    if not bot_id:
+        raise ValueError("fixture bot entry requires non-empty 'id'")
+    bot: dict[str, Any] = {
+        "id": bot_id,
+        "name": str(raw.get("name") or bot_id),
+        "description": str(raw.get("description") or f"Fixture bot {bot_id}"),
+        "avatar": str(raw.get("avatar") or "pebble-2"),
+        "color": str(raw.get("color") or "#7aaa98"),
+        "workspace": str(raw.get("workspace") or f"./workspaces/{bot_id}"),
+        "harness": str(raw.get("harness") or "opencode"),
+        "model": str(raw.get("model") or "anthropic/claude-sonnet-4"),
+        "permissionMode": str(raw.get("permissionMode") or "auto"),
+        "schedules": list(raw.get("schedules") or []),
+    }
+    for k, v in raw.items():
+        if k not in bot:
+            bot[k] = v
+    return bot
+
+
+def _build_config(
+    port: int, token: str, fixture_data: dict[str, Any] | None = None
+) -> dict[str, Any]:
     http_cfg: dict[str, Any] = {
         "enabled": True,
         "host": "127.0.0.1",
@@ -444,6 +229,66 @@ def _build_config(port: int, token: str) -> dict[str, Any]:
     }
     if token:
         http_cfg["apiToken"] = token
+
+    bots: list[dict[str, Any]] = [
+        {
+            "id": "assistant",
+            "name": "Pebble Assistant",
+            "description": "General engineering assistant for UI regression verification",
+            "avatar": "pebble-1",
+            "color": "#7aaa98",
+            "workspace": "./workspaces/assistant",
+            "harness": "opencode",
+            "model": "anthropic/claude-sonnet-4",
+            "permissionMode": "auto",
+            "schedules": [
+                {
+                    "id": "daily-digest",
+                    "name": "Daily Digest",
+                    "dailyAt": "09:00",
+                    "prompt": "Summarize yesterday's workspace changes.",
+                    "mainDelivery": "receipt",
+                    "enabled": False,
+                }
+            ],
+        },
+        {
+            "id": "coder",
+            "name": "Code Reviewer",
+            "description": "Focused code review & static analysis bot",
+            "avatar": "pebble-3",
+            "color": "#5b8def",
+            "workspace": "./workspaces/coder",
+            "harness": "claude",
+            "model": "claude-sonnet-4",
+            "permissionMode": "ask",
+            "schedules": [
+                {
+                    "id": "nightly-audit",
+                    "name": "Nightly Audit",
+                    "cron": "0 2 * * *",
+                    "prompt": "Audit pending diffs for error handling regressions.",
+                    "mainDelivery": "none",
+                    "enabled": False,
+                }
+            ],
+        },
+    ]
+
+    if fixture_data:
+        extra_bots = fixture_data.get("bots") or []
+        if not isinstance(extra_bots, list):
+            raise ValueError("fixture 'bots' must be a list")
+        idx_by_id = {b["id"]: i for i, b in enumerate(bots)}
+        for raw_bot in extra_bots:
+            if not isinstance(raw_bot, dict):
+                raise ValueError("each entry in fixture 'bots' must be an object")
+            norm = _normalize_fixture_bot(raw_bot)
+            if norm["id"] in idx_by_id:
+                bots[idx_by_id[norm["id"]]] = norm
+            else:
+                idx_by_id[norm["id"]] = len(bots)
+                bots.append(norm)
 
     return {
         "defaultHarness": "opencode",
@@ -487,55 +332,34 @@ def _build_config(port: int, token: str) -> dict[str, Any]:
             "autoCompact": False,
             "autoCompactThresholdPct": 75,
         },
-        "bots": [
-            {
-                "id": "assistant",
-                "name": "Pebble Assistant",
-                "description": "General engineering assistant for UI regression verification",
-                "avatar": "pebble-1",
-                "color": "#7aaa98",
-                "workspace": "./workspaces/assistant",
-                "harness": "opencode",
-                "model": "anthropic/claude-sonnet-4",
-                "permissionMode": "auto",
-                "schedules": [
-                    {
-                        "id": "daily-digest",
-                        "name": "Daily Digest",
-                        "dailyAt": "09:00",
-                        "prompt": "Summarize yesterday's workspace changes.",
-                        "mainDelivery": "receipt",
-                        "enabled": False,
-                    }
-                ],
-            },
-            {
-                "id": "coder",
-                "name": "Code Reviewer",
-                "description": "Focused code review & static analysis bot",
-                "avatar": "pebble-3",
-                "color": "#5b8def",
-                "workspace": "./workspaces/coder",
-                "harness": "claude",
-                "model": "claude-sonnet-4",
-                "permissionMode": "ask",
-                "schedules": [
-                    {
-                        "id": "nightly-audit",
-                        "name": "Nightly Audit",
-                        "cron": "0 2 * * *",
-                        "prompt": "Audit pending diffs for error handling regressions.",
-                        "mainDelivery": "none",
-                        "enabled": False,
-                    }
-                ],
-            },
-        ],
+        "bots": bots,
     }
 
 
-def _seed_workspaces(root: Path, preset: str) -> list[Path]:
+def _safe_under(base_dir: Path, rel_path: str) -> Path:
+    base_resolved = base_dir.resolve()
+    cleaned = rel_path.strip().lstrip("/")
+    if not cleaned:
+        raise ValueError("workspace file path cannot be empty")
+    candidate = (base_resolved / cleaned).resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError as exc:
+        raise ValueError(
+            f"fixture workspace file path escapes sandbox workspaces dir: {rel_path!r}"
+        ) from exc
+    return candidate
+
+
+def _seed_workspaces(
+    root: Path,
+    preset: str,
+    cfg: dict[str, Any],
+    fixture_data: dict[str, Any] | None = None,
+) -> list[Path]:
     created: list[Path] = []
+    workspaces_root = root / "workspaces"
+    workspaces_root.mkdir(parents=True, exist_ok=True)
 
     readme_assistant = """# Pebble Regression Workspace
 
@@ -597,10 +421,11 @@ func RunProbe(ctx context.Context, target string) (ProbeResult, error) {
 1. Workspace file browser lists relative files under each bot workspace.
 2. File preview renders Markdown, source code, and plain text safely.
 3. Stage jump cards persist the latest reference in `bot_stage_latest`.
+4. Sub-bot tasks and Ripple boards open directly via `panel=stage&kind=task|ripple`.
 """
 
     for bot_id in ("assistant", "coder"):
-        ws = root / "workspaces" / bot_id
+        ws = workspaces_root / bot_id
         for rel, body in (
             ("README.md", readme_assistant),
             ("sample.go", sample_go),
@@ -614,8 +439,19 @@ func RunProbe(ctx context.Context, target string) (ProbeResult, error) {
             _write_text_file(p, arch_md)
             created.append(p)
 
+    # Ensure workspace directories exist for any fixture-added bots.
+    for bot in cfg.get("bots") or []:
+        ws_rel = str(bot.get("workspace") or "").strip()
+        if ws_rel:
+            ws_dir = (root / ws_rel).resolve()
+            try:
+                ws_dir.relative_to(root.resolve())
+                ws_dir.mkdir(parents=True, exist_ok=True)
+            except ValueError:
+                pass
+
     # Shared USER.md for Settings -> Memory tab.
-    user_md = root / "workspaces" / "_shared" / "USER.md"
+    user_md = workspaces_root / "_shared" / "USER.md"
     _write_text_file(
         user_md,
         "# User Profile (Regression Fixture)\n\n"
@@ -623,6 +459,29 @@ func RunProbe(ctx context.Context, target string) (ProbeResult, error) {
         "- Always verify both light and dark themes on wide and narrow viewports.\n",
     )
     created.append(user_md)
+
+    # Declarative fixture workspace files.
+    if fixture_data and "workspaceFiles" in fixture_data:
+        raw_files = fixture_data["workspaceFiles"]
+        if isinstance(raw_files, dict):
+            for rel_path, content in raw_files.items():
+                dest = _safe_under(workspaces_root, str(rel_path))
+                _write_text_file(dest, str(content))
+                created.append(dest)
+        elif isinstance(raw_files, list):
+            for entry in raw_files:
+                if not isinstance(entry, dict):
+                    raise ValueError("each entry in fixture 'workspaceFiles' must be an object")
+                rel_path = str(entry.get("path") or "").strip()
+                bot_id = str(entry.get("botId") or entry.get("bot_id") or "").strip()
+                content = str(entry.get("content", ""))
+                base = (workspaces_root / bot_id) if bot_id else workspaces_root
+                dest = _safe_under(base, rel_path)
+                _write_text_file(dest, content)
+                created.append(dest)
+        else:
+            raise ValueError("fixture 'workspaceFiles' must be a list or object")
+
     return created
 
 
@@ -671,8 +530,53 @@ def _render_memory_item(
     return "\n".join(lines)
 
 
+class _LiveSchemaHelper:
+    """Introspects the live SQLite schema migrated by Go `internal/state`."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self._cols: dict[str, set[str]] = {}
+        self._tables: set[str] = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+            ).fetchall()
+        }
+
+    def verify_required_tables(self) -> None:
+        missing = [t for t in REQUIRED_DB_TABLES if t not in self._tables]
+        if missing:
+            raise RuntimeError(
+                "state/hub.db is missing required tables "
+                f"({', '.join(missing)}); bootstrap pebble serve first so Go "
+                "internal/state initializes the live schema"
+            )
+
+    def columns(self, table: str) -> set[str]:
+        if table not in self._cols:
+            rows = self.conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+            self._cols[table] = {str(r[1]) for r in rows}
+        return self._cols[table]
+
+    def insert(
+        self, table: str, values: dict[str, Any], *, replace: bool = False
+    ) -> int:
+        cols = self.columns(table)
+        filtered = [(k, v) for k, v in values.items() if k in cols]
+        if not filtered:
+            raise ValueError(f"no matching columns for insert into {table}")
+        col_sql = ", ".join(f'"{k}"' for k, _ in filtered)
+        ph_sql = ", ".join("?" for _ in filtered)
+        verb = "INSERT OR REPLACE" if replace else "INSERT"
+        cur = self.conn.execute(
+            f'{verb} INTO "{table}"({col_sql}) VALUES ({ph_sql})',
+            [v for _, v in filtered],
+        )
+        return int(cur.lastrowid or 0)
+
+
 def _seed_memory_files_and_db(
-    conn: sqlite3.Connection, root: Path, now: datetime
+    schema: _LiveSchemaHelper, root: Path, now: datetime
 ) -> list[dict[str, Any]]:
     workspaces_dir = root / "workspaces"
     created_iso = iso_utc(now - timedelta(days=2))
@@ -807,60 +711,58 @@ def _seed_memory_files_and_db(
         st = abs_path.stat()
         sha = _sha256_bytes(raw_bytes)
 
-        conn.execute(
-            """
-            INSERT INTO memory_docs(
-              doc_id, path, scope, bot_id, doc_type, kind, title, body, why,
-              tags_json, status, pin, confidence, valid_from, valid_until,
-              superseded_by, source_session, source_author, created_at, updated_at,
-              mtime_unix, size, sha256
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                item["doc_id"],
-                item["rel_path"],
-                item["scope"],
-                item["bot_id"],
-                item["doc_type"],
-                item["kind"],
-                item["title"],
-                item["body"],
-                item["why"],
-                json.dumps(item["tags"]),
-                item["status"],
-                item["pin"],
-                item["confidence"],
-                item["source_author"],
-                created_iso,
-                updated_iso,
-                st.st_mtime_ns,
-                st.st_size,
-                sha,
-            ),
+        schema.insert(
+            "memory_docs",
+            {
+                "doc_id": item["doc_id"],
+                "path": item["rel_path"],
+                "scope": item["scope"],
+                "bot_id": item["bot_id"],
+                "doc_type": item["doc_type"],
+                "kind": item["kind"],
+                "title": item["title"],
+                "body": item["body"],
+                "why": item["why"],
+                "tags_json": json.dumps(item["tags"]),
+                "status": item["status"],
+                "pin": item["pin"],
+                "confidence": item["confidence"],
+                "valid_from": "",
+                "valid_until": "",
+                "superseded_by": "",
+                "source_session": "",
+                "source_author": item["source_author"],
+                "created_at": created_iso,
+                "updated_at": updated_iso,
+                "mtime_unix": st.st_mtime_ns,
+                "size": st.st_size,
+                "sha256": sha,
+            },
+            replace=True,
         )
         chunk_id = f"{item['doc_id']}#0"
         chunk_text = item["body"]
         chunk_sha = _sha256_bytes(chunk_text.encode("utf-8"))
         tags_str = " ".join(item["tags"])
-        conn.execute(
-            """
-            INSERT INTO memory_chunks(chunk_id, doc_id, chunk_index, heading, start_line, end_line, text, sha256)
-            VALUES (?, ?, 0, ?, 1, ?, ?, ?)
-            """,
-            (
-                chunk_id,
-                item["doc_id"],
-                item["title"],
-                max(1, len(chunk_text.splitlines())),
-                chunk_text,
-                chunk_sha,
-            ),
+        schema.insert(
+            "memory_chunks",
+            {
+                "chunk_id": chunk_id,
+                "doc_id": item["doc_id"],
+                "chunk_index": 0,
+                "heading": item["title"],
+                "start_line": 1,
+                "end_line": max(1, len(chunk_text.splitlines())),
+                "text": chunk_text,
+                "sha256": chunk_sha,
+            },
+            replace=True,
         )
-        conn.execute(
+        schema.conn.execute(
             "INSERT INTO memory_fts_uni(chunk_id, doc_id, title, tags, text) VALUES (?, ?, ?, ?, ?)",
             (chunk_id, item["doc_id"], item["title"], tags_str, chunk_text),
         )
-        conn.execute(
+        schema.conn.execute(
             "INSERT INTO memory_fts_tri(chunk_id, doc_id, title, tags, text) VALUES (?, ?, ?, ?, ?)",
             (chunk_id, item["doc_id"], item["title"], tags_str, chunk_text),
         )
@@ -868,13 +770,132 @@ def _seed_memory_files_and_db(
     return items
 
 
-def seed_sandbox(
+def _write_media_asset(
+    root: Path,
+    *,
+    media_id: str,
+    name: str,
+    raw: bytes,
+    alt: str = "",
+    bot_id: str = "assistant",
+    mime_type: str = "image/png",
+    kind: str = "image",
+) -> dict[str, Any]:
+    """Write a media file into state/media/<id> (served at /api/media/<id>) and bot .uploads/."""
+    if not VALID_MEDIA_ID_RE.match(media_id):
+        raise ValueError(
+            f"invalid media id {media_id!r}: must match {VALID_MEDIA_ID_RE.pattern}"
+        )
+    _write_bytes_file(root / "state" / "media" / media_id, raw)
+    if bot_id:
+        safe_name = Path(name or media_id).name
+        _write_bytes_file(
+            root / "workspaces" / bot_id / ".uploads" / f"{media_id}-{safe_name}",
+            raw,
+        )
+    return {
+        "id": media_id,
+        "kind": kind,
+        "url": f"/api/media/{media_id}",
+        "mimeType": mime_type,
+        "name": name,
+        "alt": alt,
+        "size": len(raw),
+    }
+
+
+def _seed_default_media(root: Path) -> list[dict[str, Any]]:
+    img1_bytes = make_png_bytes(
+        width=96,
+        height=64,
+        bg_rgb=(26, 44, 58),
+        accent_rgb=(122, 170, 152),
+    )
+    img2_bytes = make_png_bytes(
+        width=96,
+        height=64,
+        bg_rgb=(242, 236, 224),
+        accent_rgb=(91, 141, 239),
+    )
+    return [
+        _write_media_asset(
+            root,
+            media_id="med_1733000001001_a1b2c3d4.png",
+            name="layout-dark.png",
+            raw=img1_bytes,
+            alt="Dark layout preview",
+            bot_id="assistant",
+        ),
+        _write_media_asset(
+            root,
+            media_id="med_1733000001002_e5f60718.png",
+            name="layout-light.png",
+            raw=img2_bytes,
+            alt="Light layout preview",
+            bot_id="assistant",
+        ),
+    ]
+
+
+def _seed_fixture_media(
+    root: Path, fixture_data: dict[str, Any]
+) -> list[dict[str, Any]]:
+    entries = fixture_data.get("media") or []
+    if not isinstance(entries, list):
+        raise ValueError("fixture 'media' must be a list")
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            raise ValueError("each entry in fixture 'media' must be an object")
+        media_id = str(
+            entry.get("id") or f"med_1733000009{idx:03d}_{idx:08x}.png"
+        ).strip()
+        name = str(entry.get("name") or f"fixture-{idx}.png")
+        alt = str(entry.get("alt") or name)
+        bot_id = str(entry.get("botId") or entry.get("bot_id") or "assistant")
+        mime_type = str(entry.get("mimeType") or entry.get("mime_type") or "image/png")
+        kind = str(entry.get("kind") or "image")
+        if entry.get("dataBase64"):
+            b64 = str(entry["dataBase64"])
+            if ";base64," in b64:
+                b64 = b64.split(";base64,", 1)[1]
+            raw = base64.b64decode(b64)
+        else:
+            bg = _parse_hex_rgb(str(entry.get("color") or "#2a4c62"), (42, 76, 98))
+            accent = _parse_hex_rgb(
+                str(entry.get("accent") or "#7aaa98"), (122, 170, 152)
+            )
+            raw = make_png_bytes(
+                width=int(entry.get("width") or 96),
+                height=int(entry.get("height") or 64),
+                bg_rgb=bg,
+                accent_rgb=accent,
+            )
+        out.append(
+            _write_media_asset(
+                root,
+                media_id=media_id,
+                name=name,
+                raw=raw,
+                alt=alt,
+                bot_id=bot_id,
+                mime_type=mime_type,
+                kind=kind,
+            )
+        )
+    return out
+
+
+def prepare_sandbox(
     sandbox_dir: Path,
     port: int,
     preset: str = "full",
     token: str = "",
+    fixture: Path | str | dict[str, Any] | None = None,
+    *,
+    keep_existing_db: bool = False,
 ) -> dict[str, Any]:
-    """Create isolated config, workspaces, SQLite state DB, and JSONL message mirror."""
+    """Phase 1: Write config/bots.json and workspace files without creating SQLite DB."""
     if preset not in VALID_PRESETS:
         raise ValueError(f"invalid preset {preset!r}, expected one of {VALID_PRESETS}")
     if port == FORBIDDEN_DEFAULT_PORT or not (1 <= port <= 65535):
@@ -883,27 +904,238 @@ def seed_sandbox(
         )
 
     root = validate_sandbox_dir(sandbox_dir)
+    fixture_data = load_fixture_overlay(fixture)
+
     root.mkdir(parents=True, exist_ok=True)
     (root / "config").mkdir(parents=True, exist_ok=True)
     (root / "state" / "messages").mkdir(parents=True, exist_ok=True)
+    (root / "state" / "media").mkdir(parents=True, exist_ok=True)
 
-    cfg = _build_config(port=port, token=token)
+    if not keep_existing_db:
+        for suffix in ("hub.db", "hub.db-wal", "hub.db-shm"):
+            p = root / "state" / suffix
+            if p.exists():
+                p.unlink()
+
+    cfg = _build_config(port=port, token=token, fixture_data=fixture_data)
     cfg_path = root / "config" / "bots.json"
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
-    workspace_files = _seed_workspaces(root, preset)
+    workspace_files = _seed_workspaces(root, preset, cfg, fixture_data=fixture_data)
+
+    return {
+        "dir": str(root),
+        "port": port,
+        "preset": preset,
+        "configPath": str(cfg_path),
+        "workspaceFiles": len(workspace_files),
+        "botsCount": len(cfg.get("bots") or []),
+    }
+
+
+def _resolve_port_from_config(root: Path, port: int | None) -> int:
+    if port is not None:
+        if port == FORBIDDEN_DEFAULT_PORT or not (1 <= port <= 65535):
+            raise ValueError(
+                f"invalid sandbox port {port}: must be 1..65535 and never {FORBIDDEN_DEFAULT_PORT}"
+            )
+        return port
+    cfg_path = root / "config" / "bots.json"
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_port = int(((cfg.get("http") or {}).get("port")) or 0)
+        if cfg_port and cfg_port != FORBIDDEN_DEFAULT_PORT:
+            return cfg_port
+    return 0
+
+
+def _clear_seeded_tables(conn: sqlite3.Connection) -> None:
+    """Clear data tables idempotently while keeping Go-created schema and meta."""
+    for table in (
+        "memory_fts_uni",
+        "memory_fts_tri",
+        "memory_embeddings",
+        "memory_chunks",
+        "memory_docs",
+        "memory_stats",
+        "bot_task_events",
+        "ripple_posts",
+        "bot_tasks",
+        "ripples",
+        "routine_runs",
+        "bot_stage_latest",
+        "cache_window_observations",
+        "cache_window_profiles",
+        "context_rotations",
+        "messages",
+        "sessions",
+    ):
+        conn.execute(f'DELETE FROM "{table}"')
+
+
+def _json_str(value: Any, default: str) -> str:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _normalize_task_row(
+    raw: dict[str, Any], root: Path, now: datetime, fallback_idx: int
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    bot_id = str(raw.get("botId") or raw.get("bot_id") or "assistant")
+    task_id = str(raw.get("id") or f"tsk_fixture_{fallback_idx}")
+    status = str(raw.get("status") or "completed")
+    created_at = str(
+        raw.get("createdAt")
+        or raw.get("created_at")
+        or iso_utc(now - timedelta(minutes=10))
+    )
+    started_at = str(
+        raw.get("startedAt")
+        or raw.get("started_at")
+        or (iso_utc(now - timedelta(minutes=9)) if status != "queued" else "")
+    )
+    finished_at = str(
+        raw.get("finishedAt")
+        or raw.get("finished_at")
+        or (
+            iso_utc(now - timedelta(minutes=7))
+            if status in ("completed", "failed", "cancelled")
+            else ""
+        )
+    )
+    injected_at = str(
+        raw.get("injectedAt")
+        or raw.get("injected_at")
+        or (finished_at if status == "completed" else "")
+    )
+    workdir = str(raw.get("workdir") or (root / "workspaces" / bot_id))
+
+    row: dict[str, Any] = {
+        "id": task_id,
+        "bot_id": bot_id,
+        "kind": str(raw.get("kind") or "worker"),
+        "title": str(raw.get("title") or task_id),
+        "prompt": str(raw.get("prompt") or raw.get("brief") or raw.get("title") or ""),
+        "status": status,
+        "device_id": str(raw.get("deviceId") or raw.get("device_id") or "local"),
+        "harness": str(raw.get("harness") or "opencode"),
+        "model": str(raw.get("model") or "anthropic/claude-sonnet-4"),
+        "permission_mode": str(
+            raw.get("permissionMode") or raw.get("permission_mode") or "auto"
+        ),
+        "workdir": workdir,
+        "workspace_id": str(raw.get("workspaceId") or raw.get("workspace_id") or ""),
+        "isolation": str(raw.get("isolation") or "current"),
+        "worktree_branch": str(
+            raw.get("worktreeBranch") or raw.get("worktree_branch") or ""
+        ),
+        "worktree_path": str(
+            raw.get("worktreePath") or raw.get("worktree_path") or ""
+        ),
+        "checkpoint_ref": str(
+            raw.get("checkpointRef") or raw.get("checkpoint_ref") or ""
+        ),
+        "base_ref": str(raw.get("baseRef") or raw.get("base_ref") or ""),
+        "ripple_id": str(raw.get("rippleId") or raw.get("ripple_id") or ""),
+        "alias": str(raw.get("alias") or ""),
+        "role": str(raw.get("role") or ("worker" if raw.get("rippleId") or raw.get("ripple_id") else "")),
+        "group_name": str(raw.get("groupName") or raw.get("group_name") or ""),
+        "last_read_seq": int(raw.get("lastReadSeq") or raw.get("last_read_seq") or 0),
+        "forked_from": str(raw.get("forkedFrom") or raw.get("forked_from") or ""),
+        "delivery": str(raw.get("delivery") or "receipt"),
+        "depends_on_json": _json_str(
+            raw.get("dependsOn") if "dependsOn" in raw else raw.get("depends_on_json"),
+            "[]",
+        ),
+        "parent_task_id": str(
+            raw.get("parentTaskId") or raw.get("parent_task_id") or ""
+        ),
+        "routine_id": str(raw.get("routineId") or raw.get("routine_id") or ""),
+        "routine_name": str(raw.get("routineName") or raw.get("routine_name") or ""),
+        "trigger": str(raw.get("trigger") or "manual"),
+        "slot_key": str(raw.get("slotKey") or raw.get("slot_key") or ""),
+        "runtime_session_id": str(
+            raw.get("runtimeSessionId") or raw.get("runtime_session_id") or ""
+        ),
+        "output": str(raw.get("output") or ""),
+        "error": str(raw.get("error") or ""),
+        "tools_json": _json_str(
+            raw.get("tools") if "tools" in raw else raw.get("tools_json"), "[]"
+        ),
+        "duration_ms": int(raw.get("durationMs") or raw.get("duration_ms") or 0),
+        "cost_usd": float(raw.get("costUsd") or raw.get("cost_usd") or 0.0),
+        "input_tokens": int(raw.get("inputTokens") or raw.get("input_tokens") or 0),
+        "output_tokens": int(raw.get("outputTokens") or raw.get("output_tokens") or 0),
+        "created_at": created_at,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "injected_at": injected_at,
+    }
+
+    events: list[dict[str, Any]] = []
+    raw_events = raw.get("events") or []
+    if not isinstance(raw_events, list):
+        raise ValueError(f"fixture task {task_id!r} 'events' must be a list")
+    for idx, ev in enumerate(raw_events):
+        if not isinstance(ev, dict):
+            raise ValueError(f"fixture task {task_id!r} event must be an object")
+        events.append(
+            {
+                "task_id": task_id,
+                "bot_id": bot_id,
+                "event_type": str(
+                    ev.get("eventType") or ev.get("event_type") or "status"
+                ),
+                "payload_json": _json_str(
+                    ev.get("payload") if "payload" in ev else ev.get("payload_json"),
+                    "{}",
+                ),
+                "created_at": str(
+                    ev.get("createdAt")
+                    or ev.get("created_at")
+                    or iso_utc(now - timedelta(minutes=8) + timedelta(seconds=idx * 10))
+                ),
+            }
+        )
+    return row, events
+
+
+def populate_sandbox(
+    sandbox_dir: Path,
+    port: int | None = None,
+    preset: str = "full",
+    fixture: Path | str | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Phase 2: Populate an existing Go-migrated state/hub.db, media, and JSONL mirror."""
+    if preset not in VALID_PRESETS:
+        raise ValueError(f"invalid preset {preset!r}, expected one of {VALID_PRESETS}")
+
+    root = validate_sandbox_dir(sandbox_dir)
+    resolved_port = _resolve_port_from_config(root, port)
+    fixture_data = load_fixture_overlay(fixture)
 
     db_path = root / "state" / "hub.db"
-    if db_path.exists():
-        db_path.unlink()
+    if not db_path.is_file():
+        raise FileNotFoundError(
+            f"SQLite database does not exist at {db_path}; bootstrap pebble serve first "
+            "so Go internal/state creates and migrates the live schema"
+        )
+
+    (root / "state" / "messages").mkdir(parents=True, exist_ok=True)
+    (root / "state" / "media").mkdir(parents=True, exist_ok=True)
 
     now = datetime.now(timezone.utc)
     conn = sqlite3.connect(str(db_path))
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
-        conn.executescript(SCHEMA_SQL)
+        conn.execute("PRAGMA busy_timeout=5000;")
+
+        schema = _LiveSchemaHelper(conn)
+        schema.verify_required_tables()
+        _clear_seeded_tables(conn)
 
         # Mark legacy_imported=1 so internal/state.NewStore never re-imports JSONL mirror.
         conn.execute(
@@ -915,89 +1147,138 @@ def seed_sandbox(
         s_asst_cur = "ses_regress_asst_1"
         s_coder_cur = "ses_regress_coder_1"
 
-        sessions = [
-            (
-                s_asst_old,
-                "assistant",
-                "rt_asst_old_01",
-                "opencode",
-                "anthropic",
-                "anthropic/claude-sonnet-4",
-                "superseded",
-                "Summarize regression checks and latency table",
-                "",
-                "Rotated after idle prompt cache window expired.",
-                4,
-                0.0842,
-                21400,
-                16800,
-                1400,
-                68400,
-                300000,
-                iso_utc(now - timedelta(minutes=42)),
-                iso_utc(now - timedelta(hours=2)),
-                iso_utc(now - timedelta(minutes=42)),
-                iso_utc(now - timedelta(minutes=20)),
-            ),
-            (
-                s_asst_cur,
-                "assistant",
-                "rt_asst_cur_02",
-                "opencode",
-                "anthropic",
-                "anthropic/claude-sonnet-4",
-                "active",
-                "Check README.md and summarize workspace status",
-                "",
-                "",
-                3,
-                0.0528,
-                18200,
-                14900,
-                1200,
-                34300,
-                300000,
-                iso_utc(now - timedelta(minutes=2)),
-                iso_utc(now - timedelta(minutes=20)),
-                iso_utc(now - timedelta(minutes=2)),
-                "",
-            ),
-            (
-                s_coder_cur,
-                "coder",
-                "rt_coder_cur_01",
-                "claude",
-                "anthropic",
-                "claude-sonnet-4",
-                "active",
-                "Review sample.go error handling and concurrency",
-                "",
-                "",
-                2,
-                0.0315,
-                12400,
-                9600,
-                800,
-                22800,
-                200000,
-                iso_utc(now - timedelta(minutes=8)),
-                iso_utc(now - timedelta(minutes=30)),
-                iso_utc(now - timedelta(minutes=8)),
-                "",
-            ),
+        default_sessions: list[dict[str, Any]] = [
+            {
+                "id": s_asst_old,
+                "bot_id": "assistant",
+                "runtime_session_id": "rt_asst_old_01",
+                "harness": "opencode",
+                "provider": "anthropic",
+                "model": "anthropic/claude-sonnet-4",
+                "status": "superseded",
+                "title": "Summarize regression checks and latency table",
+                "last_error": "",
+                "handoff_note": "Rotated after idle prompt cache window expired.",
+                "turn_count": 4,
+                "total_cost_usd": 0.0842,
+                "last_input_tokens": 21400,
+                "last_cache_read_tokens": 16800,
+                "last_cache_write_tokens": 1400,
+                "last_context_tokens": 68400,
+                "last_context_window_tokens": 300000,
+                "last_cache_touch_at": iso_utc(now - timedelta(minutes=42)),
+                "created_at": iso_utc(now - timedelta(hours=2)),
+                "last_active_at": iso_utc(now - timedelta(minutes=42)),
+                "ended_at": iso_utc(now - timedelta(minutes=20)),
+            },
+            {
+                "id": s_asst_cur,
+                "bot_id": "assistant",
+                "runtime_session_id": "rt_asst_cur_02",
+                "harness": "opencode",
+                "provider": "anthropic",
+                "model": "anthropic/claude-sonnet-4",
+                "status": "active",
+                "title": "Check README.md and summarize workspace status",
+                "last_error": "",
+                "handoff_note": "",
+                "turn_count": 3,
+                "total_cost_usd": 0.0528,
+                "last_input_tokens": 18200,
+                "last_cache_read_tokens": 14900,
+                "last_cache_write_tokens": 1200,
+                "last_context_tokens": 34300,
+                "last_context_window_tokens": 300000,
+                "last_cache_touch_at": iso_utc(now - timedelta(minutes=2)),
+                "created_at": iso_utc(now - timedelta(minutes=20)),
+                "last_active_at": iso_utc(now - timedelta(minutes=2)),
+                "ended_at": "",
+            },
+            {
+                "id": s_coder_cur,
+                "bot_id": "coder",
+                "runtime_session_id": "rt_coder_cur_01",
+                "harness": "claude",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4",
+                "status": "active",
+                "title": "Review sample.go error handling and concurrency",
+                "last_error": "",
+                "handoff_note": "",
+                "turn_count": 2,
+                "total_cost_usd": 0.0315,
+                "last_input_tokens": 12400,
+                "last_cache_read_tokens": 9600,
+                "last_cache_write_tokens": 800,
+                "last_context_tokens": 22800,
+                "last_context_window_tokens": 200000,
+                "last_cache_touch_at": iso_utc(now - timedelta(minutes=8)),
+                "created_at": iso_utc(now - timedelta(minutes=30)),
+                "last_active_at": iso_utc(now - timedelta(minutes=8)),
+                "ended_at": "",
+            },
         ]
-        conn.executemany(
-            """
-            INSERT INTO sessions(
-              id, bot_id, runtime_session_id, harness, provider, model, status,
-              title, last_error, handoff_note, turn_count, total_cost_usd,
-              last_input_tokens, last_cache_read_tokens, last_cache_write_tokens,
-              last_context_tokens, last_context_window_tokens, last_cache_touch_at,
-              created_at, last_active_at, ended_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            sessions,
-        )
+
+        active_session_by_bot: dict[str, str] = {
+            "assistant": s_asst_cur,
+            "coder": s_coder_cur,
+        }
+        for s_row in default_sessions:
+            schema.insert("sessions", s_row, replace=True)
+
+        # Fixture sessions overlay
+        fixture_sessions = fixture_data.get("sessions") or []
+        if not isinstance(fixture_sessions, list):
+            raise ValueError("fixture 'sessions' must be a list")
+        for idx, raw_s in enumerate(fixture_sessions, start=1):
+            if not isinstance(raw_s, dict):
+                raise ValueError("each entry in fixture 'sessions' must be an object")
+            sid = str(raw_s.get("id") or f"ses_fixture_{idx}")
+            s_bot = str(raw_s.get("botId") or raw_s.get("bot_id") or "assistant")
+            s_status = str(raw_s.get("status") or "active")
+            s_created = str(
+                raw_s.get("createdAt")
+                or raw_s.get("created_at")
+                or iso_utc(now - timedelta(minutes=15))
+            )
+            s_active = str(
+                raw_s.get("lastActiveAt")
+                or raw_s.get("last_active_at")
+                or iso_utc(now - timedelta(minutes=1))
+            )
+            schema.insert(
+                "sessions",
+                {
+                    "id": sid,
+                    "bot_id": s_bot,
+                    "runtime_session_id": str(
+                        raw_s.get("runtimeSessionId")
+                        or raw_s.get("runtime_session_id")
+                        or f"rt_{sid}"
+                    ),
+                    "harness": str(raw_s.get("harness") or "opencode"),
+                    "provider": str(raw_s.get("provider") or "anthropic"),
+                    "model": str(raw_s.get("model") or "anthropic/claude-sonnet-4"),
+                    "status": s_status,
+                    "title": str(raw_s.get("title") or f"Session {sid}"),
+                    "last_error": str(raw_s.get("lastError") or raw_s.get("last_error") or ""),
+                    "handoff_note": str(raw_s.get("handoffNote") or raw_s.get("handoff_note") or ""),
+                    "turn_count": int(raw_s.get("turnCount") or raw_s.get("turn_count") or 1),
+                    "total_cost_usd": float(raw_s.get("totalCostUsd") or raw_s.get("total_cost_usd") or 0.0),
+                    "last_input_tokens": int(raw_s.get("lastInputTokens") or raw_s.get("last_input_tokens") or 0),
+                    "last_cache_read_tokens": int(raw_s.get("lastCacheReadTokens") or raw_s.get("last_cache_read_tokens") or 0),
+                    "last_cache_write_tokens": int(raw_s.get("lastCacheWriteTokens") or raw_s.get("last_cache_write_tokens") or 0),
+                    "last_context_tokens": int(raw_s.get("lastContextTokens") or raw_s.get("last_context_tokens") or 0),
+                    "last_context_window_tokens": int(raw_s.get("lastContextWindowTokens") or raw_s.get("last_context_window_tokens") or 300000),
+                    "last_cache_touch_at": str(raw_s.get("lastCacheTouchAt") or raw_s.get("last_cache_touch_at") or s_active),
+                    "created_at": s_created,
+                    "last_active_at": s_active,
+                    "ended_at": str(raw_s.get("endedAt") or raw_s.get("ended_at") or ""),
+                },
+                replace=True,
+            )
+            if s_status == "active":
+                active_session_by_bot[s_bot] = sid
 
         # Rotation metadata (shared between context_rotations table and chat divider)
         rot_created = iso_utc(now - timedelta(minutes=20))
@@ -1076,6 +1357,7 @@ def seed_sandbox(
             "request_id=req_regress_429_demo"
         )
 
+        seeded_media: list[dict[str, Any]] = []
         messages: list[dict[str, Any]] = [
             {
                 "msg_uid": "msg_regress_01",
@@ -1244,6 +1526,7 @@ def seed_sandbox(
         ]
 
         if preset in ("stage", "full"):
+            seeded_media.extend(_seed_default_media(root))
             messages.append(
                 {
                     "msg_uid": "msg_regress_08",
@@ -1269,14 +1552,55 @@ def seed_sandbox(
                     "created_at": iso_utc(now - timedelta(minutes=4)),
                 }
             )
-            conn.execute(
-                "INSERT INTO bot_stage_latest(bot_id, stage_json, updated_at) VALUES (?, ?, ?)",
-                ("assistant", json.dumps(stage_ref_asst), stage_ref_asst["createdAt"]),
+            messages.append(
+                {
+                    "msg_uid": "msg_regress_09",
+                    "session_id": s_asst_cur,
+                    "bot_id": "assistant",
+                    "turn": 3,
+                    "role": "user",
+                    "sender": "web",
+                    "recipient": "",
+                    "text": (
+                        "Compare the dark theme layout in [Image #1] with the light theme layout "
+                        "in [Image #2] and verify thumbnail alignment."
+                    ),
+                    "media_json": json.dumps(seeded_media),
+                    "stage_json": "",
+                    "tools_json": "[]",
+                    "duration_ms": 0,
+                    "cost_usd": 0.0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "context_tokens": 0,
+                    "cache_hit_rate": -1.0,
+                    "rotation_json": "",
+                    "created_at": iso_utc(now - timedelta(minutes=3)),
+                }
             )
-            conn.execute(
-                "INSERT INTO bot_stage_latest(bot_id, stage_json, updated_at) VALUES (?, ?, ?)",
-                ("coder", json.dumps(stage_ref_coder), stage_ref_coder["createdAt"]),
+            schema.insert(
+                "bot_stage_latest",
+                {
+                    "bot_id": "assistant",
+                    "stage_json": json.dumps(stage_ref_asst),
+                    "updated_at": stage_ref_asst["createdAt"],
+                },
+                replace=True,
             )
+            schema.insert(
+                "bot_stage_latest",
+                {
+                    "bot_id": "coder",
+                    "stage_json": json.dumps(stage_ref_coder),
+                    "updated_at": stage_ref_coder["createdAt"],
+                },
+                replace=True,
+            )
+
+        # Fixture extra media assets
+        seeded_media.extend(_seed_fixture_media(root, fixture_data))
 
         # Coder bot turns
         messages.extend(
@@ -1339,40 +1663,88 @@ def seed_sandbox(
             ]
         )
 
+        # Declarative fixture messages overlay
+        fixture_messages = fixture_data.get("messages") or []
+        if not isinstance(fixture_messages, list):
+            raise ValueError("fixture 'messages' must be a list")
+        for idx, raw_m in enumerate(fixture_messages, start=1):
+            if not isinstance(raw_m, dict):
+                raise ValueError("each entry in fixture 'messages' must be an object")
+            m_bot = str(raw_m.get("botId") or raw_m.get("bot_id") or "assistant")
+            m_role = str(raw_m.get("role") or "user")
+            m_uid = str(raw_m.get("id") or raw_m.get("msg_uid") or f"msg_fixture_{idx:03d}")
+            m_sid = str(
+                raw_m.get("sessionId")
+                or raw_m.get("session_id")
+                or active_session_by_bot.get(m_bot, "")
+            )
+            m_sender = str(
+                raw_m.get("from")
+                or raw_m.get("sender")
+                or ("web" if m_role == "user" else m_bot)
+            )
+            m_recip = str(raw_m.get("to") or raw_m.get("recipient") or "")
+            m_media = _json_str(
+                raw_m.get("media") if "media" in raw_m else raw_m.get("media_json"),
+                "[]",
+            )
+            m_stage = _json_str(
+                raw_m.get("stage") if "stage" in raw_m else raw_m.get("stage_json"),
+                "",
+            )
+            m_tools = _json_str(
+                raw_m.get("tools") if "tools" in raw_m else raw_m.get("tools_json"),
+                "[]",
+            )
+            m_rot = _json_str(
+                raw_m.get("rotation")
+                if "rotation" in raw_m
+                else raw_m.get("rotation_json"),
+                "",
+            )
+            m_created = str(
+                raw_m.get("createdAt")
+                or raw_m.get("created_at")
+                or iso_utc(now - timedelta(minutes=1) + timedelta(seconds=idx))
+            )
+            messages.append(
+                {
+                    "msg_uid": m_uid,
+                    "session_id": m_sid,
+                    "bot_id": m_bot,
+                    "turn": int(raw_m.get("turn") or 1),
+                    "role": m_role,
+                    "sender": m_sender,
+                    "recipient": m_recip,
+                    "text": str(raw_m.get("text") or ""),
+                    "media_json": m_media,
+                    "stage_json": m_stage,
+                    "tools_json": m_tools,
+                    "duration_ms": int(raw_m.get("durationMs") or raw_m.get("duration_ms") or 0),
+                    "cost_usd": float(raw_m.get("costUsd") or raw_m.get("cost_usd") or 0.0),
+                    "input_tokens": int(raw_m.get("inputTokens") or raw_m.get("input_tokens") or 0),
+                    "output_tokens": int(raw_m.get("outputTokens") or raw_m.get("output_tokens") or 0),
+                    "cache_read_tokens": int(raw_m.get("cacheReadTokens") or raw_m.get("cache_read_tokens") or 0),
+                    "cache_write_tokens": int(raw_m.get("cacheWriteTokens") or raw_m.get("cache_write_tokens") or 0),
+                    "context_tokens": int(raw_m.get("contextTokens") or raw_m.get("context_tokens") or 0),
+                    "cache_hit_rate": float(
+                        raw_m["cacheHitRate"]
+                        if "cacheHitRate" in raw_m
+                        else raw_m.get("cache_hit_rate", -1.0)
+                    ),
+                    "rotation_json": m_rot,
+                    "created_at": m_created,
+                }
+            )
+
         for m in messages:
-            conn.execute(
-                """
-                INSERT INTO messages(
-                  msg_uid, session_id, bot_id, turn, role, sender, recipient, text,
-                  media_json, stage_json, tools_json, duration_ms, cost_usd,
-                  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                  context_tokens, cache_hit_rate, rotation_json, created_at,
-                  client_msg_id, origin_host
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '')
-                """,
-                (
-                    m["msg_uid"],
-                    m["session_id"],
-                    m["bot_id"],
-                    m["turn"],
-                    m["role"],
-                    m["sender"],
-                    m["recipient"],
-                    m["text"],
-                    m["media_json"],
-                    m["stage_json"],
-                    m["tools_json"],
-                    m["duration_ms"],
-                    m["cost_usd"],
-                    m["input_tokens"],
-                    m["output_tokens"],
-                    m["cache_read_tokens"],
-                    m["cache_write_tokens"],
-                    m["context_tokens"],
-                    m["cache_hit_rate"],
-                    m["rotation_json"],
-                    m["created_at"],
-                ),
+            schema.insert(
+                "messages",
+                {
+                    **m,
+                    "client_msg_id": "",
+                    "origin_host": "",
+                },
             )
 
         # Write matching JSONL mirror files under state/messages/<bot>.jsonl
@@ -1395,9 +1767,12 @@ def seed_sandbox(
                     entry["from"] = m["sender"]
                 if m["recipient"]:
                     entry["to"] = m["recipient"]
+                media_items = json.loads(m["media_json"]) if m["media_json"] else []
+                if media_items:
+                    entry["media"] = media_items
                 if m["stage_json"]:
                     entry["stage"] = json.loads(m["stage_json"])
-                tools = json.loads(m["tools_json"])
+                tools = json.loads(m["tools_json"]) if m["tools_json"] else []
                 if tools:
                     entry["tools"] = tools
                 if m["duration_ms"]:
@@ -1424,130 +1799,666 @@ def seed_sandbox(
                 "\n".join(jsonl_lines) + "\n",
             )
 
-        # Tasks & routine runs (use terminal completed status so startup settlement does not mutate them)
+        # Tasks, ripples & routine runs
+        seeded_tasks_count = 0
+        seeded_ripples_count = 0
+
         if preset in ("settings", "stage", "full"):
             t_created = iso_utc(now - timedelta(hours=1, minutes=5))
             t_started = iso_utc(now - timedelta(hours=1, minutes=4))
             t_finished = iso_utc(now - timedelta(hours=1, minutes=2))
-            conn.execute(
-                """
-                INSERT INTO bot_tasks(
-                  id, bot_id, kind, title, prompt, status, device_id, harness, model,
-                  permission_mode, workdir, workspace_id, isolation, worktree_branch,
-                  worktree_path, checkpoint_ref, delivery, depends_on_json, parent_task_id,
-                  routine_id, routine_name, trigger, slot_key, runtime_session_id,
-                  output, error, tools_json, duration_ms, cost_usd, input_tokens,
-                  output_tokens, created_at, started_at, finished_at, injected_at
-                ) VALUES (
-                  ?, 'assistant', 'worker', 'Verify workspace fixtures',
-                  'Check README.md and sample.go integrity.', 'completed', 'local',
-                  'opencode', 'anthropic/claude-sonnet-4', 'auto', ?, '', 'current',
-                  '', '', '', 'receipt', '[]', '', '', '', 'manual', '', 'rt_tsk_01',
-                  'All 3 workspace fixtures verified with 0 errors.', '',
-                  '["read_file","bash"]', 3420, 0.0085, 5200, 140, ?, ?, ?, ?
+            schema.insert(
+                "bot_tasks",
+                {
+                    "id": "tsk_regress_worker_1",
+                    "bot_id": "assistant",
+                    "kind": "worker",
+                    "title": "Verify workspace fixtures",
+                    "prompt": "Check README.md and sample.go integrity.",
+                    "status": "completed",
+                    "device_id": "local",
+                    "harness": "opencode",
+                    "model": "anthropic/claude-sonnet-4",
+                    "permission_mode": "auto",
+                    "workdir": str(root / "workspaces" / "assistant"),
+                    "workspace_id": "",
+                    "isolation": "current",
+                    "worktree_branch": "",
+                    "worktree_path": "",
+                    "checkpoint_ref": "",
+                    "base_ref": "",
+                    "ripple_id": "",
+                    "alias": "",
+                    "role": "",
+                    "group_name": "",
+                    "last_read_seq": 0,
+                    "forked_from": "",
+                    "delivery": "receipt",
+                    "depends_on_json": "[]",
+                    "parent_task_id": "",
+                    "routine_id": "",
+                    "routine_name": "",
+                    "trigger": "manual",
+                    "slot_key": "",
+                    "runtime_session_id": "rt_tsk_01",
+                    "output": "All 3 workspace fixtures verified with 0 errors.",
+                    "error": "",
+                    "tools_json": '["read_file","bash"]',
+                    "duration_ms": 3420,
+                    "cost_usd": 0.0085,
+                    "input_tokens": 5200,
+                    "output_tokens": 140,
+                    "created_at": t_created,
+                    "started_at": t_started,
+                    "finished_at": t_finished,
+                    "injected_at": t_finished,
+                },
+                replace=True,
+            )
+            seeded_tasks_count += 1
+            for ev_payload, ev_ts in (
+                ({"status": "running"}, t_started),
+                ({"status": "completed"}, t_finished),
+            ):
+                schema.insert(
+                    "bot_task_events",
+                    {
+                        "task_id": "tsk_regress_worker_1",
+                        "bot_id": "assistant",
+                        "event_type": "status",
+                        "payload_json": json.dumps(ev_payload),
+                        "created_at": ev_ts,
+                    },
                 )
-                """,
-                (
-                    "tsk_regress_worker_1",
-                    str(root / "workspaces" / "assistant"),
-                    t_created,
-                    t_started,
-                    t_finished,
-                    t_finished,
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO bot_task_events(task_id, bot_id, event_type, payload_json, created_at)
-                VALUES (?, 'assistant', 'status', '{"status":"running"}', ?)
-                """,
-                ("tsk_regress_worker_1", t_started),
-            )
-            conn.execute(
-                """
-                INSERT INTO bot_task_events(task_id, bot_id, event_type, payload_json, created_at)
-                VALUES (?, 'assistant', 'status', '{"status":"completed"}', ?)
-                """,
-                ("tsk_regress_worker_1", t_finished),
-            )
 
             r_start = iso_utc(now - timedelta(hours=6))
             r_end = iso_utc(now - timedelta(hours=5, minutes=59))
-            conn.execute(
-                """
-                INSERT INTO routine_runs(
-                  id, bot_id, routine_id, routine_name, trigger, status, delivery,
-                  model, output, error, duration_ms, cost_usd, input_tokens,
-                  output_tokens, started_at, finished_at, injected_at, slot_key
-                ) VALUES (
-                  'run_regress_digest_1', 'assistant', 'daily-digest', 'Daily Digest',
-                  'schedule', 'ok', 'receipt', 'anthropic/claude-sonnet-4',
-                  'Daily digest complete: 2 active bots, 0 unresolved alerts.', '',
-                  2150, 0.0061, 4100, 120, ?, ?, ?, 'daily:2026-11-30'
-                )
-                """,
-                (r_start, r_end, r_end),
+            schema.insert(
+                "routine_runs",
+                {
+                    "id": "run_regress_digest_1",
+                    "bot_id": "assistant",
+                    "routine_id": "daily-digest",
+                    "routine_name": "Daily Digest",
+                    "trigger": "schedule",
+                    "status": "ok",
+                    "delivery": "receipt",
+                    "model": "anthropic/claude-sonnet-4",
+                    "output": "Daily digest complete: 2 active bots, 0 unresolved alerts.",
+                    "error": "",
+                    "duration_ms": 2150,
+                    "cost_usd": 0.0061,
+                    "input_tokens": 4100,
+                    "output_tokens": 120,
+                    "started_at": r_start,
+                    "finished_at": r_end,
+                    "injected_at": r_end,
+                    "slot_key": "daily:2026-11-30",
+                },
+                replace=True,
             )
-            conn.execute(
-                """
-                INSERT INTO routine_runs(
-                  id, bot_id, routine_id, routine_name, trigger, status, delivery,
-                  model, output, error, duration_ms, cost_usd, input_tokens,
-                  output_tokens, started_at, finished_at, injected_at, slot_key
-                ) VALUES (
-                  'run_regress_audit_1', 'coder', 'nightly-audit', 'Nightly Audit',
-                  'schedule', 'ok', 'none', 'claude-sonnet-4',
-                  'Static audit passed with 0 warnings.', '',
-                  1840, 0.0049, 3200, 95, ?, ?, ?, 'cron:2026-11-30T02:00'
-                )
-                """,
-                (r_start, r_end, r_end),
+            schema.insert(
+                "routine_runs",
+                {
+                    "id": "run_regress_audit_1",
+                    "bot_id": "coder",
+                    "routine_id": "nightly-audit",
+                    "routine_name": "Nightly Audit",
+                    "trigger": "schedule",
+                    "status": "ok",
+                    "delivery": "none",
+                    "model": "claude-sonnet-4",
+                    "output": "Static audit passed with 0 warnings.",
+                    "error": "",
+                    "duration_ms": 1840,
+                    "cost_usd": 0.0049,
+                    "input_tokens": 3200,
+                    "output_tokens": 95,
+                    "started_at": r_start,
+                    "finished_at": r_end,
+                    "injected_at": r_end,
+                    "slot_key": "cron:2026-11-30T02:00",
+                },
+                replace=True,
             )
+
+        # Sub-bot task `tsk_regress_parser` + Ripple `rpl_regress_1` in `stage` and `full`.
+        # Note: Ripple members live in `bot_tasks` (linked via `ripple_id`), while
+        # ripples and board posts live in `ripples` and `ripple_posts` per internal/state/db.go.
+        if preset in ("stage", "full"):
+            rpl_created = iso_utc(now - timedelta(minutes=15))
+            rpl_updated = iso_utc(now - timedelta(minutes=2))
+            p_created = iso_utc(now - timedelta(minutes=14))
+            p_started = iso_utc(now - timedelta(minutes=13, seconds=50))
+            v_created = iso_utc(now - timedelta(minutes=11))
+            v_started = iso_utc(now - timedelta(minutes=10, seconds=50))
+            v_finished = iso_utc(now - timedelta(minutes=3))
+
+            # High stall_timeout_sec (86400s) prevents the background ripple watchdog from
+            # posting synthetic stall notices during regression capture runs.
+            schema.insert(
+                "ripples",
+                {
+                    "id": "rpl_regress_1",
+                    "bot_id": "assistant",
+                    "title": "Stage Routing & Fixture Audit",
+                    "goal": (
+                        "Verify Stage sub-tab deep links, inline image previews, "
+                        "and workspace fixtures across Web, Apple, and Android clients."
+                    ),
+                    "status": "active",
+                    "coordinator_read_seq": 3,
+                    "max_turns": 80,
+                    "total_turns": 3,
+                    "total_cost_usd": 0.0148,
+                    "stall_timeout_sec": 86400,
+                    "created_at": rpl_created,
+                    "updated_at": rpl_updated,
+                    "finished_at": "",
+                },
+                replace=True,
+            )
+            seeded_ripples_count += 1
+
+            # Primary waiting Sub-bot member: tsk_regress_parser (alias: parser)
+            schema.insert(
+                "bot_tasks",
+                {
+                    "id": "tsk_regress_parser",
+                    "bot_id": "assistant",
+                    "kind": "worker",
+                    "title": "Parse Stage routes & fixtures",
+                    "prompt": (
+                        "Inspect README.md and docs/architecture.md, then verify Stage "
+                        "sub-tab query parameters (panel, kind, taskId, rippleId, path, scroll)."
+                    ),
+                    "status": "waiting",
+                    "device_id": "local",
+                    "harness": "opencode",
+                    "model": "anthropic/claude-sonnet-4",
+                    "permission_mode": "auto",
+                    "workdir": str(root / "workspaces" / "assistant"),
+                    "workspace_id": "",
+                    "isolation": "current",
+                    "worktree_branch": "",
+                    "worktree_path": "",
+                    "checkpoint_ref": "",
+                    "base_ref": "",
+                    "ripple_id": "rpl_regress_1",
+                    "alias": "parser",
+                    "role": "worker",
+                    "group_name": "",
+                    "last_read_seq": 2,
+                    "forked_from": "",
+                    "delivery": "receipt",
+                    "depends_on_json": "[]",
+                    "parent_task_id": "",
+                    "routine_id": "",
+                    "routine_name": "",
+                    "trigger": "manual",
+                    "slot_key": "",
+                    "runtime_session_id": "rt_tsk_parser_01",
+                    "output": (
+                        "Verified Stage sub-tab query parameter rules (`taskId`, `rippleId`, `path`, `scroll`) "
+                        "and confirmed `token` is always stripped. Waiting for follow-up instructions."
+                    ),
+                    "error": "",
+                    "tools_json": '["read_file","grep"]',
+                    "duration_ms": 2680,
+                    "cost_usd": 0.0074,
+                    "input_tokens": 4800,
+                    "output_tokens": 195,
+                    "created_at": p_created,
+                    "started_at": p_started,
+                    "finished_at": "",
+                    "injected_at": "",
+                },
+                replace=True,
+            )
+            seeded_tasks_count += 1
+
+            parser_events = [
+                ("status", {"status": "queued"}, p_created),
+                ("status", {"status": "running"}, p_started),
+                ("tool_use", {"tool": "read_file"}, iso_utc(now - timedelta(minutes=13, seconds=20))),
+                (
+                    "message",
+                    {
+                        "role": "assistant",
+                        "text": (
+                            "Parsed `README.md` and `docs/architecture.md`.\n\n"
+                            "- Found 4 Stage sub-tab contracts (`file`, `files`, `task`, `ripple`).\n"
+                            "- Confirmed `bot_stage_latest` persists the latest Stage reference."
+                        ),
+                        "runtimeSessionId": "rt_tsk_parser_01",
+                    },
+                    iso_utc(now - timedelta(minutes=12, seconds=30)),
+                ),
+                (
+                    "message",
+                    {
+                        "role": "user",
+                        "text": "Double-check query passthrough for `taskId`, `rippleId`, and `scroll`.",
+                    },
+                    iso_utc(now - timedelta(minutes=8)),
+                ),
+                ("tool_use", {"tool": "grep"}, iso_utc(now - timedelta(minutes=7, seconds=40))),
+                (
+                    "message",
+                    {
+                        "role": "assistant",
+                        "text": (
+                            "Verified query parameter passthrough:\n\n"
+                            "- `bot/assistant?panel=stage&kind=task&taskId=tsk_regress_parser`\n"
+                            "- `bot/assistant?panel=stage&kind=ripple&rippleId=rpl_regress_1`\n"
+                            "- `bot/assistant?panel=stage&kind=file&path=README.md&scroll=top`\n\n"
+                            "Auth `token` parameters are stripped before route URL construction."
+                        ),
+                        "runtimeSessionId": "rt_tsk_parser_01",
+                    },
+                    iso_utc(now - timedelta(minutes=6, seconds=30)),
+                ),
+                ("status", {"status": "waiting"}, iso_utc(now - timedelta(minutes=6, seconds=20))),
+            ]
+            for ev_type, ev_payload, ev_ts in parser_events:
+                schema.insert(
+                    "bot_task_events",
+                    {
+                        "task_id": "tsk_regress_parser",
+                        "bot_id": "assistant",
+                        "event_type": ev_type,
+                        "payload_json": json.dumps(ev_payload, ensure_ascii=False),
+                        "created_at": ev_ts,
+                    },
+                )
+
+            # Companion completed verifier member in rpl_regress_1 for realistic Ripple board/graph.
+            schema.insert(
+                "bot_tasks",
+                {
+                    "id": "tsk_regress_verifier",
+                    "bot_id": "assistant",
+                    "kind": "worker",
+                    "title": "Verify parser route findings",
+                    "prompt": "Cross-check @parser findings against sample.go and Stage contracts.",
+                    "status": "completed",
+                    "device_id": "local",
+                    "harness": "claude",
+                    "model": "claude-sonnet-4",
+                    "permission_mode": "auto",
+                    "workdir": str(root / "workspaces" / "assistant"),
+                    "workspace_id": "",
+                    "isolation": "current",
+                    "worktree_branch": "",
+                    "worktree_path": "",
+                    "checkpoint_ref": "",
+                    "base_ref": "",
+                    "ripple_id": "rpl_regress_1",
+                    "alias": "verifier",
+                    "role": "verifier",
+                    "group_name": "",
+                    "last_read_seq": 3,
+                    "forked_from": "",
+                    "delivery": "receipt",
+                    "depends_on_json": "[]",
+                    "parent_task_id": "",
+                    "routine_id": "",
+                    "routine_name": "",
+                    "trigger": "manual",
+                    "slot_key": "",
+                    "runtime_session_id": "rt_tsk_verifier_01",
+                    "output": "Cross-checked parser findings: all Stage route assertions and token stripping rules pass.",
+                    "error": "",
+                    "tools_json": '["read_file"]',
+                    "duration_ms": 1890,
+                    "cost_usd": 0.0074,
+                    "input_tokens": 3900,
+                    "output_tokens": 130,
+                    "created_at": v_created,
+                    "started_at": v_started,
+                    "finished_at": v_finished,
+                    "injected_at": v_finished,
+                },
+                replace=True,
+            )
+            seeded_tasks_count += 1
+            for ev_type, ev_payload, ev_ts in (
+                ("status", {"status": "running"}, v_started),
+                (
+                    "message",
+                    {
+                        "role": "assistant",
+                        "text": "Cross-checked `@parser` findings against `sample.go` and `docs/architecture.md`. All assertions pass.",
+                        "runtimeSessionId": "rt_tsk_verifier_01",
+                    },
+                    iso_utc(now - timedelta(minutes=3, seconds=15)),
+                ),
+                ("status", {"status": "completed"}, v_finished),
+            ):
+                schema.insert(
+                    "bot_task_events",
+                    {
+                        "task_id": "tsk_regress_verifier",
+                        "bot_id": "assistant",
+                        "event_type": ev_type,
+                        "payload_json": json.dumps(ev_payload, ensure_ascii=False),
+                        "created_at": ev_ts,
+                    },
+                )
+
+            ripple_posts = [
+                {
+                    "ripple_id": "rpl_regress_1",
+                    "bot_id": "assistant",
+                    "author_kind": "coordinator",
+                    "author_id": "coordinator",
+                    "author_alias": "coordinator",
+                    "mentions_json": json.dumps(["parser"]),
+                    "kind": "brief",
+                    "body": (
+                        "@parser Inspect `README.md` and `docs/architecture.md` and verify "
+                        "Stage sub-tab query parameters (`taskId`, `rippleId`, `path`, `scroll`)."
+                    ),
+                    "attachments_json": "{}",
+                    "hop": 0,
+                    "created_at": rpl_created,
+                },
+                {
+                    "ripple_id": "rpl_regress_1",
+                    "bot_id": "assistant",
+                    "author_kind": "worker",
+                    "author_id": "tsk_regress_parser",
+                    "author_alias": "parser",
+                    "mentions_json": json.dumps(["verifier"]),
+                    "kind": "update",
+                    "body": (
+                        "@verifier Completed fixture & route audit for `tsk_regress_parser` and "
+                        "`rpl_regress_1`. Confirmed `token` stripping and Stage query passthrough."
+                    ),
+                    "attachments_json": "{}",
+                    "hop": 1,
+                    "created_at": iso_utc(now - timedelta(minutes=6)),
+                },
+                {
+                    "ripple_id": "rpl_regress_1",
+                    "bot_id": "assistant",
+                    "author_kind": "worker",
+                    "author_id": "tsk_regress_verifier",
+                    "author_alias": "verifier",
+                    "mentions_json": json.dumps(["coordinator"]),
+                    "kind": "review",
+                    "body": (
+                        "@coordinator Verified `@parser` output against workspace fixtures. "
+                        "All Stage sub-tab routes and inline image assets are ready."
+                    ),
+                    "attachments_json": "{}",
+                    "hop": 2,
+                    "created_at": rpl_updated,
+                },
+            ]
+            last_post_seq = 0
+            for post in ripple_posts:
+                last_post_seq = schema.insert("ripple_posts", post)
+            conn.execute(
+                "UPDATE ripples SET coordinator_read_seq = ? WHERE id = 'rpl_regress_1'",
+                (last_post_seq,),
+            )
+
+        # Declarative fixture tasks overlay
+        fixture_tasks = fixture_data.get("tasks") or []
+        if not isinstance(fixture_tasks, list):
+            raise ValueError("fixture 'tasks' must be a list")
+        for idx, raw_t in enumerate(fixture_tasks, start=1):
+            if not isinstance(raw_t, dict):
+                raise ValueError("each entry in fixture 'tasks' must be an object")
+            task_row, task_events = _normalize_task_row(raw_t, root, now, idx)
+            schema.insert("bot_tasks", task_row, replace=True)
+            seeded_tasks_count += 1
+            for ev in task_events:
+                schema.insert("bot_task_events", ev)
+
+        # Optional top-level fixture taskEvents
+        fixture_task_events = fixture_data.get("taskEvents") or []
+        if not isinstance(fixture_task_events, list):
+            raise ValueError("fixture 'taskEvents' must be a list")
+        for idx, ev in enumerate(fixture_task_events, start=1):
+            if not isinstance(ev, dict):
+                raise ValueError("each entry in fixture 'taskEvents' must be an object")
+            schema.insert(
+                "bot_task_events",
+                {
+                    "task_id": str(ev.get("taskId") or ev.get("task_id") or ""),
+                    "bot_id": str(ev.get("botId") or ev.get("bot_id") or "assistant"),
+                    "event_type": str(
+                        ev.get("eventType") or ev.get("event_type") or "status"
+                    ),
+                    "payload_json": _json_str(
+                        ev.get("payload") if "payload" in ev else ev.get("payload_json"),
+                        "{}",
+                    ),
+                    "created_at": str(
+                        ev.get("createdAt")
+                        or ev.get("created_at")
+                        or iso_utc(now - timedelta(minutes=2) + timedelta(seconds=idx))
+                    ),
+                },
+            )
+
+        # Declarative fixture ripples overlay
+        fixture_ripples = fixture_data.get("ripples") or []
+        if not isinstance(fixture_ripples, list):
+            raise ValueError("fixture 'ripples' must be a list")
+        for idx, raw_r in enumerate(fixture_ripples, start=1):
+            if not isinstance(raw_r, dict):
+                raise ValueError("each entry in fixture 'ripples' must be an object")
+            rid = str(raw_r.get("id") or f"rpl_fixture_{idx}")
+            r_bot = str(raw_r.get("botId") or raw_r.get("bot_id") or "assistant")
+            r_created = str(
+                raw_r.get("createdAt")
+                or raw_r.get("created_at")
+                or iso_utc(now - timedelta(minutes=10))
+            )
+            r_updated = str(
+                raw_r.get("updatedAt")
+                or raw_r.get("updated_at")
+                or iso_utc(now - timedelta(minutes=1))
+            )
+            schema.insert(
+                "ripples",
+                {
+                    "id": rid,
+                    "bot_id": r_bot,
+                    "title": str(raw_r.get("title") or rid),
+                    "goal": str(raw_r.get("goal") or raw_r.get("title") or rid),
+                    "status": str(raw_r.get("status") or "active"),
+                    "coordinator_read_seq": int(
+                        raw_r.get("coordinatorReadSeq")
+                        or raw_r.get("coordinator_read_seq")
+                        or 0
+                    ),
+                    "max_turns": int(raw_r.get("maxTurns") or raw_r.get("max_turns") or 80),
+                    "total_turns": int(raw_r.get("totalTurns") or raw_r.get("total_turns") or 0),
+                    "total_cost_usd": float(raw_r.get("totalCostUsd") or raw_r.get("total_cost_usd") or 0.0),
+                    "stall_timeout_sec": int(
+                        raw_r.get("stallTimeoutSec")
+                        or raw_r.get("stall_timeout_sec")
+                        or 86400
+                    ),
+                    "created_at": r_created,
+                    "updated_at": r_updated,
+                    "finished_at": str(raw_r.get("finishedAt") or raw_r.get("finished_at") or ""),
+                },
+                replace=True,
+            )
+            seeded_ripples_count += 1
+
+            # Optional nested members (inserted as bot_tasks linked to rid)
+            raw_members = raw_r.get("members") or []
+            if not isinstance(raw_members, list):
+                raise ValueError(f"fixture ripple {rid!r} 'members' must be a list")
+            for m_idx, raw_member in enumerate(raw_members, start=1):
+                if not isinstance(raw_member, dict):
+                    raise ValueError(f"fixture ripple {rid!r} member must be an object")
+                merged_member = dict(raw_member)
+                merged_member.setdefault("botId", r_bot)
+                merged_member.setdefault("rippleId", rid)
+                merged_member.setdefault("status", "waiting")
+                t_row, t_evs = _normalize_task_row(
+                    merged_member, root, now, 1000 * idx + m_idx
+                )
+                schema.insert("bot_tasks", t_row, replace=True)
+                seeded_tasks_count += 1
+                for ev in t_evs:
+                    schema.insert("bot_task_events", ev)
+
+            # Optional nested posts
+            raw_posts = raw_r.get("posts") or []
+            if not isinstance(raw_posts, list):
+                raise ValueError(f"fixture ripple {rid!r} 'posts' must be a list")
+            last_seq = 0
+            for p_idx, raw_p in enumerate(raw_posts, start=1):
+                if not isinstance(raw_p, dict):
+                    raise ValueError(f"fixture ripple {rid!r} post must be an object")
+                last_seq = schema.insert(
+                    "ripple_posts",
+                    {
+                        "ripple_id": rid,
+                        "bot_id": str(raw_p.get("botId") or raw_p.get("bot_id") or r_bot),
+                        "author_kind": str(
+                            raw_p.get("authorKind") or raw_p.get("author_kind") or "worker"
+                        ),
+                        "author_id": str(raw_p.get("authorId") or raw_p.get("author_id") or ""),
+                        "author_alias": str(
+                            raw_p.get("authorAlias") or raw_p.get("author_alias") or "worker"
+                        ),
+                        "mentions_json": _json_str(
+                            raw_p.get("mentions")
+                            if "mentions" in raw_p
+                            else raw_p.get("mentions_json"),
+                            "[]",
+                        ),
+                        "kind": str(raw_p.get("kind") or "update"),
+                        "body": str(raw_p.get("body") or ""),
+                        "attachments_json": _json_str(
+                            raw_p.get("attachments")
+                            if "attachments" in raw_p
+                            else raw_p.get("attachments_json"),
+                            "{}",
+                        ),
+                        "hop": int(raw_p.get("hop") or 0),
+                        "created_at": str(
+                            raw_p.get("createdAt")
+                            or raw_p.get("created_at")
+                            or iso_utc(now - timedelta(minutes=2) + timedelta(seconds=p_idx * 5))
+                        ),
+                    },
+                )
+            if last_seq and not (
+                raw_r.get("coordinatorReadSeq") or raw_r.get("coordinator_read_seq")
+            ):
+                conn.execute(
+                    "UPDATE ripples SET coordinator_read_seq = ? WHERE id = ?",
+                    (last_seq, rid),
+                )
+
+        # Optional top-level fixture ripplePosts
+        fixture_ripple_posts = fixture_data.get("ripplePosts") or []
+        if not isinstance(fixture_ripple_posts, list):
+            raise ValueError("fixture 'ripplePosts' must be a list")
+        for p_idx, raw_p in enumerate(fixture_ripple_posts, start=1):
+            if not isinstance(raw_p, dict):
+                raise ValueError("each entry in fixture 'ripplePosts' must be an object")
+            schema.insert(
+                "ripple_posts",
+                {
+                    "ripple_id": str(raw_p.get("rippleId") or raw_p.get("ripple_id") or ""),
+                    "bot_id": str(raw_p.get("botId") or raw_p.get("bot_id") or "assistant"),
+                    "author_kind": str(
+                        raw_p.get("authorKind") or raw_p.get("author_kind") or "worker"
+                    ),
+                    "author_id": str(raw_p.get("authorId") or raw_p.get("author_id") or ""),
+                    "author_alias": str(
+                        raw_p.get("authorAlias") or raw_p.get("author_alias") or "worker"
+                    ),
+                    "mentions_json": _json_str(
+                        raw_p.get("mentions")
+                        if "mentions" in raw_p
+                        else raw_p.get("mentions_json"),
+                        "[]",
+                    ),
+                    "kind": str(raw_p.get("kind") or "update"),
+                    "body": str(raw_p.get("body") or ""),
+                    "attachments_json": _json_str(
+                        raw_p.get("attachments")
+                        if "attachments" in raw_p
+                        else raw_p.get("attachments_json"),
+                        "{}",
+                    ),
+                    "hop": int(raw_p.get("hop") or 0),
+                    "created_at": str(
+                        raw_p.get("createdAt")
+                        or raw_p.get("created_at")
+                        or iso_utc(now - timedelta(minutes=1) + timedelta(seconds=p_idx))
+                    ),
+                },
+            )
+
+        # Optional fixture stageLatest overlay
+        fixture_stages = fixture_data.get("stageLatest") or {}
+        if fixture_stages:
+            if not isinstance(fixture_stages, dict):
+                raise ValueError("fixture 'stageLatest' must be an object mapping botId -> stageRef")
+            for s_bot, stage_ref in fixture_stages.items():
+                if not isinstance(stage_ref, dict):
+                    raise ValueError(f"fixture stageLatest[{s_bot!r}] must be an object")
+                stage_obj = dict(stage_ref)
+                stage_obj.setdefault("createdAt", iso_utc(now - timedelta(minutes=1)))
+                schema.insert(
+                    "bot_stage_latest",
+                    {
+                        "bot_id": str(s_bot),
+                        "stage_json": json.dumps(stage_obj, ensure_ascii=False),
+                        "updated_at": str(stage_obj["createdAt"]),
+                    },
+                    replace=True,
+                )
 
         # Context stats, rotations, cache windows & memory items
         seeded_memories: list[dict[str, Any]] = []
         if preset in ("settings", "full"):
-            conn.executemany(
-                """
-                INSERT INTO cache_window_profiles(
-                  profile_key, harness, provider, model, status,
-                  lower_bound_sec, upper_bound_sec, estimated_ttl_sec,
-                  confidence, sample_count, last_probed_at, last_observed_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        "opencode|anthropic|claude-sonnet-4",
-                        "opencode",
-                        "anthropic",
-                        "claude-sonnet-4",
-                        "probed",
-                        270,
-                        330,
-                        300,
-                        0.92,
-                        18,
-                        iso_utc(now - timedelta(hours=12)),
-                        iso_utc(now - timedelta(minutes=5)),
-                        iso_utc(now - timedelta(minutes=5)),
-                    ),
-                    (
-                        "claude|anthropic|claude-sonnet-4",
-                        "claude",
-                        "anthropic",
-                        "claude-sonnet-4",
-                        "learning",
-                        240,
-                        360,
-                        300,
-                        0.78,
-                        9,
-                        "",
-                        iso_utc(now - timedelta(minutes=10)),
-                        iso_utc(now - timedelta(minutes=10)),
-                    ),
-                ],
-            )
+            for prof in (
+                {
+                    "profile_key": "opencode|anthropic|claude-sonnet-4",
+                    "harness": "opencode",
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4",
+                    "status": "probed",
+                    "lower_bound_sec": 270,
+                    "upper_bound_sec": 330,
+                    "estimated_ttl_sec": 300,
+                    "confidence": 0.92,
+                    "sample_count": 18,
+                    "last_probed_at": iso_utc(now - timedelta(hours=12)),
+                    "last_observed_at": iso_utc(now - timedelta(minutes=5)),
+                    "updated_at": iso_utc(now - timedelta(minutes=5)),
+                },
+                {
+                    "profile_key": "claude|anthropic|claude-sonnet-4",
+                    "harness": "claude",
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4",
+                    "status": "learning",
+                    "lower_bound_sec": 240,
+                    "upper_bound_sec": 360,
+                    "estimated_ttl_sec": 300,
+                    "confidence": 0.78,
+                    "sample_count": 9,
+                    "last_probed_at": "",
+                    "last_observed_at": iso_utc(now - timedelta(minutes=10)),
+                    "updated_at": iso_utc(now - timedelta(minutes=10)),
+                },
+            ):
+                schema.insert("cache_window_profiles", prof, replace=True)
 
             obs_rows = [
                 ("opencode|anthropic|claude-sonnet-4", "assistant", "opencode", "anthropic", "claude-sonnet-4", "passive", 45, 1, 34300, 14900, 1200, iso_utc(now - timedelta(minutes=5))),
@@ -1557,79 +2468,91 @@ def seed_sandbox(
                 ("claude|anthropic|claude-sonnet-4", "coder", "claude", "anthropic", "claude-sonnet-4", "passive", 85, 1, 22800, 9600, 800, iso_utc(now - timedelta(minutes=10))),
                 ("claude|anthropic|claude-sonnet-4", "coder", "claude", "anthropic", "claude-sonnet-4", "passive", 150, 1, 20400, 8900, 500, iso_utc(now - timedelta(hours=1))),
             ]
-            conn.executemany(
-                """
-                INSERT INTO cache_window_observations(
-                  profile_key, bot_id, harness, provider, model, source,
-                  idle_sec, hit, context_tokens, cache_read_tokens, cache_write_tokens, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                obs_rows,
-            )
+            for (
+                profile_key,
+                bot_id,
+                harness,
+                provider,
+                model,
+                source,
+                idle_sec,
+                hit,
+                context_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                created_at,
+            ) in obs_rows:
+                schema.insert(
+                    "cache_window_observations",
+                    {
+                        "profile_key": profile_key,
+                        "bot_id": bot_id,
+                        "harness": harness,
+                        "provider": provider,
+                        "model": model,
+                        "source": source,
+                        "idle_sec": idle_sec,
+                        "hit": hit,
+                        "context_tokens": context_tokens,
+                        "cache_read_tokens": cache_read_tokens,
+                        "cache_write_tokens": cache_write_tokens,
+                        "created_at": created_at,
+                    },
+                )
 
             rot2_created = iso_utc(now - timedelta(days=1, hours=2))
             rot2_completed = iso_utc(now - timedelta(days=1, hours=1, minutes=59))
-            conn.executemany(
-                """
-                INSERT INTO context_rotations(
-                  id, bot_id, old_session_id, new_session_id, harness, provider, model,
-                  reason, idle_sec, effective_ttl_sec, hit_prob, prev_context_tokens,
-                  seed_messages, seed_chars, memory_snapshot_chars, est_seed_tokens,
-                  actual_first_turn_context_tokens, saved_tokens, divider_msg_uid,
-                  created_at, completed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        rot_payload["id"],
-                        rot_payload["botId"],
-                        rot_payload["oldSessionId"],
-                        rot_payload["newSessionId"],
-                        rot_payload["harness"],
-                        rot_payload["provider"],
-                        rot_payload["model"],
-                        rot_payload["reason"],
-                        rot_payload["idleSec"],
-                        rot_payload["effectiveTtlSec"],
-                        rot_payload["hitProb"],
-                        rot_payload["prevContextTokens"],
-                        rot_payload["seedMessages"],
-                        rot_payload["seedChars"],
-                        rot_payload["memorySnapshotChars"],
-                        rot_payload["estSeedTokens"],
-                        rot_payload["actualFirstTurnContextTokens"],
-                        rot_payload["savedTokens"],
-                        "msg_regress_04",
-                        rot_created,
-                        rot_completed,
-                    ),
-                    (
-                        "rot_regress_2",
-                        "coder",
-                        "ses_regress_coder_0",
-                        s_coder_cur,
-                        "claude",
-                        "anthropic",
-                        "claude-sonnet-4",
-                        "cache_expired",
-                        960,
-                        300,
-                        0.12,
-                        54200,
-                        6,
-                        3100,
-                        1200,
-                        17400,
-                        18600,
-                        35600,
-                        "",
-                        rot2_created,
-                        rot2_completed,
-                    ),
-                ],
-            )
+            for rot_row in (
+                {
+                    "id": rot_payload["id"],
+                    "bot_id": rot_payload["botId"],
+                    "old_session_id": rot_payload["oldSessionId"],
+                    "new_session_id": rot_payload["newSessionId"],
+                    "harness": rot_payload["harness"],
+                    "provider": rot_payload["provider"],
+                    "model": rot_payload["model"],
+                    "reason": rot_payload["reason"],
+                    "idle_sec": rot_payload["idleSec"],
+                    "effective_ttl_sec": rot_payload["effectiveTtlSec"],
+                    "hit_prob": rot_payload["hitProb"],
+                    "prev_context_tokens": rot_payload["prevContextTokens"],
+                    "seed_messages": rot_payload["seedMessages"],
+                    "seed_chars": rot_payload["seedChars"],
+                    "memory_snapshot_chars": rot_payload["memorySnapshotChars"],
+                    "est_seed_tokens": rot_payload["estSeedTokens"],
+                    "actual_first_turn_context_tokens": rot_payload["actualFirstTurnContextTokens"],
+                    "saved_tokens": rot_payload["savedTokens"],
+                    "divider_msg_uid": "msg_regress_04",
+                    "created_at": rot_created,
+                    "completed_at": rot_completed,
+                },
+                {
+                    "id": "rot_regress_2",
+                    "bot_id": "coder",
+                    "old_session_id": "ses_regress_coder_0",
+                    "new_session_id": s_coder_cur,
+                    "harness": "claude",
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4",
+                    "reason": "cache_expired",
+                    "idle_sec": 960,
+                    "effective_ttl_sec": 300,
+                    "hit_prob": 0.12,
+                    "prev_context_tokens": 54200,
+                    "seed_messages": 6,
+                    "seed_chars": 3100,
+                    "memory_snapshot_chars": 1200,
+                    "est_seed_tokens": 17400,
+                    "actual_first_turn_context_tokens": 18600,
+                    "saved_tokens": 35600,
+                    "divider_msg_uid": "",
+                    "created_at": rot2_created,
+                    "completed_at": rot2_completed,
+                },
+            ):
+                schema.insert("context_rotations", rot_row, replace=True)
 
-            seeded_memories = _seed_memory_files_and_db(conn, root, now)
+            seeded_memories = _seed_memory_files_and_db(schema, root, now)
 
         conn.commit()
     finally:
@@ -1637,13 +2560,137 @@ def seed_sandbox(
 
     return {
         "dir": str(root),
-        "port": port,
+        "port": resolved_port,
         "preset": preset,
-        "configPath": str(cfg_path),
         "dbPath": str(db_path),
-        "workspaceFiles": len(workspace_files),
         "messagesCount": len(messages),
+        "mediaCount": len(seeded_media),
+        "tasksCount": seeded_tasks_count,
+        "ripplesCount": seeded_ripples_count,
         "memoryDocsCount": len(seeded_memories),
+    }
+
+
+def _find_pebble_binary(explicit: Path | str | None = None) -> Path | None:
+    if explicit:
+        p = Path(explicit).resolve()
+        return p if p.is_file() and os.access(p, os.X_OK) else None
+    repo_root = Path(__file__).resolve().parent.parent
+    local_bin = repo_root / "bin" / "pebble"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return local_bin
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.startswith("worktree "):
+                    main_bin = Path(line[len("worktree ") :].strip()) / "bin" / "pebble"
+                    if main_bin.is_file() and os.access(main_bin, os.X_OK):
+                        return main_bin
+                    break
+    except OSError:
+        pass
+    return None
+
+
+def _bootstrap_db_with_pebble(
+    root: Path, port: int, pebble_bin: Path | str | None = None
+) -> None:
+    """Start pebble serve briefly so Go internal/state creates/migrates state/hub.db."""
+    exe = _find_pebble_binary(pebble_bin)
+    if exe is None:
+        raise RuntimeError(
+            "state/hub.db does not exist and no pebble binary was found; "
+            "use 'prepare' + pebble serve bootstrap + 'populate', or pass --bin / --db-already-initialized"
+        )
+    env = dict(os.environ)
+    for key in (
+        "PEBBLE_API_TOKEN",
+        "BOT_HUB_API_TOKEN",
+        "PEBBLE_HUB_URL",
+        "BOT_HUB_URL",
+        "PEBBLE_CONFIG",
+        "BOT_HUB_CONFIG",
+        "PEBBLE_WEB_DIST_DIR",
+    ):
+        env.pop(key, None)
+
+    log_path = root / "bootstrap.log"
+    with log_path.open("wb") as log_fp:
+        proc = subprocess.Popen(
+            [str(exe), "serve", "-config", str(root / "config" / "bots.json")],
+            cwd=str(root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        health_url = f"http://127.0.0.1:{port}/healthz"
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+                raise RuntimeError(
+                    f"bootstrap pebble serve exited prematurely ({proc.returncode}): {tail}"
+                )
+            try:
+                with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except (urllib.error.URLError, TimeoutError, OSError):
+                time.sleep(0.05)
+        if not ready:
+            raise RuntimeError(f"bootstrap pebble serve timed out waiting for {health_url}")
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3.0)
+        wait_port_free(port, host="127.0.0.1", timeout=5.0)
+
+
+def seed_sandbox(
+    sandbox_dir: Path,
+    port: int,
+    preset: str = "full",
+    token: str = "",
+    fixture: Path | str | dict[str, Any] | None = None,
+    *,
+    db_already_initialized: bool = False,
+    pebble_bin: Path | str | None = None,
+) -> dict[str, Any]:
+    """Backwards-compatible full seed helper: prepare + (optional Go bootstrap) + populate."""
+    prep = prepare_sandbox(
+        sandbox_dir=sandbox_dir,
+        port=port,
+        preset=preset,
+        token=token,
+        fixture=fixture,
+        keep_existing_db=db_already_initialized,
+    )
+    root = Path(prep["dir"])
+    if not db_already_initialized and not (root / "state" / "hub.db").is_file():
+        _bootstrap_db_with_pebble(root, port, pebble_bin=pebble_bin)
+    pop = populate_sandbox(
+        sandbox_dir=root,
+        port=port,
+        preset=preset,
+        fixture=fixture,
+    )
+    return {
+        **prep,
+        **pop,
     }
 
 
@@ -1675,20 +2722,29 @@ def build_route_url(
 ) -> str:
     """Build unified Web (#/) or Native (pebble://) route URL.
 
-    Security invariant: NEVER places auth tokens in Web URLs/hashes.
+    Preserves Stage query params (`panel`, `kind`, `taskId`, `rippleId`, `path`,
+    `scroll`, etc.) cleanly for both Web and Native targets.
+    Security invariant: NEVER places auth tokens in Web or Native route URLs.
     """
     path_part, existing_params = normalize_route(route)
+    drop_keys = {"token"}
+    if theme:
+        drop_keys.add("theme")
+    if lang:
+        drop_keys.add("lang")
     filtered = [
         (k, v)
         for (k, v) in existing_params
-        if k.lower() not in ("theme", "lang", "token")
+        if k.lower() not in drop_keys
     ]
     if theme:
         filtered.append(("theme", theme))
     if lang:
         filtered.append(("lang", lang))
 
-    query = urllib.parse.urlencode(filtered)
+    # Use RFC 3986 percent-encoding (space -> %20, not '+') so Web URLSearchParams,
+    # Apple URLComponents, and Android Uri all decode values identically.
+    query = urllib.parse.urlencode(filtered, quote_via=urllib.parse.quote)
     suffix = f"?{query}" if query else ""
 
     if platform == "web":
@@ -1709,11 +2765,17 @@ def build_web_hash(route: str, theme: str = "", lang: str = "") -> str:
     return full.split("http://127.0.0.1/", 1)[1]
 
 
-def build_connect_url(base_url: str, token: str = "") -> str:
+def build_connect_url(
+    base_url: str, token: str = "", ephemeral: bool = False
+) -> str:
     params = [("link", base_url.rstrip("/"))]
     if token:
         params.append(("token", token))
-    return "pebble://connect?" + urllib.parse.urlencode(params)
+    if ephemeral:
+        params.append(("ephemeral", "1"))
+    return "pebble://connect?" + urllib.parse.urlencode(
+        params, quote_via=urllib.parse.quote
+    )
 
 
 def validate_png(path: Path) -> tuple[bool, int, str]:
@@ -1890,7 +2952,6 @@ def generate_gallery_markdown(meta: dict[str, Any]) -> str:
             for th in themes
             if (r, th) in mac_valid and (r, th) in ipad_valid
         ]
-        # Include any additional matching pairs not listed in routes/themes
         for key in mac_valid:
             if key in ipad_valid and key not in shared_pairs:
                 shared_pairs.append(key)
@@ -1975,11 +3036,36 @@ def main(argv: list[str] | None = None) -> int:
     p_wait.add_argument("--port", type=int, required=True)
     p_wait.add_argument("--timeout", type=float, default=5.0)
 
-    p_seed = sub.add_parser("seed", help="Seed isolated config, workspaces, SQLite DB, and messages")
+    p_prep = sub.add_parser(
+        "prepare",
+        help="Phase 1: Write isolated config/bots.json and workspace files (no SQLite DB yet)",
+    )
+    p_prep.add_argument("--dir", required=True)
+    p_prep.add_argument("--port", type=int, required=True)
+    p_prep.add_argument("--preset", default="full", choices=VALID_PRESETS)
+    p_prep.add_argument("--token", default="")
+    p_prep.add_argument("--fixture", default="")
+
+    p_pop = sub.add_parser(
+        "populate",
+        help="Phase 2: Populate Go-migrated state/hub.db, media files, and JSONL mirror",
+    )
+    p_pop.add_argument("--dir", required=True)
+    p_pop.add_argument("--port", type=int, default=None)
+    p_pop.add_argument("--preset", default="full", choices=VALID_PRESETS)
+    p_pop.add_argument("--fixture", default="")
+
+    p_seed = sub.add_parser(
+        "seed",
+        help="Prepare, bootstrap via pebble serve (unless --db-already-initialized), and populate",
+    )
     p_seed.add_argument("--dir", required=True)
     p_seed.add_argument("--port", type=int, required=True)
     p_seed.add_argument("--preset", default="full", choices=VALID_PRESETS)
     p_seed.add_argument("--token", default="")
+    p_seed.add_argument("--fixture", default="")
+    p_seed.add_argument("--db-already-initialized", action="store_true")
+    p_seed.add_argument("--bin", default="")
 
     p_route = sub.add_parser("route-url", help="Build unified Web or Native route URL")
     p_route.add_argument("--platform", required=True, choices=("web", "macos", "ios", "ipad", "android"))
@@ -1992,6 +3078,11 @@ def main(argv: list[str] | None = None) -> int:
     p_conn = sub.add_parser("connect-url", help="Build native pebble://connect deep link")
     p_conn.add_argument("--base-url", required=True)
     p_conn.add_argument("--token", default="")
+    p_conn.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Append ephemeral=1 so native clients do not overwrite persisted Hub pairing",
+    )
 
     p_sim = sub.add_parser("detect-sim", help="Detect first booted iPhone or iPad simulator UDID")
     p_sim.add_argument("--kind", required=True, choices=("iphone", "ipad"))
@@ -2016,12 +3107,34 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "wait-port-free":
         ok = wait_port_free(args.port, host=args.host, timeout=args.timeout)
         return 0 if ok else 1
+    if args.cmd == "prepare":
+        summary = prepare_sandbox(
+            sandbox_dir=Path(args.dir),
+            port=args.port,
+            preset=args.preset,
+            token=args.token,
+            fixture=args.fixture or None,
+        )
+        print(json.dumps(summary))
+        return 0
+    if args.cmd == "populate":
+        summary = populate_sandbox(
+            sandbox_dir=Path(args.dir),
+            port=args.port,
+            preset=args.preset,
+            fixture=args.fixture or None,
+        )
+        print(json.dumps(summary))
+        return 0
     if args.cmd == "seed":
         summary = seed_sandbox(
             sandbox_dir=Path(args.dir),
             port=args.port,
             preset=args.preset,
             token=args.token,
+            fixture=args.fixture or None,
+            db_already_initialized=bool(args.db_already_initialized),
+            pebble_bin=args.bin or None,
         )
         print(json.dumps(summary))
         return 0
@@ -2040,7 +3153,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
     if args.cmd == "connect-url":
-        print(build_connect_url(args.base_url, token=args.token))
+        print(
+            build_connect_url(
+                args.base_url, token=args.token, ephemeral=bool(args.ephemeral)
+            )
+        )
         return 0
     if args.cmd == "detect-sim":
         print(detect_booted_simulator(args.kind))
