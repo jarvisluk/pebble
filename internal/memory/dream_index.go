@@ -259,12 +259,23 @@ func extractJSONPayload(raw string) string {
 	if s == "" {
 		return ""
 	}
+	if json.Valid([]byte(s)) {
+		return s
+	}
+	if start := strings.IndexByte(s, '{'); start >= 0 {
+		if end := strings.LastIndexByte(s, '}'); end > start {
+			cand := strings.TrimSpace(s[start : end+1])
+			if json.Valid([]byte(cand)) {
+				return cand
+			}
+		}
+	}
 	if idx := strings.Index(s, "```"); idx >= 0 {
 		rest := s[idx+3:]
 		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
 			rest = rest[nl+1:]
 		}
-		if end := strings.Index(rest, "```"); end >= 0 {
+		if end := strings.LastIndex(rest, "```"); end >= 0 {
 			s = strings.TrimSpace(rest[:end])
 		}
 	}

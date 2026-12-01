@@ -11,7 +11,7 @@ const messageSelectCols = `
   msg_uid, session_id, bot_id, turn, role, sender, recipient,
   text, media_json, stage_json, tools_json, duration_ms, cost_usd,
   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-  context_tokens, cache_hit_rate, rotation_json, created_at
+  context_tokens, cache_hit_rate, rotation_json, client_msg_id, origin_host, created_at
 `
 
 // MessageTurnMeta holds the complete turn-level execution metadata persisted on
@@ -33,7 +33,7 @@ func (s *Store) AppendMessage(msg ChatMessage) (ChatMessage, error) {
 		msg.ID = s.newMessageUID()
 	}
 	if msg.CreatedAt == "" {
-		msg.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		msg.CreatedAt = formatFixedUTC(time.Now())
 	}
 	mediaJSON := "[]"
 	if len(msg.Media) > 0 {
@@ -71,9 +71,9 @@ func (s *Store) AppendMessage(msg ChatMessage) (ChatMessage, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.Exec(`
-		INSERT INTO messages(msg_uid, session_id, bot_id, turn, role, sender, recipient, text, media_json, stage_json, tools_json, duration_ms, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_tokens, cache_hit_rate, rotation_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, msg.ID, msg.SessionID, msg.BotID, msg.Turn, msg.Role, msg.From, msg.To, msg.Text, mediaJSON, stageJSON, toolsJSON, msg.DurationMs, msg.CostUSD, msg.InputTokens, msg.OutputTokens, msg.CacheReadTokens, msg.CacheWriteTokens, msg.ContextTokens, cacheHitRate, rotationJSON, msg.CreatedAt); err != nil {
+		INSERT INTO messages(msg_uid, session_id, bot_id, turn, role, sender, recipient, text, media_json, stage_json, tools_json, duration_ms, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_tokens, cache_hit_rate, rotation_json, client_msg_id, origin_host, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, msg.ID, msg.SessionID, msg.BotID, msg.Turn, msg.Role, msg.From, msg.To, msg.Text, mediaJSON, stageJSON, toolsJSON, msg.DurationMs, msg.CostUSD, msg.InputTokens, msg.OutputTokens, msg.CacheReadTokens, msg.CacheWriteTokens, msg.ContextTokens, cacheHitRate, rotationJSON, msg.ClientMsgID, msg.OriginHost, msg.CreatedAt); err != nil {
 		return msg, err
 	}
 

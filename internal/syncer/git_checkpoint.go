@@ -159,13 +159,13 @@ func CheckpointPushWithExport(ctx context.Context, cfg *config.HubConfig, hostID
 	if err := unstageSensitiveCheckpointPaths(ctx, root); err != nil {
 		return CheckpointResult{}, err
 	}
-	statusOut, err := runGit(ctx, root, "status", "--porcelain")
+	staged, err := hasStagedChanges(ctx, root)
 	if err != nil {
 		return CheckpointResult{}, err
 	}
 
 	res := CheckpointResult{Branch: branch}
-	if strings.TrimSpace(statusOut) != "" {
+	if staged {
 		tag := sanitizeHostTag(hostID)
 		msg := fmt.Sprintf("chore(sync): checkpoint from %s", tag)
 		if _, err := runGit(ctx, root, "commit", "-m", msg); err != nil {
@@ -226,18 +226,21 @@ func CheckpointPullWithApply(ctx context.Context, cfg *config.HubConfig, applyFn
 			}
 		} else {
 			_, pullErr := runGit(ctx, root, "pull", "--rebase", "--autostash", "origin", branch)
-			if resolveErr := resolveRebaseConflicts(ctx, root); resolveErr != nil {
-				_, _ = runGit(ctx, root, "rebase", "--abort")
+			resolvedAny, resolveErr := resolveRebaseConflicts(ctx, root)
+			if resolveErr != nil {
+				if isRebaseInProgress(root) {
+					_, _ = runGit(ctx, root, "rebase", "--abort")
+				}
 				if pullErr != nil {
 					return res, fmt.Errorf("%w (auto-resolve: %v)", pullErr, resolveErr)
 				}
 				return res, resolveErr
-			} else if pullErr != nil {
-				// If pullErr failed for a non-conflict reason (no unmerged files were found), propagate it.
-				if _, rebaseHeadErr := os.Stat(filepath.Join(root, ".git", "rebase-merge")); rebaseHeadErr == nil {
+			}
+			if pullErr != nil && (!resolvedAny || isRebaseInProgress(root)) {
+				if isRebaseInProgress(root) {
 					_, _ = runGit(ctx, root, "rebase", "--abort")
-					return res, pullErr
 				}
+				return res, pullErr
 			}
 		}
 		res.Pulled = true
@@ -315,11 +318,30 @@ func hasOriginRemote(ctx context.Context, root string) bool {
 	return err == nil && strings.TrimSpace(out) != ""
 }
 
-func resolveRebaseConflicts(ctx context.Context, root string) error {
+func isRebaseInProgress(root string) bool {
+	if _, err := os.Stat(filepath.Join(root, ".git", "rebase-merge")); err == nil {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(root, ".git", "rebase-apply")); err == nil {
+		return true
+	}
+	return false
+}
+
+func hasStagedChanges(ctx context.Context, root string) (bool, error) {
+	out, err := runGitBytes(ctx, root, "diff", "--cached", "--name-only")
+	if err != nil {
+		return false, err
+	}
+	return len(bytes.TrimSpace(out)) > 0, nil
+}
+
+func resolveRebaseConflicts(ctx context.Context, root string) (bool, error) {
+	resolvedAny := false
 	for step := 0; step < 10; step++ {
 		out, err := runGit(ctx, root, "diff", "--name-only", "--diff-filter=U")
 		if err != nil {
-			return err
+			return resolvedAny, err
 		}
 		var conflicted []string
 		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
@@ -328,8 +350,12 @@ func resolveRebaseConflicts(ctx context.Context, root string) error {
 			}
 		}
 		if len(conflicted) == 0 {
-			return nil
+			if resolvedAny && isRebaseInProgress(root) {
+				return resolvedAny, errors.New("rebase still in progress with no unmerged files")
+			}
+			return resolvedAny, nil
 		}
+		resolvedAny = true
 		for _, rel := range conflicted {
 			ours, errOurs := runGitBytes(ctx, root, "show", ":2:"+rel)
 			theirs, errTheirs := runGitBytes(ctx, root, "show", ":3:"+rel)
@@ -349,27 +375,44 @@ func resolveRebaseConflicts(ctx context.Context, root string) error {
 				}
 			}
 			if _, addErr := runGit(ctx, root, "add", rel); addErr != nil {
-				return addErr
+				return resolvedAny, addErr
 			}
 		}
-		if _, err := os.Stat(filepath.Join(root, ".git", "rebase-merge")); os.IsNotExist(err) {
-			if _, err2 := os.Stat(filepath.Join(root, ".git", "rebase-apply")); os.IsNotExist(err2) {
-				// Resolved an autostash pop conflict outside rebase; unstage clean main file and drop stash.
-				_, _ = runGit(ctx, root, "reset", "HEAD")
-				_, _ = runGit(ctx, root, "stash", "drop")
-				return nil
+		if !isRebaseInProgress(root) {
+			// Resolved an autostash pop conflict outside rebase; unstage clean main file and drop stash.
+			_, _ = runGit(ctx, root, "reset", "HEAD")
+			_, _ = runGit(ctx, root, "stash", "drop")
+			return resolvedAny, nil
+		}
+		// If taking ours left no staged delta against upstream, skip the empty rebased commit.
+		if staged, sErr := hasStagedChanges(ctx, root); sErr == nil && !staged {
+			if _, skipErr := runGit(ctx, root, "rebase", "--skip"); skipErr == nil {
+				if !isRebaseInProgress(root) {
+					return resolvedAny, nil
+				}
 			}
+			continue
 		}
 		cmd := exec.CommandContext(ctx, "git", "rebase", "--continue")
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "GIT_EDITOR=true")
-		var stderr bytes.Buffer
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		if contErr := cmd.Run(); contErr == nil {
-			return nil
+			if !isRebaseInProgress(root) {
+				return resolvedAny, nil
+			}
+			continue
+		}
+		combined := strings.ToLower(stdout.String() + "\n" + stderr.String())
+		if strings.Contains(combined, "nothing to commit") || strings.Contains(combined, "no changes") || strings.Contains(combined, "empty") {
+			if _, skipErr := runGit(ctx, root, "rebase", "--skip"); skipErr == nil && !isRebaseInProgress(root) {
+				return resolvedAny, nil
+			}
 		}
 	}
-	return errors.New("exceeded max rebase conflict resolution steps")
+	return resolvedAny, errors.New("exceeded max rebase conflict resolution steps")
 }
 
 func isSensitiveGitPath(rel string) bool {

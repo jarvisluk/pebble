@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -382,28 +383,76 @@ func (s *Store) DB() *sql.DB {
 	return s.db
 }
 
-func openSQLite(dbPath string) (*sql.DB, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		return nil, fmt.Errorf("create state dir for %s: %w", dbPath, err)
+// FixedWidthUTCFormat is a zero-padded UTC RFC3339 timestamp layout whose
+// lexicographical SQLite TEXT order always matches chronological order.
+const FixedWidthUTCFormat = "2006-01-02T15:04:05.000000000Z"
+
+func formatFixedUTC(t time.Time) string {
+	return t.UTC().Format(FixedWidthUTCFormat)
+}
+
+// NormalizeTimestampUTC converts an RFC3339/RFC3339Nano timestamp into FixedWidthUTCFormat.
+// Empty or unparseable values are returned trimmed as-is.
+func NormalizeTimestampUTC(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return formatFixedUTC(t)
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return formatFixedUTC(t)
+	}
+	return s
+}
+
+func randomIDSuffix(numBytes int) string {
+	b := make([]byte, numBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func sqliteDSN(dbPath string) (string, error) {
+	if dbPath == ":memory:" {
+		return "file::memory:?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", nil
+	}
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", err
+	}
+	slash := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     slash,
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
+	}
+	return u.String(), nil
+}
+
+func openSQLite(dbPath string) (*sql.DB, error) {
+	if dbPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create state dir for %s: %w", dbPath, err)
+		}
+	}
+	dsn, err := sqliteDSN(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("build sqlite dsn for %s: %w", dbPath, err)
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
 	}
 	// Single-writer connection prevents intra-process SQLITE_BUSY under concurrent bots.
 	db.SetMaxOpenConns(1)
 
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
-	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("sqlite %s: %w", p, err)
-		}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite %s: %w", dbPath, err)
 	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
@@ -441,7 +490,62 @@ func openSQLite(dbPath string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate cache_window_observations.bot_id: %w", err)
 	}
+	if err := normalizeLegacyRoutineRunTimestamps(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("normalize routine_runs timestamps: %w", err)
+	}
 	return db, nil
+}
+
+func normalizeLegacyRoutineRunTimestamps(db *sql.DB) error {
+	rows, err := db.Query(`
+		SELECT id, started_at, finished_at
+		FROM routine_runs
+		WHERE LENGTH(started_at) != ? OR (finished_at != '' AND LENGTH(finished_at) != ?)
+	`, len(FixedWidthUTCFormat), len(FixedWidthUTCFormat))
+	if err != nil {
+		return err
+	}
+	type tsRow struct {
+		id, startedAt, finishedAt string
+	}
+	var updates []tsRow
+	for rows.Next() {
+		var r tsRow
+		if err := rows.Scan(&r.id, &r.startedAt, &r.finishedAt); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		ns := NormalizeTimestampUTC(r.startedAt)
+		nf := NormalizeTimestampUTC(r.finishedAt)
+		if ns != r.startedAt || nf != r.finishedAt {
+			updates = append(updates, tsRow{id: r.id, startedAt: ns, finishedAt: nf})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`UPDATE routine_runs SET started_at = ?, finished_at = ? WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, u := range updates {
+		if _, err := stmt.Exec(u.startedAt, u.finishedAt, u.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func ensureSessionsCacheColumns(db *sql.DB) error {
@@ -706,7 +810,7 @@ func newSessionID() string {
 
 func (s *Store) newMessageUID() string {
 	n := s.seq.Add(1)
-	return fmt.Sprintf("msg_%d_%d", time.Now().UTC().UnixMilli(), n)
+	return fmt.Sprintf("msg_%d_%d_%s", time.Now().UTC().UnixMilli(), n, randomIDSuffix(4))
 }
 
 func roundCost(v float64) float64 {
@@ -1153,6 +1257,8 @@ func scanMessageRow(scanner interface{ Scan(...any) error }) (ChatMessage, error
 		&m.ContextTokens,
 		&cacheHitRate,
 		&rotationJSON,
+		&m.ClientMsgID,
+		&m.OriginHost,
 		&m.CreatedAt,
 	)
 	if err != nil {
@@ -1215,7 +1321,7 @@ func (s *Store) UpsertBotLatestStage(botID string, ref StageRef) error {
 	}
 	now := ref.CreatedAt
 	if now == "" {
-		now = time.Now().UTC().Format(time.RFC3339Nano)
+		now = formatFixedUTC(time.Now())
 	}
 	_, err = s.db.Exec(`
 		INSERT INTO bot_stage_latest(bot_id, stage_json, updated_at)

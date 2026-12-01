@@ -31,6 +31,9 @@ const (
 	llamaServerStopGraceTimeout   = 3 * time.Second
 	localEmbedProgressThrottle    = 250 * time.Millisecond
 	maxLocalEmbedArchiveFileBytes = 256 << 20 // 256 MiB safety cap per extracted file
+	maxLocalEmbedDownloadBytes    = 2 << 30   // 2 GiB absolute upper bound on single download
+	defaultLocalEmbedDownloadCap  = 1 << 30   // 1 GiB fallback cap when expected size is unknown
+	localEmbedDownloadTimeout     = 30 * time.Minute
 )
 
 var (
@@ -165,6 +168,8 @@ type LocalLlamaManager struct {
 
 	mu            sync.Mutex
 	closed        bool
+	closeCtx      context.Context
+	closeCancel   context.CancelFunc
 	idleTimeout   time.Duration
 	onChange      func(LocalEmbedStatus)
 	activeModelID string // active configured model ID for Status reporting
@@ -190,6 +195,7 @@ type LocalLlamaManager struct {
 
 	// Testability hooks (zero-cost defaults in production)
 	httpClient          *http.Client
+	maxDownloadBytes    int64
 	platformKeyOverride string
 	runtimeURLsFor      func(asset llamaRuntimeAsset, mirrorURL string) []string
 	modelURLsFor        func(preset LocalEmbedPreset, mirrorURL string) []string
@@ -202,10 +208,29 @@ type LocalLlamaManager struct {
 
 // NewLocalLlamaManager creates a manager storing runtime and GGUF files under rootDir.
 func NewLocalLlamaManager(rootDir string) *LocalLlamaManager {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
 	return &LocalLlamaManager{
 		rootDir:     strings.TrimSpace(rootDir),
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
 		idleTimeout: DefaultLocalEmbedIdleSec * time.Second,
-		httpClient:  &http.Client{},
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   localEmbedDownloadTimeout,
+		},
 	}
 }
 
@@ -409,6 +434,10 @@ func (m *LocalLlamaManager) StartInstall(baseCtx context.Context, modelID, mirro
 		baseCtx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(baseCtx)
+	var stopCloseWatch func() bool
+	if m.closeCtx != nil {
+		stopCloseWatch = context.AfterFunc(m.closeCtx, cancel)
+	}
 	m.installCancel = cancel
 	m.installState = &LocalEmbedInstallState{
 		Active:  true,
@@ -422,9 +451,17 @@ func (m *LocalLlamaManager) StartInstall(baseCtx context.Context, modelID, mirro
 
 	go func() {
 		defer m.installWG.Done()
-		defer cancel()
+		defer func() {
+			if stopCloseWatch != nil {
+				stopCloseWatch()
+			}
+			cancel()
+		}()
 
 		err := m.runInstall(ctx, preset, asset, mirrorURL)
+		if err == nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		if err == nil && onDone != nil {
 			m.setInstallStage(preset.ID, "indexing", 0, 0)
 			onDone(preset.ID, nil)
@@ -586,6 +623,20 @@ func (m *LocalLlamaManager) downloadWithFallback(ctx context.Context, urls []str
 	return lastErr
 }
 
+func (m *LocalLlamaManager) downloadMaxBytes(expectedSize int64) int64 {
+	if m != nil && m.maxDownloadBytes > 0 {
+		return m.maxDownloadBytes
+	}
+	if expectedSize > 0 {
+		capBytes := expectedSize + expectedSize/10 + (16 << 20)
+		if capBytes > maxLocalEmbedDownloadBytes {
+			return maxLocalEmbedDownloadBytes
+		}
+		return capBytes
+	}
+	return defaultLocalEmbedDownloadCap
+}
+
 func (m *LocalLlamaManager) downloadFile(ctx context.Context, rawURL, destPath string, expectedSize int64, expectedSHA string) error {
 	_, err := fetchutil.DownloadToFile(ctx, fetchutil.DownloadOptions{
 		Client:         m.httpClient,
@@ -594,6 +645,7 @@ func (m *LocalLlamaManager) downloadFile(ctx context.Context, rawURL, destPath s
 		UserAgent:      "Pebble-LocalEmbed/1.0",
 		ExpectedSize:   expectedSize,
 		ExpectedSHA256: expectedSHA,
+		MaxBytes:       m.downloadMaxBytes(expectedSize),
 		FileMode:       0o644,
 		OnProgress:     m.setInstallProgress,
 	})
@@ -897,7 +949,21 @@ func (m *LocalLlamaManager) AcquireEndpoint(ctx context.Context, modelID string)
 	return ep, m.makeReleaseFunc(gen), nil
 }
 
+func (m *LocalLlamaManager) isClosed() bool {
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	return closed
+}
+
 func (m *LocalLlamaManager) waitForHealth(ctx context.Context, baseURL string, done <-chan struct{}, timeout time.Duration) error {
+	healthCtx, healthCancel := context.WithCancel(ctx)
+	defer healthCancel()
+	if m.closeCtx != nil {
+		stopWatch := context.AfterFunc(m.closeCtx, healthCancel)
+		defer stopWatch()
+	}
+
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{Timeout: 2 * time.Second}
 	healthURL := baseURL + "/health"
@@ -905,7 +971,13 @@ func (m *LocalLlamaManager) waitForHealth(ctx context.Context, baseURL string, d
 	defer ticker.Stop()
 
 	for {
-		reqCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		if m.isClosed() {
+			return errors.New("local embedding manager closed")
+		}
+		if err := healthCtx.Err(); err != nil {
+			return err
+		}
+		reqCtx, cancel := context.WithTimeout(healthCtx, 1500*time.Millisecond)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, healthURL, nil)
 		if err == nil {
 			resp, reqErr := client.Do(req)
@@ -923,8 +995,11 @@ func (m *LocalLlamaManager) waitForHealth(ctx context.Context, baseURL string, d
 		select {
 		case <-done:
 			return errors.New("process exited before health check passed")
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-healthCtx.Done():
+			if m.isClosed() {
+				return errors.New("local embedding manager closed")
+			}
+			return healthCtx.Err()
 		case <-ticker.C:
 			if time.Now().After(deadline) {
 				return errors.New("health check timed out")
@@ -1059,7 +1134,7 @@ func (m *LocalLlamaManager) stopServerLocked() bool {
 	return true
 }
 
-// Close cancels any active download and terminates any running llama-server child process.
+// Close cancels any active download or startup wait and terminates any running llama-server child process.
 func (m *LocalLlamaManager) Close() {
 	if m == nil {
 		return
@@ -1067,7 +1142,11 @@ func (m *LocalLlamaManager) Close() {
 	m.mu.Lock()
 	m.closed = true
 	cancel := m.installCancel
+	closeCancel := m.closeCancel
 	m.mu.Unlock()
+	if closeCancel != nil {
+		closeCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -1079,7 +1158,13 @@ func killProcess(cmd *exec.Cmd, done <-chan struct{}) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		if done != nil {
+			<-done
+		}
+		return
+	}
 	if done == nil {
 		return
 	}

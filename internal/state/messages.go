@@ -57,6 +57,8 @@ type ChatMessage struct {
 	ContextTokens    int                    `json:"contextTokens,omitempty"`
 	CacheHitRate     *float64               `json:"cacheHitRate,omitempty"`
 	Rotation         *ContextRotationRecord `json:"rotation,omitempty"`
+	ClientMsgID      string                 `json:"clientMsgId,omitempty"`
+	OriginHost       string                 `json:"originHost,omitempty"`
 	CreatedAt        string                 `json:"createdAt"`
 }
 
@@ -82,10 +84,10 @@ func (s *MessageStore) fileFor(botID string) string {
 func (s *MessageStore) Append(msg ChatMessage) (ChatMessage, error) {
 	if msg.ID == "" {
 		n := s.seq.Add(1)
-		msg.ID = fmt.Sprintf("msg_%d_%d", time.Now().UnixMilli(), n)
+		msg.ID = fmt.Sprintf("msg_%d_%d_%s", time.Now().UTC().UnixMilli(), n, randomIDSuffix(4))
 	}
 	if msg.CreatedAt == "" {
-		msg.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		msg.CreatedAt = formatFixedUTC(time.Now())
 	}
 
 	line, err := json.Marshal(msg)

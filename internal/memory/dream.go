@@ -219,6 +219,7 @@ func (s *Store) ApplyDreamPlan(ctx context.Context, scope, botID string, plan *D
 
 	res := &DreamApplyResult{}
 	var diaryOps []string
+	existingFPs := s.loadActiveDreamFingerprints(ctx)
 
 	for _, op := range plan.Operations {
 		act := strings.ToUpper(strings.TrimSpace(op.Action))
@@ -283,6 +284,11 @@ func (s *Store) ApplyDreamPlan(ctx context.Context, scope, botID string, plan *D
 				res.Warnings = append(res.Warnings, fmt.Sprintf("blocked ADD %q: matches dismissed memory", title))
 				continue
 			}
+			fp := Fingerprint(opScope, opBotID, title, op.Text)
+			if existingFPs[fp] {
+				res.Skipped++
+				continue
+			}
 			status := dreamNewItemStatus(opScope, op.Confidence)
 			conf := op.Confidence
 			if conf <= 0 {
@@ -307,6 +313,7 @@ func (s *Store) ApplyDreamPlan(ctx context.Context, scope, botID string, plan *D
 				res.Warnings = append(res.Warnings, fmt.Sprintf("ADD failed: %v", saveErr))
 				continue
 			}
+			existingFPs[fp] = true
 			res.Added++
 			diaryOps = append(diaryOps, fmt.Sprintf("- ADD `%s` (%s/%s, status=%s): %s", saved.Item.ID, opScope, saved.Item.Kind, saved.Item.Status, saved.Item.Title))
 
@@ -421,15 +428,17 @@ func (s *Store) ApplyDreamPlan(ctx context.Context, scope, botID string, plan *D
 				res.Warnings = append(res.Warnings, fmt.Sprintf("SUPERSEDE %s create failed: %v", targetID, saveErr))
 				continue
 			}
-			supStatus := StatusSuperseded
-			supBy := created.Item.ID
-			validUntil := now.Format(time.RFC3339)
-			if _, pErr := s.Patch(ctx, targetID, PatchReq{
-				Status:       &supStatus,
-				SupersededBy: &supBy,
-				ValidUntil:   &validUntil,
-			}); pErr != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("SUPERSEDE %s mark old failed: %v", targetID, pErr))
+			if created.Item.Status == StatusActive {
+				supStatus := StatusSuperseded
+				supBy := created.Item.ID
+				validUntil := now.Format(time.RFC3339)
+				if _, pErr := s.Patch(ctx, targetID, PatchReq{
+					Status:       &supStatus,
+					SupersededBy: &supBy,
+					ValidUntil:   &validUntil,
+				}); pErr != nil {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("SUPERSEDE %s mark old failed: %v", targetID, pErr))
+				}
 			}
 			res.Superseded++
 			diaryOps = append(diaryOps, fmt.Sprintf("- SUPERSEDE `%s` -> `%s`: %s", targetID, created.Item.ID, created.Item.Title))
@@ -481,4 +490,27 @@ func (s *Store) ApplyDreamPlan(ctx context.Context, scope, botID string, plan *D
 	}
 	res.DiaryPath = diaryPath
 	return res, nil
+}
+
+func (s *Store) loadActiveDreamFingerprints(ctx context.Context) map[string]bool {
+	fps := map[string]bool{}
+	if s.db == nil {
+		return fps
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT scope, bot_id, title, body
+		FROM memory_docs
+		WHERE doc_type = ? AND status IN (?, ?)
+	`, DocTypeItem, StatusActive, StatusCandidate)
+	if err != nil {
+		return fps
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sc, bid, title, body string
+		if rows.Scan(&sc, &bid, &title, &body) == nil {
+			fps[Fingerprint(sc, bid, title, body)] = true
+		}
+	}
+	return fps
 }

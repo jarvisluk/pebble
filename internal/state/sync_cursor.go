@@ -2,6 +2,7 @@ package state
 
 import (
 	"database/sql"
+	"sort"
 	"strings"
 )
 
@@ -23,7 +24,55 @@ type SyncMessageRow struct {
 	CostUSD      float64 `json:"costUsd,omitempty"`
 	InputTokens  int     `json:"inputTokens,omitempty"`
 	OutputTokens int     `json:"outputTokens,omitempty"`
+	ClientMsgID  string  `json:"clientMsgId,omitempty"`
+	OriginHost   string  `json:"originHost,omitempty"`
 	CreatedAt    string  `json:"createdAt"`
+}
+
+// FormatRoutineRunCursor builds a composite (started_at, id) sync cursor using fixed-width UTC timestamps.
+func FormatRoutineRunCursor(startedAt, id string) string {
+	ts := NormalizeTimestampUTC(startedAt)
+	id = strings.TrimSpace(id)
+	if ts == "" {
+		return ""
+	}
+	if id == "" {
+		return ts
+	}
+	return ts + "|" + id
+}
+
+// ParseRoutineRunCursor splits a composite "started_at|id" cursor (or legacy timestamp-only cursor)
+// into a normalized fixed-width UTC timestamp, optional id, and whether the cursor carried an id tie-breaker.
+func ParseRoutineRunCursor(cursor string) (startedAt string, id string, hasID bool) {
+	c := strings.TrimSpace(cursor)
+	if c == "" {
+		return "", "", false
+	}
+	if tsPart, idPart, ok := strings.Cut(c, "|"); ok {
+		return NormalizeTimestampUTC(tsPart), strings.TrimSpace(idPart), true
+	}
+	return NormalizeTimestampUTC(c), "", false
+}
+
+// CompareRoutineRunCursor compares two routine-run sync cursors chronologically (normalizing legacy
+// variable-width RFC3339Nano strings before comparing) and tie-breaking on id.
+func CompareRoutineRunCursor(a, b string) int {
+	tsA, idA, _ := ParseRoutineRunCursor(a)
+	tsB, idB, _ := ParseRoutineRunCursor(b)
+	if tsA != tsB {
+		if tsA < tsB {
+			return -1
+		}
+		return 1
+	}
+	if idA != idB {
+		if idA < idB {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }
 
 // SyncDelta carries cursor-based increments for messages and routine_runs.
@@ -69,7 +118,7 @@ func (s *Store) ExportMessagesSince(afterRowID int64, limit int) ([]SyncMessageR
 	rows, err := s.db.Query(`
 		SELECT id, msg_uid, session_id, bot_id, turn, role, sender, recipient,
 		       text, media_json, stage_json, tools_json, duration_ms, cost_usd,
-		       input_tokens, output_tokens, created_at
+		       input_tokens, output_tokens, client_msg_id, origin_host, created_at
 		FROM messages
 		WHERE id > ?
 		ORDER BY id ASC
@@ -87,7 +136,8 @@ func (s *Store) ExportMessagesSince(afterRowID int64, limit int) ([]SyncMessageR
 		if err := rows.Scan(
 			&r.RowID, &r.MsgUID, &r.SessionID, &r.BotID, &r.Turn, &r.Role,
 			&r.Sender, &r.Recipient, &r.Text, &r.MediaJSON, &r.StageJSON, &r.ToolsJSON,
-			&r.DurationMs, &r.CostUSD, &r.InputTokens, &r.OutputTokens, &r.CreatedAt,
+			&r.DurationMs, &r.CostUSD, &r.InputTokens, &r.OutputTokens,
+			&r.ClientMsgID, &r.OriginHost, &r.CreatedAt,
 		); err != nil {
 			return nil, afterRowID, err
 		}
@@ -114,8 +164,8 @@ func (s *Store) ImportMessages(rows []SyncMessageRow) (int, error) {
 		INSERT OR IGNORE INTO messages(
 			msg_uid, session_id, bot_id, turn, role, sender, recipient,
 			text, media_json, stage_json, tools_json, duration_ms, cost_usd,
-			input_tokens, output_tokens, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			input_tokens, output_tokens, client_msg_id, origin_host, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return 0, err
@@ -139,7 +189,7 @@ func (s *Store) ImportMessages(rows []SyncMessageRow) (int, error) {
 		res, err := stmt.Exec(
 			uid, r.SessionID, r.BotID, r.Turn, r.Role, r.Sender, r.Recipient,
 			r.Text, mediaJSON, r.StageJSON, toolsJSON, r.DurationMs, r.CostUSD,
-			r.InputTokens, r.OutputTokens, r.CreatedAt,
+			r.InputTokens, r.OutputTokens, r.ClientMsgID, r.OriginHost, r.CreatedAt,
 		)
 		if err != nil {
 			return 0, err
@@ -154,39 +204,124 @@ func (s *Store) ImportMessages(rows []SyncMessageRow) (int, error) {
 	return inserted, nil
 }
 
-// ExportRoutineRunsSince returns up to limit routine runs with started_at > afterStartedAt.
-func (s *Store) ExportRoutineRunsSince(afterStartedAt string, limit int) ([]RoutineRun, string, error) {
+// ExportRoutineRunsSince returns up to limit routine runs strictly after afterCursor,
+// ordered ascending by canonical fixed-width UTC (started_at, id).
+// Accepts both composite "started_at|id" cursors and legacy variable-width RFC3339Nano cursors,
+// and safely normalizes any legacy variable-width rows still present in SQLite.
+func (s *Store) ExportRoutineRunsSince(afterCursor string, limit int) ([]RoutineRun, string, error) {
 	if s == nil || s.db == nil {
-		return nil, afterStartedAt, nil
+		return nil, afterCursor, nil
 	}
 	if limit <= 0 || limit > 1000 {
 		limit = 500
 	}
-	rows, err := s.db.Query(`
-		SELECT `+routineRunSelectCols+`
-		FROM routine_runs
-		WHERE started_at > ?
-		ORDER BY started_at ASC
-		LIMIT ?
-	`, afterStartedAt, limit)
+	afterTS, afterID, hasID := ParseRoutineRunCursor(afterCursor)
+
+	var legacyMarker int
+	hasLegacyRows := s.db.QueryRow(
+		`SELECT 1 FROM routine_runs WHERE LENGTH(started_at) != ? LIMIT 1`,
+		len(FixedWidthUTCFormat),
+	).Scan(&legacyMarker) == nil
+
+	if hasLegacyRows {
+		rows, err := s.db.Query(`SELECT ` + routineRunSelectCols + ` FROM routine_runs`)
+		if err != nil {
+			return nil, afterCursor, err
+		}
+		defer rows.Close()
+
+		var all []RoutineRun
+		for rows.Next() {
+			r, err := scanRoutineRunRow(rows)
+			if err != nil {
+				return nil, afterCursor, err
+			}
+			r.StartedAt = NormalizeTimestampUTC(r.StartedAt)
+			r.FinishedAt = NormalizeTimestampUTC(r.FinishedAt)
+			if afterTS != "" {
+				if hasID {
+					if r.StartedAt < afterTS || (r.StartedAt == afterTS && r.ID <= afterID) {
+						continue
+					}
+				} else if r.StartedAt <= afterTS {
+					continue
+				}
+			}
+			all = append(all, r)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, afterCursor, err
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].StartedAt != all[j].StartedAt {
+				return all[i].StartedAt < all[j].StartedAt
+			}
+			return all[i].ID < all[j].ID
+		})
+		if len(all) > limit {
+			all = all[:limit]
+		}
+		next := afterCursor
+		if len(all) > 0 {
+			last := all[len(all)-1]
+			next = FormatRoutineRunCursor(last.StartedAt, last.ID)
+		}
+		return all, next, nil
+	}
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	switch {
+	case afterTS == "":
+		rows, err = s.db.Query(`
+			SELECT `+routineRunSelectCols+`
+			FROM routine_runs
+			ORDER BY started_at ASC, id ASC
+			LIMIT ?
+		`, limit)
+	case hasID:
+		rows, err = s.db.Query(`
+			SELECT `+routineRunSelectCols+`
+			FROM routine_runs
+			WHERE started_at > ? OR (started_at = ? AND id > ?)
+			ORDER BY started_at ASC, id ASC
+			LIMIT ?
+		`, afterTS, afterTS, afterID, limit)
+	default:
+		rows, err = s.db.Query(`
+			SELECT `+routineRunSelectCols+`
+			FROM routine_runs
+			WHERE started_at > ?
+			ORDER BY started_at ASC, id ASC
+			LIMIT ?
+		`, afterTS, limit)
+	}
 	if err != nil {
-		return nil, afterStartedAt, err
+		return nil, afterCursor, err
 	}
 	defer rows.Close()
 
 	var out []RoutineRun
-	next := afterStartedAt
+	next := afterCursor
 	for rows.Next() {
 		r, err := scanRoutineRunRow(rows)
 		if err != nil {
-			return nil, afterStartedAt, err
+			return nil, afterCursor, err
 		}
-		if r.StartedAt > next {
-			next = r.StartedAt
-		}
+		r.StartedAt = NormalizeTimestampUTC(r.StartedAt)
+		r.FinishedAt = NormalizeTimestampUTC(r.FinishedAt)
 		out = append(out, r)
 	}
-	return out, next, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, afterCursor, err
+	}
+	if len(out) > 0 {
+		last := out[len(out)-1]
+		next = FormatRoutineRunCursor(last.StartedAt, last.ID)
+	}
+	return out, next, nil
 }
 
 // ImportRoutineRuns idempotently inserts synced routine runs, deduplicating by
@@ -232,7 +367,7 @@ func (s *Store) ImportRoutineRuns(runs []RoutineRun) (int, error) {
 		res, err := insStmt.Exec(
 			r.ID, r.BotID, r.RoutineID, r.RoutineName, r.Trigger, r.Status, r.Delivery, r.Model,
 			r.Output, r.Error, r.DurationMs, r.CostUSD, r.InputTokens, r.OutputTokens,
-			r.StartedAt, r.FinishedAt, r.InjectedAt, r.SlotKey,
+			NormalizeTimestampUTC(r.StartedAt), NormalizeTimestampUTC(r.FinishedAt), r.InjectedAt, r.SlotKey,
 		)
 		if err != nil {
 			return 0, err
@@ -247,17 +382,17 @@ func (s *Store) ImportRoutineRuns(runs []RoutineRun) (int, error) {
 	return inserted, nil
 }
 
-// HasRoutineSlotKey reports whether a routine run with slotKey already exists.
+// HasRoutineSlotKey reports whether a non-cancelled routine run or task with slotKey already exists.
 func (s *Store) HasRoutineSlotKey(slotKey string) bool {
 	if s == nil || s.db == nil || strings.TrimSpace(slotKey) == "" {
 		return false
 	}
 	sk := strings.TrimSpace(slotKey)
 	var dummy int
-	if err := s.db.QueryRow(`SELECT 1 FROM routine_runs WHERE slot_key = ? LIMIT 1`, sk).Scan(&dummy); err == nil {
+	if err := s.db.QueryRow(`SELECT 1 FROM routine_runs WHERE slot_key = ? AND status != 'cancelled' LIMIT 1`, sk).Scan(&dummy); err == nil {
 		return true
 	}
-	return s.db.QueryRow(`SELECT 1 FROM bot_tasks WHERE slot_key = ? LIMIT 1`, sk).Scan(&dummy) == nil
+	return s.db.QueryRow(`SELECT 1 FROM bot_tasks WHERE slot_key = ? AND status != 'cancelled' LIMIT 1`, sk).Scan(&dummy) == nil
 }
 
 // RecentMessagesForHandoff returns up to limit recent user/assistant messages for botID in chronological order.
@@ -271,7 +406,7 @@ func (s *Store) RecentMessagesForHandoff(botID string, limit int) ([]SyncMessage
 	rows, err := s.db.Query(`
 		SELECT id, msg_uid, session_id, bot_id, turn, role, sender, recipient,
 		       text, media_json, tools_json, duration_ms, cost_usd,
-		       input_tokens, output_tokens, created_at
+		       input_tokens, output_tokens, client_msg_id, origin_host, created_at
 		FROM messages
 		WHERE bot_id = ? AND role IN ('user', 'assistant', 'agent_reply') AND text != ''
 		ORDER BY id DESC
@@ -288,7 +423,8 @@ func (s *Store) RecentMessagesForHandoff(botID string, limit int) ([]SyncMessage
 		if err := rows.Scan(
 			&r.RowID, &r.MsgUID, &r.SessionID, &r.BotID, &r.Turn, &r.Role,
 			&r.Sender, &r.Recipient, &r.Text, &r.MediaJSON, &r.ToolsJSON,
-			&r.DurationMs, &r.CostUSD, &r.InputTokens, &r.OutputTokens, &r.CreatedAt,
+			&r.DurationMs, &r.CostUSD, &r.InputTokens, &r.OutputTokens,
+			&r.ClientMsgID, &r.OriginHost, &r.CreatedAt,
 		); err != nil {
 			return nil, err
 		}

@@ -37,11 +37,26 @@ func (s *Store) UpsertPushDevice(d PushDevice) error {
 		env = "production"
 	}
 	bundleID := strings.TrimSpace(d.BundleID)
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatFixedUTC(time.Now())
 
-	existing, ok, err := s.GetPushDevice(id)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRow(`
+		SELECT device_id, platform, env, bundle_id, push_token,
+		       live_activity_start_token, activity_tokens_json, enabled, updated_at
+		FROM push_devices
+		WHERE device_id = ?
+	`, id)
+	existing, scanErr := scanPushDevice(row)
+	ok := true
+	if errors.Is(scanErr, sql.ErrNoRows) {
+		ok = false
+	} else if scanErr != nil {
+		return scanErr
 	}
 
 	tokens := make(map[string]string)
@@ -84,7 +99,7 @@ func (s *Store) UpsertPushDevice(d PushDevice) error {
 		enabledInt = 1
 	}
 
-	_, err = s.db.Exec(`
+	if _, err := tx.Exec(`
 		INSERT INTO push_devices(
 			device_id, platform, env, bundle_id, push_token,
 			live_activity_start_token, activity_tokens_json, enabled, updated_at
@@ -98,8 +113,10 @@ func (s *Store) UpsertPushDevice(d PushDevice) error {
 			activity_tokens_json = excluded.activity_tokens_json,
 			enabled = excluded.enabled,
 			updated_at = excluded.updated_at
-	`, id, platform, env, bundleID, pushToken, startToken, string(tokensJSON), enabledInt, now)
-	return err
+	`, id, platform, env, bundleID, pushToken, startToken, string(tokensJSON), enabledInt, now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) GetPushDevice(deviceID string) (PushDevice, bool, error) {
@@ -131,12 +148,24 @@ func (s *Store) SetPushActivityToken(deviceID, activityKey, token string) error 
 	if id == "" || key == "" {
 		return errors.New("deviceId and activityKey are required")
 	}
-	d, ok, err := s.GetPushDevice(id)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	if !ok {
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRow(`
+		SELECT device_id, platform, env, bundle_id, push_token,
+		       live_activity_start_token, activity_tokens_json, enabled, updated_at
+		FROM push_devices
+		WHERE device_id = ?
+	`, id)
+	d, err := scanPushDevice(row)
+	if errors.Is(err, sql.ErrNoRows) {
 		return errors.New("push device not found")
+	}
+	if err != nil {
+		return err
 	}
 	if d.ActivityTokens == nil {
 		d.ActivityTokens = make(map[string]string)
@@ -151,11 +180,13 @@ func (s *Store) SetPushActivityToken(deviceID, activityKey, token string) error 
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = s.db.Exec(`
+	now := formatFixedUTC(time.Now())
+	if _, err := tx.Exec(`
 		UPDATE push_devices SET activity_tokens_json = ?, updated_at = ? WHERE device_id = ?
-	`, string(raw), now, id)
-	return err
+	`, string(raw), now, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) DeletePushDevice(deviceID string) error {
@@ -201,7 +232,7 @@ func (s *Store) ClearInvalidPushToken(deviceID, field, activityKey string) error
 	if id == "" {
 		return nil
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatFixedUTC(time.Now())
 	switch field {
 	case "push":
 		_, err := s.db.Exec(`UPDATE push_devices SET push_token = '', updated_at = ? WHERE device_id = ?`, now, id)

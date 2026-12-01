@@ -131,9 +131,13 @@ func (s *Store) UpdateConfig(cfg Config) {
 	if s == nil {
 		return
 	}
-	s.cfgMu.RLock()
+	s.cfgMu.Lock()
 	localMgr := s.localLlama
-	s.cfgMu.RUnlock()
+	cfg.LocalEmbedDir = s.cfg.LocalEmbedDir
+	nextClient := buildStoreEmbedClient(localMgr, cfg.Semantic)
+	s.cfg = cfg
+	s.embedClient = nextClient
+	s.cfgMu.Unlock()
 
 	if localMgr != nil {
 		activeLocal := ""
@@ -145,13 +149,6 @@ func (s *Store) UpdateConfig(cfg Config) {
 			localMgr.StopServer()
 		}
 	}
-
-	nextClient := buildStoreEmbedClient(localMgr, cfg.Semantic)
-	s.cfgMu.Lock()
-	cfg.LocalEmbedDir = s.cfg.LocalEmbedDir
-	s.cfg = cfg
-	s.embedClient = nextClient
-	s.cfgMu.Unlock()
 	if s.magpieCache != nil {
 		s.magpieCache.invalidate()
 	}

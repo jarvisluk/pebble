@@ -318,6 +318,7 @@ func (s *Store) RecordTurnDetail(sessionID string, upd TurnRecordUpdate) (Sessio
 	existing.LastCacheReadTokens = nextCacheRead
 	existing.LastCacheWriteTokens = nextCacheWrite
 	existing.LastContextTokens = nextContext
+	existing.LastContextWindowTokens = nextContextWindow
 	existing.LastCacheTouchAt = nextCacheTouchAt
 	return existing, nil
 }
@@ -386,7 +387,7 @@ func (s *Store) ArchiveSessionByID(sessionID, status, lastError, handoffNote str
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	row := tx.QueryRow(`SELECT `+sessionSelectCols+` FROM sessions WHERE id = ? LIMIT 1`, sessionID)
+	row := tx.QueryRow(`SELECT `+sessionSelectCols+` FROM sessions WHERE id = ? AND status = 'active' LIMIT 1`, sessionID)
 	prev, err := scanSessionRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionRecord{}, false, nil
@@ -400,7 +401,7 @@ func (s *Store) ArchiveSessionByID(sessionID, status, lastError, handoffNote str
 		SET status = ?, last_error = CASE WHEN ? != '' THEN ? ELSE last_error END,
 		    handoff_note = CASE WHEN ? != '' THEN ? ELSE handoff_note END,
 		    ended_at = ?
-		WHERE id = ?
+		WHERE id = ? AND status = 'active'
 	`, status, lastError, lastError, handoffNote, handoffNote, now, prev.ID); err != nil {
 		return SessionRecord{}, false, err
 	}

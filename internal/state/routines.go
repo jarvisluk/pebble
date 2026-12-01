@@ -39,14 +39,18 @@ func scanRoutineRunRow(scanner interface{ Scan(...any) error }) (RoutineRun, err
 
 func (s *Store) RecordRoutineRun(run RoutineRun) (RoutineRun, error) {
 	if run.ID == "" {
-		run.ID = fmt.Sprintf("run_%d_%d", time.Now().UTC().UnixMilli(), s.seq.Add(1))
+		run.ID = fmt.Sprintf("run_%d_%d_%s", time.Now().UTC().UnixMilli(), s.seq.Add(1), randomIDSuffix(4))
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatFixedUTC(time.Now())
 	if run.StartedAt == "" {
 		run.StartedAt = now
+	} else {
+		run.StartedAt = NormalizeTimestampUTC(run.StartedAt)
 	}
 	if run.FinishedAt == "" {
 		run.FinishedAt = now
+	} else {
+		run.FinishedAt = NormalizeTimestampUTC(run.FinishedAt)
 	}
 	if run.Trigger == "" {
 		run.Trigger = "schedule"
@@ -127,8 +131,11 @@ func (s *Store) HasDailyRunOnDate(botID, routineID, localDate string) bool {
 		SELECT started_at
 		FROM routine_runs
 		WHERE bot_id = ? AND routine_id = ? AND trigger = 'schedule'
+		  AND status != 'cancelled'
+		  AND slot_key NOT LIKE '%:interval:%'
+		  AND slot_key NOT LIKE '%:cron:%'
 		ORDER BY started_at DESC, rowid DESC
-		LIMIT 10
+		LIMIT 20
 	`, botID, routineID)
 	if err != nil {
 		return false
@@ -196,25 +203,39 @@ func (s *Store) MarkReceiptsInjected(ids []string) error {
 		args = append(args, id)
 	}
 	inClause := strings.Join(placeholders, ",")
-	if _, err := s.db.Exec(`UPDATE routine_runs SET injected_at = ? WHERE injected_at = '' AND id IN (`+inClause+`)`, args...); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`UPDATE bot_tasks SET injected_at = ? WHERE injected_at = '' AND id IN (`+inClause+`)`, args...)
-	return err
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`UPDATE routine_runs SET injected_at = ? WHERE injected_at = '' AND id IN (`+inClause+`)`, args...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE bot_tasks SET injected_at = ? WHERE injected_at = '' AND id IN (`+inClause+`)`, args...); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) DismissPendingReceipts(botID string) error {
-	if _, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`
 		UPDATE routine_runs
 		SET injected_at = 'dismissed'
 		WHERE bot_id = ? AND delivery = 'receipt' AND status = 'ok' AND injected_at = ''
 	`, botID); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`
+	if _, err := tx.Exec(`
 		UPDATE bot_tasks
 		SET injected_at = 'dismissed'
 		WHERE bot_id = ? AND delivery = 'receipt' AND status = 'completed' AND injected_at = ''
-	`, botID)
-	return err
+	`, botID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

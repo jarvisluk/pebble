@@ -93,34 +93,34 @@ func (s *Scheduler) runDreamJob(ctx context.Context, dj *dreamScheduledJob, next
 		}
 		dj.setNext(next)
 
-		wait := time.Until(next)
-		if wait < 0 {
-			wait = 0
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		firedAt, ok := sleepUntilScheduled(ctx, next, s.currentTime)
+		if !ok {
 			return
-		case firedAt := <-timer.C:
-			lastDailyDate = firedAt.In(time.Local).Format("2006-01-02")
-			scheduledAt := next
-			s.wg.Add(1)
-			go func(schedAt time.Time) {
-				defer s.wg.Done()
-				if _, err := s.executeMemoryDream(ctx, schedAt); err != nil && !errors.Is(err, ErrRoutineAlreadyRunning) && !errors.Is(err, hub.ErrHubDraining) && ctx.Err() == nil {
-					log.Printf("[scheduler] memory dream failed: %v", err)
-				}
-			}(scheduledAt)
-
-			now := s.currentTime()
-			curDay := now.In(time.Local).Format("2006-01-02")
-			ranToday := lastDailyDate == curDay || s.hub.HasDailyRunOnDate(memoryDreamBotID, memoryDreamRoutineID, curDay)
-			if ranToday {
-				lastDailyDate = curDay
-			}
-			next = nextDailyTime(now, dj.dailyAt, ranToday)
 		}
+		advanceBase := firedAt
+		if advanceBase.Before(next) {
+			advanceBase = next
+		}
+		lastDailyDate = advanceBase.In(time.Local).Format("2006-01-02")
+		scheduledAt := next
+		s.wg.Add(1)
+		go func(schedAt time.Time) {
+			defer s.wg.Done()
+			if _, err := s.executeMemoryDream(ctx, schedAt); err != nil && !errors.Is(err, ErrRoutineAlreadyRunning) && !errors.Is(err, hub.ErrHubDraining) && ctx.Err() == nil {
+				log.Printf("[scheduler] memory dream failed: %v", err)
+			}
+		}(scheduledAt)
+
+		now := s.currentTime()
+		if now.Before(advanceBase) {
+			now = advanceBase
+		}
+		curDay := now.In(time.Local).Format("2006-01-02")
+		ranToday := lastDailyDate == curDay || s.hub.HasDailyRunOnDate(memoryDreamBotID, memoryDreamRoutineID, curDay)
+		if ranToday {
+			lastDailyDate = curDay
+		}
+		next = nextDailyTime(now, dj.dailyAt, ranToday)
 	}
 }
 
@@ -142,7 +142,7 @@ func (s *Scheduler) executeMemoryDream(ctx context.Context, scheduledAt time.Tim
 	if slotAt.IsZero() {
 		slotAt = s.currentTime()
 	}
-	slotKey := fmt.Sprintf("%s:%s:%s", memoryDreamBotID, memoryDreamRoutineID, slotAt.UTC().Format("2006-01-02T15:04"))
+	slotKey := fmt.Sprintf("%s:%s:daily:%s", memoryDreamBotID, memoryDreamRoutineID, slotAt.UTC().Format("2006-01-02T15:04"))
 	dreamSched := config.ScheduleConfig{
 		ID:             memoryDreamRoutineID,
 		Name:           "Memory Dream",
@@ -169,9 +169,13 @@ func (s *Scheduler) executeMemoryDream(ctx context.Context, scheduledAt time.Tim
 	}
 	status := "ok"
 	errStr := ""
+	recSlotKey := slotKey
 	if err != nil {
 		status = "error"
 		errStr = err.Error()
+		if isCancelledError(ctx, err) {
+			recSlotKey = ""
+		}
 	} else if len(errMsgs) > 0 {
 		status = "error"
 		errStr = strings.Join(errMsgs, "; ")
@@ -187,9 +191,9 @@ func (s *Scheduler) executeMemoryDream(ctx context.Context, scheduledAt time.Tim
 		Output:      strings.Join(summaries, "\n"),
 		Error:       errStr,
 		DurationMs:  finished.Sub(started).Milliseconds(),
-		StartedAt:   started.UTC().Format(time.RFC3339Nano),
-		FinishedAt:  finished.UTC().Format(time.RFC3339Nano),
-		SlotKey:     slotKey,
+		StartedAt:   started.UTC().Format(state.FixedWidthUTCFormat),
+		FinishedAt:  finished.UTC().Format(state.FixedWidthUTCFormat),
+		SlotKey:     recSlotKey,
 	})
 	return true, err
 }

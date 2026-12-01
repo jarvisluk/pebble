@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -46,12 +47,26 @@ func ReadConflictDetail(projectRoot string, c state.SyncConflict, includePreview
 		if !includePreview {
 			return "", size, mtime
 		}
-		raw, err := os.ReadFile(abs)
+		f, err := os.Open(abs)
 		if err != nil {
 			return "", size, mtime
 		}
-		if len(raw) > maxConflictPreviewBytes {
-			raw = raw[:maxConflictPreviewBytes]
+		raw, err := io.ReadAll(io.LimitReader(f, maxConflictPreviewBytes))
+		_ = f.Close()
+		if err != nil {
+			return "", size, mtime
+		}
+		if size > int64(len(raw)) {
+			// Trim an incomplete multi-byte UTF-8 rune split across the preview byte boundary.
+			for trim := 1; trim <= 3 && trim <= len(raw); trim++ {
+				tail := raw[len(raw)-trim:]
+				if utf8.RuneStart(tail[0]) {
+					if !utf8.FullRune(tail) {
+						raw = raw[:len(raw)-trim]
+					}
+					break
+				}
+			}
 		}
 		if utf8.Valid(raw) {
 			preview = string(raw)

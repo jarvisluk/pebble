@@ -20,10 +20,7 @@ func (s *Store) ListSessions(opts SessionListOptions) ([]SessionSummary, error) 
 	var args []any
 
 	if !opts.IncludeActive {
-		// Still include active sessions when specifically browsing unless caller filters;
-		// wait: default in ListSessions includes both active and archived unless IncludeActive is explicitly false?
-		// Actually users/bots may want to see archived + active (with status clearly labeled).
-		// Keep IncludeActive meaning "include active sessions too" if true, or let's include active by default!
+		where = append(where, "s.status != 'active'")
 	}
 
 	botFilter := strings.TrimSpace(opts.BotID)
@@ -72,17 +69,10 @@ func (s *Store) ListSessions(opts SessionListOptions) ([]SessionSummary, error) 
 		return out, rows.Err()
 	}
 
-	// Query mode: match session metadata (title/last_error/handoff_note) OR message text via FTS5 (with short-query LIKE fallback).
+	// Query mode: match session metadata (title/last_error/handoff_note) OR non-internal message text via FTS5 (with short-query LIKE fallback).
 	matchedMsgCond, msgArgs := s.messageTextCondition(query)
 	metaLike := "%" + escapeLike(strings.ToLower(query)) + "%"
 
-	var fullArgs []any
-	fullArgs = append(fullArgs, msgArgs...)
-	fullArgs = append(fullArgs, whereArgsForSubquery(where, args)...)
-	fullArgs = append(fullArgs, metaLike, metaLike, metaLike, limit)
-
-	// Build clean query avoiding CTE column aliasing pitfalls.
-	_ = fullArgs
 	var qArgs []any
 	qArgs = append(qArgs, args...)
 	qArgs = append(qArgs, metaLike, metaLike, metaLike)
@@ -99,7 +89,9 @@ func (s *Store) ListSessions(opts SessionListOptions) ([]SessionSummary, error) 
 		    OR LOWER(s.handoff_note) LIKE ? ESCAPE '\'
 		    OR EXISTS (
 		      SELECT 1 FROM messages m
-		      WHERE m.session_id = s.id AND ` + matchedMsgCond + `
+		      WHERE m.session_id = s.id
+		        AND m.role NOT IN ('internal', 'context_rotation')
+		        AND ` + matchedMsgCond + `
 		    )
 		  )
 		ORDER BY s.last_active_at DESC, s.rowid DESC
@@ -122,7 +114,9 @@ func (s *Store) ListSessions(opts SessionListOptions) ([]SessionSummary, error) 
 			    OR LOWER(s.handoff_note) LIKE ? ESCAPE '\'
 			    OR EXISTS (
 			      SELECT 1 FROM messages m
-			      WHERE m.session_id = s.id AND ` + matchedMsgCond + `
+			      WHERE m.session_id = s.id
+			        AND m.role NOT IN ('internal', 'context_rotation')
+			        AND ` + matchedMsgCond + `
 			    )
 			  )
 			ORDER BY s.last_active_at DESC, s.rowid DESC
@@ -157,10 +151,6 @@ func (s *Store) ListSessions(opts SessionListOptions) ([]SessionSummary, error) 
 	return out, nil
 }
 
-func whereArgsForSubquery(_ []string, args []any) []any {
-	return args
-}
-
 func prefixCols(cols, prefix string) string {
 	parts := strings.Split(cols, ",")
 	for i := range parts {
@@ -191,7 +181,9 @@ func (s *Store) sessionSnippets(sessionID, query string, max int) ([]SearchSnipp
 	rows, err := s.db.Query(`
 		SELECT m.msg_uid, m.turn, m.role, m.text, m.created_at
 		FROM messages m
-		WHERE m.session_id = ? AND `+cond+`
+		WHERE m.session_id = ?
+		  AND m.role NOT IN ('internal', 'context_rotation')
+		  AND `+cond+`
 		ORDER BY m.id DESC
 		LIMIT ?
 	`, args...)
@@ -200,7 +192,9 @@ func (s *Store) sessionSnippets(sessionID, query string, max int) ([]SearchSnipp
 		rows, err = s.db.Query(`
 			SELECT m.msg_uid, m.turn, m.role, m.text, m.created_at
 			FROM messages m
-			WHERE m.session_id = ? AND LOWER(m.text) LIKE ? ESCAPE '\'
+			WHERE m.session_id = ?
+			  AND m.role NOT IN ('internal', 'context_rotation')
+			  AND LOWER(m.text) LIKE ? ESCAPE '\'
 			ORDER BY m.id DESC
 			LIMIT ?
 		`, sessionID, like, max)
@@ -256,7 +250,8 @@ func (s *Store) RecallSession(opts RecallOptions) (*RecallResult, error) {
 		if !found {
 			sess = SessionRecord{ID: m.SessionID, BotID: m.BotID, Status: "unknown"}
 		}
-		if opts.BotID != "" && sess.BotID != "" && opts.BotID != sess.BotID {
+		botIDFilter := strings.TrimSpace(opts.BotID)
+		if botIDFilter != "" && botIDFilter != "*" && sess.BotID != "" && botIDFilter != sess.BotID {
 			return nil, fmt.Errorf("%w: message %q does not belong to bot %q", ErrSessionNotFound, msgID, opts.BotID)
 		}
 		return &RecallResult{
@@ -308,88 +303,172 @@ func (s *Store) RecallSession(opts RecallOptions) (*RecallResult, error) {
 		return nil, ErrSessionNotFound
 	}
 
-	rows, err := s.db.Query(`
-		SELECT `+messageSelectCols+`
-		FROM messages
-		WHERE session_id = ?
-		ORDER BY id ASC
-	`, sess.ID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	q := strings.TrimSpace(opts.Query)
+	var (
+		total       int
+		sliced      []ChatMessage
+		startOffset int
+		hasMore     bool
+	)
 
-	var all []ChatMessage
-	for rows.Next() {
-		m, err := scanMessageRow(rows)
+	if q == "" {
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_id = ?`, sess.ID).Scan(&total); err != nil {
+			return nil, err
+		}
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if opts.Offset > 0 || opts.Limit > 0 {
+			off := max(0, opts.Offset)
+			lim := opts.Limit
+			if lim <= 0 {
+				lim = 20
+			}
+			if lim > 100 {
+				lim = 100
+			}
+			if off < total {
+				rows, err = s.db.Query(`
+					SELECT `+messageSelectCols+`
+					FROM messages
+					WHERE session_id = ?
+					ORDER BY id ASC
+					LIMIT ? OFFSET ?
+				`, sess.ID, lim, off)
+				if err != nil {
+					return nil, err
+				}
+				startOffset = off
+				hasMore = off+lim < total
+			} else {
+				startOffset = total
+				sliced = []ChatMessage{}
+			}
+		} else {
+			tail := opts.Tail
+			if tail <= 0 {
+				tail = 20
+			}
+			if tail > 100 {
+				tail = 100
+			}
+			if total > tail {
+				startOffset = total - tail
+				hasMore = true
+			}
+			rows, err = s.db.Query(`
+				SELECT `+messageSelectCols+`
+				FROM (
+					SELECT `+messageSelectCols+`, id AS _row_id
+					FROM messages
+					WHERE session_id = ?
+					ORDER BY id DESC
+					LIMIT ?
+				) sub
+				ORDER BY _row_id ASC
+			`, sess.ID, tail)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if rows != nil {
+			defer rows.Close()
+			for rows.Next() {
+				m, err := scanMessageRow(rows)
+				if err != nil {
+					return nil, err
+				}
+				sliced = append(sliced, m)
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		// Stream session messages while keeping only matched rows and their immediate +/-1
+		// neighbors in memory so very large sessions do not allocate full message arrays.
+		rows, err := s.db.Query(`
+			SELECT `+messageSelectCols+`
+			FROM messages
+			WHERE session_id = ?
+			ORDER BY id ASC
+		`, sess.ID)
 		if err != nil {
 			return nil, err
 		}
-		all = append(all, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
+		defer rows.Close()
 
-	pool := all
-	if q := strings.TrimSpace(opts.Query); q != "" {
-		keep := make([]bool, len(all))
-		for i, m := range all {
+		var (
+			pool            []ChatMessage
+			prev            ChatMessage
+			hasPrev         bool
+			prevAdded       bool
+			includeNext     bool
+		)
+		for rows.Next() {
+			m, err := scanMessageRow(rows)
+			if err != nil {
+				return nil, err
+			}
 			matched := containsCaseInsensitive(m.Text, q)
 			if !matched && len(m.Tools) > 0 {
 				matched = containsCaseInsensitive(strings.Join(m.Tools, " "), q)
 			}
 			if matched {
-				for j := max(0, i-1); j <= min(len(all)-1, i+1); j++ {
-					keep[j] = true
+				if hasPrev && !prevAdded {
+					pool = append(pool, prev)
 				}
+				pool = append(pool, m)
+				prevAdded = true
+				includeNext = true
+			} else if includeNext {
+				pool = append(pool, m)
+				prevAdded = true
+				includeNext = false
+			} else {
+				prevAdded = false
 			}
+			prev = m
+			hasPrev = true
 		}
-		var filtered []ChatMessage
-		for i, m := range all {
-			if keep[i] {
-				filtered = append(filtered, m)
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+
+		total = len(pool)
+		if opts.Offset > 0 || opts.Limit > 0 {
+			off := max(0, opts.Offset)
+			lim := opts.Limit
+			if lim <= 0 {
+				lim = 20
 			}
-		}
-		pool = filtered
-	}
-
-	total := len(pool)
-	var sliced []ChatMessage
-	startOffset := 0
-	hasMore := false
-
-	if opts.Offset > 0 || opts.Limit > 0 {
-		off := max(0, opts.Offset)
-		lim := opts.Limit
-		if lim <= 0 {
-			lim = 20
-		}
-		if lim > 100 {
-			lim = 100
-		}
-		if off < total {
-			end := min(total, off+lim)
-			sliced = append(sliced, pool[off:end]...)
-			startOffset = off
-			hasMore = end < total
+			if lim > 100 {
+				lim = 100
+			}
+			if off < total {
+				end := min(total, off+lim)
+				sliced = append(sliced, pool[off:end]...)
+				startOffset = off
+				hasMore = end < total
+			} else {
+				startOffset = total
+				sliced = []ChatMessage{}
+			}
 		} else {
-			startOffset = total
-			sliced = []ChatMessage{}
+			tail := opts.Tail
+			if tail <= 0 {
+				tail = 20
+			}
+			if tail > 100 {
+				tail = 100
+			}
+			if total > tail {
+				startOffset = total - tail
+				hasMore = true
+			}
+			sliced = append(sliced, pool[startOffset:]...)
 		}
-	} else {
-		tail := opts.Tail
-		if tail <= 0 {
-			tail = 20
-		}
-		if tail > 100 {
-			tail = 100
-		}
-		if total > tail {
-			startOffset = total - tail
-			hasMore = true
-		}
-		sliced = append(sliced, pool[startOffset:]...)
 	}
 
 	for i := range sliced {

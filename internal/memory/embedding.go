@@ -333,8 +333,8 @@ func (s *Store) SyncEmbeddings(ctx context.Context) (int, error) {
 	s.embedInFlight.Store(true)
 	defer s.embedInFlight.Store(false)
 
-	_, embedClient := s.runtimeConfig()
-	if embedClient == nil || !embedClient.Ready() || s.db == nil {
+	initCfg, embedClient := s.runtimeConfig()
+	if !initCfg.Semantic.Enabled || embedClient == nil || !embedClient.Ready() || s.db == nil {
 		return 0, nil
 	}
 	model := embedClient.Model()
@@ -344,11 +344,19 @@ func (s *Store) SyncEmbeddings(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
+	isStillCurrent := func() bool {
+		liveCfg, liveClient := s.runtimeConfig()
+		return liveCfg.Semantic.Enabled && liveClient == embedClient && liveClient.Ready() && liveClient.Model() == model
+	}
+
 	embedded := 0
 	var lastErr error
 	for start := 0; start < len(pending); start += embeddingBatchSize {
 		if err := ctx.Err(); err != nil {
 			return embedded, err
+		}
+		if !isStillCurrent() {
+			return embedded, nil
 		}
 		end := start + embeddingBatchSize
 		if end > len(pending) {
@@ -366,6 +374,9 @@ func (s *Store) SyncEmbeddings(ctx context.Context) (int, error) {
 			if ctx.Err() != nil {
 				return embedded, ctx.Err()
 			}
+			if !isStillCurrent() {
+				return embedded, nil
+			}
 			if len(batch) == 1 {
 				return embedded, batchErr
 			}
@@ -377,10 +388,16 @@ func (s *Store) SyncEmbeddings(ctx context.Context) (int, error) {
 				if ctx.Err() != nil {
 					return embedded, ctx.Err()
 				}
+				if !isStillCurrent() {
+					return embedded, nil
+				}
 				single, sErr := embedClient.Embed(ctx, []string{inputs[i]})
 				if sErr != nil {
 					if ctx.Err() != nil {
 						return embedded, ctx.Err()
+					}
+					if !isStillCurrent() {
+						return embedded, nil
 					}
 					singleErr = sErr
 					continue
@@ -401,10 +418,13 @@ func (s *Store) SyncEmbeddings(ctx context.Context) (int, error) {
 			}
 		}
 
-		written, commitErr := s.commitEmbeddingBatch(ctx, model, batch, vecs)
+		written, commitErr := s.commitEmbeddingBatch(ctx, embedClient, model, batch, vecs)
 		embedded += written
 		if commitErr != nil {
 			return embedded, commitErr
+		}
+		if !isStillCurrent() {
+			return embedded, nil
 		}
 	}
 	return embedded, lastErr
@@ -441,12 +461,12 @@ func (s *Store) snapshotPendingEmbeddings(ctx context.Context, model string) ([]
 	return pending, rows.Err()
 }
 
-func (s *Store) commitEmbeddingBatch(ctx context.Context, model string, batch []pendingEmbedChunk, vecs [][]float32) (int, error) {
+func (s *Store) commitEmbeddingBatch(ctx context.Context, expectedClient *EmbeddingClient, model string, batch []pendingEmbedChunk, vecs [][]float32) (int, error) {
 	if len(batch) == 0 || len(vecs) == 0 {
 		return 0, nil
 	}
 	cfg, curClient := s.runtimeConfig()
-	if !cfg.Semantic.Enabled || curClient == nil || curClient.Model() != model {
+	if !cfg.Semantic.Enabled || curClient == nil || curClient != expectedClient || curClient.Model() != model {
 		return 0, nil
 	}
 

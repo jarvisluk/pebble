@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"database/sql"
 	"math"
 	"sort"
 	"strings"
@@ -146,13 +147,13 @@ func (s *Store) loadAccessCounts(ctx context.Context, cands map[string]*searchCa
 }
 
 func (s *Store) searchSessions(ctx context.Context, opts SearchOpts, query string, limit int) []Item {
-	if s.db == nil || limit <= 0 {
+	if s.db == nil || limit <= 0 || opts.Scope == ScopeGlobal {
 		return nil
 	}
-	where := []string{"m.text != ''"}
+	where := []string{"m.text != ''", "m.role NOT IN ('internal', 'context_rotation')"}
 	var args []any
 
-	if opts.Scope == ScopeBot && opts.BotID != "" && opts.BotID != "*" {
+	if opts.BotID != "" && opts.BotID != "*" {
 		where = append(where, "m.bot_id = ?")
 		args = append(args, opts.BotID)
 	}
@@ -165,22 +166,31 @@ func (s *Store) searchSessions(ctx context.Context, opts SearchOpts, query strin
 		where = append(where, "m.bot_id NOT IN ("+strings.Join(ph, ",")+")")
 	}
 
-	if triQ := buildTrigramMatchQuery(query); triQ != "" && !hasShortToken(query) {
-		where = append(where, `m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`)
-		args = append(args, triQ)
-	} else {
-		where = append(where, `LOWER(m.text) LIKE ? ESCAPE '\'`)
-		args = append(args, "%"+escapeLike(strings.ToLower(query))+"%")
+	runQuery := func(textCond string, textArg any) (*sql.Rows, error) {
+		w := append(append([]string(nil), where...), textCond)
+		a := append(append([]any(nil), args...), textArg, limit)
+		return s.db.QueryContext(ctx, `
+			SELECT m.msg_uid, m.session_id, m.bot_id, m.role, m.text, m.created_at
+			FROM messages m
+			WHERE `+strings.Join(w, " AND ")+`
+			ORDER BY m.id DESC
+			LIMIT ?
+		`, a...)
 	}
-	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT m.msg_uid, m.session_id, m.bot_id, m.role, m.text, m.created_at
-		FROM messages m
-		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY m.id DESC
-		LIMIT ?
-	`, args...)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	usedFTS := false
+	if triQ := buildTrigramMatchQuery(query); triQ != "" && !hasShortToken(query) {
+		usedFTS = true
+		rows, err = runQuery(`m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`, triQ)
+	}
+	if !usedFTS || err != nil {
+		like := "%" + escapeLike(strings.ToLower(query)) + "%"
+		rows, err = runQuery(`LOWER(m.text) LIKE ? ESCAPE '\'`, like)
+	}
 	if err != nil {
 		return nil
 	}
@@ -403,6 +413,12 @@ func buildDocFilterSQL(alias string, opts SearchOpts) ([]string, []any) {
 			if len(ph) > 0 {
 				where = append(where, alias+".status IN ("+strings.Join(ph, ",")+")")
 			}
+		}
+	}
+	if reqTags := NormalizeTags(opts.Tags); len(reqTags) > 0 {
+		for _, tag := range reqTags {
+			where = append(where, "EXISTS (SELECT 1 FROM json_each("+alias+".tags_json) je WHERE LOWER(LTRIM(TRIM(je.value), '#')) = ?)")
+			args = append(args, strings.ToLower(tag))
 		}
 	}
 	return where, args

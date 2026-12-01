@@ -100,7 +100,7 @@ func parseDiskDoc(meta diskFileMeta, raw, sum string) parsedDoc {
 		doc.sourceAuthor = AuthorDream
 	}
 
-	doc.chunks = chunkMarkdown(doc.docID, doc.body, bodyOffset)
+	doc.chunks = chunkMarkdownWithTitle(doc.docID, doc.title, doc.body, bodyOffset)
 	return doc
 }
 
@@ -313,6 +313,10 @@ func splitLongLine(line string, maxRunes int) []string {
 }
 
 func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
+	return chunkMarkdownWithTitle(docID, "", body, startLineOffset)
+}
+
+func chunkMarkdownWithTitle(docID, title, body string, startLineOffset int) []docChunk {
 	const maxChunkRunes = 800
 	if startLineOffset <= 0 {
 		startLineOffset = 1
@@ -321,7 +325,7 @@ func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
 	if trimmed == "" {
 		return []docChunk{{
 			chunkID: docID + "#0", chunkIndex: 0, startLine: startLineOffset, endLine: startLineOffset,
-			text: "", sha256: sha256Hex(nil),
+			text: "", sha256: sha256Hex([]byte(title)),
 		}}
 	}
 
@@ -347,7 +351,7 @@ func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
 			startLine:  curStart,
 			endLine:    endLine,
 			text:       text,
-			sha256:     sha256Hex([]byte(curHeading + "\n" + text)),
+			sha256:     sha256Hex([]byte(title + "\n" + curHeading + "\n" + text)),
 		})
 		buf = nil
 		curRunes = 0
@@ -409,7 +413,7 @@ func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
 	if len(chunks) == 0 {
 		chunks = append(chunks, docChunk{
 			chunkID: docID + "#0", chunkIndex: 0, startLine: startLineOffset,
-			endLine: startLineOffset + len(lines) - 1, text: trimmed, sha256: sha256Hex([]byte(trimmed)),
+			endLine: startLineOffset + len(lines) - 1, text: trimmed, sha256: sha256Hex([]byte(title + "\n\n" + trimmed)),
 		})
 	}
 	return chunks

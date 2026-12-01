@@ -74,7 +74,7 @@ func TestSchedulerDreamTimerSyncAndFailover(t *testing.T) {
 		t.Fatalf("expected standby Dream skipped while primary alive, got ran=%v err=%v", ran, err)
 	}
 
-	// Primary goes down; before timeout still skips; after failover timeout takes over.
+	// Primary goes down; first unreachable probe records start, <60s still skips, >=60s takes over.
 	setPrimaryAlive(false)
 	cur := advance(30 * time.Second)
 	ran, err = s.executeMemoryDream(ctx, cur)
@@ -83,6 +83,12 @@ func TestSchedulerDreamTimerSyncAndFailover(t *testing.T) {
 	}
 
 	cur = advance(40 * time.Second)
+	ran, err = s.executeMemoryDream(ctx, cur)
+	if err != nil || ran {
+		t.Fatalf("expected standby Dream still waiting at 40s < 60s, got ran=%v err=%v", ran, err)
+	}
+
+	cur = advance(25 * time.Second)
 	ran, err = s.executeMemoryDream(ctx, cur)
 	if err != nil || !ran {
 		t.Fatalf("expected standby Dream takeover after failover timeout, got ran=%v err=%v", ran, err)
