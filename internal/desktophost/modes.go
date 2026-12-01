@@ -102,9 +102,10 @@ func (h *Host) startLocked(p Prefs) (string, bool) {
 		err = errors.New("unknown mode")
 	}
 	if err != nil {
+		preempted := ctx.Err() != nil
 		cancel()
 		<-done
-		if ctx.Err() == nil {
+		if !preempted {
 			h.setStatusState("error", err.Error())
 		}
 		return "", false
