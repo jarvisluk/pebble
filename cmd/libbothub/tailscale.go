@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	tsOpMu sync.Mutex
-	tsMu   sync.Mutex
-	tsNode *tunnel.TailscaleNode
+	tsOpMu     sync.Mutex
+	tsMu       sync.Mutex
+	tsNode     *tunnel.TailscaleNode
+	tsStateDir string
 )
 
 func marshalTSState(st tunnel.TailscaleState) string {
@@ -48,20 +49,25 @@ func tailscaleStartJSON(stateDir, hostname, controlURL, authKey string) string {
 	defer tsOpMu.Unlock()
 
 	tsMu.Lock()
+	tsStateDir = stateDir
 	cur := tsNode
+	tsMu.Unlock()
+
 	if cur != nil {
 		opts := cur.Options()
-		st := cur.Status(context.Background(), false)
+		sctx, scancel := context.WithTimeout(context.Background(), 4*time.Second)
+		st := cur.Status(sctx, false)
+		scancel()
 		sameTarget := opts.StateDir == stateDir && opts.ControlURL == controlURL && (hostname == "" || opts.Hostname == hostname)
 		if sameTarget && authKey == "" && st.State != "error" && st.State != "disabled" {
-			tsMu.Unlock()
 			return marshalTSState(st)
 		}
-		tsNode = nil
+		tsMu.Lock()
+		if tsNode == cur {
+			tsNode = nil
+		}
 		tsMu.Unlock()
 		_ = cur.Close()
-	} else {
-		tsMu.Unlock()
 	}
 
 	node := tunnel.NewTailscaleNode(tunnel.TailscaleOptions{
@@ -76,6 +82,7 @@ func tailscaleStartJSON(stateDir, hostname, controlURL, authKey string) string {
 
 	tsMu.Lock()
 	tsNode = node
+	tsStateDir = stateDir
 	tsMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
@@ -105,13 +112,21 @@ func tailscaleLogoutJSON(stateDir string) string {
 	tsMu.Lock()
 	node := tsNode
 	tsNode = nil
+	dir := strings.TrimSpace(stateDir)
+	if dir == "" {
+		dir = tsStateDir
+	}
+	tsStateDir = ""
 	tsMu.Unlock()
 
 	if node != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = node.Logout(ctx)
 		cancel()
-	} else if dir := strings.TrimSpace(stateDir); dir != "" {
+		if dir != "" && dir != strings.TrimSpace(node.Options().StateDir) {
+			_ = os.RemoveAll(dir)
+		}
+	} else if dir != "" {
 		_ = os.RemoveAll(dir)
 	}
 	return marshalTSState(tunnel.TailscaleState{State: "disabled"})

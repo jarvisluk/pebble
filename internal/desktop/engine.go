@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -123,10 +124,14 @@ type Engine struct {
 	streamMu         sync.Mutex
 	streamLease      func()
 	streamLeaseCount int
-	hubMu            sync.Mutex
-	streamHub        *StreamHub
-	webrtcMu         sync.Mutex
-	webrtcSessions   map[string]*nativeWebRTCSession
+	hubMu                sync.Mutex
+	streamHub            *StreamHub
+	webrtcMu             sync.Mutex
+	webrtcSessions       map[string]*nativeWebRTCSession
+	webrtcClosed         bool
+	maxWebRTCSessions    int
+	webrtcConnectTimeout time.Duration
+	streamInputDisabled  atomic.Bool
 }
 
 func NewEngine() *Engine {
@@ -242,7 +247,7 @@ func (e *Engine) Close() {
 	if sh != nil {
 		sh.Close()
 	}
-	e.closePionSession("")
+	e.closeAllPionSessions(true)
 	e.releaseStreamLease()
 	if e.host != nil {
 		e.host.Close()
@@ -616,6 +621,9 @@ func (e *Engine) StreamClose(ctx context.Context, session string) error {
 }
 
 func (e *Engine) SetStreamInput(ctx context.Context, enabled bool) error {
+	if e != nil {
+		e.streamInputDisabled.Store(!enabled)
+	}
 	if !e.host.Available() {
 		return nil
 	}

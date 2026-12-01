@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -22,9 +25,13 @@ type tunnelResp struct {
 }
 
 var (
-	tunnelOpMu sync.Mutex
-	tunnelMu   sync.Mutex
-	active     *tunnelInstance
+	tunnelOpMu      sync.Mutex
+	tunnelMu        sync.Mutex
+	tunnelGen       uint64
+	connecting      context.CancelFunc
+	connectingIsTS  bool
+	active          *tunnelInstance
+	tunnelConnectFn = tunnel.Connect
 )
 
 type tunnelInstance struct {
@@ -52,10 +59,16 @@ func isWorkspaceRawFilePath(p string) bool {
 	return mid != "" && !strings.Contains(mid, "/")
 }
 
-func hasCallerAuth(r *http.Request) bool {
+func hasCallerAuth(r *http.Request, expectedToken string) bool {
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
-		if strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")) != "" {
-			return true
+		provided := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if provided != "" {
+			if expectedToken == "" {
+				return true
+			}
+			if subtle.ConstantTimeCompare([]byte(provided), []byte(expectedToken)) == 1 {
+				return true
+			}
 		}
 	}
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
@@ -66,7 +79,10 @@ func hasCallerAuth(r *http.Request) bool {
 	return false
 }
 
-func newTunnelProxyHandler(dial func(context.Context) (net.Conn, error)) (http.Handler, *http.Transport) {
+func newTunnelProxyHandler(dial func(context.Context) (net.Conn, error), expectedToken string) (http.Handler, *http.Transport) {
+	var tokenMu sync.RWMutex
+	activeToken := strings.TrimSpace(expectedToken)
+
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
 			return dial(dctx)
@@ -80,6 +96,50 @@ func newTunnelProxyHandler(dial func(context.Context) (net.Conn, error)) (http.H
 			pr.Out.URL.Host = "127.0.0.1:3789"
 			pr.Out.Host = "127.0.0.1:3789"
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp == nil || resp.Request == nil || resp.StatusCode != http.StatusOK {
+				return nil
+			}
+			if resp.Request.Method != http.MethodPost {
+				return nil
+			}
+			p := resp.Request.URL.Path
+			if p != "/api/tailcat" && p != "/api/tailscale" {
+				return nil
+			}
+			if strings.TrimSpace(resp.Header.Get("Content-Encoding")) != "" || resp.Body == nil {
+				return nil
+			}
+			const maxInspect = 64 * 1024
+			body, err := io.ReadAll(io.LimitReader(resp.Body, maxInspect+1))
+			if err != nil {
+				return err
+			}
+			if len(body) <= maxInspect {
+				_ = resp.Body.Close()
+				resp.Body = io.NopCloser(bytes.NewReader(body))
+				var payload struct {
+					APIToken string `json:"apiToken"`
+				}
+				if json.Unmarshal(body, &payload) == nil {
+					if rotated := strings.TrimSpace(payload.APIToken); rotated != "" {
+						tokenMu.Lock()
+						activeToken = rotated
+						tokenMu.Unlock()
+					}
+				}
+			} else {
+				orig := resp.Body
+				resp.Body = struct {
+					io.Reader
+					io.Closer
+				}{
+					Reader: io.MultiReader(bytes.NewReader(body), orig),
+					Closer: orig,
+				}
+			}
+			return nil
+		},
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isLoopbackHost(r.Host) {
@@ -90,7 +150,10 @@ func newTunnelProxyHandler(dial func(context.Context) (net.Conn, error)) (http.H
 			http.Error(w, `{"error":"cross-origin request rejected"}`, http.StatusForbidden)
 			return
 		}
-		if !hasCallerAuth(r) {
+		tokenMu.RLock()
+		tok := activeToken
+		tokenMu.RUnlock()
+		if !hasCallerAuth(r, tok) {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
@@ -127,38 +190,78 @@ func startTunnelInternal(rawLink, explicitToken string) (string, string, error) 
 		tok = fragTok
 	}
 
-	tunnelOpMu.Lock()
-	defer tunnelOpMu.Unlock()
-
-	stopTunnelInternalLocked()
-
 	ctx, cancel := context.WithCancel(context.Background())
+
+	tunnelMu.Lock()
+	tunnelGen++
+	myGen := tunnelGen
+	prevConnect := connecting
+	connecting = cancel
+	connectingIsTS = isTailscale
+	tunnelMu.Unlock()
+	if prevConnect != nil {
+		prevConnect()
+	}
+
+	tunnelOpMu.Lock()
+	tunnelMu.Lock()
+	stillCurrent := tunnelGen == myGen
+	tunnelMu.Unlock()
+	if stillCurrent {
+		stopTunnelInternalLocked()
+	}
+	tunnelOpMu.Unlock()
+
+	if !stillCurrent || ctx.Err() != nil {
+		cancel()
+		return "", "", context.Canceled
+	}
+
 	var (
 		dial        func(context.Context) (net.Conn, error)
 		closeClient func() error
+		err         error
 	)
 	if isTailscale {
 		waitCtx, waitCancel := context.WithTimeout(ctx, 25*time.Second)
-		_, err := dialTailscaleCheck(waitCtx)
+		_, err = dialTailscaleCheck(waitCtx)
 		waitCancel()
-		if err != nil {
-			cancel()
-			return "", "", err
+		if err == nil {
+			dial = func(dctx context.Context) (net.Conn, error) {
+				return dialTailscale(dctx, tsTarget)
+			}
+			closeClient = func() error { return nil }
 		}
-		dial = func(dctx context.Context) (net.Conn, error) {
-			return dialTailscale(dctx, tsTarget)
-		}
-		closeClient = func() error { return nil }
 	} else {
-		var err error
-		dial, closeClient, err = tunnel.Connect(ctx, cleanLink)
-		if err != nil {
-			cancel()
-			return "", "", err
-		}
+		dial, closeClient, err = tunnelConnectFn(ctx, cleanLink)
 	}
 
-	return startTunnelServerLocked(ctx, cancel, dial, closeClient, tok, isTailscale)
+	tunnelMu.Lock()
+	if tunnelGen == myGen {
+		connecting = nil
+		connectingIsTS = false
+	}
+	stale := tunnelGen != myGen
+	tunnelMu.Unlock()
+
+	if err != nil {
+		cancel()
+		if closeClient != nil {
+			_ = closeClient()
+		}
+		return "", "", err
+	}
+	if stale || ctx.Err() != nil {
+		cancel()
+		if closeClient != nil {
+			_ = closeClient()
+		}
+		return "", "", context.Canceled
+	}
+
+	tunnelOpMu.Lock()
+	defer tunnelOpMu.Unlock()
+	return startTunnelServerForGenLocked(myGen, ctx, cancel, dial, closeClient, tok, isTailscale)
 }
 
 func startTunnelServerLocked(
@@ -169,9 +272,36 @@ func startTunnelServerLocked(
 	tok string,
 	isTailscale bool,
 ) (string, string, error) {
+	tunnelMu.Lock()
+	tunnelGen++
+	gen := tunnelGen
+	tunnelMu.Unlock()
+	return startTunnelServerForGenLocked(gen, ctx, cancel, dial, closeClient, tok, isTailscale)
+}
+
+func startTunnelServerForGenLocked(
+	expectedGen uint64,
+	ctx context.Context,
+	cancel context.CancelFunc,
+	dial func(context.Context) (net.Conn, error),
+	closeClient func() error,
+	tok string,
+	isTailscale bool,
+) (string, string, error) {
 	if closeClient == nil {
 		closeClient = func() error { return nil }
 	}
+	tunnelMu.Lock()
+	stale := tunnelGen != expectedGen
+	tunnelMu.Unlock()
+	if stale || ctx.Err() != nil {
+		cancel()
+		_ = closeClient()
+		return "", "", context.Canceled
+	}
+
+	stopTunnelInternalLocked()
+
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		cancel()
@@ -180,7 +310,7 @@ func startTunnelServerLocked(
 	}
 
 	localURL := "http://" + ln.Addr().String()
-	handler, tr := newTunnelProxyHandler(dial)
+	handler, tr := newTunnelProxyHandler(dial, tok)
 
 	srv := &http.Server{
 		Handler:           handler,
@@ -198,6 +328,14 @@ func startTunnelServerLocked(
 	}
 
 	tunnelMu.Lock()
+	if tunnelGen != expectedGen {
+		tunnelMu.Unlock()
+		_ = ln.Close()
+		cancel()
+		tr.CloseIdleConnections()
+		_ = closeClient()
+		return "", "", context.Canceled
+	}
 	active = inst
 	tunnelMu.Unlock()
 
@@ -226,6 +364,16 @@ func startTunnelServerLocked(
 }
 
 func stopTunnelInternal() {
+	tunnelMu.Lock()
+	tunnelGen++
+	cancelConnect := connecting
+	connecting = nil
+	connectingIsTS = false
+	tunnelMu.Unlock()
+	if cancelConnect != nil {
+		cancelConnect()
+	}
+
 	tunnelOpMu.Lock()
 	defer tunnelOpMu.Unlock()
 	stopTunnelInternalLocked()
@@ -247,6 +395,19 @@ func stopTunnelInternalLocked() {
 }
 
 func stopTailscaleTunnelIfActive() {
+	tunnelMu.Lock()
+	var cancelConnect context.CancelFunc
+	if connecting != nil && connectingIsTS {
+		tunnelGen++
+		cancelConnect = connecting
+		connecting = nil
+		connectingIsTS = false
+	}
+	tunnelMu.Unlock()
+	if cancelConnect != nil {
+		cancelConnect()
+	}
+
 	tunnelOpMu.Lock()
 	defer tunnelOpMu.Unlock()
 	tunnelMu.Lock()

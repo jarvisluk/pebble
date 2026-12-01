@@ -13,6 +13,8 @@
 
 extern void goSCKOnFrame(uintptr_t handle, void *data, int len, int isKey);
 
+static const void *kBHSampleQueueKey = &kBHSampleQueueKey;
+
 static void bh_set_err(char **errOut, NSString *msg) {
     if (!errOut) return;
     const char *utf8 = msg.UTF8String ?: "unknown ScreenCaptureKit error";
@@ -187,6 +189,37 @@ static void bh_apply_vt_bitrate(VTCompressionSessionRef session, int bitrateKbps
     if (limitSec) CFRelease(limitSec);
 }
 
+static void bh_sck_teardown(BHScreenCapturer *cap) {
+    if (!cap) return;
+    atomic_store(&cap->_stopped, true);
+    if (@available(macOS 12.3, *)) {
+        SCStream *stream = cap.stream;
+        if (stream) {
+            NSError *rmErr = nil;
+            [stream removeStreamOutput:cap type:SCStreamOutputTypeScreen error:&rmErr];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable error) {
+                (void)error;
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            cap.stream = nil;
+        }
+    }
+    if (cap.sampleQueue) {
+        if (dispatch_get_specific(kBHSampleQueueKey) != (__bridge void *)cap) {
+            dispatch_sync(cap.sampleQueue, ^{});
+        }
+    }
+    if (cap.vtSession) {
+        VTCompressionSessionCompleteFrames(cap.vtSession, kCMTimeInvalid);
+        VTCompressionSessionInvalidate(cap.vtSession);
+        CFRelease(cap.vtSession);
+        cap.vtSession = NULL;
+    }
+    cap.goHandle = 0;
+}
+
 void *bh_sck_start(uintptr_t handle, int width, int height, int fps, int bitrateKbps, int isHEVC, char **errOut) {
     if (@available(macOS 12.3, *)) {
         __block SCShareableContent *content = nil;
@@ -201,11 +234,11 @@ void *bh_sck_start(uintptr_t handle, int width, int height, int fps, int bitrate
         }];
         dispatch_time_t waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
         if (waitRes != 0) {
-            bh_set_err(errOut, @"获取 ScreenCaptureKit 显示列表超时");
+            bh_set_err(errOut, @"timed out listing ScreenCaptureKit displays");
             return NULL;
         }
         if (scErr || !content || content.displays.count == 0) {
-            bh_set_err(errOut, scErr ? scErr.localizedDescription : @"未找到可采集的显示器");
+            bh_set_err(errOut, scErr ? scErr.localizedDescription : @"no capturable display found");
             return NULL;
         }
 
@@ -225,6 +258,7 @@ void *bh_sck_start(uintptr_t handle, int width, int height, int fps, int bitrate
         atomic_init(&cap->_forceKey, true);
         atomic_init(&cap->_stopped, false);
         cap.sampleQueue = dispatch_queue_create("bothub.sck.sample", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_set_specific(cap.sampleQueue, kBHSampleQueueKey, (__bridge void *)cap, NULL);
 
         CMVideoCodecType codecType = isHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
         VTCompressionSessionRef vt = NULL;
@@ -277,9 +311,7 @@ void *bh_sck_start(uintptr_t handle, int width, int height, int fps, int bitrate
         NSError *addErr = nil;
         SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:cap];
         if (![stream addStreamOutput:cap type:SCStreamOutputTypeScreen sampleHandlerQueue:cap.sampleQueue error:&addErr]) {
-            VTCompressionSessionInvalidate(vt);
-            CFRelease(vt);
-            cap.vtSession = NULL;
+            bh_sck_teardown(cap);
             bh_set_err(errOut, addErr ? addErr.localizedDescription : @"SCStream addStreamOutput failed");
             return NULL;
         }
@@ -293,17 +325,14 @@ void *bh_sck_start(uintptr_t handle, int width, int height, int fps, int bitrate
         }];
         dispatch_time_t startWait = dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
         if (startWait != 0 || startErr != nil) {
-            [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable error) { (void)error; }];
-            VTCompressionSessionInvalidate(vt);
-            CFRelease(vt);
-            cap.vtSession = NULL;
+            bh_sck_teardown(cap);
             bh_set_err(errOut, startErr ? startErr.localizedDescription : @"SCStream startCapture timeout");
             return NULL;
         }
 
         return (void *)CFBridgingRetain(cap);
     } else {
-        bh_set_err(errOut, @"需要 macOS 12.3+ 才能使用 ScreenCaptureKit");
+        bh_set_err(errOut, @"macOS 12.3+ is required for ScreenCaptureKit");
         return NULL;
     }
 }
@@ -318,26 +347,12 @@ void bh_sck_set_bitrate(void *ctx, int bitrateKbps) {
 void bh_sck_force_keyframe(void *ctx) {
     if (!ctx) return;
     BHScreenCapturer *cap = (__bridge BHScreenCapturer *)ctx;
+    if (atomic_load(&cap->_stopped)) return;
     atomic_store(&cap->_forceKey, true);
 }
 
 void bh_sck_stop(void *ctx) {
     if (!ctx) return;
     BHScreenCapturer *cap = (BHScreenCapturer *)CFBridgingRelease(ctx);
-    atomic_store(&cap->_stopped, true);
-    if (cap.stream) {
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        [cap.stream stopCaptureWithCompletionHandler:^(NSError * _Nullable error) {
-            (void)error;
-            dispatch_semaphore_signal(sem);
-        }];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-        cap.stream = nil;
-    }
-    if (cap.vtSession) {
-        VTCompressionSessionCompleteFrames(cap.vtSession, kCMTimeInvalid);
-        VTCompressionSessionInvalidate(cap.vtSession);
-        CFRelease(cap.vtSession);
-        cap.vtSession = NULL;
-    }
+    bh_sck_teardown(cap);
 }

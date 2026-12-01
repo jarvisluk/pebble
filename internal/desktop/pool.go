@@ -2,10 +2,21 @@ package desktop
 
 import (
 	"errors"
+	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 )
+
+// DefaultMaxVirtualSlots caps concurrent managed virtual screen slots in an EnginePool
+// to prevent unbounded virtual display process and idleLoop goroutine creation.
+const DefaultMaxVirtualSlots = 16
+
+// ErrMaxVirtualSlots indicates the EnginePool virtual slot cap has been reached.
+var ErrMaxVirtualSlots = errors.New("maximum virtual screen slots reached")
+
+var validVirtualSlotRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 // VirtualSlotSnapshot describes an active virtual screen slot in an EnginePool.
 type VirtualSlotSnapshot struct {
@@ -24,6 +35,8 @@ type EnginePool struct {
 
 	mu          sync.Mutex
 	slots       map[string]*Engine
+	maxSlots    int
+	closed      bool
 	hasTakeover func(target string) bool
 }
 
@@ -101,14 +114,27 @@ func (p *EnginePool) ForSlot(slot string) (*Engine, error) {
 	if s == "" {
 		return p.defaultEng, nil
 	}
+	if !validVirtualSlotRe.MatchString(s) {
+		return nil, fmt.Errorf("invalid virtual screen slot %q (use 1-64 letters, digits, - or _)", s)
+	}
 	if !p.VirtualSupported() {
 		return nil, errors.New("this host does not support dedicated virtual screens (Linux only)")
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return nil, errors.New("desktop engine pool closed")
+	}
 	if eng, ok := p.slots[s]; ok && eng != nil {
 		return eng, nil
+	}
+	limit := p.maxSlots
+	if limit <= 0 {
+		limit = DefaultMaxVirtualSlots
+	}
+	if len(p.slots) >= limit {
+		return nil, fmt.Errorf("%w (%d)", ErrMaxVirtualSlots, limit)
 	}
 	slotCfg := p.cfg
 	slotCfg.Mode = "virtual"
@@ -216,6 +242,7 @@ func (p *EnginePool) Close() {
 		return
 	}
 	p.mu.Lock()
+	p.closed = true
 	slots := make([]*Engine, 0, len(p.slots))
 	for k, eng := range p.slots {
 		slots = append(slots, eng)
