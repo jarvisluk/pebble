@@ -1010,10 +1010,15 @@ func (h *Hub) switchTaskHarnessBinding(task *state.BotTask, prevHarness, prevMod
 		isInitialHarness := len(allBindings) == 0
 		if rtID != "" || hasPrev || isInitialHarness {
 			syncedSeq := existingPrev.LastSyncedSeq
-			if rtID != "" {
+			updatedAt := existingPrev.UpdatedAt
+			if rtID != "" && (!hasPrev || strings.TrimSpace(existingPrev.RuntimeSessionID) != rtID) {
 				if latestSeq, err := h.store.LatestBotTaskMessageEventSeq(task.ID); err == nil && latestSeq > syncedSeq {
 					syncedSeq = latestSeq
 				}
+				updatedAt = h.now().UTC().Format(state.FixedWidthUTCFormat)
+			}
+			if updatedAt == "" {
+				updatedAt = h.now().UTC().Format(state.FixedWidthUTCFormat)
 			}
 			modelToSave := strings.TrimSpace(prevModel)
 			if modelToSave == "" {
@@ -1027,7 +1032,7 @@ func (h *Hub) switchTaskHarnessBinding(task *state.BotTask, prevHarness, prevMod
 				LastSyncedSeq:    syncedSeq,
 				LastModel:        modelToSave,
 				LastCacheTouchAt: existingPrev.LastCacheTouchAt,
-				UpdatedAt:        h.now().UTC().Format(state.FixedWidthUTCFormat),
+				UpdatedAt:        updatedAt,
 			})
 		}
 	}
@@ -1744,16 +1749,22 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		run.followUps = nil
 		run.mu.Unlock()
 		cancel()
-		if h.store != nil {
-			_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
-		}
 		h.tasksMu.Lock()
 		latest, ok, _ := h.store.GetBotTask(task.ID)
-		h.tasksMu.Unlock()
+		if ok && latest.DispatchSeq != dispatchSeq {
+			h.tasksMu.Unlock()
+			log.Printf("[tasks] fenced out on early cancel task=%s dispatchSeq=%d currentSeq=%d", task.ID, dispatchSeq, latest.DispatchSeq)
+			return
+		}
 		if ok && latest.Status == state.TaskStatusCancelled {
+			if h.store != nil {
+				_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
+			}
+			h.tasksMu.Unlock()
 			run.invokeOnFinished(latest)
 			return
 		}
+		h.tasksMu.Unlock()
 		h.finalizeTaskCancelled(&task, run, req, dispatchSeq)
 		return
 	}
@@ -1769,16 +1780,22 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		if err := h.waitForTaskDependencies(taskCtx, task); err != nil {
 			dropped := run.markFinishing()
 			if run.isCancelled() || errors.Is(err, context.Canceled) {
-				if h.store != nil {
-					_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
-				}
 				h.tasksMu.Lock()
 				latest, ok, _ := h.store.GetBotTask(task.ID)
-				h.tasksMu.Unlock()
+				if ok && latest.DispatchSeq != dispatchSeq {
+					h.tasksMu.Unlock()
+					log.Printf("[tasks] fenced out on dep cancel task=%s dispatchSeq=%d currentSeq=%d", task.ID, dispatchSeq, latest.DispatchSeq)
+					return
+				}
 				if ok && latest.Status == state.TaskStatusCancelled {
+					if h.store != nil {
+						_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
+					}
+					h.tasksMu.Unlock()
 					run.invokeOnFinished(latest)
 					return
 				}
+				h.tasksMu.Unlock()
 				h.finalizeTaskCancelled(&task, run, req, dispatchSeq)
 				return
 			}
@@ -1824,11 +1841,11 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		}
 		alreadyCancelled := (hasLatest && latest.Status == state.TaskStatusCancelled)
 		if run.isCancelled() || taskCtx.Err() != nil || alreadyCancelled {
-			h.tasksMu.Unlock()
-			_ = run.markFinishing()
-			if h.store != nil {
+			if alreadyCancelled && h.store != nil {
 				_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
 			}
+			h.tasksMu.Unlock()
+			_ = run.markFinishing()
 			if alreadyCancelled {
 				h.removeRemoteBridge(task.ID)
 				run.invokeOnFinished(latest)
@@ -1994,12 +2011,12 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 				updated, uErr := h.store.UpdateBotTaskFenced(task, dispatchSeq)
 				h.tasksMu.Unlock()
 				_ = run.markFinishing()
-				if h.store != nil {
-					_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
-				}
 				if uErr != nil || !updated {
 					log.Printf("[tasks] fenced out persisting cancelled task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
 					return
+				}
+				if h.store != nil {
+					_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
 				}
 				if task.RippleID != "" && h.store != nil {
 					_ = h.store.IncrementRippleStats(task.RippleID, 1, turnCost)
@@ -2013,9 +2030,6 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 			}
 			h.tasksMu.Unlock()
 			_ = run.markFinishing()
-			if h.store != nil {
-				_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
-			}
 			if task.RippleID != "" && h.store != nil {
 				_ = h.store.IncrementRippleStats(task.RippleID, 1, turnCost)
 			}
@@ -2067,11 +2081,11 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 			return
 		}
 		if hasCurAfter && curAfter.Status == state.TaskStatusCancelled {
-			h.tasksMu.Unlock()
-			_ = run.markFinishing()
 			if h.store != nil {
 				_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
 			}
+			h.tasksMu.Unlock()
+			_ = run.markFinishing()
 			h.removeRemoteBridge(task.ID)
 			run.invokeOnFinished(curAfter)
 			return
@@ -2169,12 +2183,12 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		}
 		updated, uErr := h.store.UpdateBotTaskFenced(task, dispatchSeq)
 		h.tasksMu.Unlock()
-		if h.store != nil {
-			_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
-		}
 		if uErr != nil || !updated {
 			log.Printf("[tasks] fenced out persisting cancelled task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
 			return
+		}
+		if h.store != nil {
+			_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
 		}
 		h.removeRemoteBridge(task.ID)
 		if task.RippleID != "" {
@@ -2188,11 +2202,11 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 			task.LastReadSeq = cur.LastReadSeq
 		}
 		task.BaseRef = cur.BaseRef
-		if cur.Harness != "" {
+		if cur.Harness != "" && cur.Harness != task.Harness {
 			task.Harness = cur.Harness
-			if cur.RuntimeSessionID != "" {
-				task.RuntimeSessionID = cur.RuntimeSessionID
-			}
+			task.RuntimeSessionID = cur.RuntimeSessionID
+		} else if task.RuntimeSessionID == "" && cur.RuntimeSessionID != "" {
+			task.RuntimeSessionID = cur.RuntimeSessionID
 		}
 		task.Model = cur.Model
 		task.PermissionMode = cur.PermissionMode
@@ -2267,12 +2281,12 @@ func (h *Hub) finalizeTaskCancelled(task *state.BotTask, run *activeTaskRun, req
 	}
 	updated, uErr := h.store.UpdateBotTaskFenced(*task, dispatchSeq)
 	h.tasksMu.Unlock()
-	if h.store != nil {
-		_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
-	}
 	if uErr != nil || !updated {
 		log.Printf("[tasks] fenced out persisting cancelled task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
 		return
+	}
+	if h.store != nil {
+		_, _ = h.store.MarkDeliveriesDead(state.DeliveryTargetTask, task.ID)
 	}
 	h.removeRemoteBridge(task.ID)
 	_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventStatus, map[string]any{

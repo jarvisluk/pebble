@@ -685,3 +685,201 @@ func TestMessageBotAsyncDurableReplyRecordWakeAndIdempotency(t *testing.T) {
 		t.Fatalf("expected failed async reply persisted as bot_in, msgs=%+v", msgsAfterFail)
 	}
 }
+
+func TestTaskCrossHarnessZeroTurnBouncePreservesDeltaCursor(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	type callRec struct {
+		harness   string
+		sessionID string
+		prompt    string
+	}
+	var (
+		mu    sync.Mutex
+		calls []callRec
+	)
+	makeHarness := func(kind, sid, reply string) *taskTestHarness {
+		return &taskTestHarness{
+			kind: kind,
+			fn: func(_ context.Context, opts harness.RunOptions) (*harness.TurnResult, error) {
+				mu.Lock()
+				calls = append(calls, callRec{harness: kind, sessionID: opts.SessionID, prompt: opts.Prompt})
+				mu.Unlock()
+				outSID := opts.SessionID
+				if outSID == "" {
+					outSID = sid
+				}
+				return &harness.TurnResult{BotID: opts.Bot.ID, SessionID: outSID, Text: reply}, nil
+			},
+		}
+	}
+
+	hA := makeHarness("zb_a", "rt_zb_a", "alpha-turn-1")
+	hB := makeHarness("zb_b", "rt_zb_b", "beta-delta-work")
+	hC := makeHarness("zb_c", "rt_zb_c", "gamma-delta-work")
+	h, _ := newTaskTestHub(t, hA, nil)
+	h.registry.Register(hB)
+	h.registry.Register(hC)
+
+	tk, err := h.SpawnTask(ctx, TaskSpawnRequest{
+		BotID:    "ops",
+		Prompt:   "turn 1 on A",
+		Harness:  "zb_a",
+		Delivery: state.TaskDeliverySilent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.WaitTask(ctx, tk.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch A -> B and run Turn 2 on B.
+	nameA, nameB, nameC := "zb_a", "zb_b", "zb_c"
+	if _, err := h.UpdateTask(ctx, tk.ID, TaskUpdate{Harness: &nameB}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.SendToTask(ctx, tk.ID, "turn 2 on B"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.WaitTask(ctx, tk.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero-turn bounce: switch B -> A, then immediately A -> C without running A!
+	if _, err := h.UpdateTask(ctx, tk.ID, TaskUpdate{Harness: &nameA}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.UpdateTask(ctx, tk.ID, TaskUpdate{Harness: &nameC}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run Turn 3 on C.
+	if _, err := h.SendToTask(ctx, tk.ID, "turn 3 on C"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.WaitTask(ctx, tk.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch C -> A and run Turn 4 on A: must resume rt_zb_a and see BOTH B's and C's delta events!
+	if _, err := h.UpdateTask(ctx, tk.ID, TaskUpdate{Harness: &nameA}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.SendToTask(ctx, tk.ID, "turn 4 back on A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.WaitTask(ctx, tk.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 harness turns, got %d", len(calls))
+	}
+	c4 := calls[3]
+	if c4.harness != "zb_a" || c4.sessionID != "rt_zb_a" {
+		t.Fatalf("expected Turn 4 to resume rt_zb_a, got %+v", c4)
+	}
+	for _, want := range []string{"beta-delta-work", "gamma-delta-work", "turn 2 on B", "turn 3 on C"} {
+		if !strings.Contains(c4.prompt, want) {
+			t.Fatalf("zero-turn bounce dropped delta event %q; prompt:\n%s", want, c4.prompt)
+		}
+	}
+}
+
+func TestFencedFinalizeTaskCancelledPreservesNewerDeliveries(t *testing.T) {
+	t.Parallel()
+	th := &taskTestHarness{kind: "fencecanceldeliv"}
+	h, store := newTaskTestHub(t, th, nil)
+
+	tk, err := store.CreateBotTask(state.BotTask{
+		BotID:  "ops",
+		Prompt: "test",
+		Status: state.TaskStatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq, err := store.BumpBotTaskDispatchSeq(tk.ID); err != nil || seq != 1 {
+		t.Fatalf("bump 1: %d %v", seq, err)
+	}
+	if seq, err := store.BumpBotTaskDispatchSeq(tk.ID); err != nil || seq != 2 {
+		t.Fatalf("bump 2: %d %v", seq, err)
+	}
+	d, err := store.EnqueueAgentDelivery(state.AgentDelivery{
+		TargetKind:  state.DeliveryTargetTask,
+		TargetID:    tk.ID,
+		Source:      "followup",
+		PayloadJSON: `{"text":"live delivery for seq 2"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale dispatchSeq=1 cancel MUST be fenced out and MUST NOT dead-letter seq 2's delivery!
+	stale := tk
+	stale.DispatchSeq = 1
+	h.finalizeTaskCancelled(&stale, nil, TaskSpawnRequest{}, 1)
+
+	pend, err := store.ListPendingDeliveries(state.DeliveryTargetTask, tk.ID, 10)
+	if err != nil || len(pend) != 1 || pend[0].ID != d.ID {
+		t.Fatalf("fenced finalizeTaskCancelled dead-lettered live delivery: pend=%+v err=%v", pend, err)
+	}
+}
+
+func TestMidTurnHarnessSwitchToFreshHarnessDoesNotLeakOldSessionID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	turn1Entered := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+
+	hA := &taskTestHarness{
+		kind: "mid_a",
+		fn: func(_ context.Context, opts harness.RunOptions) (*harness.TurnResult, error) {
+			close(turn1Entered)
+			<-releaseTurn1
+			return &harness.TurnResult{BotID: opts.Bot.ID, SessionID: "rt_mid_a_1", Text: "mid-a-done"}, nil
+		},
+	}
+	hB := &taskTestHarness{
+		kind: "mid_b",
+		fn: func(_ context.Context, opts harness.RunOptions) (*harness.TurnResult, error) {
+			return &harness.TurnResult{BotID: opts.Bot.ID, SessionID: "rt_mid_b_1", Text: "mid-b-done"}, nil
+		},
+	}
+	h, store := newTaskTestHub(t, hA, nil)
+	h.registry.Register(hB)
+
+	tk, err := h.SpawnTask(ctx, TaskSpawnRequest{
+		BotID:    "ops",
+		Prompt:   "slow turn on A",
+		Harness:  "mid_a",
+		Delivery: state.TaskDeliverySilent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-turn1Entered
+
+	// Switch to fresh harness mid_b (whose RuntimeSessionID is "") while mid_a is still running.
+	nameB := "mid_b"
+	if _, err := h.UpdateTask(ctx, tk.ID, TaskUpdate{Harness: &nameB}); err != nil {
+		t.Fatalf("UpdateTask mid-turn: %v", err)
+	}
+
+	close(releaseTurn1)
+	done, err := h.WaitTask(ctx, tk.ID)
+	if err != nil || done.Status != state.TaskStatusCompleted {
+		t.Fatalf("WaitTask: %+v err=%v", done, err)
+	}
+	if done.Harness != "mid_b" || done.RuntimeSessionID != "" {
+		t.Fatalf("expected Harness=mid_b and empty RuntimeSessionID (no stale leak), got %+v", done)
+	}
+	bindA, okA, _ := store.GetHarnessBinding(state.HarnessBindingOwnerTask, tk.ID, "mid_a")
+	if !okA || bindA.RuntimeSessionID != "rt_mid_a_1" {
+		t.Fatalf("expected outgoing mid_a binding preserved with rt_mid_a_1, got %+v ok=%v", bindA, okA)
+	}
+}
