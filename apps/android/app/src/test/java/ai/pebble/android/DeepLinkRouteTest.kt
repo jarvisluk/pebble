@@ -1,13 +1,20 @@
 package ai.pebble.android
 
 import ai.pebble.android.data.BotStatus
+import ai.pebble.android.data.BotTask
+import ai.pebble.android.data.EPHEMERAL_SERVER_ID
+import ai.pebble.android.data.Ripple
+import ai.pebble.android.data.ServerProfile
 import ai.pebble.android.data.StageKind
 import ai.pebble.android.data.StageRef
+import ai.pebble.android.data.buildEphemeralProfile
+import ai.pebble.android.data.resolveActiveServer
 import ai.pebble.android.ui.nav.DeepLinkAction
 import ai.pebble.android.ui.nav.DeepLinkBotPanel
 import ai.pebble.android.ui.nav.DeepLinkRoute
 import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.nav.SheetRoute
+import ai.pebble.android.ui.nav.shouldPersistDeepLinkAppearance
 import ai.pebble.android.ui.settings.SettingsTab
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -95,6 +102,267 @@ class DeepLinkRouteTest {
         assertNull(DeepLinkRoute.parse("pebble://connect"))
         assertNull(DeepLinkRoute.parse("pebble://connect?token=onlytoken"))
         assertNull(DeepLinkRoute.parse("pebble://connect?link=%20%20"))
+    }
+
+    @Test
+    fun parsesEphemeralConnectFlagsAndIsolationHelpers() {
+        val ephOne = DeepLinkRoute.parse(
+            "pebble://connect?link=http%3A%2F%2F127.0.0.1%3A18999&token=reg_tok&ephemeral=1",
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Connect(
+                    link = "http://127.0.0.1:18999",
+                    token = "reg_tok",
+                    ephemeral = true,
+                ),
+            ),
+            ephOne,
+        )
+
+        val ephTrue = DeepLinkRoute.parse(
+            "pebble://connect?link=http://127.0.0.1:18999&EPHEMERAL=TrUe&bot=assistant",
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Connect(
+                    link = "http://127.0.0.1:18999",
+                    token = "",
+                    botId = "assistant",
+                    ephemeral = true,
+                ),
+            ),
+            ephTrue,
+        )
+
+        val ephFalse = DeepLinkRoute.parse(
+            "pebble://connect?link=http://127.0.0.1:18999&ephemeral=0",
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Connect(
+                    link = "http://127.0.0.1:18999",
+                    token = "",
+                    ephemeral = false,
+                ),
+            ),
+            ephFalse,
+        )
+
+        val ephFalseWord = DeepLinkRoute.parse(
+            "pebble://connect?link=http://127.0.0.1:18999&ephemeral=false",
+        )
+        assertFalse((ephFalseWord?.action as DeepLinkAction.Connect).ephemeral)
+
+        // Ephemeral server profile stays isolated from saved server profiles.
+        val saved = listOf(
+            ServerProfile(
+                id = "1700000001",
+                label = "Real Hub",
+                address = "tailcat://connect/real",
+                token = "real-secret",
+            ),
+        )
+        val ephemeral = buildEphemeralProfile(
+            label = "",
+            address = "http://127.0.0.1:18999/",
+            token = "reg_tok",
+            fallbackLabel = "Remote Hub",
+        )
+        assertEquals(EPHEMERAL_SERVER_ID, ephemeral.id)
+        assertEquals("127.0.0.1:18999", ephemeral.label)
+        assertEquals("http://127.0.0.1:18999", ephemeral.address)
+        assertEquals("reg_tok", ephemeral.token)
+
+        // While ephemeral session is active, activeServer resolves to ephemeral without modifying saved list.
+        assertEquals(ephemeral, resolveActiveServer(ephemeral, saved, "1700000001"))
+        // On app restart (ephemeralServer == null), the user's real paired Hub is restored untouched.
+        assertEquals(saved.first(), resolveActiveServer(null, saved, "1700000001"))
+
+        // Appearance persistence is suppressed during ephemeral connects and sessions, and restored otherwise.
+        assertFalse(shouldPersistDeepLinkAppearance(DeepLinkAction.Connect("http://127.0.0.1:18999", ephemeral = true), false))
+        assertFalse(shouldPersistDeepLinkAppearance(DeepLinkAction.Bot("assistant"), isEphemeralSession = true))
+        assertFalse(shouldPersistDeepLinkAppearance(DeepLinkAction.Appearance, isEphemeralSession = true))
+        assertTrue(shouldPersistDeepLinkAppearance(DeepLinkAction.Connect("http://127.0.0.1:18999", ephemeral = false), isEphemeralSession = true))
+        assertTrue(shouldPersistDeepLinkAppearance(DeepLinkAction.Bot("assistant"), isEphemeralSession = false))
+    }
+
+    @Test
+    fun parsesStageSubTabParamsInferenceAndScroll() {
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "task",
+                    taskId = "tsk_regress_parser",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=task&taskId=tsk_regress_parser"),
+        )
+
+        // Infer task from taskId when kind is omitted (with and without explicit panel=stage).
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "task",
+                    taskId = "tsk_regress_parser",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&taskId=tsk_regress_parser"),
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "task",
+                    taskId = "tsk_regress_parser",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?taskId=tsk_regress_parser"),
+        )
+
+        // Ripple explicit kind and inferred from rippleId.
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "ripple",
+                    rippleId = "rpl_regress_1",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=ripple&rippleId=rpl_regress_1"),
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "ripple",
+                    rippleId = "rpl_regress_1",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&rippleId=rpl_regress_1"),
+        )
+
+        // File explicit kind and inferred from path (percent-decoded).
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "file",
+                    path = "src/main/README.md",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=file&path=src%2Fmain%2FREADME.md"),
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "file",
+                    path = "README.md",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&path=README.md"),
+        )
+
+        // Explicit panel=files with path keeps FILES panel and passes path.
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.FILES,
+                    stageKind = "file",
+                    path = "README.md",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=files&path=README.md"),
+        )
+
+        // files, desktop, new kinds (case-insensitive) and explicit kind precedence.
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "files",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=FILES"),
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "desktop",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=desktop"),
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "new",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=new"),
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = "ripple",
+                    taskId = "tsk_1",
+                    rippleId = "rpl_1",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=ripple&taskId=tsk_1&rippleId=rpl_1"),
+        )
+        // Unknown kind without inferable ID leaves stageKind null.
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.STAGE,
+                    stageKind = null,
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=bogus"),
+        )
+
+        // Scroll param (top | bottom, case-insensitive; invalid ignored).
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.CHAT,
+                    scroll = "top",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?scroll=TOP"),
+        )
+        assertEquals(
+            DeepLinkRoute(
+                action = DeepLinkAction.Bot(
+                    botId = "assistant",
+                    panel = DeepLinkBotPanel.CHAT,
+                    scroll = "bottom",
+                ),
+            ),
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=chat&scroll=bottom"),
+        )
+        assertNull((DeepLinkRoute.parse("pebble://bot/assistant?scroll=middle")?.action as DeepLinkAction.Bot).scroll)
     }
 
     @Test
@@ -382,5 +650,194 @@ class DeepLinkRouteTest {
         router.consumePendingBotIfAvailable(listOf(BotStatus(id = "assistant"), BotStatus(id = "e2e-reg-01")))
         assertNull(router.pendingBotId)
         assertEquals("e2e-reg-01", router.selectedBotId)
+    }
+
+    @Test
+    fun applyDeepLinkOpensAllStageSubTabsOnPhoneAndTablet() {
+        for (compact in listOf(true, false)) {
+            val router = PebbleRouter()
+            router.translate = { it }
+            router.isCompact = compact
+
+            val sampleTask = BotTask(
+                id = "tsk_regress_parser",
+                botId = "assistant",
+                kind = "worker",
+                title = "Parser Worker",
+                status = "waiting",
+            )
+            val sampleRipple = Ripple(
+                id = "rpl_regress_1",
+                botId = "assistant",
+                title = "Release Ripple",
+                status = "active",
+            )
+
+            // 1. kind=task with matched BotTask opens TASK tab with task metadata.
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.STAGE,
+                        stageKind = "task",
+                        taskId = "tsk_regress_parser",
+                    ),
+                    compact = compact,
+                    taskForBot = { bid, tid -> if (bid == "assistant" && tid == "tsk_regress_parser") sampleTask else null },
+                ),
+            )
+            assertEquals("assistant", router.selectedBotId)
+            assertEquals("assistant", router.desktop?.botId)
+            assertEquals(StageKind.TASK, router.botStages["assistant"]?.activeTab?.kind)
+            assertEquals("tsk_regress_parser", router.botStages["assistant"]?.activeTab?.taskId)
+            assertEquals("Parser Worker", router.botStages["assistant"]?.activeTab?.title)
+
+            // 2. kind=task with ID-only fallback opens TASK tab by ID before tasks list loads.
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.STAGE,
+                        stageKind = "task",
+                        taskId = "tsk_unloaded",
+                    ),
+                    compact = compact,
+                ),
+            )
+            assertEquals(StageKind.TASK, router.botStages["assistant"]?.activeTab?.kind)
+            assertEquals("tsk_unloaded", router.botStages["assistant"]?.activeTab?.taskId)
+            assertEquals("stageTaskTab", router.botStages["assistant"]?.activeTab?.title)
+
+            // 3. kind=ripple with matched Ripple and ID-only fallback.
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.STAGE,
+                        stageKind = "ripple",
+                        rippleId = "rpl_regress_1",
+                    ),
+                    compact = compact,
+                    rippleForBot = { bid, rid -> if (bid == "assistant" && rid == "rpl_regress_1") sampleRipple else null },
+                ),
+            )
+            assertEquals(StageKind.RIPPLE, router.botStages["assistant"]?.activeTab?.kind)
+            assertEquals("rpl_regress_1", router.botStages["assistant"]?.activeTab?.rippleId)
+            assertEquals("Release Ripple", router.botStages["assistant"]?.activeTab?.title)
+
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.STAGE,
+                        stageKind = "ripple",
+                        rippleId = "rpl_unloaded",
+                    ),
+                    compact = compact,
+                ),
+            )
+            assertEquals(StageKind.RIPPLE, router.botStages["assistant"]?.activeTab?.kind)
+            assertEquals("rpl_unloaded", router.botStages["assistant"]?.activeTab?.rippleId)
+            assertEquals("stageRippleTab", router.botStages["assistant"]?.activeTab?.title)
+
+            // 4. kind=file&path=... opens FILE preview tab directly.
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.STAGE,
+                        stageKind = "file",
+                        path = "docs/README.md",
+                    ),
+                    compact = compact,
+                ),
+            )
+            assertEquals(StageKind.FILE, router.botStages["assistant"]?.activeTab?.kind)
+            assertEquals("docs/README.md", router.botStages["assistant"]?.activeTab?.path)
+            assertEquals("README.md", router.botStages["assistant"]?.activeTab?.title)
+
+            // 5. kind=files opens FILES browser tab.
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.STAGE,
+                        stageKind = "files",
+                    ),
+                    compact = compact,
+                ),
+            )
+            assertEquals(StageKind.FILES, router.botStages["assistant"]?.activeTab?.kind)
+
+            // 6. kind=desktop opens DESKTOP tab with bot's desktopTarget or local default.
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.STAGE,
+                        stageKind = "desktop",
+                    ),
+                    compact = compact,
+                    desktopTargetForBot = { "virtual:assistant" },
+                ),
+            )
+            assertEquals(StageKind.DESKTOP, router.botStages["assistant"]?.activeTab?.kind)
+            assertEquals("virtual:assistant", router.botStages["assistant"]?.activeTab?.target)
+            assertEquals("virtual:assistant", router.desktop?.target)
+
+            // 7. kind=new opens NEW tab and reuses it on repeat calls instead of duplicating.
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.STAGE,
+                        stageKind = "new",
+                    ),
+                    compact = compact,
+                ),
+            )
+            assertEquals(StageKind.NEW, router.botStages["assistant"]?.activeTab?.kind)
+            val newTabCount1 = router.botStages["assistant"]?.tabs?.count { it.kind == StageKind.NEW }
+            assertEquals(1, newTabCount1)
+
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.STAGE,
+                        stageKind = "new",
+                    ),
+                    compact = compact,
+                ),
+            )
+            val newTabCount2 = router.botStages["assistant"]?.tabs?.count { it.kind == StageKind.NEW }
+            assertEquals(1, newTabCount2)
+
+            // 8. Chat scroll request is set on scroll=top/bottom and cleared when omitted.
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.CHAT,
+                        scroll = "top",
+                    ),
+                    compact = compact,
+                ),
+            )
+            assertNull(router.desktop)
+            assertEquals("assistant", router.pendingChatScroll?.botId)
+            assertEquals("top", router.pendingChatScroll?.position)
+
+            assertTrue(
+                router.applyDeepLink(
+                    action = DeepLinkAction.Bot(
+                        botId = "assistant",
+                        panel = DeepLinkBotPanel.CHAT,
+                    ),
+                    compact = compact,
+                ),
+            )
+            assertNull(router.pendingChatScroll)
+        }
     }
 }

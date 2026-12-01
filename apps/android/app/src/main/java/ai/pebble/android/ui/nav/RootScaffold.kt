@@ -38,8 +38,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.pebble.android.data.BotStatus
+import ai.pebble.android.data.BotTask
 import ai.pebble.android.data.ConnState
 import ai.pebble.android.data.PebbleStore
+import ai.pebble.android.data.Ripple
 import ai.pebble.android.data.StageKind
 import ai.pebble.android.data.StageOpenEvent
 import ai.pebble.android.ui.bots.BotDetailScreen
@@ -69,9 +71,17 @@ data class DesktopPresentation(
     val botId: String? = null,
 )
 
+data class ChatScrollRequest(
+    val botId: String,
+    val position: String,
+    val seq: Int,
+)
+
 class PebbleRouter {
     var selectedBotId by mutableStateOf<String?>(null)
     var pendingBotId by mutableStateOf<String?>(null)
+    var pendingChatScroll by mutableStateOf<ChatScrollRequest?>(null)
+    private var chatScrollSeq = 0
     var sheet by mutableStateOf<SheetRoute?>(null)
     var detailOpen by mutableStateOf(false)
     var desktop by mutableStateOf<DesktopPresentation?>(null)
@@ -106,8 +116,17 @@ class PebbleRouter {
         openBot(target)
     }
 
+    fun requestChatScroll(botId: String, position: String) {
+        val bid = botId.trim()
+        val pos = position.trim()
+        if (bid.isEmpty() || (pos != "top" && pos != "bottom")) return
+        chatScrollSeq += 1
+        pendingChatScroll = ChatScrollRequest(botId = bid, position = pos, seq = chatScrollSeq)
+    }
+
     fun openBot(id: String) {
         if (pendingBotId == id) pendingBotId = null
+        if (pendingChatScroll?.botId != id) pendingChatScroll = null
         if (sheet is SheetRoute.BotInfo) sheet = null
         leaveSettings()
         selectedBotId = id
@@ -122,6 +141,7 @@ class PebbleRouter {
     fun closeBot() {
         detailOpen = false
         selectedBotId = null
+        pendingChatScroll = null
     }
 
     fun openSettings(compact: Boolean) {
@@ -317,11 +337,24 @@ class PebbleRouter {
         openStage(botId = botId, tab = tab, replaceNew = false)
     }
 
-    fun openTask(botId: String, task: ai.pebble.android.data.BotTask, replaceNew: Boolean = false) {
+    fun openTask(botId: String, task: BotTask, replaceNew: Boolean = false) {
         openStage(botId = botId, tab = StageStateOps.taskTab(task), replaceNew = replaceNew)
     }
 
-    fun openRipple(botId: String, ripple: ai.pebble.android.data.Ripple, replaceNew: Boolean = false) {
+    fun openTaskById(botId: String, taskId: String, title: String? = null) {
+        openStage(
+            botId = botId,
+            tab = StageStateOps.taskTab(
+                taskId = taskId,
+                title = title,
+                botId = botId,
+                defaultTitle = translate("stageTaskTab"),
+            ),
+            replaceNew = false,
+        )
+    }
+
+    fun openRipple(botId: String, ripple: Ripple, replaceNew: Boolean = false) {
         openStage(botId = botId, tab = StageStateOps.rippleTab(ripple), replaceNew = replaceNew)
     }
 
@@ -362,10 +395,18 @@ class PebbleRouter {
         action: DeepLinkAction,
         compact: Boolean = isCompact,
         latestStageForBot: (String) -> StageRef? = { null },
+        taskForBot: (botId: String, taskId: String?) -> BotTask? = { _, _ -> null },
+        rippleForBot: (botId: String, rippleId: String?) -> Ripple? = { _, _ -> null },
+        desktopTargetForBot: (String) -> String? = { null },
     ): Boolean {
         when (action) {
             is DeepLinkAction.Bot -> {
                 if (pendingBotId == action.botId) pendingBotId = null
+                if (action.scroll != null) {
+                    requestChatScroll(action.botId, action.scroll)
+                } else {
+                    pendingChatScroll = null
+                }
                 when (action.panel) {
                     DeepLinkBotPanel.CHAT -> {
                         leaveSettings()
@@ -389,11 +430,49 @@ class PebbleRouter {
                         sheet = SheetRoute.BotInfo(action.botId)
                     }
                     DeepLinkBotPanel.FILES -> {
-                        openFiles(action.botId)
+                        openFiles(action.botId, path = action.path)
                     }
                     DeepLinkBotPanel.STAGE -> {
                         selectedBotId = action.botId
-                        openLatestStage(action.botId, latestStageForBot(action.botId))
+                        when (action.stageKind) {
+                            "task" -> {
+                                val tid = action.taskId?.trim()?.takeIf { it.isNotEmpty() }
+                                val matched = taskForBot(action.botId, tid)
+                                when {
+                                    matched != null -> openTask(action.botId, matched)
+                                    tid != null -> openTaskById(action.botId, tid)
+                                    else -> openLatestStage(action.botId, latestStageForBot(action.botId))
+                                }
+                            }
+                            "ripple" -> {
+                                val rid = action.rippleId?.trim()?.takeIf { it.isNotEmpty() }
+                                val matched = rippleForBot(action.botId, rid)
+                                when {
+                                    matched != null -> openRipple(action.botId, matched)
+                                    rid != null -> openRippleById(action.botId, rid)
+                                    else -> openLatestStage(action.botId, latestStageForBot(action.botId))
+                                }
+                            }
+                            "file" -> {
+                                val cleanPath = action.path?.trim()?.takeIf { it.isNotEmpty() }
+                                openFiles(action.botId, path = cleanPath)
+                            }
+                            "files" -> {
+                                openFiles(action.botId, path = null)
+                            }
+                            "desktop" -> {
+                                val target = desktopTargetForBot(action.botId)?.trim()?.ifEmpty { null } ?: "local"
+                                openDesktop(target = target, botId = action.botId)
+                            }
+                            "new" -> {
+                                val existingNew = botStages[action.botId]?.tabs?.firstOrNull { it.kind == StageKind.NEW }
+                                val tab = existingNew ?: StageStateOps.newTab(title = translate("stageNewTab"))
+                                openStage(botId = action.botId, tab = tab, replaceNew = false)
+                            }
+                            else -> {
+                                openLatestStage(action.botId, latestStageForBot(action.botId))
+                            }
+                        }
                     }
                 }
                 return true
@@ -447,12 +526,24 @@ internal fun dispatchConnectedDeepLink(
         is DeepLinkAction.Bot -> {
             if (action.panel == DeepLinkBotPanel.CHAT && store.bots.none { it.id == action.botId }) {
                 router.queueOpenBot(action.botId)
+                action.scroll?.let { router.requestChatScroll(action.botId, it) }
             } else {
                 router.applyDeepLink(
                     action = action,
                     compact = router.isCompact,
                     latestStageForBot = { botId ->
                         store.bots.firstOrNull { it.id == botId }?.latestStage
+                    },
+                    taskForBot = { botId, taskId ->
+                        val list = store.tasks[botId].orEmpty()
+                        if (taskId != null) list.firstOrNull { it.id == taskId } else list.firstOrNull()
+                    },
+                    rippleForBot = { botId, rippleId ->
+                        val list = store.ripples[botId].orEmpty()
+                        if (rippleId != null) list.firstOrNull { it.id == rippleId } else list.firstOrNull()
+                    },
+                    desktopTargetForBot = { botId ->
+                        store.bots.firstOrNull { it.id == botId }?.desktopTarget
                     },
                 )
             }
@@ -615,6 +706,7 @@ fun RootScaffold(
                             hasUnreadLatestStage = router.hasUnreadLatestStage(bid),
                             onToggleDetail = { router.detailOpen = true },
                             onOpenBotInfo = { router.sheet = SheetRoute.BotInfo(bid) },
+                            scrollRequest = router.pendingChatScroll,
                         )
                     }
                 }
@@ -701,6 +793,7 @@ fun RootScaffold(
                                 hasUnreadLatestStage = router.hasUnreadLatestStage(selId),
                                 onToggleDetail = { router.detailOpen = !router.detailOpen },
                                 onOpenBotInfo = { router.sheet = SheetRoute.BotInfo(selId) },
+                                scrollRequest = router.pendingChatScroll,
                             )
                         } else {
                             Box(

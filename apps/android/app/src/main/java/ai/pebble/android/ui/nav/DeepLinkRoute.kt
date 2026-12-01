@@ -17,11 +17,17 @@ sealed interface DeepLinkAction {
         val link: String,
         val token: String = "",
         val botId: String? = null,
+        val ephemeral: Boolean = false,
     ) : DeepLinkAction
 
     data class Bot(
         val botId: String,
         val panel: DeepLinkBotPanel = DeepLinkBotPanel.CHAT,
+        val stageKind: String? = null,
+        val taskId: String? = null,
+        val rippleId: String? = null,
+        val path: String? = null,
+        val scroll: String? = null,
     ) : DeepLinkAction
 
     data class Settings(
@@ -91,13 +97,37 @@ data class DeepLinkRoute(
                     if (link.isEmpty()) return null
                     val token = query["token"]?.trim().orEmpty()
                     val botId = query["bot"]?.trim()?.takeIf { it.isNotEmpty() }
-                    DeepLinkAction.Connect(link = link, token = token, botId = botId)
+                    val ephemeral = parseEphemeral(query["ephemeral"])
+                    DeepLinkAction.Connect(link = link, token = token, botId = botId, ephemeral = ephemeral)
                 }
                 "bot" -> {
                     val botId = pathSegments.firstOrNull()?.trim().orEmpty()
                     if (botId.isEmpty()) return null
-                    val panel = parseBotPanel(query["panel"])
-                    DeepLinkAction.Bot(botId = botId, panel = panel)
+                    val taskId = query["taskid"]?.trim()?.takeIf { it.isNotEmpty() }
+                    val rippleId = query["rippleid"]?.trim()?.takeIf { it.isNotEmpty() }
+                    val path = query["path"]?.trim()?.takeIf { it.isNotEmpty() }
+                    val stageKind = parseStageKind(query["kind"]) ?: when {
+                        taskId != null -> "task"
+                        rippleId != null -> "ripple"
+                        path != null -> "file"
+                        else -> null
+                    }
+                    val rawPanel = query["panel"]?.trim().orEmpty()
+                    val panel = if (rawPanel.isEmpty() && stageKind != null) {
+                        DeepLinkBotPanel.STAGE
+                    } else {
+                        parseBotPanel(rawPanel)
+                    }
+                    val scroll = parseScroll(query["scroll"])
+                    DeepLinkAction.Bot(
+                        botId = botId,
+                        panel = panel,
+                        stageKind = stageKind,
+                        taskId = taskId,
+                        rippleId = rippleId,
+                        path = path,
+                        scroll = scroll,
+                    )
                 }
                 "settings" -> {
                     when (pathSegments.size) {
@@ -169,6 +199,27 @@ data class DeepLinkRoute(
             else -> DeepLinkBotPanel.CHAT
         }
 
+        internal fun parseEphemeral(raw: String?): Boolean = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "1", "true" -> true
+            else -> false
+        }
+
+        internal fun parseStageKind(raw: String?): String? = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "task" -> "task"
+            "ripple" -> "ripple"
+            "file" -> "file"
+            "files" -> "files"
+            "desktop" -> "desktop"
+            "new" -> "new"
+            else -> null
+        }
+
+        internal fun parseScroll(raw: String?): String? = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "top" -> "top"
+            "bottom" -> "bottom"
+            else -> null
+        }
+
         internal fun parseSettingsTab(raw: String?): SettingsTab? = when (raw?.trim()?.lowercase(Locale.ROOT)) {
             "general" -> SettingsTab.GENERAL
             "models" -> SettingsTab.MODELS
@@ -214,4 +265,12 @@ data class DeepLinkRoute(
             else -> -1
         }
     }
+}
+
+internal fun shouldPersistDeepLinkAppearance(
+    action: DeepLinkAction,
+    isEphemeralSession: Boolean,
+): Boolean = when (action) {
+    is DeepLinkAction.Connect -> !action.ephemeral
+    else -> !isEphemeralSession
 }

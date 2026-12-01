@@ -87,6 +87,7 @@ import ai.pebble.android.data.StageRef
 import ai.pebble.android.data.errText
 import ai.pebble.android.data.formatStamp
 import ai.pebble.android.data.parseIsoInstant
+import ai.pebble.android.ui.nav.ChatScrollRequest
 import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.LocalPalette
@@ -121,6 +122,7 @@ fun ChatScreen(
     onOpenBotInfo: (() -> Unit)? = null,
     onSelectBot: ((String) -> Unit)? = null,
     onCloseSidebar: (() -> Unit)? = null,
+    scrollRequest: ChatScrollRequest? = null,
 ) {
     val p = LocalPalette.current
     val context = LocalContext.current
@@ -191,10 +193,15 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(timelineEntries.size, botApprovals.size, botQuestions.size, bot?.isBusy) {
+    LaunchedEffect(timelineEntries.size, botApprovals.size, botQuestions.size, bot?.isBusy, scrollRequest?.seq) {
+        val req = scrollRequest?.takeIf { it.botId == botId }
         if (timelineEntries.isNotEmpty() || botApprovals.isNotEmpty() || botQuestions.isNotEmpty()) {
-            val total = timelineEntries.size + botApprovals.size + botQuestions.size + 1
-            runCatching { listState.animateScrollToItem(total) }
+            if (req?.position == "top") {
+                runCatching { listState.scrollToItem(0) }
+            } else {
+                val total = timelineEntries.size + botApprovals.size + botQuestions.size + 1
+                runCatching { listState.animateScrollToItem(total) }
+            }
         }
     }
 

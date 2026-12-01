@@ -20,6 +20,7 @@ import ai.pebble.android.ui.nav.DeepLinkRoute
 import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.nav.RootScaffold
 import ai.pebble.android.ui.nav.dispatchConnectedDeepLink
+import ai.pebble.android.ui.nav.shouldPersistDeepLinkAppearance
 import ai.pebble.android.ui.theme.PebbleTheme
 import kotlinx.coroutines.launch
 
@@ -99,14 +100,18 @@ class MainActivity : ComponentActivity() {
 
     private fun handleDeepLink(rawUrl: String) {
         val route = DeepLinkRoute.parse(rawUrl) ?: return
+        val persistAppearance = shouldPersistDeepLinkAppearance(
+            action = route.action,
+            isEphemeralSession = appStore.isEphemeralSession,
+        )
         route.theme?.let { theme ->
             if (appStore.themePref != theme) {
-                appStore.updateThemePref(theme)
+                appStore.updateThemePref(theme, persist = persistAppearance)
             }
         }
         route.lang?.let { lang ->
             if (appStore.langPref != lang || L.lang != appStore.resolvedLang) {
-                appStore.updateLangPref(lang)
+                appStore.updateLangPref(lang, persist = persistAppearance)
             }
         }
         when (val action = route.action) {
@@ -120,6 +125,7 @@ class MainActivity : ComponentActivity() {
                             label = "",
                             address = action.link,
                             token = action.token,
+                            ephemeral = action.ephemeral,
                         )
                     }
                 }

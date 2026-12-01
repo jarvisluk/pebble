@@ -52,6 +52,8 @@ class PebbleStore(context: Context) {
         internal set
     var activeServerId by mutableStateOf<String?>(prefs.getString("pebble.activeServer", null))
         internal set
+    var ephemeralServer by mutableStateOf<ServerProfile?>(null)
+        internal set
     var connState by mutableStateOf(ConnState.IDLE)
         internal set
     var connError by mutableStateOf("")
@@ -192,7 +194,9 @@ class PebbleStore(context: Context) {
         val ver = updateStatus?.latest?.version.orEmpty()
         if (ver.isEmpty()) return
         dismissedUpdateVersion = ver
-        prefs.edit().putString("pebble.dismissedUpdate", ver).apply()
+        if (!isEphemeralSession) {
+            prefs.edit().putString("pebble.dismissedUpdate", ver).apply()
+        }
     }
 
     companion object {
@@ -245,8 +249,11 @@ class PebbleStore(context: Context) {
         return L.t(key, vars)
     }
 
+    val isEphemeralSession: Boolean
+        get() = ephemeralServer != null
+
     val activeServer: ServerProfile?
-        get() = servers.firstOrNull { it.id == activeServerId }
+        get() = resolveActiveServer(ephemeralServer, servers, activeServerId)
 
     val api: ApiClient
         get() = ApiClient(baseURL, authToken)
@@ -281,14 +288,18 @@ class PebbleStore(context: Context) {
         return settings?.sessionContext?.contextWindowTokens?.takeIf { it > 0 } ?: DEFAULT_CONTEXT_WINDOW_TOKENS
     }
 
-    fun updateThemePref(value: String) {
+    fun updateThemePref(value: String, persist: Boolean = !isEphemeralSession) {
         themePref = value
-        prefs.edit().putString("pebble.theme", value).apply()
+        if (persist) {
+            prefs.edit().putString("pebble.theme", value).apply()
+        }
     }
 
-    fun updateLangPref(value: String) {
+    fun updateLangPref(value: String, persist: Boolean = !isEphemeralSession) {
         langPref = value
-        prefs.edit().putString("pebble.lang", value).apply()
+        if (persist) {
+            prefs.edit().putString("pebble.lang", value).apply()
+        }
         L.lang = resolvedLang
         langRevision += 1
         NotificationHelper.ensureChannels(appContext)
@@ -296,7 +307,9 @@ class PebbleStore(context: Context) {
 
     fun markUnboxPermsDone() {
         unboxPermsDone = true
-        prefs.edit().putBoolean("pebble.unboxPermsDone", true).apply()
+        if (!isEphemeralSession) {
+            prefs.edit().putBoolean("pebble.unboxPermsDone", true).apply()
+        }
     }
 
     fun updateSortMode(mode: BotSortMode) {
@@ -326,6 +339,7 @@ class PebbleStore(context: Context) {
     }
 
     internal fun persistServers() {
+        if (isEphemeralSession) return
         secureStore.write("servers", HubJson.encodeToString(servers))
         prefs.edit().putString("pebble.activeServer", activeServerId).apply()
     }
@@ -441,7 +455,13 @@ class PebbleStore(context: Context) {
         token: String,
         standbyAddress: String? = null,
         standbyToken: String? = null,
-    ) = addAndConnectServerImpl(label, address, token, standbyAddress, standbyToken)
+        ephemeral: Boolean = false,
+    ) = addAndConnectServerImpl(label, address, token, standbyAddress, standbyToken, ephemeral)
+    suspend fun connectEphemeralServer(
+        address: String,
+        token: String = "",
+        label: String = "",
+    ) = connectEphemeralServerImpl(label, address, token)
     suspend fun selectServer(id: String) = selectServerImpl(id)
     suspend fun removeServer(id: String) = removeServerImpl(id)
     suspend fun reconnect() = reconnectImpl()

@@ -6,6 +6,37 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal const val EPHEMERAL_SERVER_ID = "__ephemeral__"
+
+internal fun resolveActiveServer(
+    ephemeralServer: ServerProfile?,
+    servers: List<ServerProfile>,
+    activeServerId: String?,
+): ServerProfile? = ephemeralServer ?: servers.firstOrNull { it.id == activeServerId }
+
+internal fun buildEphemeralProfile(
+    label: String,
+    address: String,
+    token: String,
+    fallbackLabel: String,
+): ServerProfile {
+    val norm = normalizeAddress(address)
+    if (norm.cleanAddress.isEmpty()) throw HubException(L.t("enterValidAddr"))
+    val tok = token.ifEmpty { norm.token }.trim()
+    val lbl = label.trim()
+    val def = if (norm.isTailcat) {
+        fallbackLabel
+    } else {
+        norm.cleanAddress.replace(Regex("^https?://"), "")
+    }
+    return ServerProfile(
+        id = EPHEMERAL_SERVER_ID,
+        label = lbl.ifEmpty { def },
+        address = norm.cleanAddress,
+        token = tok,
+    )
+}
+
 internal fun PebbleStore.syncBackgroundServiceImpl() {
     val busyNames = bots.filter { it.isBusy }.map { it.displayName }
     if (!inForeground && busyNames.isNotEmpty() && isConnected) {
@@ -112,12 +143,16 @@ private suspend fun PebbleStore.connectEndpoint(
         if (seq != connSeq) return
 
         if (!isStandby && (tok != profile.token || norm.cleanAddress != profile.address)) {
-            val list = servers.toMutableList()
-            val idx = list.indexOfFirst { it.id == profile.id }
-            if (idx >= 0) {
-                list[idx] = list[idx].copy(address = norm.cleanAddress, token = tok)
-                servers = list
-                persistServers()
+            if (profile.id == EPHEMERAL_SERVER_ID || ephemeralServer?.id == profile.id) {
+                ephemeralServer = profile.copy(address = norm.cleanAddress, token = tok)
+            } else {
+                val list = servers.toMutableList()
+                val idx = list.indexOfFirst { it.id == profile.id }
+                if (idx >= 0) {
+                    list[idx] = list[idx].copy(address = norm.cleanAddress, token = tok)
+                    servers = list
+                    persistServers()
+                }
             }
         }
         isTailcat = norm.isTailcat
@@ -133,7 +168,8 @@ private suspend fun PebbleStore.connectEndpoint(
         val list = data.bots.orEmpty()
         bots = list
         msgs.clear(); last.clear(); unread.clear(); tools.clear(); routines.clear()
-        tasks.clear(); taskEvents.clear(); taskTools.clear(); taskStreamText.clear(); ripples.clear()
+        tasks.clear(); taskEvents.clear(); taskTools.clear(); taskStreamText.clear()
+        ripples.clear(); ripplePosts.clear(); rippleEventSeq.clear()
         resetModelsCache()
         usingStandby = isStandby
         connState = ConnState.CONNECTED
@@ -208,13 +244,33 @@ internal suspend fun PebbleStore.resumeImpl() {
     }
 }
 
+internal suspend fun PebbleStore.connectEphemeralServerImpl(
+    label: String,
+    address: String,
+    token: String,
+) {
+    val target = buildEphemeralProfile(
+        label = label,
+        address = address,
+        token = token,
+        fallbackLabel = L.t("remoteHostDefault"),
+    )
+    ephemeralServer = target
+    connectProfile(target)
+}
+
 internal suspend fun PebbleStore.addAndConnectServerImpl(
     label: String,
     address: String,
     token: String,
     standbyAddress: String? = null,
     standbyToken: String? = null,
+    ephemeral: Boolean = false,
 ) {
+    if (ephemeral) {
+        connectEphemeralServerImpl(label = label, address = address, token = token)
+        return
+    }
     val norm = normalizeAddress(address)
     if (norm.cleanAddress.isEmpty()) throw HubException(L.t("enterValidAddr"))
     val tok = token.ifEmpty { norm.token }.trim()
@@ -265,6 +321,7 @@ internal suspend fun PebbleStore.addAndConnectServerImpl(
         )
         list.add(0, target)
     }
+    ephemeralServer = null
     servers = list
     activeServerId = target.id
     persistServers()
@@ -273,6 +330,7 @@ internal suspend fun PebbleStore.addAndConnectServerImpl(
 
 internal suspend fun PebbleStore.selectServerImpl(id: String) {
     val target = servers.firstOrNull { it.id == id } ?: return
+    ephemeralServer = null
     activeServerId = id
     persistServers()
     connectProfile(target)
