@@ -666,24 +666,23 @@ func (h *Hub) DeleteBot(botID string) error {
 	h.cfg.Bots = nextBots
 	h.lanesMu.Unlock()
 
-	lane.cancelMu.Lock()
-	cancel := lane.cancel
-	lane.cancelMu.Unlock()
-	if cancel != nil {
-		cancel(errTurnUserStopped)
-	}
+	// Close stopCh BEFORE cancelling the running turn so runLane cannot race and
+	// dequeue a queued job uncancelled while DeleteBot waits on <-lane.stopped.
+	lane.beginStop(errTurnUserStopped)
 	h.cancelIsolatedByBot(botID)
 	h.cancelTasksByBot(botID)
 	if h.desktop != nil {
 		h.desktop.CancelTakeoversByBot(botID)
 	}
 	h.CancelApprovalsByBot(botID)
+	h.CancelQuestionsByBot(botID)
 	h.clearSessionAllow(botID)
+	h.RevokeBotToken(botID)
 	if h.localDeskPool != nil {
 		h.localDeskPool.RemoveSlot(botID)
 	}
 	go closeBotBrowserSession(botID)
-	lane.stop()
+	lane.waitStopped()
 
 	if h.store != nil {
 		_, _, _ = h.store.Reset(botID)

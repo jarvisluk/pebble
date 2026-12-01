@@ -98,8 +98,32 @@ func isSensitiveWorkspaceSegment(name string) bool {
 		return true
 	}
 	switch lower {
-	case ".pebble", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", ".npmrc", ".pypirc":
+	case ".pebble", ".git", "opencode.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", ".npmrc", ".pypirc":
 		return true
+	}
+	return false
+}
+
+func isSensitiveWorkspaceRelPath(rel string) bool {
+	if strings.TrimSpace(rel) == "" {
+		return false
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	cleaned := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." || isSensitiveWorkspaceSegment(seg) {
+			return true
+		}
+		cleaned = append(cleaned, strings.ToLower(strings.TrimSpace(seg)))
+	}
+	for i := 0; i+1 < len(cleaned); i++ {
+		if (cleaned[i] == ".agents" && cleaned[i+1] == "mcp_config.json") ||
+			(cleaned[i] == ".pi" && cleaned[i+1] == "mcp.json") {
+			return true
+		}
 	}
 	return false
 }
@@ -126,7 +150,11 @@ func cleanWorkspaceRelPath(raw string) (string, error) {
 		}
 		cleaned = append(cleaned, seg)
 	}
-	return path.Join(cleaned...), nil
+	joined := path.Join(cleaned...)
+	if isSensitiveWorkspaceRelPath(joined) {
+		return "", ErrWorkspacePathBlocked
+	}
+	return joined, nil
 }
 
 func evalSymlinksOrClean(p string) string {
@@ -140,14 +168,19 @@ func isSharedRel(cleanRel string) bool {
 	return cleanRel == "_shared" || strings.HasPrefix(cleanRel, "_shared/")
 }
 
-// ResolveWorkspacePath resolves a workspace-relative slash path safely inside the
-// bot's workspace (or its top-level _shared symlink target).
-func (h *Hub) ResolveWorkspacePath(botID, relPath string) (absPath, cleanRel string, isShared bool, err error) {
-	bot, ok := h.GetBot(botID)
-	if !ok {
-		return "", "", false, ErrBotNotFound
+func isResolvedPathSensitive(rootReal, resolved string) bool {
+	rel, err := filepath.Rel(rootReal, resolved)
+	if err != nil {
+		return true
 	}
-	ws := strings.TrimSpace(bot.Workspace)
+	if rel == "." {
+		return false
+	}
+	return isSensitiveWorkspaceRelPath(filepath.ToSlash(rel))
+}
+
+func resolveWorkspacePathForDir(ws, relPath string) (absPath, cleanRel string, isShared bool, err error) {
+	ws = strings.TrimSpace(ws)
 	if ws == "" {
 		return "", "", false, ErrWorkspaceNotFound
 	}
@@ -176,15 +209,25 @@ func (h *Hub) ResolveWorkspacePath(botID, relPath string) (absPath, cleanRel str
 	}
 
 	if isSharedRel(cleanRel) {
-		if sharedReal == "" || !isWithinRoot(sharedReal, resolved) {
+		if sharedReal == "" || !isWithinRoot(sharedReal, resolved) || isResolvedPathSensitive(sharedReal, resolved) {
 			return "", "", false, ErrWorkspacePathBlocked
 		}
 		return resolved, cleanRel, true, nil
 	}
-	if !isWithinRoot(wsReal, resolved) {
+	if !isWithinRoot(wsReal, resolved) || isResolvedPathSensitive(wsReal, resolved) {
 		return "", "", false, ErrWorkspacePathBlocked
 	}
 	return resolved, cleanRel, false, nil
+}
+
+// ResolveWorkspacePath resolves a workspace-relative slash path safely inside the
+// bot's workspace (or its top-level _shared symlink target).
+func (h *Hub) ResolveWorkspacePath(botID, relPath string) (absPath, cleanRel string, isShared bool, err error) {
+	bot, ok := h.GetBot(botID)
+	if !ok {
+		return "", "", false, ErrBotNotFound
+	}
+	return resolveWorkspacePathForDir(bot.Workspace, relPath)
 }
 
 // ListWorkspaceFiles lists one directory level inside a bot's workspace.
@@ -225,7 +268,11 @@ func (h *Hub) ListWorkspaceFiles(botID, relPath string, showHidden bool) (*Works
 
 	for _, ent := range dirEntries {
 		name := ent.Name()
-		if isSensitiveWorkspaceSegment(name) {
+		entryRel := name
+		if cleanRel != "" {
+			entryRel = cleanRel + "/" + name
+		}
+		if isSensitiveWorkspaceSegment(name) || isSensitiveWorkspaceRelPath(entryRel) {
 			continue
 		}
 		if !showHidden && strings.HasPrefix(name, ".") {
@@ -234,14 +281,10 @@ func (h *Hub) ListWorkspaceFiles(botID, relPath string, showHidden bool) (*Works
 		if !showHidden && skipMentionDirs[name] {
 			continue
 		}
-		if showHidden && (name == ".git" || name == "node_modules" || name == ".uploads") {
+		if showHidden && (strings.EqualFold(name, ".git") || strings.EqualFold(name, "node_modules") || strings.EqualFold(name, ".uploads")) {
 			continue
 		}
 
-		entryRel := name
-		if cleanRel != "" {
-			entryRel = cleanRel + "/" + name
-		}
 		fullPath := filepath.Join(absDir, name)
 		isSymlink := ent.Type()&fs.ModeSymlink != 0
 
@@ -257,7 +300,7 @@ func (h *Hub) ListWorkspaceFiles(botID, relPath string, showHidden bool) (*Works
 				entryShared = true
 			} else {
 				resolved, rErr := filepath.EvalSymlinks(fullPath)
-				if rErr != nil || !isWithinRoot(allowedRoot, resolved) {
+				if rErr != nil || !isWithinRoot(allowedRoot, resolved) || isResolvedPathSensitive(allowedRoot, resolved) {
 					continue
 				}
 				s, sErr := os.Stat(resolved)
@@ -364,6 +407,19 @@ func isMarkdownExt(name string) bool {
 	return ext == ".md" || ext == ".markdown" || ext == ".mdx"
 }
 
+func trimIncompleteUTF8Tail(b []byte) []byte {
+	if len(b) == 0 || utf8.Valid(b) {
+		return b
+	}
+	maxTrim := min(len(b), utf8.UTFMax-1)
+	for i := 1; i <= maxTrim; i++ {
+		if utf8.Valid(b[:len(b)-i]) {
+			return b[:len(b)-i]
+		}
+	}
+	return b
+}
+
 // ReadWorkspaceFile reads a bounded preview of a workspace file.
 func (h *Hub) ReadWorkspaceFile(botID, relPath string, maxBytes int) (*WorkspaceFileContent, error) {
 	if strings.TrimSpace(relPath) == "" {
@@ -403,7 +459,7 @@ func (h *Hub) ReadWorkspaceFile(botID, relPath string, maxBytes int) (*Workspace
 	}
 	truncated := len(buf) > maxBytes
 	if truncated {
-		buf = buf[:maxBytes]
+		buf = trimIncompleteUTF8Tail(buf[:maxBytes])
 	}
 
 	mimeType := detectWorkspaceMIME(absPath, buf)

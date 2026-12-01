@@ -354,8 +354,26 @@ func OpenTarget(ctx context.Context, target, app, homeDir string) error {
 	if target == "" && app == "" {
 		return errors.New("target or app is required")
 	}
-	if target != "" && !strings.Contains(target, "://") {
-		target = expandHome(target, homeDir)
+	if strings.ContainsAny(target, "\x00\r\n") || strings.ContainsAny(app, "\x00\r\n") {
+		return errors.New("control characters are not allowed in open arguments")
+	}
+	if strings.HasPrefix(app, "-") {
+		return errors.New("app name must not start with '-'")
+	}
+	if target != "" {
+		if strings.HasPrefix(target, "-") {
+			return errors.New("target must not start with '-'")
+		}
+		if strings.Contains(target, "://") {
+			scheme := strings.ToLower(strings.SplitN(target, "://", 2)[0])
+			switch scheme {
+			case "http", "https", "mailto":
+			default:
+				return fmt.Errorf("unsupported URL scheme %q", scheme)
+			}
+		} else {
+			target = expandHome(target, homeDir)
+		}
 	}
 
 	var c *exec.Cmd
@@ -370,19 +388,27 @@ func OpenTarget(ctx context.Context, target, app, homeDir string) error {
 		}
 		c = exec.CommandContext(ctx, "/usr/bin/open", cmdArgs...)
 	case "windows":
-		cmdArgs := []string{"/c", "start", ""}
 		if app != "" {
-			cmdArgs = append(cmdArgs, app)
-		}
-		if target != "" {
-			cmdArgs = append(cmdArgs, target)
-		}
-		c = exec.CommandContext(ctx, "cmd", cmdArgs...)
-	case "linux":
-		if target != "" {
-			c = exec.CommandContext(ctx, "xdg-open", target)
+			var cmdArgs []string
+			if target != "" {
+				cmdArgs = append(cmdArgs, target)
+			}
+			c = exec.CommandContext(ctx, app, cmdArgs...)
 		} else {
-			c = exec.CommandContext(ctx, app)
+			if strings.ContainsRune(target, '"') {
+				return errors.New("target contains invalid quote character")
+			}
+			c = exec.CommandContext(ctx, "rundll32.exe", "url.dll,FileProtocolHandler", target)
+		}
+	case "linux":
+		if app != "" {
+			var cmdArgs []string
+			if target != "" {
+				cmdArgs = append(cmdArgs, target)
+			}
+			c = exec.CommandContext(ctx, app, cmdArgs...)
+		} else {
+			c = exec.CommandContext(ctx, "xdg-open", target)
 		}
 	default:
 		return errors.New("open is supported on macOS, Windows, and Linux")

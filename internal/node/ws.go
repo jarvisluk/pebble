@@ -241,6 +241,12 @@ func (w *wsConn) closeNormal(reason string) {
 
 // ServeWS runs the Hub-side lifecycle for an authenticated node WebSocket connection.
 func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
+	r.ServeWSWithAuth(ctx, rawConn, NodeAuth{})
+}
+
+// ServeWSWithAuth runs the Hub-side lifecycle for a node WebSocket connection,
+// enforcing credential-to-node ownership binding via auth.
+func (r *Registry) ServeWSWithAuth(ctx context.Context, rawConn *websocket.Conn, auth NodeAuth) {
 	wsc := newWSConn(rawConn)
 	defer rawConn.CloseNow()
 
@@ -271,7 +277,7 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 		return
 	}
 
-	nodeID, prevWS, info, orphanedTasks, hooks, changed, err := r.registerWSNode(hello, wsc)
+	nodeID, prevWS, info, orphanedTasks, hooks, changed, err := r.registerWSNode(hello, wsc, auth)
 	if err != nil {
 		_ = wsc.writeFrame(ctx, FrameHelloAck, WSHelloAckPayload{
 			OK:              false,
@@ -344,7 +350,7 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 		case FrameHello:
 			var upd WSHelloPayload
 			if json.Unmarshal(frame.Payload, &upd) == nil && strings.TrimSpace(upd.ID) == nodeID {
-				_, _, _, _, _, chg, uerr := r.registerWSNode(upd, wsc)
+				_, _, _, _, _, chg, uerr := r.registerWSNode(upd, wsc, auth)
 				if uerr == nil && chg {
 					r.notify()
 				}
@@ -358,10 +364,8 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 		case FrameRPCResult:
 			var res Result
 			if json.Unmarshal(frame.Payload, &res) == nil {
-				if res.NodeID == "" {
-					res.NodeID = nodeID
-				}
-				r.Deliver(res)
+				res.NodeID = nodeID
+				r.DeliverFromNode(nodeID, res)
 			}
 		case FrameAgentEvent:
 			var evt AgentEvent
@@ -382,7 +386,7 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 	}
 }
 
-func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn) (string, *wsConn, NodeInfo, []*agentTaskEntry, NodeLifecycleHooks, bool, error) {
+func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn, auth NodeAuth) (string, *wsConn, NodeInfo, []*agentTaskEntry, NodeLifecycleHooks, bool, error) {
 	id := strings.TrimSpace(hello.ID)
 	if !validNodeIDRe.MatchString(id) {
 		return "", nil, NodeInfo{}, nil, NodeLifecycleHooks{}, false, fmt.Errorf("invalid node id %q", hello.ID)
@@ -401,10 +405,14 @@ func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn) (string, *w
 	defer r.mu.Unlock()
 
 	e, ok := r.nodes[id]
+	if err := r.authorizeNodeBindingLocked(id, e, ok, now, auth); err != nil {
+		return "", nil, NodeInfo{}, nil, NodeLifecycleHooks{}, false, err
+	}
 	if !ok {
 		e = &nodeEntry{cmdCh: make(chan Command, 8), activeTasks: make(map[string]struct{})}
 		r.nodes[id] = e
 	}
+	r.bindNodeOwnershipLocked(id, e, auth)
 	if e.activeTasks == nil {
 		e.activeTasks = make(map[string]struct{})
 	}
@@ -733,22 +741,21 @@ func (r *Registry) CancelAgentTask(ctx context.Context, nodeID, taskID, reason s
 func (r *Registry) handleAgentEvent(nodeID string, evt AgentEvent) {
 	r.mu.Lock()
 	task := r.agentTasks[evt.TaskID]
+	if task == nil || task.nodeID != nodeID {
+		r.mu.Unlock()
+		return
+	}
 	isTerminal := evt.Type == AgentEventDone || evt.Type == AgentEventError
 	if isTerminal {
 		if e, ok := r.nodes[nodeID]; ok {
 			delete(e.activeTasks, evt.TaskID)
 		}
-		if task != nil {
-			task.running = false
-			if task.cancel != nil {
-				task.cancel()
-			}
+		task.running = false
+		if task.cancel != nil {
+			task.cancel()
 		}
 	}
-	var onEvent func(AgentEvent)
-	if task != nil {
-		onEvent = task.cb.OnEvent
-	}
+	onEvent := task.cb.OnEvent
 	r.mu.Unlock()
 
 	if onEvent != nil {
@@ -759,12 +766,18 @@ func (r *Registry) handleAgentEvent(nodeID string, evt AgentEvent) {
 func (r *Registry) handleAgentApprovalReq(nodeID string, req AgentApprovalRequest) {
 	r.mu.Lock()
 	task := r.agentTasks[req.TaskID]
-	var handler func(context.Context, AgentApprovalRequest) (harness.PermissionResponse, error)
-	var taskCtx context.Context
-	if task != nil {
-		handler = task.cb.OnApproval
-		taskCtx = task.ctx
+	if task == nil || task.nodeID != nodeID {
+		r.mu.Unlock()
+		_ = r.sendWSFrameToNode(context.Background(), nodeID, FrameAgentApprovalResp, AgentApprovalResponse{
+			RequestID: req.RequestID,
+			TaskID:    req.TaskID,
+			Error:     "task does not belong to this node",
+			Response:  harness.PermissionResponse{Decision: "reject", Reason: "task does not belong to this node"},
+		})
+		return
 	}
+	handler := task.cb.OnApproval
+	taskCtx := task.ctx
 	r.mu.Unlock()
 
 	respMsg := AgentApprovalResponse{
@@ -793,12 +806,18 @@ func (r *Registry) handleAgentApprovalReq(nodeID string, req AgentApprovalReques
 func (r *Registry) handleAgentQuestionReq(nodeID string, req AgentQuestionRequest) {
 	r.mu.Lock()
 	task := r.agentTasks[req.TaskID]
-	var handler func(context.Context, AgentQuestionRequest) (harness.QuestionResponse, error)
-	var taskCtx context.Context
-	if task != nil {
-		handler = task.cb.OnQuestion
-		taskCtx = task.ctx
+	if task == nil || task.nodeID != nodeID {
+		r.mu.Unlock()
+		_ = r.sendWSFrameToNode(context.Background(), nodeID, FrameAgentQuestionResp, AgentQuestionResponse{
+			RequestID: req.RequestID,
+			TaskID:    req.TaskID,
+			Error:     "task does not belong to this node",
+			Response:  harness.QuestionResponse{Cancelled: true, Message: "task does not belong to this node"},
+		})
+		return
 	}
+	handler := task.cb.OnQuestion
+	taskCtx := task.ctx
 	r.mu.Unlock()
 
 	respMsg := AgentQuestionResponse{

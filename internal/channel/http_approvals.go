@@ -89,7 +89,13 @@ func (s *HTTPServer) handleApprovalReply(w http.ResponseWriter, r *http.Request)
 		items []hub.PendingApproval
 		err   error
 	)
-	if strings.TrimSpace(body.CallerBotID) != "" {
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
+		if !p.CanApprove || p.TaskID != "" || strings.EqualFold(strings.TrimSpace(p.Role), "computer_use") {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "coordinator approval is not permitted for this token"})
+			return
+		}
+		items, err = s.hub.ReplyApprovalAsCoordinator(p.BotID, id, body.Decision, body.OptionID, body.Reason)
+	} else if strings.TrimSpace(body.CallerBotID) != "" {
 		items, err = s.hub.ReplyApprovalAsCoordinator(body.CallerBotID, id, body.Decision, body.OptionID, body.Reason)
 	} else {
 		items, err = s.hub.ReplyApproval(id, body.Decision, body.OptionID, body.Reason)

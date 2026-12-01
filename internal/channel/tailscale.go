@@ -71,6 +71,9 @@ func (s *HTTPServer) startTailscale(handler http.Handler) {
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return s.serverBaseContext()
+		},
 		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
 			return context.WithValue(ctx, viaTailscaleKey, true)
 		},
@@ -118,7 +121,9 @@ func (ts *tailscaleServe) shutdown(ctx context.Context) {
 	ts.node, ts.srv, ts.err = nil, nil, ""
 	ts.mu.Unlock()
 	if srv != nil {
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 	if node != nil {
 		_ = node.Close()
@@ -131,7 +136,9 @@ func (ts *tailscaleServe) logout(ctx context.Context) error {
 	ts.node, ts.srv, ts.err = nil, nil, ""
 	ts.mu.Unlock()
 	if srv != nil {
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 	if node != nil {
 		return node.Logout(ctx)

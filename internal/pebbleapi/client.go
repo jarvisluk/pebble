@@ -62,6 +62,7 @@ func newClientResolved(resolved Options) *Client {
 			Role:                  resolved.Role,
 			CoordinatorCanApprove: canApprove,
 			SelfBotID:             resolved.BotID,
+			ScopedToken:           strings.HasPrefix(strings.TrimSpace(resolved.Token), ScopedTokenPrefix) || strings.TrimSpace(resolved.TaskID) != "",
 		},
 		hop:         hop,
 		taskID:      resolved.TaskID,
@@ -141,7 +142,7 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, payload any) (
 	if err != nil {
 		return nil, err
 	}
-	if code == http.StatusUnauthorized && c.configPath != "" {
+	if code == http.StatusUnauthorized && c.configPath != "" && !strings.HasPrefix(strings.TrimSpace(tok), ScopedTokenPrefix) {
 		if fresh := config.ReadAPIToken(c.configPath); fresh != "" && fresh != tok {
 			c.mu.Lock()
 			c.cachedToken = fresh

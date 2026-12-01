@@ -181,6 +181,31 @@ func (h *Hub) AskQuestionForTask(ctx context.Context, bot config.BotConfig, task
 	}
 }
 
+// CancelQuestionsByBot cancels and removes pending questions for botID (or all bots when botID == "").
+func (h *Hub) CancelQuestionsByBot(botID string) int {
+	botID = strings.TrimSpace(botID)
+	h.questionsMu.Lock()
+	var cancelled []*pendingQuestionEntry
+	for id, entry := range h.questions {
+		if botID == "" || entry.item.BotID == botID {
+			delete(h.questions, id)
+			cancelled = append(cancelled, entry)
+		}
+	}
+	items := h.listQuestionsLocked("")
+	h.questionsMu.Unlock()
+	for _, entry := range cancelled {
+		select {
+		case entry.ch <- harness.QuestionResponse{Cancelled: true}:
+		default:
+		}
+	}
+	if len(cancelled) > 0 {
+		h.broadcastQuestions(items)
+	}
+	return len(cancelled)
+}
+
 // CancelQuestionsByTask cancels and removes any pending questions bound to taskID.
 func (h *Hub) CancelQuestionsByTask(taskID string) int {
 	taskID = strings.TrimSpace(taskID)

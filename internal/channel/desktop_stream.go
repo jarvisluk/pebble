@@ -340,6 +340,14 @@ func (s *HTTPServer) handleDesktopTakeoverRequest(w http.ResponseWriter, r *http
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
+		if p.BotID != "" {
+			body.BotID = p.BotID
+		}
+		if p.TaskID != "" {
+			body.TaskID = p.TaskID
+		}
+	}
 	timeout := time.Duration(body.TimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
@@ -398,6 +406,9 @@ func (s *HTTPServer) handleDesktopTask(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
+	}
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && p.BotID != "" {
+		body.BotID = p.BotID
 	}
 	res, err := s.hub.RunDesktopTask(r.Context(), hub.DesktopTaskRequest{
 		BotID:      body.BotID,

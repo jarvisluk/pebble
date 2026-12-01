@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"bot-hub/internal/cluster"
-	"bot-hub/internal/config"
 	"bot-hub/internal/state"
 	"bot-hub/internal/syncer"
 )
@@ -82,9 +81,9 @@ func (s *HTTPServer) handleClusterStatus(w http.ResponseWriter, r *http.Request)
 		activeHostID = selfHostID
 	}
 
-	var selfPriority = 10
-	if s.hub != nil && s.hub.Config() != nil && s.hub.Config().Sync != nil {
-		selfPriority = s.hub.Config().Sync.EffectivePriority()
+	selfPriority := 10
+	if s.hub != nil {
+		selfPriority, _, _, _ = s.hub.ClusterSyncSnapshot()
 	}
 
 	// Build active bot badges per target device.
@@ -254,31 +253,9 @@ func (s *HTTPServer) handleClusterHostsReorder(w http.ResponseWriter, r *http.Re
 		return
 	}
 	selfHostID := s.selfHostID()
-	cfg := s.hub.Config()
-	if cfg.Sync == nil {
-		cfg.Sync = &config.SyncConfig{}
-	}
-	rankByID := make(map[string]int, len(body.HostIDs))
-	for i, raw := range body.HostIDs {
-		id := strings.TrimSpace(raw)
-		if id != "" {
-			rankByID[id] = (i + 1) * 10
-		}
-	}
-	if prio, ok := rankByID[selfHostID]; ok {
-		cfg.Sync.Priority = prio
-	}
-	for i := range cfg.Sync.Peers {
-		id := strings.TrimSpace(cfg.Sync.Peers[i].ID)
-		if id == "" {
-			id = strings.TrimSpace(cfg.Sync.Peers[i].Label)
-		}
-		if prio, ok := rankByID[id]; ok {
-			cfg.Sync.Peers[i].Priority = prio
-		}
-	}
-	if cfg.ConfigPath != "" {
-		_, _ = config.SaveLocal(cfg)
+	if err := s.hub.ReorderClusterHosts(selfHostID, body.HostIDs); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
 	}
 	s.hub.BroadcastEvent("cluster_status", "", map[string]any{
 		"selfHostId": selfHostID,
@@ -312,27 +289,9 @@ func (s *HTTPServer) handleClusterHostsRemove(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "cannot remove the current local host"})
 		return
 	}
-	cfg := s.hub.Config()
-	if cfg.Sync != nil {
-		kept := make([]config.SyncPeerConfig, 0, len(cfg.Sync.Peers))
-		for _, p := range cfg.Sync.Peers {
-			id := strings.TrimSpace(p.ID)
-			if id == "" {
-				id = strings.TrimSpace(p.Label)
-			}
-			if id == targetID {
-				continue
-			}
-			kept = append(kept, p)
-		}
-		cfg.Sync.Peers = kept
-		if targetID == "peer" && len(kept) == 0 {
-			cfg.Sync.PeerURL = ""
-			cfg.Sync.PeerToken = ""
-		}
-		if cfg.ConfigPath != "" {
-			_, _ = config.SaveLocal(cfg)
-		}
+	if err := s.hub.RemoveClusterHost(targetID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
 	}
 	s.hub.BroadcastEvent("cluster_status", "", map[string]any{
 		"removedHostId": targetID,

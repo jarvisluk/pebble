@@ -829,7 +829,7 @@ func (a *Agent) runCommand(parentCtx context.Context, cmd Command) {
 }
 
 func (a *Agent) execute(ctx context.Context, cmd Command) Result {
-	reqPerm, err := RequiredPerm(cmd.Action)
+	reqPerm, err := RequiredPermForCall(cmd.Action, cmd.Args)
 	if err != nil {
 		return Result{OK: false, Error: err.Error()}
 	}

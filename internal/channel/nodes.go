@@ -39,7 +39,9 @@ func (s *HTTPServer) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	s.nodes().ServeWS(r.Context(), conn)
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
+	s.nodes().ServeWSWithAuth(r.Context(), conn, s.nodeAuthForRequest(r))
 }
 
 func (s *HTTPServer) handleLocalNodeStub(w http.ResponseWriter, _ *http.Request) {
@@ -52,12 +54,16 @@ func (s *HTTPServer) handleNodePoll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	cmd, err := s.nodes().Poll(r.Context(), req, 25*time.Second)
+	cmd, err := s.nodes().PollWithAuth(r.Context(), req, 25*time.Second, s.nodeAuthForRequest(r))
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "credential") || strings.Contains(err.Error(), "bound to node") {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	if cmd == nil {
@@ -73,7 +79,21 @@ func (s *HTTPServer) handleNodeResult(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	ok := s.nodes().Deliver(res)
+	senderNodeID := strings.TrimSpace(res.NodeID)
+	if p := authPrincipalFromRequest(r); p.Kind == principalDevice && p.TokenID != "" {
+		boundID, ok := s.nodes().NodeIDForToken(p.TokenID)
+		if !ok {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "device token is not bound to a registered node"})
+			return
+		}
+		if senderNodeID != "" && senderNodeID != boundID {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "result nodeId does not match authenticated device"})
+			return
+		}
+		senderNodeID = boundID
+		res.NodeID = boundID
+	}
+	ok := s.nodes().DeliverFromNode(senderNodeID, res)
 	writeJSON(w, http.StatusOK, map[string]any{"delivered": ok})
 }
 
@@ -124,6 +144,19 @@ func (s *HTTPServer) handleNodeCall(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
+	}
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
+		if p.BotID != "" {
+			req.BotID = p.BotID
+		}
+		if strings.EqualFold(strings.TrimSpace(p.Role), "computer_use") {
+			switch strings.TrimSpace(req.Action) {
+			case "exec", "file_read", "file_write", "file_list":
+			default:
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "action not permitted for computer_use worker"})
+				return
+			}
+		}
 	}
 	timeout := time.Duration(req.TimeoutSec) * time.Second
 	if timeout <= 0 {

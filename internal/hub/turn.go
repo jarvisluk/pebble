@@ -80,9 +80,23 @@ type botLane struct {
 	cancel   context.CancelCauseFunc // interrupts the running turn
 }
 
-func (l *botLane) stop() {
+func (l *botLane) beginStop(cause error) {
 	l.stopOnce.Do(func() { close(l.stopCh) })
+	l.cancelMu.Lock()
+	cancel := l.cancel
+	l.cancelMu.Unlock()
+	if cancel != nil {
+		cancel(cause)
+	}
+}
+
+func (l *botLane) waitStopped() {
 	<-l.stopped
+}
+
+func (l *botLane) stop() {
+	l.beginStop(errTurnHubShutdown)
+	l.waitStopped()
 }
 
 func (h *Hub) startLaneLocked(bot config.BotConfig) {
@@ -108,9 +122,35 @@ func (h *Hub) emitStatus(lane *botLane) {
 	})
 }
 
-func (h *Hub) runLane(lane *botLane) {
-	defer close(lane.stopped)
+func (h *Hub) drainQueuedLaneJobs(lane *botLane) {
 	for {
+		select {
+		case job := <-lane.ch:
+			lane.queued.Add(-1)
+			if isAutoCompactSource(job.opts) {
+				lane.autoCompactQueued.Store(false)
+			}
+			if job.respCh != nil {
+				job.respCh <- turnResponse{err: ErrHubClosed}
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (h *Hub) runLane(lane *botLane) {
+	defer func() {
+		h.drainQueuedLaneJobs(lane)
+		close(lane.stopped)
+	}()
+	for {
+		// Prioritize stopCh over queued jobs when shutting down.
+		select {
+		case <-lane.stopCh:
+			return
+		default:
+		}
 		select {
 		case <-lane.stopCh:
 			return
@@ -119,19 +159,33 @@ func (h *Hub) runLane(lane *botLane) {
 			isAutoCompact := isAutoCompactSource(job.opts)
 			if isAutoCompact {
 				lane.autoCompactQueued.Store(false)
-				lane.compacting.Store(true)
 			}
-			lane.busy.Store(true)
-			h.emitStatus(lane)
-			h.notifyDrainState()
 			baseCtx := job.ctx
 			if baseCtx == nil {
 				baseCtx = h.TurnContext()
 			}
 			ctx, cancel := context.WithCancelCause(baseCtx)
 			lane.cancelMu.Lock()
-			lane.cancel = cancel
+			select {
+			case <-lane.stopCh:
+				lane.cancelMu.Unlock()
+				cancel(errTurnHubShutdown)
+				if job.respCh != nil {
+					job.respCh <- turnResponse{err: ErrHubClosed}
+				}
+				return
+			default:
+				lane.cancel = cancel
+			}
 			lane.cancelMu.Unlock()
+
+			if isAutoCompact {
+				lane.compacting.Store(true)
+			}
+			lane.busy.Store(true)
+			h.emitStatus(lane)
+			h.notifyDrainState()
+
 			h.lanesMu.RLock()
 			bot := lane.bot
 			h.lanesMu.RUnlock()
@@ -582,12 +636,12 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 	}
 
 	h.lanesMu.RLock()
-	apiToken := h.cfg.HTTP.APIToken
 	hubURL := h.cfg.HTTP.BaseURL()
 	cfgPath := h.cfg.ConfigPath
 	mcpCmd := config.MCPCommand(h.cfg, bot.ID)
 	h.lanesMu.RUnlock()
 
+	scopedTok := h.GetOrIssueBotToken(bot.ID)
 	platPath := h.platformInstructionsPath()
 	extraEnv := map[string]string{
 		"PEBBLE_URL":    hubURL,
@@ -597,8 +651,8 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 	if cfgPath != "" {
 		extraEnv["PEBBLE_CONFIG"] = cfgPath
 	}
-	if apiToken != "" {
-		extraEnv["PEBBLE_API_TOKEN"] = apiToken
+	if scopedTok != "" {
+		extraEnv["PEBBLE_API_TOKEN"] = scopedTok
 	}
 	if h.memoryDisableClaudeAutoMemory() {
 		if _, overridden := bot.Env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; !overridden {
@@ -621,8 +675,8 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 	}()
 
 	var mcpEnv map[string]string
-	if apiToken != "" {
-		mcpEnv = map[string]string{"PEBBLE_API_TOKEN": apiToken}
+	if scopedTok != "" {
+		mcpEnv = map[string]string{"PEBBLE_API_TOKEN": scopedTok}
 	}
 	if h.canCoordinatorApprove(bot.ID) {
 		extraEnv["PEBBLE_COORDINATOR_CAN_APPROVE"] = "1"

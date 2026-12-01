@@ -643,8 +643,10 @@ func (a *Agent) executeAgentTurn(task *remoteAgentTask, runner harness.Harness, 
 	}
 	extraEnv["PEBBLE_BOT_ID"] = task.bot.ID
 	extraEnv["PEBBLE_TASK_ID"] = task.taskID
-	if token != "" {
-		extraEnv["PEBBLE_API_TOKEN"] = token
+	apiToken := strings.TrimSpace(extraEnv["PEBBLE_API_TOKEN"])
+	if apiToken == "" && token != "" {
+		apiToken = token
+		extraEnv["PEBBLE_API_TOKEN"] = apiToken
 	}
 
 	mcpEnv := map[string]string{
@@ -654,8 +656,11 @@ func (a *Agent) executeAgentTurn(task *remoteAgentTask, runner harness.Harness, 
 	if task.mcpHubURL != "" {
 		mcpEnv["PEBBLE_URL"] = task.mcpHubURL
 	}
-	if token != "" {
-		mcpEnv["PEBBLE_API_TOKEN"] = token
+	if apiToken != "" {
+		mcpEnv["PEBBLE_API_TOKEN"] = apiToken
+	}
+	if role := strings.TrimSpace(extraEnv["PEBBLE_MCP_ROLE"]); role != "" {
+		mcpEnv["PEBBLE_MCP_ROLE"] = role
 	}
 
 	botCopy := task.bot
@@ -672,6 +677,7 @@ func (a *Agent) executeAgentTurn(task *remoteAgentTask, runner harness.Harness, 
 		Prompt:         prompt,
 		SessionID:      sessionID,
 		PermissionMode: effectiveMode,
+		NoPool:         true,
 		MCPCommand:     mcpCmd,
 		MCPEnv:         mcpEnv,
 		ExtraEnv:       extraEnv,

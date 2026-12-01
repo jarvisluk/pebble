@@ -127,6 +127,12 @@ func (h *Hub) isPrivateFor(targetBotID, callerBotID string) bool {
 	return ok && b.PrivateSessions
 }
 
+// IsPrivateFor reports whether targetBotID has PrivateSessions enabled and
+// should be hidden from callerBotID.
+func (h *Hub) IsPrivateFor(targetBotID, callerBotID string) bool {
+	return h.isPrivateFor(strings.TrimSpace(targetBotID), strings.TrimSpace(callerBotID))
+}
+
 // ListSessions lists archived and active sessions visible to callerBotID.
 func (h *Hub) ListSessions(callerBotID string, opts state.SessionListOptions) ([]state.SessionSummary, error) {
 	if h.store == nil {

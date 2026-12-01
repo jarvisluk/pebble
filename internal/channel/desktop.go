@@ -21,7 +21,7 @@ func (s *HTTPServer) desktopCoord() *desktop.Coordinator {
 	if s.hub != nil && s.hub.Desktop() != nil {
 		return s.hub.Desktop()
 	}
-	s.deskOnce.Do(func() {
+	s.deskCoordOnce.Do(func() {
 		s.fallbackDesk = desktop.NewCoordinator(nil, nil)
 	})
 	return s.fallbackDesk
@@ -31,10 +31,15 @@ func (s *HTTPServer) localDeskPool() *desktop.EnginePool {
 	if s.hub != nil && s.hub.LocalDesktopPool() != nil {
 		return s.hub.LocalDesktopPool()
 	}
-	s.deskOnce.Do(func() {
-		s.fallbackDesk = desktop.NewCoordinator(nil, nil)
-		s.fallbackEngine = desktop.NewEnginePool(desktop.VirtualConfig{})
+	s.deskPoolOnce.Do(func() {
+		s.fallbackEngineMu.Lock()
+		if s.fallbackEngine == nil {
+			s.fallbackEngine = desktop.NewEnginePool(desktop.VirtualConfig{})
+		}
+		s.fallbackEngineMu.Unlock()
 	})
+	s.fallbackEngineMu.Lock()
+	defer s.fallbackEngineMu.Unlock()
 	return s.fallbackEngine
 }
 

@@ -64,6 +64,9 @@ func (s *HTTPServer) startTailcat(handler http.Handler) {
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return s.serverBaseContext()
+		},
 		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
 			return context.WithValue(ctx, viaTailcatKey, true)
 		},
@@ -73,7 +76,7 @@ func (s *HTTPServer) startTailcat(handler http.Handler) {
 
 	go func() {
 		identity := filepath.Join(filepath.Dir(s.hub.Config().StateFile), "tailcat-identity.json")
-		ln, link, stop, err := tunnel.Listen(context.Background(), identity, derpMapURL)
+		ln, link, stop, err := tunnel.Listen(s.serverBaseContext(), identity, derpMapURL)
 		t.mu.Lock()
 		if t.state != "connecting" || t.srv != srv {
 			t.mu.Unlock()
@@ -104,7 +107,9 @@ func (t *tailcatServe) shutdown(ctx context.Context) {
 	t.state, t.link, t.err = "disabled", "", ""
 	t.mu.Unlock()
 	if srv != nil {
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 	if stop != nil {
 		stop()

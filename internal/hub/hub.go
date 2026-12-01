@@ -47,6 +47,9 @@ var ErrQuestionNotFound = errors.New("question not found")
 // ErrApprovalNotFound indicates that the requested pending approval does not exist or has already been settled.
 var ErrApprovalNotFound = errors.New("approval not found")
 
+// ErrHubClosed indicates the hub is shutting down and no longer accepts new background work.
+var ErrHubClosed = errors.New("hub is shutting down")
+
 type Event struct {
 	Seq     uint64 `json:"seq,omitempty"`
 	Type    string `json:"type"` // "message" | "tool_use" | "bot_status" | "bot_created" | "bot_deleted" | "task_*"
@@ -122,11 +125,17 @@ type Hub struct {
 	drainStartedAt time.Time
 	drainNotify    chan struct{}
 
-	// hops records the bot-to-bot hop depth of each bot's in-flight turn. MCP
-	// servers run inside opencode's shared service and can't see per-turn env,
-	// so the hub derives the hop of outgoing bot messages from here.
-	hopsMu sync.Mutex
-	hops   map[string]int
+	// hops records the bot-to-bot hop depth of each bot's in-flight turn and
+	// worker tasks, plus active synchronous call edges for AB-BA cycle detection.
+	hopsMu          sync.Mutex
+	hops            map[string]int
+	taskHops        map[string]int
+	botTaskHops     map[string]map[string]int
+	activeSyncCalls map[string]map[string]int
+
+	scopedTokensMu  sync.Mutex
+	scopedTokens    map[[32]byte]ScopedTokenClaims
+	botScopedTokens map[string]string
 
 	questionsMu sync.Mutex
 	questions   map[string]*pendingQuestionEntry
@@ -214,6 +223,11 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		taskWaiters:        make(map[string][]chan struct{}),
 		remoteTasks:        make(map[string]*remoteTaskBridge),
 		hops:               make(map[string]int),
+		taskHops:           make(map[string]int),
+		botTaskHops:        make(map[string]map[string]int),
+		activeSyncCalls:    make(map[string]map[string]int),
+		scopedTokens:       make(map[[32]byte]ScopedTokenClaims),
+		botScopedTokens:    make(map[string]string),
 		questions:          make(map[string]*pendingQuestionEntry),
 		approvals:          make(map[string]*pendingApprovalEntry),
 		sessionAllow:       make(map[string]map[string]bool),
@@ -283,6 +297,60 @@ func (h *Hub) TurnContext() context.Context {
 	return h.bgCtx
 }
 
+func (h *Hub) tryAddBG() bool {
+	if h == nil {
+		return false
+	}
+	h.closeMu.Lock()
+	defer h.closeMu.Unlock()
+	if h.closed {
+		return false
+	}
+	h.bgWG.Add(1)
+	return true
+}
+
+func (h *Hub) tryAddTask() bool {
+	if h == nil {
+		return false
+	}
+	h.closeMu.Lock()
+	defer h.closeMu.Unlock()
+	if h.closed {
+		return false
+	}
+	h.taskWg.Add(1)
+	return true
+}
+
+// GoBackground runs fn in a tracked background goroutine if the hub is not
+// closed. Returns false when the hub is shutting down or already closed.
+func (h *Hub) GoBackground(fn func()) bool {
+	if !h.tryAddBG() {
+		return false
+	}
+	go func() {
+		defer h.bgWG.Done()
+		fn()
+	}()
+	return true
+}
+
+func (h *Hub) cancelAllIsolated() {
+	h.isolatedCancelsMu.Lock()
+	var cancels []context.CancelFunc
+	for botID, m := range h.isolatedCancels {
+		for _, fn := range m {
+			cancels = append(cancels, fn)
+		}
+		delete(h.isolatedCancels, botID)
+	}
+	h.isolatedCancelsMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
 func (h *Hub) Close() {
 	h.closeMu.Lock()
 	if h.closed {
@@ -291,27 +359,52 @@ func (h *Hub) Close() {
 	}
 	h.closed = true
 	bgCancel := h.bgCancel
+	taskBaseCancel := h.taskBaseCancel
 	h.closeMu.Unlock()
 
 	if bgCancel != nil {
 		bgCancel(errTurnHubShutdown)
 	}
+	if taskBaseCancel != nil {
+		taskBaseCancel()
+	}
 	h.cancelAllCacheProbes()
 
 	h.lanesMu.RLock()
 	lanes := make([]*botLane, 0, len(h.order))
+	botIDs := make([]string, 0, len(h.order))
 	for _, id := range h.order {
 		lanes = append(lanes, h.lanes[id])
+		botIDs = append(botIDs, id)
 	}
 	h.lanesMu.RUnlock()
 
+	// Cancel all in-flight lanes, isolated runs, approvals, questions, and takeovers
+	// BEFORE waiting on <-lane.stopped so turns blocked on interactive prompts or
+	// taskBaseCtx wake turns cannot deadlock shutdown.
 	for _, lane := range lanes {
-		lane.stop()
+		lane.beginStop(errTurnHubShutdown)
 	}
-	if h.taskBaseCancel != nil {
-		h.taskBaseCancel()
-	}
+	h.cancelAllIsolated()
 	h.CancelApprovalsByBot("")
+	h.CancelQuestionsByBot("")
+	if h.desktop != nil {
+		seenBots := make(map[string]bool, len(botIDs))
+		for _, id := range botIDs {
+			seenBots[id] = true
+			h.desktop.CancelTakeoversByBot(id)
+		}
+		for _, item := range h.desktop.ListTakeovers() {
+			if item.BotID != "" && !seenBots[item.BotID] {
+				seenBots[item.BotID] = true
+				h.desktop.CancelTakeoversByBot(item.BotID)
+			}
+		}
+	}
+
+	for _, lane := range lanes {
+		lane.waitStopped()
+	}
 	h.taskWg.Wait()
 	h.bgWG.Wait()
 	h.desktopTargetMu.Lock()

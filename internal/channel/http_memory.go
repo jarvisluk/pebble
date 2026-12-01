@@ -68,7 +68,7 @@ func (s *HTTPServer) handleMemorySearch(w http.ResponseWriter, r *http.Request) 
 			limit = n
 		}
 	}
-	callerBotID := strings.TrimSpace(q.Get("callerBotId"))
+	callerBotID := s.effectiveCallerBotID(r, q.Get("callerBotId"))
 	res, err := s.hub.MemorySearch(ctx, callerBotID, memory.SearchOpts{
 		Scope:           q.Get("scope"),
 		BotID:           q.Get("botId"),
@@ -99,7 +99,7 @@ func (s *HTTPServer) handleMemoryGet(w http.ResponseWriter, r *http.Request) {
 	}
 	startLine, _ := strconv.Atoi(q.Get("startLine"))
 	endLine, _ := strconv.Atoi(q.Get("endLine"))
-	callerBotID := strings.TrimSpace(q.Get("callerBotId"))
+	callerBotID := s.effectiveCallerBotID(r, q.Get("callerBotId"))
 
 	res, err := s.hub.MemoryGet(ctx, callerBotID, memory.GetOpts{
 		ID:        id,
@@ -146,6 +146,7 @@ func (s *HTTPServer) handleMemorySave(w http.ResponseWriter, r *http.Request) {
 	if callerBotID == "" {
 		callerBotID = strings.TrimSpace(r.URL.Query().Get("callerBotId"))
 	}
+	callerBotID = s.effectiveCallerBotID(r, callerBotID)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -206,6 +207,7 @@ func (s *HTTPServer) handleMemoryPatch(w http.ResponseWriter, r *http.Request) {
 	if callerBotID == "" {
 		callerBotID = strings.TrimSpace(r.URL.Query().Get("callerBotId"))
 	}
+	callerBotID = s.effectiveCallerBotID(r, callerBotID)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -223,7 +225,7 @@ func (s *HTTPServer) handleMemoryPatch(w http.ResponseWriter, r *http.Request) {
 func (s *HTTPServer) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	q := r.URL.Query()
-	callerBotID := strings.TrimSpace(q.Get("callerBotId"))
+	callerBotID := s.effectiveCallerBotID(r, q.Get("callerBotId"))
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -249,7 +251,7 @@ func (s *HTTPServer) handleMemoryIndexGet(w http.ResponseWriter, r *http.Request
 	q := r.URL.Query()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	doc, err := s.hub.MemoryReadIndex(ctx, q.Get("callerBotId"), q.Get("scope"), q.Get("botId"))
+	doc, err := s.hub.MemoryReadIndex(ctx, s.effectiveCallerBotID(r, q.Get("callerBotId")), q.Get("scope"), q.Get("botId"))
 	if err != nil {
 		writeMemoryErr(w, err)
 		return
@@ -272,6 +274,7 @@ func (s *HTTPServer) handleMemoryIndexPut(w http.ResponseWriter, r *http.Request
 	if callerBotID == "" {
 		callerBotID = strings.TrimSpace(r.URL.Query().Get("callerBotId"))
 	}
+	callerBotID = s.effectiveCallerBotID(r, callerBotID)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	doc, err := s.hub.MemoryWriteIndex(ctx, callerBotID, body.Scope, body.BotID, body.Content)
@@ -292,7 +295,7 @@ func (s *HTTPServer) handleMemoryStatus(w http.ResponseWriter, r *http.Request) 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	q := r.URL.Query()
-	st, err := s.hub.MemoryStatus(ctx, q.Get("callerBotId"), q.Get("botId"))
+	st, err := s.hub.MemoryStatus(ctx, s.effectiveCallerBotID(r, q.Get("callerBotId")), q.Get("botId"))
 	if err != nil {
 		writeMemoryErr(w, err)
 		return
@@ -310,7 +313,7 @@ func (s *HTTPServer) handleMemoryDream(w http.ResponseWriter, r *http.Request) {
 	if body.Force != nil {
 		force = *body.Force
 	}
-	results, err, disconnected := runDetachedWithTimeout(r.Context(), s.hub.TurnContext(), 5*time.Minute, func(ctx context.Context) ([]hub.DreamRunResult, error) {
+	results, err, disconnected := runDetachedWithTimeout(s.hub, r.Context(), s.hub.TurnContext(), 5*time.Minute, func(ctx context.Context) ([]hub.DreamRunResult, error) {
 		return s.hub.RunMemoryDream(ctx, body.BotID, force)
 	})
 	if disconnected {
@@ -336,7 +339,7 @@ func (s *HTTPServer) handleMemoryDream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) handleMemoryReindex(w http.ResponseWriter, r *http.Request) {
-	stats, err, disconnected := runDetachedWithTimeout(r.Context(), s.hub.TurnContext(), 2*time.Minute, func(ctx context.Context) (memory.SyncStats, error) {
+	stats, err, disconnected := runDetachedWithTimeout(s.hub, r.Context(), s.hub.TurnContext(), 2*time.Minute, func(ctx context.Context) (memory.SyncStats, error) {
 		return s.hub.MemoryReindex(ctx)
 	})
 	if disconnected {
@@ -362,7 +365,7 @@ func (s *HTTPServer) handleMemoryImportMagpie(w http.ResponseWriter, r *http.Req
 		DryRun bool   `json:"dryRun,omitempty"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
-	res, err, disconnected := runDetachedWithTimeout(r.Context(), s.hub.TurnContext(), 1*time.Minute, func(ctx context.Context) (*memory.ImportResult, error) {
+	res, err, disconnected := runDetachedWithTimeout(s.hub, r.Context(), s.hub.TurnContext(), 1*time.Minute, func(ctx context.Context) (*memory.ImportResult, error) {
 		return s.hub.MemoryImportMagpie(ctx, memory.ImportOpts{
 			Mode:   body.Mode,
 			BotID:  body.BotID,

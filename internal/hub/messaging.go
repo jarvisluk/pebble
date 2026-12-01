@@ -24,6 +24,154 @@ var askCmdRe = regexp.MustCompile(`(?s)^/ask\s+([a-zA-Z0-9_-]+)\s+(.+)$`)
 
 var mentionBotRe = regexp.MustCompile(`(?s)^@([A-Za-z0-9_.-]+)\s+(.+)$`)
 
+type callerTaskIDCtxKey struct{}
+
+// WithCallerTaskID attaches the originating task ID to ctx so server-side hop
+// enforcement can resolve active task hop depth even when client env omits it.
+func WithCallerTaskID(ctx context.Context, taskID string) context.Context {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callerTaskIDCtxKey{}, taskID)
+}
+
+func callerTaskIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(callerTaskIDCtxKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
+func (h *Hub) recordTaskHop(botID, taskID string, hop int) {
+	botID = strings.TrimSpace(botID)
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	h.hopsMu.Lock()
+	if h.taskHops == nil {
+		h.taskHops = make(map[string]int)
+	}
+	h.taskHops[taskID] = hop
+	if botID != "" {
+		if h.botTaskHops == nil {
+			h.botTaskHops = make(map[string]map[string]int)
+		}
+		if h.botTaskHops[botID] == nil {
+			h.botTaskHops[botID] = make(map[string]int)
+		}
+		h.botTaskHops[botID][taskID] = hop
+	}
+	h.hopsMu.Unlock()
+}
+
+func (h *Hub) clearTaskHop(botID, taskID string) {
+	botID = strings.TrimSpace(botID)
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	h.hopsMu.Lock()
+	delete(h.taskHops, taskID)
+	if botID != "" {
+		if m := h.botTaskHops[botID]; m != nil {
+			delete(m, taskID)
+			if len(m) == 0 {
+				delete(h.botTaskHops, botID)
+			}
+		}
+	}
+	h.hopsMu.Unlock()
+}
+
+func (h *Hub) effectiveCallerHop(fromBotID, callerTaskID string, suppliedHop int) int {
+	hop := suppliedHop
+	fromBotID = strings.TrimSpace(fromBotID)
+	callerTaskID = strings.TrimSpace(callerTaskID)
+	h.hopsMu.Lock()
+	defer h.hopsMu.Unlock()
+	if callerTaskID != "" {
+		if th, ok := h.taskHops[callerTaskID]; ok && th > hop {
+			hop = th
+		}
+	}
+	if fromBotID != "" {
+		if active, ok := h.hops[fromBotID]; ok && active > hop {
+			hop = active
+		}
+		// Shared long-lived MCP processes may not know which worker task invoked them;
+		// inherit the highest active worker hop for fromBotID unless callerTaskID was
+		// explicitly resolved above (still taking max with main lane).
+		if callerTaskID == "" {
+			for _, th := range h.botTaskHops[fromBotID] {
+				if th > hop {
+					hop = th
+				}
+			}
+		}
+	}
+	return hop
+}
+
+func (h *Hub) enterSyncCall(fromBotID, toBotID string) error {
+	fromBotID = strings.TrimSpace(fromBotID)
+	toBotID = strings.TrimSpace(toBotID)
+	if fromBotID == "" || toBotID == "" {
+		return nil
+	}
+	h.hopsMu.Lock()
+	defer h.hopsMu.Unlock()
+	// Detect any synchronous cycle: if fromBotID is already reachable from toBotID
+	// in the active synchronous call graph, adding fromBotID -> toBotID deadlocks.
+	visited := map[string]bool{toBotID: true}
+	queue := []string{toBotID}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for next, cnt := range h.activeSyncCalls[cur] {
+			if cnt <= 0 {
+				continue
+			}
+			if next == fromBotID {
+				return fmt.Errorf("synchronous bot-to-bot cycle detected (%s <-> %s); use async=true to avoid deadlock", fromBotID, toBotID)
+			}
+			if !visited[next] {
+				visited[next] = true
+				queue = append(queue, next)
+			}
+		}
+	}
+	if h.activeSyncCalls == nil {
+		h.activeSyncCalls = make(map[string]map[string]int)
+	}
+	if h.activeSyncCalls[fromBotID] == nil {
+		h.activeSyncCalls[fromBotID] = make(map[string]int)
+	}
+	h.activeSyncCalls[fromBotID][toBotID]++
+	return nil
+}
+
+func (h *Hub) leaveSyncCall(fromBotID, toBotID string) {
+	fromBotID = strings.TrimSpace(fromBotID)
+	toBotID = strings.TrimSpace(toBotID)
+	if fromBotID == "" || toBotID == "" {
+		return
+	}
+	h.hopsMu.Lock()
+	if m := h.activeSyncCalls[fromBotID]; m != nil {
+		m[toBotID]--
+		if m[toBotID] <= 0 {
+			delete(m, toBotID)
+		}
+		if len(m) == 0 {
+			delete(h.activeSyncCalls, fromBotID)
+		}
+	}
+	h.hopsMu.Unlock()
+}
+
 func (h *Hub) appendMessage(msg state.ChatMessage) state.ChatMessage {
 	var (
 		saved state.ChatMessage
@@ -297,11 +445,7 @@ func (h *Hub) validateMessageBotTarget(fromBotID, toBotID string, hop int) error
 	if fromBotID == toBotID {
 		return fmt.Errorf("bot %q cannot message itself", fromBotID)
 	}
-	h.hopsMu.Lock()
-	if active, ok := h.hops[fromBotID]; ok && active > hop {
-		hop = active
-	}
-	h.hopsMu.Unlock()
+	hop = h.effectiveCallerHop(fromBotID, "", hop)
 	if hop >= MaxBotHopDepth {
 		return fmt.Errorf("bot-to-bot hop limit reached (%d); refusing to avoid runaway loop", MaxBotHopDepth)
 	}
@@ -359,7 +503,9 @@ func (h *Hub) HandleInputAsync(botID, rawInput string, opts SendOptions) (*harne
 		if err := h.validateMessageBotTarget(botID, targetID, opts.Hop); err != nil {
 			return err
 		}
-		h.bgWG.Add(1)
+		if !h.tryAddBG() {
+			return ErrHubClosed
+		}
 		go func() {
 			defer h.bgWG.Done()
 			if _, err := h.MessageBot(h.TurnContext(), botID, targetID, forwarded, opts.Hop); err != nil && !errors.Is(err, context.Canceled) {
@@ -419,17 +565,17 @@ func (h *Hub) MessageBot(ctx context.Context, fromBotID, toBotID, message string
 	if fromBotID == toBotID {
 		return nil, fmt.Errorf("bot %q cannot message itself", fromBotID)
 	}
-	h.hopsMu.Lock()
-	if active, ok := h.hops[fromBotID]; ok && active > hop {
-		hop = active
-	}
-	h.hopsMu.Unlock()
+	hop = h.effectiveCallerHop(fromBotID, callerTaskIDFromContext(ctx), hop)
 	if hop >= MaxBotHopDepth {
 		return nil, fmt.Errorf("bot-to-bot hop limit reached (%d); refusing to avoid runaway loop", MaxBotHopDepth)
 	}
 	if _, ok := h.GetBot(toBotID); !ok {
 		return nil, fmt.Errorf("target bot %q not found", toBotID)
 	}
+	if err := h.enterSyncCall(fromBotID, toBotID); err != nil {
+		return nil, err
+	}
+	defer h.leaveSyncCall(fromBotID, toBotID)
 
 	// Record outgoing collaboration message on sender's timeline.
 	var fromSessID string
@@ -490,11 +636,7 @@ func (h *Hub) MessageBotAsync(ctx context.Context, fromBotID, toBotID, message s
 	if fromBotID == toBotID {
 		return nil, fmt.Errorf("bot %q cannot message itself", fromBotID)
 	}
-	h.hopsMu.Lock()
-	if active, ok := h.hops[fromBotID]; ok && active > hop {
-		hop = active
-	}
-	h.hopsMu.Unlock()
+	hop = h.effectiveCallerHop(fromBotID, callerTaskIDFromContext(ctx), hop)
 	if hop >= MaxBotHopDepth {
 		return nil, fmt.Errorf("bot-to-bot hop limit reached (%d); refusing to avoid runaway loop", MaxBotHopDepth)
 	}
@@ -654,12 +796,19 @@ func (h *Hub) Send(ctx context.Context, botID, prompt string, opts SendOptions) 
 	case <-lane.stopCh:
 		lane.queued.Add(-1)
 		h.notifyDrainState()
-		return nil, fmt.Errorf("hub is shutting down")
+		return nil, ErrHubClosed
 	}
 
 	select {
 	case resp := <-job.respCh:
 		return resp.res, resp.err
+	case <-lane.stopped:
+		select {
+		case resp := <-job.respCh:
+			return resp.res, resp.err
+		default:
+			return nil, ErrHubClosed
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -682,7 +831,7 @@ func (h *Hub) SendAsync(botID, prompt string, opts SendOptions) (string, error) 
 	}
 	select {
 	case <-lane.stopCh:
-		return "", fmt.Errorf("hub is shutting down")
+		return "", ErrHubClosed
 	default:
 	}
 	if lane.queued.Load() >= int64(cap(lane.ch)) {
@@ -704,7 +853,7 @@ func (h *Hub) SendAsync(botID, prompt string, opts SendOptions) (string, error) 
 		lane.queued.Add(-1)
 		h.emitStatus(lane)
 		h.notifyDrainState()
-		return "", fmt.Errorf("hub is shutting down")
+		return "", ErrHubClosed
 	default:
 		lane.queued.Add(-1)
 		h.emitStatus(lane)
@@ -738,6 +887,7 @@ func (h *Hub) Interrupt(botID string) (bool, error) {
 	if interrupted {
 		h.desktop.CancelTakeoversByBot(botID)
 		h.CancelApprovalsByBot(botID)
+		h.CancelQuestionsByBot(botID)
 	}
 	return interrupted, nil
 }

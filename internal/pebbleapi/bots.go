@@ -115,6 +115,9 @@ func (c *Client) MessageBot(ctx context.Context, req BotMessageRequest) ([]byte,
 		"fromBotId": c.selfBotID,
 		"hop":       hop,
 	}
+	if c.taskID != "" {
+		payload["fromTaskId"] = c.taskID
+	}
 	if req.Async {
 		payload["async"] = true
 	}

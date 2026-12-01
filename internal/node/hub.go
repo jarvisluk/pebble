@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -69,9 +70,9 @@ func RequiredPerm(action string) (string, error) {
 	switch action {
 	case "file_read", "file_write", "file_list":
 		return PermFiles, nil
-	case "exec":
+	case "exec", "osascript":
 		return PermExec, nil
-	case "screenshot", "osascript", "open",
+	case "screenshot", "open",
 		"desktop_status", "desktop_permissions", "desktop_permission_request",
 		"desktop_windows", "desktop_focus",
 		"desktop_frame", "desktop_input", "desktop_stream_offer",
@@ -83,6 +84,34 @@ func RequiredPerm(action string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported node action %q", action)
 	}
+}
+
+// RequiredPermForCall resolves the required permission scope for an action
+// taking its arguments and the local OS into account (for example, bare
+// executable launches via "open" require PermExec).
+func RequiredPermForCall(action string, rawArgs json.RawMessage) (string, error) {
+	return RequiredPermForCallOnOS(action, rawArgs, runtime.GOOS)
+}
+
+// RequiredPermForCallOnOS resolves the required permission scope for an action
+// targeting targetOS.
+func RequiredPermForCallOnOS(action string, rawArgs json.RawMessage, targetOS string) (string, error) {
+	if action == "open" {
+		var args struct {
+			Target string `json:"target"`
+			App    string `json:"app"`
+		}
+		if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) == nil {
+			target := strings.TrimSpace(args.Target)
+			app := strings.TrimSpace(args.App)
+			osNorm := strings.ToLower(strings.TrimSpace(targetOS))
+			if target == "" || (osNorm != "" && osNorm != "darwin" && app != "") {
+				return PermExec, nil
+			}
+		}
+		return PermDesktop, nil
+	}
+	return RequiredPerm(action)
 }
 
 func permissionRank(mode string) (int, bool) {
@@ -219,8 +248,17 @@ type Result struct {
 	SavedPath  string `json:"savedPath,omitempty"`
 }
 
+// NodeAuth carries the authenticated caller's credential binding for node
+// registration over WebSocket or long-polling. An empty TokenID represents a
+// master/admin credential.
+type NodeAuth struct {
+	TokenID          string
+	ForbiddenNodeIDs map[string]bool
+}
+
 type nodeEntry struct {
 	info         NodeInfo
+	ownerTokenID string
 	lastSeen     time.Time
 	activePolls  int
 	connected    bool
@@ -271,6 +309,7 @@ var _ NodeAgentDispatcher = (*Registry)(nil)
 type Registry struct {
 	mu                    sync.Mutex
 	nodes                 map[string]*nodeEntry
+	tokenNode             map[string]string
 	pending               map[string]chan Result
 	pendingNode           map[string]string
 	agentTasks            map[string]*agentTaskEntry
@@ -284,11 +323,59 @@ type Registry struct {
 func NewRegistry(onChange func()) *Registry {
 	return &Registry{
 		nodes:                 make(map[string]*nodeEntry),
+		tokenNode:             make(map[string]string),
 		pending:               make(map[string]chan Result),
 		pendingNode:           make(map[string]string),
 		agentTasks:            make(map[string]*agentTaskEntry),
 		disconnectGracePeriod: defaultDisconnectGracePeriod,
 		onChange:              onChange,
+	}
+}
+
+// NodeIDForToken returns the node ID currently bound to device tokenID.
+func (r *Registry) NodeIDForToken(tokenID string) (string, bool) {
+	tokID := strings.TrimSpace(tokenID)
+	if tokID == "" {
+		return "", false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id, ok := r.tokenNode[tokID]
+	return id, ok && id != ""
+}
+
+func (r *Registry) authorizeNodeBindingLocked(id string, e *nodeEntry, exists bool, now time.Time, auth NodeAuth) error {
+	tokID := strings.TrimSpace(auth.TokenID)
+	if tokID == "" {
+		return nil
+	}
+	if auth.ForbiddenNodeIDs != nil && auth.ForbiddenNodeIDs[id] {
+		return fmt.Errorf("node id %q belongs to another device credential", id)
+	}
+	if bound, ok := r.tokenNode[tokID]; ok && bound != id {
+		return fmt.Errorf("device token is bound to node %q and cannot claim %q", bound, id)
+	}
+	if exists {
+		if e.ownerTokenID != "" && e.ownerTokenID != tokID {
+			return fmt.Errorf("node id %q is already owned by another device credential", id)
+		}
+		if e.ownerTokenID == "" && (e.ws != nil || e.activePolls > 0 || isConnectedLocked(e, now)) {
+			return fmt.Errorf("node id %q is already active under another credential", id)
+		}
+	}
+	return nil
+}
+
+func (r *Registry) bindNodeOwnershipLocked(id string, e *nodeEntry, auth NodeAuth) {
+	tokID := strings.TrimSpace(auth.TokenID)
+	if tokID != "" {
+		e.ownerTokenID = tokID
+		r.tokenNode[tokID] = id
+		return
+	}
+	if e.ownerTokenID != "" {
+		delete(r.tokenNode, e.ownerTokenID)
+		e.ownerTokenID = ""
 	}
 }
 
@@ -383,6 +470,12 @@ func (r *Registry) Get(nodeID string) (NodeInfo, bool) {
 // Poll registers/refreshes a node and waits up to wait for a pending command.
 // Returning (nil, nil) indicates the long-poll timed out cleanly with no work.
 func (r *Registry) Poll(ctx context.Context, req PollRequest, wait time.Duration) (*Command, error) {
+	return r.PollWithAuth(ctx, req, wait, NodeAuth{})
+}
+
+// PollWithAuth registers/refreshes a node with credential ownership checks and
+// waits up to wait for a pending command.
+func (r *Registry) PollWithAuth(ctx context.Context, req PollRequest, wait time.Duration, auth NodeAuth) (*Command, error) {
 	id := strings.TrimSpace(req.ID)
 	if !validNodeIDRe.MatchString(id) {
 		return nil, fmt.Errorf("invalid node id %q", req.ID)
@@ -399,10 +492,15 @@ func (r *Registry) Poll(ctx context.Context, req PollRequest, wait time.Duration
 
 	r.mu.Lock()
 	e, ok := r.nodes[id]
+	if err := r.authorizeNodeBindingLocked(id, e, ok, now, auth); err != nil {
+		r.mu.Unlock()
+		return nil, err
+	}
 	if !ok {
 		e = &nodeEntry{cmdCh: make(chan Command, 8), activeTasks: make(map[string]struct{})}
 		r.nodes[id] = e
 	}
+	r.bindNodeOwnershipLocked(id, e, auth)
 	maxPerm := strings.TrimSpace(req.MaxPermissionMode)
 	if norm, err := config.NormalizePermissionMode(maxPerm); err == nil {
 		maxPerm = norm
@@ -610,17 +708,6 @@ func (r *Registry) notifyLostTasks(nodeID string, lost []*agentTaskEntry, offlin
 // Call dispatches an action to nodeID (or auto-selects the sole connected node
 // when nodeID is empty) and waits for its result.
 func (r *Registry) Call(ctx context.Context, nodeID, action string, args any, timeout time.Duration) (*Result, string, error) {
-	reqPerm, err := RequiredPerm(action)
-	if err != nil {
-		return nil, "", err
-	}
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
-	if timeout > 5*time.Minute {
-		timeout = 5 * time.Minute
-	}
-
 	var rawArgs json.RawMessage
 	if args != nil {
 		switch v := args.(type) {
@@ -636,10 +723,24 @@ func (r *Registry) Call(ctx context.Context, nodeID, action string, args any, ti
 			rawArgs = b
 		}
 	}
+	reqPerm, err := RequiredPermForCall(action, rawArgs)
+	if err != nil {
+		return nil, "", err
+	}
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	if timeout > 5*time.Minute {
+		timeout = 5 * time.Minute
+	}
 
 	targetID, e, err := r.resolveConnectedNodeLocked(nodeID, reqPerm)
 	if err != nil {
 		return nil, targetID, err
+	}
+	if osPerm, osErr := RequiredPermForCallOnOS(action, rawArgs, e.info.OS); osErr == nil && osPerm != "" && !slices.Contains(e.info.Permissions, osPerm) {
+		r.mu.Unlock()
+		return nil, targetID, fmt.Errorf("node %q does not have %q permission enabled", targetID, PermLabel(osPerm))
 	}
 
 	callID := newCallID()
@@ -738,27 +839,42 @@ func (r *Registry) resolveConnectedNodeLocked(nodeID, reqPerm string) (string, *
 	return targetID, e, nil
 }
 
-// Deliver supplies a command Result from a node back to its waiting Call.
-func (r *Registry) Deliver(res Result) bool {
+// DeliverFromNode supplies a command Result from senderNodeID back to its
+// waiting Call, rejecting results whose sender does not match the node that
+// owns the pending call without consuming the call.
+func (r *Registry) DeliverFromNode(senderNodeID string, res Result) bool {
 	if res.CallID == "" {
 		return false
 	}
+	sender := strings.TrimSpace(senderNodeID)
 	r.mu.Lock()
 	ch, ok := r.pending[res.CallID]
-	if ok {
-		delete(r.pending, res.CallID)
-		delete(r.pendingNode, res.CallID)
-	}
-	r.mu.Unlock()
 	if !ok {
+		r.mu.Unlock()
 		return false
 	}
+	expectedNode := strings.TrimSpace(r.pendingNode[res.CallID])
+	if expectedNode != "" && sender != "" && expectedNode != sender {
+		r.mu.Unlock()
+		return false
+	}
+	if sender != "" {
+		res.NodeID = sender
+	}
+	delete(r.pending, res.CallID)
+	delete(r.pendingNode, res.CallID)
+	r.mu.Unlock()
 	select {
 	case ch <- res:
 		return true
 	default:
 		return false
 	}
+}
+
+// Deliver supplies a command Result from a node back to its waiting Call.
+func (r *Registry) Deliver(res Result) bool {
+	return r.DeliverFromNode(res.NodeID, res)
 }
 
 func newCallID() string {

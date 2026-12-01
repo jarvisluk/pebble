@@ -6,7 +6,6 @@ import (
 	"bot-hub/internal/hub"
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -41,11 +40,7 @@ func (s *HTTPServer) handleDesktopReset(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "desktop host unavailable"})
 		return
 	}
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+	if !isLoopbackDirectRequest(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "loopback only"})
 		return
 	}

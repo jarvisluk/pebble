@@ -183,6 +183,10 @@ func writeWorkspaceFileErr(w http.ResponseWriter, err error) {
 
 func (s *HTTPServer) handleBotFilesList(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot workspace files are private"})
+		return
+	}
 	relPath := r.URL.Query().Get("path")
 	showHidden := r.URL.Query().Get("showHidden") == "1" || strings.EqualFold(r.URL.Query().Get("showHidden"), "true")
 	res, err := s.hub.ListWorkspaceFiles(botID, relPath, showHidden)
@@ -195,6 +199,10 @@ func (s *HTTPServer) handleBotFilesList(w http.ResponseWriter, r *http.Request) 
 
 func (s *HTTPServer) handleBotFileContent(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot workspace files are private"})
+		return
+	}
 	relPath := r.URL.Query().Get("path")
 	maxBytes := 0
 	if rawMax := r.URL.Query().Get("maxBytes"); rawMax != "" {
@@ -212,6 +220,10 @@ func (s *HTTPServer) handleBotFileContent(w http.ResponseWriter, r *http.Request
 
 func (s *HTTPServer) handleBotFileTicket(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot workspace files are private"})
+		return
+	}
 	var req struct {
 		Path string `json:"path"`
 	}
@@ -271,6 +283,10 @@ func (s *HTTPServer) handleBotFileTicket(w http.ResponseWriter, r *http.Request)
 
 func (s *HTTPServer) handleBotFileRaw(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot workspace files are private"})
+		return
+	}
 	relPath := r.URL.Query().Get("path")
 	absPath, cleanRel, _, err := s.hub.ResolveWorkspacePath(botID, relPath)
 	if err != nil {
@@ -310,6 +326,10 @@ func (s *HTTPServer) handleBotFileRaw(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleBotStageOpen(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && p.BotID != "" && p.BotID != botID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "scoped bot token cannot open stage for another bot"})
+		return
+	}
 	var req hub.StageOpenPayload
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
@@ -326,6 +346,11 @@ func (s *HTTPServer) handleBotStageOpen(w http.ResponseWriter, r *http.Request) 
 func (s *HTTPServer) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
 	r.Body = http.MaxBytesReader(w, r.Body, 52<<20)
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid multipart upload"})
 		return

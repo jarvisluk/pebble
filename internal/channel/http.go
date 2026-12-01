@@ -13,9 +13,7 @@ import (
 	"bot-hub/internal/update"
 	"bot-hub/internal/web"
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,17 +46,19 @@ type HTTPServer struct {
 	updaterMu sync.RWMutex
 	updater   *update.Manager
 
-	tailcat        tailcatServe
-	tailscale      tailscaleServe
-	nodesOnce      sync.Once
-	fallbackNodes  *node.Registry
-	deskOnce       sync.Once
-	fallbackDesk   *desktop.Coordinator
-	fallbackEngine *desktop.EnginePool
-	syncOnce       sync.Once
-	syncSvc        *syncer.Syncer
-	fleetOnce      sync.Once
-	fleetRt        *cluster.FleetRuntime
+	tailcat          tailcatServe
+	tailscale        tailscaleServe
+	nodesOnce        sync.Once
+	fallbackNodes    *node.Registry
+	deskCoordOnce    sync.Once
+	fallbackDesk     *desktop.Coordinator
+	deskPoolOnce     sync.Once
+	fallbackEngineMu sync.Mutex
+	fallbackEngine   *desktop.EnginePool
+	syncOnce         sync.Once
+	syncSvc          *syncer.Syncer
+	fleetOnce        sync.Once
+	fleetRt          *cluster.FleetRuntime
 
 	mediaTicketsMu sync.Mutex
 	mediaTickets   map[string]mediaTicket
@@ -66,8 +66,14 @@ type HTTPServer struct {
 	fileTicketsMu sync.Mutex
 	fileTickets   map[string]fileTicket
 
+	baseMu     sync.Mutex
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	wsWG       sync.WaitGroup
+
 	sseResetMu sync.Mutex
 	sseReset   chan struct{}
+	sseClosed  bool
 }
 
 type mediaTicket struct {
@@ -105,29 +111,89 @@ func (s *HTTPServer) apiToken() string {
 	return s.cfg.APIToken
 }
 
+func (s *HTTPServer) webhookSecret() string {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return strings.TrimSpace(s.cfg.WebhookSecret)
+}
+
+func (s *HTTPServer) hasWebhookSecretForPath(reqPath string) bool {
+	if s.webhookSecret() != "" {
+		return true
+	}
+	if s.hub == nil {
+		return false
+	}
+	cp := cleanAPIPath(reqPath)
+	const prefix = "/hooks/"
+	if !strings.HasPrefix(cp, prefix) {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(cp, prefix), "/")
+	if len(parts) != 3 || parts[1] != "routines" || parts[0] == "" || parts[2] == "" {
+		return false
+	}
+	list, err := s.hub.ListRoutines(parts[0])
+	if err != nil {
+		return false
+	}
+	for _, sc := range list {
+		if sc.EffectiveID() == parts[2] {
+			return sc.IsEnabled() && sc.WebhookTrigger && strings.TrimSpace(sc.WebhookSecret) != ""
+		}
+	}
+	return false
+}
+
+func (s *HTTPServer) serverBaseContext() context.Context {
+	s.baseMu.Lock()
+	defer s.baseMu.Unlock()
+	if s.baseCtx == nil {
+		s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
+	}
+	return s.baseCtx
+}
+
+func (s *HTTPServer) cancelBaseContext() {
+	s.baseMu.Lock()
+	if s.baseCtx == nil {
+		s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
+	}
+	cancel := s.baseCancel
+	s.baseMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (s *HTTPServer) sseResetChan() <-chan struct{} {
 	s.sseResetMu.Lock()
 	defer s.sseResetMu.Unlock()
 	if s.sseReset == nil {
 		s.sseReset = make(chan struct{})
+		if s.sseClosed {
+			close(s.sseReset)
+		}
 	}
 	return s.sseReset
 }
 
 func (s *HTTPServer) notifyTokenChanged(token string) {
-	s.sseResetMu.Lock()
-	if s.sseReset != nil {
-		close(s.sseReset)
-	}
-	s.sseReset = make(chan struct{})
-	s.sseResetMu.Unlock()
+	s.closeAllSSE(false)
 	if fn := OnAPITokenChanged; fn != nil {
 		fn(token)
 	}
 }
 
 func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
-	s := &HTTPServer{hub: h, cfg: cfg, sseReset: make(chan struct{})}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	s := &HTTPServer{
+		hub:        h,
+		cfg:        cfg,
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+		sseReset:   make(chan struct{}),
+	}
 	mux := http.NewServeMux()
 
 	// Web UI
@@ -305,6 +371,9 @@ func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
 		Addr:              fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
 		Handler:           s.guard(mux),
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return s.serverBaseContext()
+		},
 	}
 	return s
 }
@@ -323,7 +392,7 @@ func (s *HTTPServer) Start() error {
 	s.startTailscale(s.srv.Handler)
 	if s.hub != nil {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(s.serverBaseContext(), 30*time.Second)
 			defer cancel()
 			s.hub.WarmModelsCache(ctx)
 		}()
@@ -336,28 +405,77 @@ func (s *HTTPServer) Start() error {
 	return err
 }
 
-func (s *HTTPServer) closeAllSSE() {
+func (s *HTTPServer) closeAllSSE(permanent bool) {
 	s.sseResetMu.Lock()
+	defer s.sseResetMu.Unlock()
+	if s.sseClosed {
+		return
+	}
 	if s.sseReset != nil {
 		close(s.sseReset)
+	} else if permanent {
 		s.sseReset = make(chan struct{})
+		close(s.sseReset)
 	}
-	s.sseResetMu.Unlock()
+	if permanent {
+		s.sseClosed = true
+		return
+	}
+	s.sseReset = make(chan struct{})
 }
 
 func (s *HTTPServer) Shutdown(ctx context.Context) error {
-	s.closeAllSSE()
-	s.tailcat.shutdown(ctx)
-	s.tailscale.shutdown(ctx)
-	if s.fallbackEngine != nil {
-		s.fallbackEngine.Close()
+	s.closeAllSSE(true)
+	s.cancelBaseContext()
+
+	var (
+		wg      sync.WaitGroup
+		mainErr error
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		s.tailcat.shutdown(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		s.tailscale.shutdown(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		if s.srv == nil {
+			return
+		}
+		if err := s.srv.Shutdown(ctx); err != nil {
+			_ = s.srv.Close()
+			mainErr = err
+		}
+	}()
+	wg.Wait()
+
+	wsDone := make(chan struct{})
+	go func() {
+		s.wsWG.Wait()
+		close(wsDone)
+	}()
+	select {
+	case <-wsDone:
+	case <-ctx.Done():
 	}
-	return s.srv.Shutdown(ctx)
+
+	s.fallbackEngineMu.Lock()
+	eng := s.fallbackEngine
+	s.fallbackEngine = nil
+	s.fallbackEngineMu.Unlock()
+	if eng != nil {
+		eng.Close()
+	}
+	return mainErr
 }
 
 const authCookie = "bot_hub_token"
 
-// guard blocks cross-site requests (CSRF / DNS rebinding) and enforces the API token.
+// guard blocks cross-site requests (CSRF / DNS rebinding) and enforces auth and scopes.
 func (s *HTTPServer) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Browsers always send Origin on cross-site POSTs; reject any origin other than ourselves.
@@ -368,8 +486,13 @@ func (s *HTTPServer) guard(next http.Handler) http.Handler {
 				return
 			}
 		}
-		// Webhooks carry their own secret and may arrive through a tunnel with any Host.
-		if strings.HasPrefix(r.URL.Path, "/hooks/") || r.URL.Path == "/healthz" {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// Webhooks may arrive through a tunnel with any Host ONLY when a webhook secret
+		// is configured for the target endpoint; otherwise fail closed through normal guards.
+		if strings.HasPrefix(r.URL.Path, "/hooks/") && s.hasWebhookSecretForPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -386,15 +509,26 @@ func (s *HTTPServer) guard(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if (s.hasAuthConfigured() || tunneled) &&
-			r.URL.Path != "/" &&
-			!strings.HasPrefix(r.URL.Path, "/assets/") &&
-			r.URL.Path != "/api/login" &&
-			!s.authorized(r) &&
-			!(r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/media/") && s.validMediaTicket(strings.TrimPrefix(r.URL.Path, "/api/media/"), r.URL.Query().Get("ticket"))) &&
-			!(r.Method == http.MethodGet && s.validWorkspaceFileRawRequest(r)) {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
-			return
+
+		publicAssetOrTicket := r.URL.Path == "/" ||
+			strings.HasPrefix(r.URL.Path, "/assets/") ||
+			r.URL.Path == "/api/login" ||
+			(r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/media/") && s.validMediaTicket(strings.TrimPrefix(r.URL.Path, "/api/media/"), r.URL.Query().Get("ticket"))) ||
+			(r.Method == http.MethodGet && s.validWorkspaceFileRawRequest(r))
+
+		if !publicAssetOrTicket {
+			principal, status, ok := s.authenticateRequest(r, tunneled)
+			if !ok {
+				msg := "unauthorized"
+				if status == http.StatusForbidden {
+					msg = "forbidden"
+				} else {
+					status = http.StatusUnauthorized
+				}
+				writeJSON(w, status, map[string]any{"error": msg})
+				return
+			}
+			r = r.WithContext(withAuthPrincipal(r.Context(), principal))
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set(protocol.HeaderProtocol, strconv.Itoa(protocol.CurrentProtocol))
@@ -407,84 +541,6 @@ func (s *HTTPServer) hasAuthConfigured() bool {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
 	return s.cfg.APIToken != "" || len(s.cfg.DeviceTokens) > 0
-}
-
-func (s *HTTPServer) authorized(r *http.Request) bool {
-	got := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-	if got == "" {
-		if c, err := r.Cookie(authCookie); err == nil {
-			got = c.Value
-		}
-	}
-	if got == "" {
-		return false
-	}
-
-	s.cfgMu.RLock()
-	apiTok := s.cfg.APIToken
-	deviceTokens := append([]config.DeviceTokenConfig(nil), s.cfg.DeviceTokens...)
-	s.cfgMu.RUnlock()
-
-	if apiTok != "" && subtle.ConstantTimeCompare([]byte(got), []byte(apiTok)) == 1 {
-		return true
-	}
-
-	var gotHashHex string
-	for _, dt := range deviceTokens {
-		if dt.Revoked {
-			continue
-		}
-		matched := false
-		if dt.Token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(dt.Token)) == 1 {
-			matched = true
-		} else if hashSpec := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(dt.TokenHash), "sha256:")); hashSpec != "" {
-			if gotHashHex == "" {
-				sum := sha256.Sum256([]byte(got))
-				gotHashHex = hex.EncodeToString(sum[:])
-			}
-			if subtle.ConstantTimeCompare([]byte(gotHashHex), []byte(hashSpec)) == 1 {
-				matched = true
-			}
-		}
-		if matched && deviceTokenAllowsPath(dt.Scopes, r.URL.Path) {
-			return true
-		}
-	}
-	return false
-}
-
-func deviceTokenAllowsPath(scopes []string, reqPath string) bool {
-	if len(scopes) == 0 {
-		return true
-	}
-	isNodePath := strings.HasPrefix(reqPath, "/api/nodes/")
-	isMCPHubPath := strings.HasPrefix(reqPath, "/api/bots/") ||
-		strings.HasPrefix(reqPath, "/api/sessions") ||
-		strings.HasPrefix(reqPath, "/api/history") ||
-		strings.HasPrefix(reqPath, "/api/memory") ||
-		strings.HasPrefix(reqPath, "/api/media")
-	for _, raw := range scopes {
-		sc := strings.ToLower(strings.TrimSpace(raw))
-		switch sc {
-		case "*", "all":
-			return true
-		case "api", "hub":
-			return true
-		case "node", "nodes", "node:ws":
-			if isNodePath {
-				return true
-			}
-		case "node:agent", "agent":
-			if isNodePath || isMCPHubPath {
-				return true
-			}
-		case "mcp":
-			if isMCPHubPath {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (s *HTTPServer) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -529,6 +585,17 @@ func webDistFS() fs.FS {
 	return web.DistFS()
 }
 
+const webUICSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+
+func setWebSecurityHeaders(w http.ResponseWriter, includeCSP bool) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if includeCSP {
+		w.Header().Set("Content-Security-Policy", webUICSP)
+	}
+}
+
 func (s *HTTPServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 	dist := webDistFS()
 	clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
@@ -538,6 +605,7 @@ func (s *HTTPServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "web ui not built", http.StatusInternalServerError)
 			return
 		}
+		setWebSecurityHeaders(w, true)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
@@ -545,6 +613,7 @@ func (s *HTTPServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if info, err := fs.Stat(dist, clean); err == nil && !info.IsDir() {
+		setWebSecurityHeaders(w, false)
 		if strings.HasPrefix(clean, "assets/") {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
@@ -556,6 +625,16 @@ func (s *HTTPServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+const sseWriteTimeout = 10 * time.Second
+
+func writeSSEFormatted(w http.ResponseWriter, rc *http.ResponseController, format string, args ...any) error {
+	if rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+	}
+	_, err := fmt.Fprintf(w, format, args...)
+	return err
 }
 
 func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -585,26 +664,41 @@ func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	resetCh := s.sseResetChan()
+	select {
+	case <-resetCh:
+		return
+	case <-r.Context().Done():
+		return
+	default:
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	resetCh := s.sseResetChan()
+	rc := http.NewResponseController(w)
 	subID, ch, missed := s.hub.SubscribeSince(since, replay)
 	defer s.hub.Unsubscribe(subID)
 
 	// Send an initial ping so clients mark connected immediately.
-	fmt.Fprintf(w, "event: ready\ndata: {}\n\n")
+	if err := writeSSEFormatted(w, rc, "event: ready\ndata: {}\n\n"); err != nil {
+		return
+	}
 	for _, evt := range missed {
 		raw, err := json.Marshal(evt)
 		if err != nil {
 			continue
 		}
 		if evt.Seq > 0 {
-			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Type, raw)
+			if err := writeSSEFormatted(w, rc, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Type, raw); err != nil {
+				return
+			}
 		} else {
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt.Type, raw)
+			if err := writeSSEFormatted(w, rc, "event: %s\ndata: %s\n\n", evt.Type, raw); err != nil {
+				return
+			}
 		}
 	}
 	flusher.Flush()
@@ -619,7 +713,9 @@ func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-resetCh:
 			return
 		case <-keepalive.C:
-			fmt.Fprintf(w, ": ping\n\n")
+			if err := writeSSEFormatted(w, rc, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		case evt, ok := <-ch:
 			if !ok {
@@ -630,9 +726,13 @@ func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if evt.Seq > 0 {
-				fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Type, raw)
+				if err := writeSSEFormatted(w, rc, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Type, raw); err != nil {
+					return
+				}
 			} else {
-				fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt.Type, raw)
+				if err := writeSSEFormatted(w, rc, "event: %s\ndata: %s\n\n", evt.Type, raw); err != nil {
+					return
+				}
 			}
 			flusher.Flush()
 		}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -46,7 +47,7 @@ func (s *HTTPServer) handleSyncPortableGet(w http.ResponseWriter, _ *http.Reques
 		return
 	}
 	svc := s.syncService()
-	writeJSON(w, http.StatusOK, config.ExportPortable(s.hub.Config(), svc.HostID()))
+	writeJSON(w, http.StatusOK, s.hub.ExportPortableBundle(svc.HostID()))
 }
 
 func (s *HTTPServer) handleSyncPortablePost(w http.ResponseWriter, r *http.Request) {
@@ -59,13 +60,12 @@ func (s *HTTPServer) handleSyncPortablePost(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid portable bundle json"})
 		return
 	}
-	cfg := s.hub.Config()
-	changed, added, updated, err := config.ApplyPortable(cfg, bundle)
+	changed, added, updated, cfgSnap, err := s.hub.ApplyPortableBundle(bundle)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if err := syncer.RebuildWorkspaceGlue(cfg); err != nil {
+	if err := syncer.RebuildWorkspaceGlue(cfgSnap); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -277,6 +277,54 @@ func (s *HTTPServer) handleSyncPeerPush(w http.ResponseWriter, r *http.Request) 
 	s.handleSyncPeer(w, r, false)
 }
 
+func samePeerOrigin(a, b string) bool {
+	a = strings.TrimRight(strings.TrimSpace(a), "/")
+	b = strings.TrimRight(strings.TrimSpace(b), "/")
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.HasPrefix(a, "tailcat://") || strings.HasPrefix(b, "tailcat://") {
+		if !strings.HasPrefix(a, "tailcat://") || !strings.HasPrefix(b, "tailcat://") {
+			return false
+		}
+		linkA, _ := tunnel.ExtractTokenFromLink(a)
+		linkB, _ := tunnel.ExtractTokenFromLink(b)
+		return linkA != "" && linkA == linkB
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Scheme == "" || ub.Scheme == "" || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(ua.Scheme, ub.Scheme) {
+		return false
+	}
+	normPort := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	return strings.EqualFold(ua.Hostname(), ub.Hostname()) && normPort(ua) == normPort(ub)
+}
+
+type stripAuthTransport struct {
+	base http.RoundTripper
+}
+
+func (t stripAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Del("Authorization")
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
+}
+
 func (s *HTTPServer) handleSyncPeer(w http.ResponseWriter, r *http.Request, pull bool) {
 	if s.hub == nil || s.hub.Config() == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "hub unavailable"})
@@ -288,13 +336,15 @@ func (s *HTTPServer) handleSyncPeer(w http.ResponseWriter, r *http.Request, pull
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&body)
 
-	peerURL := strings.TrimSpace(body.PeerURL)
+	_, _, cfgPeerURL, cfgPeerToken := s.hub.ClusterSyncSnapshot()
+	reqPeerURL := strings.TrimSpace(body.PeerURL)
+	peerURL := reqPeerURL
 	peerToken := strings.TrimSpace(body.PeerToken)
-	if peerURL == "" && s.hub.Config().Sync != nil {
-		peerURL = s.hub.Config().Sync.PeerURL
+	if peerURL == "" {
+		peerURL = strings.TrimSpace(cfgPeerURL)
 	}
-	if peerToken == "" && s.hub.Config().Sync != nil {
-		peerToken = s.hub.Config().Sync.PeerToken
+	if peerToken == "" && (reqPeerURL == "" || samePeerOrigin(reqPeerURL, cfgPeerURL)) {
+		peerToken = cfgPeerToken
 	}
 
 	cli := &http.Client{Timeout: 30 * time.Second}
@@ -316,6 +366,11 @@ func (s *HTTPServer) handleSyncPeer(w http.ResponseWriter, r *http.Request, pull
 			},
 		}
 		peerURL = "http://tailcat.local"
+	}
+	if peerToken == "" {
+		// Prevent downstream syncer.resolvePeer from re-injecting the stored
+		// Sync.PeerToken when targeting an untrusted or mismatched origin.
+		cli.Transport = stripAuthTransport{base: cli.Transport}
 	}
 
 	svc := s.syncService()

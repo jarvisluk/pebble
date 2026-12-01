@@ -56,6 +56,8 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		return
 	}
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
 	defer conn.CloseNow()
 
 	target := s.resolveDesktopTarget(r, "")
@@ -109,7 +111,10 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 	// Ordered input worker: serialize mouse/keyboard events and guarantee synthetic modifier/button release on disconnect.
 	inputSess := desktop.NewInputSession()
 	inputCh := make(chan desktop.UnifiedInput, 128)
+	inputDone := make(chan struct{})
 	defer func() {
+		cancel()
+		<-inputDone
 		if rels := inputSess.ReleaseEvents(); len(rels) > 0 {
 			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
 			for _, ev := range rels {
@@ -119,6 +124,7 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 		}
 	}()
 	go func() {
+		defer close(inputDone)
 		for {
 			select {
 			case <-ctx.Done():
@@ -304,7 +310,10 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 					} else {
 						pktBuf = pktBuf[:needLen]
 					}
-					if activeCodec == "hevc" {
+					mu.Lock()
+					codec := activeCodec
+					mu.Unlock()
+					if codec == "hevc" {
 						if chunk.Key {
 							pktBuf[0] = wsFrameHEVCKey
 						} else {
@@ -385,12 +394,15 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 			preset,
 			reqCodec,
 			func(meta desktop.H264Meta) error {
+				mu.Lock()
 				if meta.Codec != "" {
 					activeCodec = meta.Codec
 				}
+				codec := activeCodec
+				mu.Unlock()
 				return writeText(map[string]any{
 					"type":          "meta",
-					"codec":         activeCodec,
+					"codec":         codec,
 					"preset":        meta.Preset,
 					"auto":          true,
 					"fps":           meta.FPS,
@@ -540,7 +552,10 @@ func (s *HTTPServer) serveRemoteDesktopWS(
 
 	inputSess := desktop.NewInputSession()
 	inputCh := make(chan desktop.UnifiedInput, 128)
+	inputDone := make(chan struct{})
 	defer func() {
+		cancel()
+		<-inputDone
 		if rels := inputSess.ReleaseEvents(); len(rels) > 0 {
 			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
 			for _, ev := range rels {
@@ -550,6 +565,7 @@ func (s *HTTPServer) serveRemoteDesktopWS(
 		}
 	}()
 	go func() {
+		defer close(inputDone)
 		for {
 			select {
 			case <-ctx.Done():
