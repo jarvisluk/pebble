@@ -130,8 +130,9 @@ type Hub struct {
 	isolatedCancels   map[string]map[uint64]context.CancelFunc
 	isolatedSeq       atomic.Uint64
 
-	desktopTaskMu      sync.Mutex
-	activeDesktopTasks map[string]string // target -> botID
+	desktopTaskMu         sync.Mutex
+	activeDesktopTasks    map[string]string // target -> botID
+	closeBrowserSessionFn func(session string)
 
 	desktopTargetMu      sync.Mutex
 	activeDesktopTarget  string

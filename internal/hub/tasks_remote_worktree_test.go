@@ -282,6 +282,9 @@ func TestRemoteBotTaskLifecycleApprovalsFollowUpAndCancel(t *testing.T) {
 	if firstOpts.ExtraEnv["PEBBLE_URL"] != "http://127.0.0.1:3799" {
 		t.Fatalf("expected MCPHubURL propagated to remote PEBBLE_URL, got %v", firstOpts.ExtraEnv)
 	}
+	if firstOpts.ExtraEnv["AGENT_BROWSER_SESSION"] != "bot-ops" {
+		t.Fatalf("expected AGENT_BROWSER_SESSION=bot-ops propagated to remote worker, got %v", firstOpts.ExtraEnv)
+	}
 
 	// Verify wake delivery fired.
 	select {

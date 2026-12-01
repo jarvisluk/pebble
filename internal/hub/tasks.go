@@ -1449,7 +1449,10 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 	defer h.RevokeScopedToken(scopedTok)
 
 	if isRemoteAgentTask(task.Kind, task.DeviceID) {
-		remoteEnv := make(map[string]string, len(req.ExtraEnv)+10)
+		remoteEnv := make(map[string]string, len(req.ExtraEnv)+11)
+		if session, _, _, _ := h.GetBotBrowserInfo(bot.ID); session != "" {
+			remoteEnv["AGENT_BROWSER_SESSION"] = session
+		}
 		for k, v := range req.ExtraEnv {
 			if k != "" && v != "" {
 				remoteEnv[k] = v
@@ -1500,7 +1503,13 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 		h.flushPendingReload(bot.Harness)
 	}()
 
-	platPath := h.platformInstructionsPath()
+	// Computer-use workers receive tailored lean rules in their prompt and are
+	// restricted to node_exec/node_file/request_takeover; skip injecting the full
+	// _shared/PEBBLE.md coordinator guide to save input tokens and avoid distraction.
+	platPath := ""
+	if !isComputerUse {
+		platPath = h.platformInstructionsPath()
+	}
 	effectivePrompt := prompt
 	if bot.Harness == "dsh" && platPath != "" {
 		if raw, err := os.ReadFile(platPath); err == nil && len(raw) > 0 {
@@ -1508,8 +1517,12 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 		}
 	}
 
+	skipBotProfile := isComputerUse && strings.TrimSpace(req.ExtraEnv["AGENT_BROWSER_SESSION"]) != ""
 	extraEnv := make(map[string]string, len(req.ExtraEnv)+14)
 	for k, v := range h.botBrowserEnv(bot) {
+		if skipBotProfile && k == "AGENT_BROWSER_PROFILE" {
+			continue
+		}
 		if k != "" && v != "" {
 			extraEnv[k] = v
 		}
