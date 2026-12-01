@@ -459,3 +459,144 @@ func TestManagerCloseCancelsInFlightSendAndWaits(t *testing.T) {
 	nilMgr := NewManagerWithSender(nil, nil)
 	nilMgr.Close()
 }
+
+func TestCompactPreviewNestedLatexRunsInLinearTime(t *testing.T) {
+	t.Parallel()
+	// Construct a ~120 KB pathological nested superscript expression that previously triggered O(D^2) multi-GB OOM.
+	const depth = 30000
+	var b strings.Builder
+	b.Grow(depth*3 + 16)
+	b.WriteString("$$")
+	for i := 0; i < depth; i++ {
+		b.WriteString("^{")
+	}
+	b.WriteByte('x')
+	for i := 0; i < depth; i++ {
+		b.WriteByte('}')
+	}
+	b.WriteString("$$")
+	input := b.String()
+
+	start := time.Now()
+	out := compactPreview(input, 120)
+	elapsed := time.Since(start)
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("compactPreview took too long on nested LaTeX (%v); expected linear time", elapsed)
+	}
+	if len([]rune(out)) > 120 {
+		t.Fatalf("compactPreview output exceeded maxRunes=120: len=%d", len([]rune(out)))
+	}
+	// Direct latexToPlain call on deeply nested input must also stay bounded & fast.
+	startDirect := time.Now()
+	plain := latexToPlain(strings.Repeat("^{", 20000) + "y" + strings.Repeat("}", 20000))
+	if d := time.Since(startDirect); d > 250*time.Millisecond {
+		t.Fatalf("latexToPlain took too long (%v)", d)
+	}
+	if len(plain) > maxLatexOutputBytes {
+		t.Fatalf("latexToPlain exceeded output cap: %d", len(plain))
+	}
+}
+
+func TestLiveActivityUpdateVsStartNoToolStormAndNonIOSTokenPreserved(t *testing.T) {
+	t.Parallel()
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPushDevice(state.PushDevice{
+		DeviceID:               "iphone-1",
+		Platform:               "ios",
+		Env:                    "sandbox",
+		BundleID:               "local.pebble.mobile",
+		PushToken:              "aabbccdd",
+		LiveActivityStartToken: "11223344",
+		Enabled:                true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPushDevice(state.PushDevice{
+		DeviceID:  "pixel-1",
+		Platform:  "android",
+		Env:       "production",
+		BundleID:  "com.pebble.android",
+		PushToken: "fcm-android-token-keep-me",
+		Enabled:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sender := &mockSender{}
+	mgr := NewManagerWithSender(store, sender)
+	defer mgr.Close()
+
+	// 1. Without an activity token, periodic tool_use updates must NEVER trigger Push-to-Start storm.
+	mgr.processEvent(rawEvent{
+		Type:    "tool_use",
+		BotID:   "alpha",
+		Payload: map[string]any{"botId": "alpha", "tool": "bash"},
+	})
+	if len(sender.list()) != 0 {
+		t.Fatalf("tool_use with no activity token must not send Push-to-Start, got %+v", sender.list())
+	}
+
+	// 2. When an activity token IS registered, a "start" event must be downgraded to event="update" without attributes.
+	if err := store.SetPushActivityToken("iphone-1", "bot:alpha", "act-tok-hex"); err != nil {
+		t.Fatal(err)
+	}
+	// Reset bot run to idle so bot_status=busy fires "start".
+	mgr.mu.Lock()
+	delete(mgr.botRuns, "alpha")
+	mgr.mu.Unlock()
+	mgr.processEvent(rawEvent{
+		Type:    "bot_status",
+		BotID:   "alpha",
+		Payload: map[string]any{"id": "alpha", "name": "Alpha", "status": "busy"},
+	})
+	reqs := sender.list()
+	if len(reqs) != 1 || reqs[0].Token != "act-tok-hex" {
+		t.Fatalf("expected 1 Live Activity send to act-tok-hex, got %+v", reqs)
+	}
+	laPayload, ok := reqs[0].Payload.(APNSPayload)
+	if !ok || laPayload.APS.Event != "update" || laPayload.APS.Attributes != nil || laPayload.APS.AttributesType != "" {
+		t.Fatalf("existing activity token must receive event=update with nil attributes, got %+v", laPayload.APS)
+	}
+
+	// 3. Direct APNs alert must ONLY target iOS devices and NEVER send to or wipe Android tokens.
+	sender.mu.Lock()
+	sender.err = ErrInvalidToken // even if APNs returned ErrInvalidToken, Android device must never be touched
+	sender.mu.Unlock()
+
+	before := len(sender.list())
+	mgr.processEvent(rawEvent{
+		Type:  "message",
+		BotID: "alpha",
+		Payload: map[string]any{
+			"botId": "alpha",
+			"role":  "assistant",
+			"from":  "routine:daily",
+			"text":  "Done",
+		},
+	})
+	alertReqs := sender.list()[before:]
+	if len(alertReqs) != 1 || alertReqs[0].Platform != "ios" {
+		t.Fatalf("expected alert sent only to ios device, got %+v", alertReqs)
+	}
+	devices, err := store.ListPushDevices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundAndroid bool
+	for _, d := range devices {
+		if d.DeviceID == "pixel-1" {
+			foundAndroid = true
+			if d.PushToken != "fcm-android-token-keep-me" {
+				t.Fatalf("Android push token was unexpectedly wiped or modified: %q", d.PushToken)
+			}
+		}
+	}
+	if !foundAndroid {
+		t.Fatal("Android device missing from store")
+	}
+}

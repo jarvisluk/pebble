@@ -52,8 +52,19 @@ func remoteLinkChanged(prevLink, nextLink string) bool {
 }
 
 // Start runs mode p ("local" or "remote") and updates the active URL/token.
+// Concurrent lifecycle operations are serialized and any in-flight Start is preempted cleanly.
 func (h *Host) Start(p Prefs) {
-	h.Halt()
+	h.preemptActiveStart()
+	h.opMu.Lock()
+	modeURL, ok := h.startLocked(p)
+	h.opMu.Unlock()
+	if ok && h.hooks.OnModeURL != nil {
+		h.hooks.OnModeURL(modeURL)
+	}
+}
+
+func (h *Host) startLocked(p Prefs) (string, bool) {
+	h.haltLocked()
 	h.setStatusState("starting", "")
 
 	var linkChanged bool
@@ -72,6 +83,9 @@ func (h *Host) Start(p Prefs) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	h.setActiveStartCancel(cancel)
+	defer h.setActiveStartCancel(nil)
+
 	done := make(chan struct{})
 	var (
 		modeURL string
@@ -84,12 +98,21 @@ func (h *Host) Start(p Prefs) {
 	case "remote":
 		modeURL, tok, err = h.startRemote(ctx, p.Link, p.RemoteToken, done)
 	default:
+		close(done)
 		err = errors.New("unknown mode")
 	}
 	if err != nil {
 		cancel()
-		h.setStatusState("error", err.Error())
-		return
+		<-done
+		if ctx.Err() == nil {
+			h.setStatusState("error", err.Error())
+		}
+		return "", false
+	}
+	if ctx.Err() != nil {
+		cancel()
+		<-done
+		return "", false
 	}
 
 	h.mu.Lock()
@@ -114,9 +137,7 @@ func (h *Host) Start(p Prefs) {
 
 	h.Save()
 	h.setStatusState("", "")
-	if h.hooks.OnModeURL != nil {
-		h.hooks.OnModeURL(modeURL)
-	}
+	return modeURL, true
 }
 
 func (h *Host) startLocal(ctx context.Context, done chan struct{}) (string, string, error) {
@@ -138,6 +159,9 @@ func (h *Host) startLocal(ctx context.Context, done chan struct{}) (string, stri
 	go func() { errc <- h.hooks.ServeLocal(ctx, h.dir); close(done) }()
 	warmClient := &http.Client{Timeout: 3 * time.Second}
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
 		select {
 		case err := <-errc:
 			return "", "", fmt.Errorf("local service exited: %v", err)
@@ -238,18 +262,7 @@ func (h *Host) startRemote(ctx context.Context, rawLink, overrideToken string, d
 		}
 		upstream = u
 		closeClient = func() error { return nil }
-		h.mu.Lock()
-		tsNode := h.tsNode
-		tsBound := h.prefs.TailscaleBound
-		tsCtrl := h.prefs.TailscaleControlURL
-		h.mu.Unlock()
-		if tsNode == nil && tsBound {
-			if _, serr := h.TailscaleStart(ctx, "", tsCtrl, false); serr == nil {
-				h.mu.Lock()
-				tsNode = h.tsNode
-				h.mu.Unlock()
-			}
-		}
+		tsNode := h.ensureTailscaleNodeForDial(ctx)
 		if tsNode != nil {
 			wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
 			werr := tsNode.WaitRunning(wctx)
@@ -431,6 +444,7 @@ func (h *Host) syncRemoteTokenFromResponse(resp *http.Response) {
 
 func (h *Host) peerHTTPClient(ctx context.Context, rawLink, fallbackToken string) (*http.Client, string, string, func(), error) {
 	link, linkTok := tunnel.ExtractTokenFromLink(rawLink)
+	link = strings.TrimSpace(link)
 	tok := strings.TrimSpace(linkTok)
 	if tok == "" {
 		tok = strings.TrimSpace(fallbackToken)
@@ -440,37 +454,75 @@ func (h *Host) peerHTTPClient(ctx context.Context, rawLink, fallbackToken string
 		if err != nil {
 			return nil, "", "", nil, err
 		}
-		cli := &http.Client{
-			Timeout: 15 * time.Second,
-			Transport: &http.Transport{
-				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) { return dial(dctx) },
-			},
+		tr := &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) { return dial(dctx) },
 		}
-		return cli, "http://tailcat.local", tok, func() { _ = closeClient() }, nil
+		cli := &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: tr,
+		}
+		return cli, "http://tailcat.local", tok, func() {
+			tr.CloseIdleConnections()
+			_ = closeClient()
+		}, nil
+	}
+	if strings.HasPrefix(link, "tailscale://") {
+		addr, err := tunnel.ParseTailscaleLink(link)
+		if err != nil {
+			return nil, "", "", nil, err
+		}
+		tsNode := h.ensureTailscaleNodeForDial(ctx)
+		var tr *http.Transport
+		if tsNode != nil {
+			wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
+			werr := tsNode.WaitRunning(wctx)
+			wcancel()
+			if werr != nil {
+				return nil, "", "", nil, fmt.Errorf("tailscale node not ready: %w", werr)
+			}
+			dialAddr := addr
+			tr = &http.Transport{
+				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+					return tsNode.Dial(dctx, dialAddr)
+				},
+			}
+		} else {
+			tr = &http.Transport{}
+		}
+		cli := &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: tr,
+		}
+		return cli, "http://" + addr, tok, func() { tr.CloseIdleConnections() }, nil
 	}
 	return &http.Client{Timeout: 15 * time.Second}, strings.TrimRight(link, "/"), tok, func() {}, nil
 }
 
 // FailoverToLocal pulls state from the remote primary and switches to local mode.
 func (h *Host) FailoverToLocal() {
+	h.opMu.Lock()
 	h.mu.Lock()
 	p := h.prefs
 	h.mu.Unlock()
 	if p.Mode != "remote" || strings.TrimSpace(p.Link) == "" {
+		h.opMu.Unlock()
 		return
 	}
 	h.setStatus("Syncing data from primary host and switching to local failover…")
 	if err := EnsureConfig(h.dir); err != nil {
+		h.opMu.Unlock()
 		h.setStatus("Failed to initialize local config: " + err.Error())
 		return
 	}
 	cfg, _, err := config.Load(h.dir, "")
 	if err != nil {
+		h.opMu.Unlock()
 		h.setStatus("Failed to load local config: " + err.Error())
 		return
 	}
 	store, err := state.NewStore(cfg.StateFile)
 	if err != nil {
+		h.opMu.Unlock()
 		h.setStatus("Failed to open local state DB: " + err.Error())
 		return
 	}
@@ -480,10 +532,10 @@ func (h *Host) FailoverToLocal() {
 	cli, peerBase, peerTok, cleanup, dialErr := h.peerHTTPClient(ctx, p.Link, p.RemoteToken)
 	pulled := false
 	if dialErr == nil {
-		defer cleanup()
 		if _, err := svc.PullFromPeer(ctx, cli, peerBase, peerTok); err == nil {
 			pulled = true
 		}
+		cleanup()
 	}
 	cancel()
 	if !pulled && cfg.Sync.GitEnabled() {
@@ -494,25 +546,33 @@ func (h *Host) FailoverToLocal() {
 	_ = store.Close()
 
 	p.Mode = "local"
-	h.Start(p)
+	modeURL, ok := h.startLocked(p)
+	h.opMu.Unlock()
+	if ok && h.hooks.OnModeURL != nil {
+		h.hooks.OnModeURL(modeURL)
+	}
 }
 
 // FailbackToRemote pushes local delta to the remote primary and switches back to remote mode.
 func (h *Host) FailbackToRemote() {
+	h.opMu.Lock()
 	h.mu.Lock()
 	p := h.prefs
 	h.mu.Unlock()
 	if p.Mode != "local" || strings.TrimSpace(p.Link) == "" {
+		h.opMu.Unlock()
 		return
 	}
 	h.setStatus("Syncing local changes back to primary host…")
 	cfg, _, err := config.Load(h.dir, "")
 	if err != nil {
+		h.opMu.Unlock()
 		h.setStatus("Failed to load local config: " + err.Error())
 		return
 	}
 	store, err := state.NewStore(cfg.StateFile)
 	if err != nil {
+		h.opMu.Unlock()
 		h.setStatus("Failed to open local state DB: " + err.Error())
 		return
 	}
@@ -523,6 +583,7 @@ func (h *Host) FailbackToRemote() {
 	if err != nil {
 		cancel()
 		_ = store.Close()
+		h.opMu.Unlock()
 		h.setStatus("Failed to reach primary host; staying in local mode: " + err.Error())
 		return
 	}
@@ -531,6 +592,7 @@ func (h *Host) FailbackToRemote() {
 	cancel()
 	if pushErr != nil {
 		_ = store.Close()
+		h.opMu.Unlock()
 		h.setStatus("Failed to sync changes; staying in local mode: " + pushErr.Error())
 		return
 	}
@@ -542,7 +604,11 @@ func (h *Host) FailbackToRemote() {
 	_ = store.Close()
 
 	p.Mode = "remote"
-	h.Start(p)
+	modeURL, ok := h.startLocked(p)
+	h.opMu.Unlock()
+	if ok && h.hooks.OnModeURL != nil {
+		h.hooks.OnModeURL(modeURL)
+	}
 }
 
 func (h *Host) setRemoteToken(tok string) {

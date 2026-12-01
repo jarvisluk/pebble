@@ -10,12 +10,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"bot-hub/internal/protocol"
+	"bot-hub/internal/tunnel"
 )
 
 func TestAppendPathIfMissing(t *testing.T) {
@@ -615,5 +618,254 @@ func TestRemoteProxyBlocksLocalNodeAndEnforcesLoopbackHost(t *testing.T) {
 	cs.handler().ServeHTTP(ctrlRec, ctrlReq)
 	if ctrlRec.Code != http.StatusOK || !host.Prefs().AllowNode {
 		t.Fatalf("POST /control/local-node = %d allow=%v, want 200 true", ctrlRec.Code, host.Prefs().AllowNode)
+	}
+}
+
+type fakeTailscaleNode struct {
+	opts       tunnel.TailscaleOptions
+	startDelay time.Duration
+	starts     atomic.Int32
+	closes     atomic.Int32
+	dialedAddr atomic.Value
+	dialTarget string
+}
+
+func (f *fakeTailscaleNode) Options() tunnel.TailscaleOptions { return f.opts }
+func (f *fakeTailscaleNode) Start() error {
+	f.starts.Add(1)
+	if f.startDelay > 0 {
+		time.Sleep(f.startDelay)
+	}
+	return nil
+}
+func (f *fakeTailscaleNode) Close() error {
+	f.closes.Add(1)
+	return nil
+}
+func (f *fakeTailscaleNode) Logout(context.Context) error {
+	f.closes.Add(1)
+	return nil
+}
+func (f *fakeTailscaleNode) WaitStateChange(context.Context) tunnel.TailscaleState {
+	return tunnel.TailscaleState{State: "running"}
+}
+func (f *fakeTailscaleNode) WaitRunning(context.Context) error { return nil }
+func (f *fakeTailscaleNode) Status(context.Context, bool) tunnel.TailscaleState {
+	return tunnel.TailscaleState{State: "running"}
+}
+func (f *fakeTailscaleNode) Dial(ctx context.Context, addr string) (net.Conn, error) {
+	f.dialedAddr.Store(addr)
+	var d net.Dialer
+	return d.DialContext(ctx, "tcp", f.dialTarget)
+}
+
+func TestHostSaveAtomicAndPermissions(t *testing.T) {
+	dir := t.TempDir()
+	host := New(dir, Hooks{})
+	host.Load()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := fmt.Sprintf("node-%d", i)
+			host.SetLocalNode(nil, &name, nil)
+		}()
+	}
+	wg.Wait()
+
+	path := filepath.Join(dir, "desktop.json")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat desktop.json: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("desktop.json perm = %o, want 0600", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Prefs
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("desktop.json corrupted after concurrent Save: %v\n%s", err, string(raw))
+	}
+	if !strings.HasPrefix(got.NodeName, "node-") {
+		t.Fatalf("unexpected saved NodeName: %+v", got)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".desktop-") {
+			t.Fatalf("leaked atomic save temp file: %s", e.Name())
+		}
+	}
+}
+
+func TestPeerHTTPClientTailscaleScheme(t *testing.T) {
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer peer.Close()
+
+	fakeNode := &fakeTailscaleNode{
+		dialTarget: strings.TrimPrefix(peer.URL, "http://"),
+	}
+	host := New(t.TempDir(), Hooks{})
+	host.Load()
+	host.mu.Lock()
+	host.tsNode = fakeNode
+	host.mu.Unlock()
+
+	cli, base, tok, cleanup, err := host.peerHTTPClient(context.Background(), "tailscale://mac-mini.ts.net:3789#token=ts-secret", "")
+	if err != nil {
+		t.Fatalf("peerHTTPClient tailscale:// failed: %v", err)
+	}
+	defer cleanup()
+	if base != "http://mac-mini.ts.net:3789" || tok != "ts-secret" {
+		t.Fatalf("unexpected peerHTTPClient result: base=%q tok=%q", base, tok)
+	}
+
+	resp, err := cli.Get(base + "/healthz")
+	if err != nil {
+		t.Fatalf("GET via tailscale peerHTTPClient failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz = %d, want 200", resp.StatusCode)
+	}
+	if dialed, _ := fakeNode.dialedAddr.Load().(string); dialed != "mac-mini.ts.net:3789" {
+		t.Fatalf("expected tsNode.Dial called with mac-mini.ts.net:3789, got %q", dialed)
+	}
+}
+
+func TestConcurrentTailscaleStartSerializedSingleNode(t *testing.T) {
+	dir := t.TempDir()
+	host := New(dir, Hooks{})
+	host.Load()
+
+	var created atomic.Int32
+	var createdNode *fakeTailscaleNode
+	var mu sync.Mutex
+	host.newTailscaleNodeFn = func(opts tunnel.TailscaleOptions) tailscaleNodeHandle {
+		created.Add(1)
+		n := &fakeTailscaleNode{opts: opts, startDelay: 40 * time.Millisecond}
+		mu.Lock()
+		createdNode = n
+		mu.Unlock()
+		return n
+	}
+
+	const callers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, err := host.TailscaleStart(context.Background(), "", "", false)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if st.State != "running" {
+				errs <- fmt.Errorf("unexpected state %q", st.State)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent TailscaleStart error: %v", err)
+	}
+
+	if got := created.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 TailscaleNode created across %d concurrent TailscaleStart calls, got %d", callers, got)
+	}
+	mu.Lock()
+	n := createdNode
+	mu.Unlock()
+	if n == nil || n.starts.Load() != 1 {
+		t.Fatalf("expected Start() called once, got %v", n)
+	}
+
+	host.CloseTailscale()
+	if n.closes.Load() != 1 {
+		t.Fatalf("expected Close() called once on CloseTailscale, got %d", n.closes.Load())
+	}
+}
+
+func TestHostStartPreemptedByResetLeavesNoOrphanedServer(t *testing.T) {
+	// Reserve and immediately release an ephemeral port so startLocal never probes port 3789.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config", "bots.json")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgBody := fmt.Sprintf(`{"http":{"host":"127.0.0.1","port":%d},"bots":[{"id":"a","name":"A"}]}`, port)
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	serveStarted := make(chan struct{})
+	serveExited := make(chan struct{})
+	var serveCount atomic.Int32
+
+	host := New(dir, Hooks{
+		ServeLocal: func(ctx context.Context, _ string) error {
+			serveCount.Add(1)
+			close(serveStarted)
+			<-ctx.Done()
+			close(serveExited)
+			return ctx.Err()
+		},
+	})
+	host.Load()
+
+	startDone := make(chan struct{})
+	go func() {
+		defer close(startDone)
+		host.Start(Prefs{Mode: "local"})
+	}()
+
+	select {
+	case <-serveStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ServeLocal to begin")
+	}
+
+	// Reset while Start(local) is still probing must preempt Start, await ServeLocal exit, and stay reset.
+	host.Reset()
+
+	select {
+	case <-serveExited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeLocal goroutine was not canceled and awaited by Reset()")
+	}
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start() goroutine did not exit promptly after Reset()")
+	}
+
+	snap := host.Snapshot()
+	if snap.Mode != "" || snap.ActiveURL != "" || snap.StatusState == "error" {
+		t.Fatalf("expected clean reset state after preempted Start, got %+v", snap)
+	}
+	if serveCount.Load() != 1 {
+		t.Fatalf("expected 1 ServeLocal invocation, got %d", serveCount.Load())
 	}
 }

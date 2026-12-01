@@ -271,7 +271,7 @@ func (m *Manager) handleToolUse(botID string, payload any) {
 	if botID == "" {
 		return
 	}
-	toolName := strings.TrimSpace(p.Tool)
+	toolName := compactPreview(p.Tool, 64)
 	if toolName == "" {
 		return
 	}
@@ -283,7 +283,7 @@ func (m *Manager) handleToolUse(botID string, payload any) {
 		name = botID
 	}
 	run, exists := m.botRuns[botID]
-	if !exists {
+	if !exists || !run.Busy {
 		run = &botRunState{
 			BotID:     botID,
 			BotName:   name,

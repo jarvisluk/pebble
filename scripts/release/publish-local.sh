@@ -47,8 +47,10 @@ if [ -z "$DIR" ]; then
 fi
 "$ROOT/scripts/release/checksums.sh" "$DIR"
 
-NOTES_FILE="$(mktemp /tmp/pebble-release-notes.XXXXXX.md)"
-trap 'rm -f "$NOTES_FILE"' EXIT
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pebble-release-notes.XXXXXX")"
+chmod 700 "$TMP_DIR"
+trap 'rm -rf "$TMP_DIR"' EXIT
+NOTES_FILE="$TMP_DIR/release-notes.md"
 python3 scripts/version.py changelog --to "$TAG" --version "$VERSION" --no-header > "$NOTES_FILE"
 
 ARGS=("$TAG" --title "$TAG" --notes-file "$NOTES_FILE")

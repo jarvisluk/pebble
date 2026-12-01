@@ -13,23 +13,104 @@ import (
 	"strings"
 )
 
+const (
+	defaultMaxExtractTotalBytes = 1 << 30 // 1 GiB aggregate extracted file cap
+	defaultMaxDecompressedBytes = 2 << 30 // 2 GiB gzip stream decompression cap
+	defaultMaxExtractFiles      = 4096    // max extracted entries
+	minMaxScannedEntries        = 65536   // max scanned headers (including skipped entries)
+)
+
 var (
 	// ErrUnsafePath reports a path traversal, absolute path, or unsafe symlink target inside an archive.
 	ErrUnsafePath = errors.New("unsafe archive path")
 	// ErrArchiveEntryNotFound reports that no entry matched during targeted extraction.
 	ErrArchiveEntryNotFound = errors.New("archive entry not found")
+	// ErrTooManyFiles reports that an archive exceeded its maximum entry count.
+	ErrTooManyFiles = errors.New("archive entry limit exceeded")
 )
 
 // ExtractOptions configures safe tar.gz and zip extraction.
 type ExtractOptions struct {
-	MaxFileBytes      int64
-	RejectUnsafePaths bool
-	RequireNonEmpty   bool
-	AllowSymlinks     bool
-	SyncFiles         bool
-	Exclusive         bool
-	Filter            func(entryPath, baseName string) bool
-	FileMode          func(baseName string, archiveMode os.FileMode) os.FileMode
+	MaxFileBytes         int64
+	MaxTotalBytes        int64
+	MaxFiles             int
+	MaxDecompressedBytes int64
+	RejectUnsafePaths    bool
+	RequireNonEmpty      bool
+	AllowSymlinks        bool
+	SyncFiles            bool
+	Exclusive            bool
+	Filter               func(entryPath, baseName string) bool
+	FileMode             func(baseName string, archiveMode os.FileMode) os.FileMode
+}
+
+func (o ExtractOptions) effectiveMaxTotalBytes() int64 {
+	if o.MaxTotalBytes > 0 {
+		return o.MaxTotalBytes
+	}
+	return defaultMaxExtractTotalBytes
+}
+
+func (o ExtractOptions) effectiveMaxFiles() int {
+	if o.MaxFiles > 0 {
+		return o.MaxFiles
+	}
+	return defaultMaxExtractFiles
+}
+
+func (o ExtractOptions) effectiveMaxDecompressedBytes() int64 {
+	if o.MaxDecompressedBytes > 0 {
+		return o.MaxDecompressedBytes
+	}
+	if o.MaxTotalBytes > 0 && o.MaxTotalBytes > defaultMaxDecompressedBytes {
+		return o.MaxTotalBytes * 2
+	}
+	return defaultMaxDecompressedBytes
+}
+
+func (o ExtractOptions) effectiveMaxScannedEntries() int {
+	m := o.effectiveMaxFiles() * 16
+	if m < minMaxScannedEntries {
+		return minMaxScannedEntries
+	}
+	return m
+}
+
+func minPositiveLimit(a, b int64) int64 {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if a < b {
+		return a
+	}
+	return b
+}
+
+type limitedStreamReader struct {
+	r         io.Reader
+	remaining int64
+	limit     int64
+	exceeded  bool
+}
+
+func (l *limitedStreamReader) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, fmt.Errorf("%w: decompressed archive exceeds %d bytes", ErrSizeExceeded, l.limit)
+	}
+	if int64(len(p)) > l.remaining+1 {
+		p = p[:l.remaining+1]
+	}
+	n, err := l.r.Read(p)
+	if int64(n) > l.remaining {
+		l.remaining = 0
+		l.exceeded = true
+		return 0, fmt.Errorf("%w: decompressed archive exceeds %d bytes", ErrSizeExceeded, l.limit)
+	}
+	l.remaining -= int64(n)
+	return n, err
 }
 
 // CleanArchivePath validates and normalizes an archive entry path using forward slashes.
@@ -112,7 +193,7 @@ func createSafeFlatSymlink(target, rawLink string, rejectUnsafe bool) error {
 	return nil
 }
 
-func walkTarGz(archivePath string, rejectUnsafe bool, fn func(hdr *tar.Header, r io.Reader, cleaned string) (stop bool, err error)) error {
+func walkTarGz(archivePath string, opts ExtractOptions, fn func(hdr *tar.Header, r io.Reader, cleaned string) (stop bool, err error)) error {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return &FileOpError{Op: "open", Err: err}
@@ -125,18 +206,30 @@ func walkTarGz(archivePath string, rejectUnsafe bool, fn func(hdr *tar.Header, r
 	}
 	defer gz.Close()
 
-	tr := tar.NewReader(gz)
+	maxDecomp := opts.effectiveMaxDecompressedBytes()
+	lim := &limitedStreamReader{r: gz, remaining: maxDecomp, limit: maxDecomp}
+	tr := tar.NewReader(lim)
+	maxScanned := opts.effectiveMaxScannedEntries()
+	scanned := 0
+
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
+			if errors.Is(err, ErrSizeExceeded) {
+				return err
+			}
 			return fmt.Errorf("invalid tar archive: %w", err)
+		}
+		scanned++
+		if scanned > maxScanned {
+			return fmt.Errorf("%w (%d entries)", ErrTooManyFiles, maxScanned)
 		}
 		cleaned, ok := CleanArchivePath(hdr.Name)
 		if !ok {
-			if rejectUnsafe {
+			if opts.RejectUnsafePaths {
 				return fmt.Errorf("%w %q", ErrUnsafePath, hdr.Name)
 			}
 			continue
@@ -152,7 +245,7 @@ func walkTarGz(archivePath string, rejectUnsafe bool, fn func(hdr *tar.Header, r
 // It returns ErrArchiveEntryNotFound if no matching entry exists.
 func ExtractSingleFromTarGz(archivePath, destPath string, opts ExtractOptions) error {
 	found := false
-	err := walkTarGz(archivePath, opts.RejectUnsafePaths, func(hdr *tar.Header, r io.Reader, cleaned string) (bool, error) {
+	err := walkTarGz(archivePath, opts, func(hdr *tar.Header, r io.Reader, cleaned string) (bool, error) {
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			return false, nil
 		}
@@ -192,24 +285,64 @@ func ExtractSingleFromTarGz(archivePath, destPath string, opts ExtractOptions) e
 }
 
 // ExtractFlatTarGz extracts matching entries from a tar.gz archive flatly into destDir,
-// enforcing path-traversal, symlink, and per-file byte limits.
+// enforcing path-traversal, symlink, file-count, per-file, and aggregate byte limits.
 func ExtractFlatTarGz(archivePath, destDir string, opts ExtractOptions) error {
-	return walkTarGz(archivePath, opts.RejectUnsafePaths, func(hdr *tar.Header, r io.Reader, cleaned string) (bool, error) {
+	maxTotal := opts.effectiveMaxTotalBytes()
+	maxFiles := opts.effectiveMaxFiles()
+	var totalWritten int64
+	extractedFiles := 0
+
+	return walkTarGz(archivePath, opts, func(hdr *tar.Header, r io.Reader, cleaned string) (bool, error) {
 		target, base, ok := SafeFlatDest(destDir, cleaned)
 		if !ok || (opts.Filter != nil && !opts.Filter(cleaned, base)) {
 			return false, nil
 		}
 		switch hdr.Typeflag {
 		case tar.TypeReg, tar.TypeRegA:
+			extractedFiles++
+			if extractedFiles > maxFiles {
+				return false, fmt.Errorf("%w (%d files)", ErrTooManyFiles, maxFiles)
+			}
+			remaining := maxTotal - totalWritten
+			if remaining < 0 {
+				return false, fmt.Errorf("%w (%d total bytes)", ErrSizeExceeded, maxTotal)
+			}
 			if opts.MaxFileBytes > 0 && hdr.Size > opts.MaxFileBytes {
 				return false, fmt.Errorf("%w (%d bytes)", ErrSizeExceeded, opts.MaxFileBytes)
 			}
+			if hdr.Size > remaining {
+				return false, fmt.Errorf("%w (%d total bytes)", ErrSizeExceeded, maxTotal)
+			}
+			limit := minPositiveLimit(opts.MaxFileBytes, remaining)
+			if remaining == 0 {
+				// Allow zero-byte file only if actual content is 0 bytes.
+				limit = 0
+				var probe [1]byte
+				pn, perr := r.Read(probe[:])
+				if pn > 0 {
+					return false, fmt.Errorf("%w (%d total bytes)", ErrSizeExceeded, maxTotal)
+				}
+				if perr != nil && !errors.Is(perr, io.EOF) {
+					return false, perr
+				}
+				mode := resolveExtractMode(opts, base, os.FileMode(hdr.Mode))
+				_, err := WriteFileLimited(target, strings.NewReader(""), 0, mode, false, opts.SyncFiles)
+				return false, err
+			}
 			mode := resolveExtractMode(opts, base, os.FileMode(hdr.Mode))
-			_, err := WriteFileLimited(target, r, opts.MaxFileBytes, mode, false, opts.SyncFiles)
-			return false, err
+			n, err := WriteFileLimited(target, r, limit, mode, false, opts.SyncFiles)
+			if err != nil {
+				return false, err
+			}
+			totalWritten += n
+			return false, nil
 		case tar.TypeSymlink:
 			if !opts.AllowSymlinks {
 				return false, nil
+			}
+			extractedFiles++
+			if extractedFiles > maxFiles {
+				return false, fmt.Errorf("%w (%d files)", ErrTooManyFiles, maxFiles)
 			}
 			return false, createSafeFlatSymlink(target, hdr.Linkname, opts.RejectUnsafePaths)
 		}
@@ -218,13 +351,22 @@ func ExtractFlatTarGz(archivePath, destDir string, opts ExtractOptions) error {
 }
 
 // ExtractFlatZip extracts matching entries from a zip archive flatly into destDir,
-// enforcing path-traversal, symlink, and per-file byte limits.
+// enforcing path-traversal, symlink, non-regular mode filtering, file-count, per-file, and aggregate byte limits.
 func ExtractFlatZip(archivePath, destDir string, opts ExtractOptions) error {
 	zr, err := zip.OpenReader(archivePath)
 	if err != nil {
 		return fmt.Errorf("invalid zip archive: %w", err)
 	}
 	defer zr.Close()
+
+	maxScanned := opts.effectiveMaxScannedEntries()
+	if len(zr.File) > maxScanned {
+		return fmt.Errorf("%w (%d entries)", ErrTooManyFiles, maxScanned)
+	}
+	maxTotal := opts.effectiveMaxTotalBytes()
+	maxFiles := opts.effectiveMaxFiles()
+	var totalWritten int64
+	extractedFiles := 0
 
 	for _, zf := range zr.File {
 		cleaned, ok := CleanArchivePath(zf.Name)
@@ -245,6 +387,10 @@ func ExtractFlatZip(archivePath, destDir string, opts ExtractOptions) error {
 		if zf.Mode()&os.ModeSymlink != 0 {
 			if !opts.AllowSymlinks {
 				continue
+			}
+			extractedFiles++
+			if extractedFiles > maxFiles {
+				return fmt.Errorf("%w (%d files)", ErrTooManyFiles, maxFiles)
 			}
 			rc, err := zf.Open()
 			if err != nil {
@@ -267,19 +413,52 @@ func ExtractFlatZip(archivePath, destDir string, opts ExtractOptions) error {
 			continue
 		}
 
+		// Filter out non-regular file modes (FIFOs, sockets, device nodes, etc.).
+		if zf.Mode()&os.ModeType != 0 {
+			continue
+		}
+
+		extractedFiles++
+		if extractedFiles > maxFiles {
+			return fmt.Errorf("%w (%d files)", ErrTooManyFiles, maxFiles)
+		}
+		remaining := maxTotal - totalWritten
+		if remaining < 0 {
+			return fmt.Errorf("%w (%d total bytes)", ErrSizeExceeded, maxTotal)
+		}
 		if opts.MaxFileBytes > 0 && zf.UncompressedSize64 > uint64(opts.MaxFileBytes) {
 			return fmt.Errorf("%w (%d bytes)", ErrSizeExceeded, opts.MaxFileBytes)
+		}
+		if zf.UncompressedSize64 > uint64(remaining) {
+			return fmt.Errorf("%w (%d total bytes)", ErrSizeExceeded, maxTotal)
 		}
 		rc, err := zf.Open()
 		if err != nil {
 			return fmt.Errorf("invalid zip archive: %w", err)
 		}
 		mode := resolveExtractMode(opts, base, zf.Mode())
-		_, writeErr := WriteFileLimited(target, rc, opts.MaxFileBytes, mode, false, opts.SyncFiles)
+		if remaining == 0 {
+			var probe [1]byte
+			pn, perr := rc.Read(probe[:])
+			_ = rc.Close()
+			if pn > 0 {
+				return fmt.Errorf("%w (%d total bytes)", ErrSizeExceeded, maxTotal)
+			}
+			if perr != nil && !errors.Is(perr, io.EOF) {
+				return perr
+			}
+			if _, writeErr := WriteFileLimited(target, strings.NewReader(""), 0, mode, false, opts.SyncFiles); writeErr != nil {
+				return writeErr
+			}
+			continue
+		}
+		limit := minPositiveLimit(opts.MaxFileBytes, remaining)
+		n, writeErr := WriteFileLimited(target, rc, limit, mode, false, opts.SyncFiles)
 		_ = rc.Close()
 		if writeErr != nil {
 			return writeErr
 		}
+		totalWritten += n
 	}
 	return nil
 }

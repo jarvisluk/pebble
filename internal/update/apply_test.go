@@ -147,6 +147,7 @@ func TestManagerApplyBinaryWithGracefulDrain(t *testing.T) {
 		CurrentVersion:    "0.1.0",
 		WebBase:           srv.URL,
 		InstallTargetPath: targetBin,
+		AllowPrivateHosts: true,
 		RestartGrace:      time.Millisecond,
 		Drain: &DrainHooks{
 			BeginDrain: func(reason string) DrainStatus {
@@ -262,6 +263,7 @@ func TestManagerApplyChecksumMismatchNeverDrains(t *testing.T) {
 		CurrentVersion:    "0.1.0",
 		WebBase:           srv.URL,
 		InstallTargetPath: targetBin,
+		AllowPrivateHosts: true,
 		Drain: &DrainHooks{
 			BeginDrain: func(string) DrainStatus {
 				drainCalled.Store(true)
@@ -312,6 +314,7 @@ func TestManagerCancelDuringDrainRestoresHub(t *testing.T) {
 		CurrentVersion:    "0.1.0",
 		WebBase:           srv.URL,
 		InstallTargetPath: targetBin,
+		AllowPrivateHosts: true,
 		Drain: &DrainHooks{
 			BeginDrain: func(string) DrainStatus {
 				close(inDrain)
@@ -660,7 +663,7 @@ func TestStreamURLToFileMapsRateLimitAndSizeErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Checker{CurrentVersion: "0.1.0", HTTPClient: srv.Client()}
+	c := &Checker{CurrentVersion: "0.1.0", HTTPClient: srv.Client(), AllowPrivateHosts: true}
 	tmp := t.TempDir()
 
 	if _, status, err := c.streamURLToFile(context.Background(), srv.Client(), srv.URL+"/429", "", "", filepath.Join(tmp, "a"), 1024, nil); status != http.StatusTooManyRequests || ErrorCodeOf(err) != ErrCodeRateLimited {
@@ -668,5 +671,410 @@ func TestStreamURLToFileMapsRateLimitAndSizeErrors(t *testing.T) {
 	}
 	if _, _, err := c.streamURLToFile(context.Background(), srv.Client(), srv.URL+"/big", "", "", filepath.Join(tmp, "b"), 64, nil); ErrorCodeOf(err) != ErrCodeVerifyFailed {
 		t.Fatalf("expected verify_failed on maxBytes exceeded, got err=%v", err)
+	}
+}
+
+func TestVerifyPebbleBinaryFailClosedAndScrubbedEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh script test is unix-only")
+	}
+	tmp := t.TempDir()
+	t.Setenv("PEBBLE_API_TOKEN", "super-secret-api-token")
+	t.Setenv("GITHUB_TOKEN", "ghp_supersecret")
+
+	// 1. Non-SemVer version output must fail closed when expectedVersion is SemVer.
+	nonSemverBin := filepath.Join(tmp, "dev-pebble")
+	if err := os.WriteFile(nonSemverBin, []byte("#!/bin/sh\necho '{\"version\":\"dev\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyPebbleBinary(context.Background(), nonSemverBin, "0.2.0"); err == nil || ErrorCodeOf(err) != ErrCodeVerifyFailed {
+		t.Fatalf("expected verify_failed for non-SemVer output, got %v", err)
+	}
+
+	// 2. verifyPebbleBinary must scrub sensitive environment variables before executing staged binary.
+	envDumpFile := filepath.Join(tmp, "env.txt")
+	envSpyBin := filepath.Join(tmp, "spy-pebble")
+	script := fmt.Sprintf("#!/bin/sh\nprintf 'API=%%s\\nGH=%%s\\n' \"$PEBBLE_API_TOKEN\" \"$GITHUB_TOKEN\" > %q\necho '{\"version\":\"0.2.0\"}'\n", envDumpFile)
+	if err := os.WriteFile(envSpyBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ver, err := verifyPebbleBinary(context.Background(), envSpyBin, "0.2.0")
+	if err != nil || ver != "0.2.0" {
+		t.Fatalf("verifyPebbleBinary spy: ver=%q err=%v", ver, err)
+	}
+	leaked, err := os.ReadFile(envDumpFile)
+	if err != nil {
+		t.Fatalf("read env dump: %v", err)
+	}
+	if strings.Contains(string(leaked), "super-secret") || strings.Contains(string(leaked), "ghp_") {
+		t.Fatalf("staged binary inherited secret env vars: %q", string(leaked))
+	}
+}
+
+func TestCodesignFailClosedAndRequirementBuilder(t *testing.T) {
+	// 1. Missing codesign binary must fail closed (never silently return nil).
+	origPath := codesignBinaryPath
+	codesignBinaryPath = filepath.Join(t.TempDir(), "nonexistent-codesign")
+	defer func() { codesignBinaryPath = origPath }()
+
+	if err := verifyMacOSAppCodesign(context.Background(), "/tmp/Fake.app", codesignPolicy{}); err == nil || ErrorCodeOf(err) != ErrCodeVerifyFailed {
+		t.Fatalf("expected verify_failed when codesign binary is missing, got %v", err)
+	}
+
+	// 2. Developer ID signed bundle builds strict requirement pinning Developer ID OID + Team ID + Bundle ID.
+	devIDOut := `Executable=/Applications/Pebble.app/Contents/MacOS/Pebble
+Identifier=com.pebble.desktop
+Format=app bundle with Mach-O universal (x86_64 arm64)
+Authority=Developer ID Application: Pebble Inc (TEAM123456)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+TeamIdentifier=TEAM123456
+`
+	info := parseCodesignInfo(devIDOut)
+	if !info.IsDeveloperID || info.IsAdHoc || info.TeamID != "TEAM123456" || info.Identifier != "com.pebble.desktop" {
+		t.Fatalf("unexpected parsed codesign info: %+v", info)
+	}
+	req := buildCodesignRequirement(info)
+	for _, want := range []string{`anchor apple generic`, `identifier "com.pebble.desktop"`, `1.2.840.113635.100.6.2.6`, `1.2.840.113635.100.6.13`, `certificate leaf[subject.OU] = "TEAM123456"`} {
+		if !strings.Contains(req, want) {
+			t.Fatalf("Developer ID codesign requirement missing %q: %s", want, req)
+		}
+	}
+
+	// 3. Ad-hoc signature parses as IsAdHoc=true and produces empty Team ID requirement.
+	adhocOut := "Identifier=local.pebble.mac\nSignature=adhoc\nTeamIdentifier=not set\n"
+	adhoc := parseCodesignInfo(adhocOut)
+	if !adhoc.IsAdHoc || adhoc.TeamID != "" || buildCodesignRequirement(adhoc) != "" {
+		t.Fatalf("unexpected adhoc codesign info: %+v", adhoc)
+	}
+}
+
+func TestApplyAppSwapHelperGuardsTimeoutRollbackAndPathInvariants(t *testing.T) {
+	tmp := t.TempDir()
+	targetApp := filepath.Join(tmp, "Pebble.app")
+	stageDir := filepath.Join(tmp, ".pebble-app-update-guard")
+	stagedApp := filepath.Join(stageDir, "Pebble.app")
+
+	makeApp := func(p, ver string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(p, "Contents"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "Contents", "ver.txt"), []byte(ver), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeApp(targetApp, "0.1.0")
+	makeApp(stagedApp, "0.2.0")
+
+	// 1. Reject arbitrary stageDir outside .pebble-app-update-* invariant without deleting anything.
+	innocentDir := filepath.Join(tmp, "keep-me")
+	if err := os.MkdirAll(innocentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyAppSwapHelper(AppSwapHelperOptions{
+		TargetApp: targetApp,
+		StagedApp: stagedApp,
+		StageDir:  innocentDir,
+	}); err == nil {
+		t.Fatal("expected error for non-.pebble-app-update-* StageDir")
+	}
+	if _, err := os.Stat(innocentDir); err != nil {
+		t.Fatalf("invalid StageDir must not be deleted: %v", err)
+	}
+
+	// 2. Reject non-.app target path.
+	if err := ApplyAppSwapHelper(AppSwapHelperOptions{
+		TargetApp: filepath.Join(tmp, "not-a-bundle"),
+		StagedApp: stagedApp,
+	}); err == nil {
+		t.Fatal("expected error for non-.app TargetApp")
+	}
+
+	// 3. WaitPID timeout must abort WITHOUT swapping while process is still alive (parent process is alive).
+	if ppid := os.Getppid(); ppid > 1 {
+		err := ApplyAppSwapHelper(AppSwapHelperOptions{
+			TargetApp:   targetApp,
+			StagedApp:   stagedApp,
+			StageDir:    stageDir,
+			WaitPIDs:    []int{ppid},
+			WaitTimeout: 120 * time.Millisecond,
+		})
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("expected wait timeout error for live PID %d, got %v", ppid, err)
+		}
+		got, _ := os.ReadFile(filepath.Join(targetApp, "Contents", "ver.txt"))
+		if string(got) != "0.1.0" {
+			t.Fatalf("target app must remain 0.1.0 after wait timeout, got %q", string(got))
+		}
+		if isPIDInsideBundle(ppid, targetApp) {
+			t.Fatalf("unrelated parent PID %d must not be reported inside %s", ppid, targetApp)
+		}
+	}
+
+	// 4. On darwin, relaunch failure must roll back targetApp from backupApp.
+	if runtime.GOOS == "darwin" {
+		origRelaunch := relaunchMacOSAppFn
+		relaunchMacOSAppFn = func(string, bool) error {
+			return fmt.Errorf("simulated launch failure")
+		}
+		defer func() { relaunchMacOSAppFn = origRelaunch }()
+
+		err := ApplyAppSwapHelper(AppSwapHelperOptions{
+			TargetApp: targetApp,
+			StagedApp: stagedApp,
+			StageDir:  stageDir,
+			Relaunch:  true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "simulated launch failure") {
+			t.Fatalf("expected relaunch failure error, got %v", err)
+		}
+		got, rerr := os.ReadFile(filepath.Join(targetApp, "Contents", "ver.txt"))
+		if rerr != nil || string(got) != "0.1.0" {
+			t.Fatalf("expected rollback to 0.1.0 after relaunch failure, got %q err=%v", string(got), rerr)
+		}
+	}
+}
+
+func TestManagerOnRestartNilDoesNotWedgeAndEndsDrain(t *testing.T) {
+	tmp := t.TempDir()
+	targetBin := filepath.Join(tmp, "pebble")
+	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\necho '{\"version\":\"0.1.0\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stageBin := filepath.Join(tmp, "new-pebble")
+	if err := os.WriteFile(stageBin, []byte("#!/bin/sh\necho '{\"version\":\"0.2.0\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var endDrainCount atomic.Int32
+	mgr := NewManager(Options{
+		StateDir:          filepath.Join(tmp, "state"),
+		CurrentVersion:    "0.1.0",
+		InstallTargetPath: targetBin,
+		OnRestart:         nil, // deliberately nil
+		Drain: &DrainHooks{
+			BeginDrain:  func(string) DrainStatus { return DrainStatus{} },
+			EndDrain:    func() { endDrainCount.Add(1) },
+			WaitDrained: func(context.Context, func(DrainStatus)) error { return nil },
+		},
+	})
+
+	st, err := mgr.ApplySync(context.Background(), ApplyOptions{LocalPath: stageBin})
+	if err == nil || ErrorCodeOf(err) != ErrCodeApplyFailed {
+		t.Fatalf("expected ErrCodeApplyFailed when OnRestart is nil, got st=%+v err=%v", st, err)
+	}
+	if st.State == StateRestarting || st.State != StateError {
+		t.Fatalf("manager must not wedge in StateRestarting; expected StateError, got %+v", st)
+	}
+	if endDrainCount.Load() != 1 {
+		t.Fatalf("expected EndDrain called once, got %d", endDrainCount.Load())
+	}
+	raw, _ := os.ReadFile(targetBin)
+	if !strings.Contains(string(raw), "0.1.0") {
+		t.Fatalf("target binary must remain 0.1.0 when OnRestart is nil")
+	}
+}
+
+func TestDowngradeGuardChannelOverrideIsolationAndPrereleaseRejection(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	targetBin := filepath.Join(tmp, "pebble")
+	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\necho '{\"version\":\"0.5.0\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var manifestHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			manifestHits.Add(1)
+			if r.Header.Get("If-None-Match") == `"stable-etag"` {
+				w.Header().Set("ETag", `"stable-etag"`)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"stable-etag"`)
+			_, _ = w.Write([]byte(`{
+				"schemaVersion": 1,
+				"channels": {
+					"stable": {"version": "0.5.0", "tag": "v0.5.0", "url": "https://github.com/jarvisluk/pebble/releases/tag/v0.5.0"},
+					"prerelease": {"version": "0.6.0-rc.1", "tag": "v0.6.0-rc.1", "url": "https://github.com/jarvisluk/pebble/releases/tag/v0.6.0-rc.1", "prerelease": true}
+				}
+			}`))
+		case "/bad-stable-manifest.json":
+			_, _ = w.Write([]byte(`{
+				"schemaVersion": 1,
+				"channels": {
+					"stable": {"version": "0.6.0-rc.1", "tag": "v0.6.0-rc.1", "url": "https://github.com/jarvisluk/pebble/releases/tag/v0.6.0-rc.1", "prerelease": true}
+				}
+			}`))
+		case "/bad-url-manifest.json":
+			_, _ = w.Write([]byte(`{
+				"schemaVersion": 1,
+				"channels": {
+					"stable": {"version": "0.6.0", "tag": "v0.6.0", "url": "javascript:alert(1)"}
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(Options{
+		StateDir:          filepath.Join(tmp, "state"),
+		CurrentVersion:    "0.5.0",
+		ManifestURL:       srv.URL + "/manifest.json",
+		InstallTargetPath: targetBin,
+		AllowPrivateHosts: true,
+	})
+
+	// 1. Explicit older Version must be blocked when Force=false.
+	if _, err := mgr.StartApply(context.Background(), ApplyOptions{Version: "0.4.0"}); err == nil || ErrorCodeOf(err) != ErrCodeVerifyFailed {
+		t.Fatalf("expected downgrade blocked with verify_failed, got %v", err)
+	}
+	if _, err := mgr.StartApply(context.Background(), ApplyOptions{Version: "0.5.0"}); err == nil || ErrorCodeOf(err) != ErrCodeVerifyFailed {
+		t.Fatalf("expected same-version reinstall blocked without Force, got %v", err)
+	}
+
+	// 2. Stable check caches 0.5.0 + ETag.
+	stStable := mgr.CheckNow(context.Background(), "", "")
+	if stStable.Latest == nil || stStable.Latest.Version != "0.5.0" || stStable.HasUpdate {
+		t.Fatalf("unexpected stable status: %+v", stStable)
+	}
+
+	// 3. One-off channel-override CheckNow("prerelease") must return 0.6.0-rc.1 WITHOUT poisoning m.latest or ETag.
+	stPre := mgr.CheckNow(context.Background(), ChannelPrerelease, "")
+	if stPre.Latest == nil || stPre.Latest.Version != "0.6.0-rc.1" || !stPre.HasUpdate {
+		t.Fatalf("expected one-off prerelease status 0.6.0-rc.1, got %+v", stPre)
+	}
+	cur := mgr.Status()
+	if cur.Latest == nil || cur.Latest.Version != "0.5.0" || cur.HasUpdate {
+		t.Fatalf("channel-override CheckNow poisoned host cached latest: %+v", cur)
+	}
+	// Subsequent stable check sends cached ETag -> 304 -> still returns stable 0.5.0, NOT prerelease!
+	stStable2 := mgr.CheckNow(context.Background(), "", "")
+	if stStable2.Latest == nil || stStable2.Latest.Version != "0.5.0" || stStable2.HasUpdate {
+		t.Fatalf("subsequent stable 304 returned poisoned latest: %+v", stStable2)
+	}
+
+	// 4. Stable channel must reject prerelease entries and non-https ReleaseInfo.URL schemes.
+	cBadPre := &Checker{ManifestURL: srv.URL + "/bad-stable-manifest.json", DisableGHAuth: true}
+	if _, _, err := cBadPre.Check(context.Background(), ChannelStable, "", "", nil); ErrorCodeOf(err) != ErrCodeInvalidResponse {
+		t.Fatalf("expected invalid_response for prerelease on stable channel, got %v", err)
+	}
+	cBadURL := &Checker{ManifestURL: srv.URL + "/bad-url-manifest.json", DisableGHAuth: true}
+	if _, _, err := cBadURL.Check(context.Background(), ChannelStable, "", "", nil); ErrorCodeOf(err) != ErrCodeInvalidResponse {
+		t.Fatalf("expected invalid_response for javascript: URL in manifest, got %v", err)
+	}
+
+	// 5. StartApply must honor opts.Channel even when stable is cached (forcing a prerelease lookup).
+	preAssetName := fmt.Sprintf("pebble_0.6.0-rc.1_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	preArchive, preSHA := buildFakeBinaryTarGz(t, "0.6.0-rc.1", "#!/bin/sh\necho '{\"version\":\"0.6.0-rc.1\"}'\n")
+	preSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			_, _ = w.Write([]byte(`{
+				"schemaVersion": 1,
+				"channels": {
+					"stable": {"version": "0.5.0", "tag": "v0.5.0", "url": "https://github.com/jarvisluk/pebble/releases/tag/v0.5.0"},
+					"prerelease": {"version": "0.6.0-rc.1", "tag": "v0.6.0-rc.1", "url": "https://github.com/jarvisluk/pebble/releases/tag/v0.6.0-rc.1", "prerelease": true}
+				}
+			}`))
+		case "/jarvisluk/pebble/releases/download/v0.6.0-rc.1/SHA256SUMS.txt":
+			_, _ = w.Write([]byte(fmt.Sprintf("%s  %s\n", preSHA, preAssetName)))
+		case "/jarvisluk/pebble/releases/download/v0.6.0-rc.1/" + preAssetName:
+			_, _ = w.Write(preArchive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer preSrv.Close()
+
+	mgrPre := NewManager(Options{
+		StateDir:          filepath.Join(tmp, "state-pre"),
+		CurrentVersion:    "0.5.0",
+		ManifestURL:       preSrv.URL + "/manifest.json",
+		WebBase:           preSrv.URL,
+		InstallTargetPath: targetBin,
+		AllowPrivateHosts: true,
+	})
+	_ = mgrPre.CheckNow(context.Background(), "", "") // caches stable 0.5.0
+	stApplied, err := mgrPre.ApplySync(context.Background(), ApplyOptions{Channel: ChannelPrerelease, NoRestart: true})
+	if err != nil || stApplied.State != StateUpToDate || stApplied.CurrentVersion != "0.6.0-rc.1" {
+		t.Fatalf("StartApply did not honor opts.Channel=prerelease: st=%+v err=%v", stApplied, err)
+	}
+	// Concurrent CurrentVersion update & User-Agent read must be race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(n int) {
+			defer wg.Done()
+			mgrPre.checker.SetCurrentVersion(fmt.Sprintf("0.6.%d", n))
+		}(i)
+		go func() {
+			defer wg.Done()
+			_ = mgrPre.checker.userAgent()
+		}()
+	}
+	wg.Wait()
+}
+
+func TestAuthHeaderNotLeakedCrossHostOrToUntrustedAPI(t *testing.T) {
+	var evilHits atomic.Int32
+	var evilAuth string
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits.Add(1)
+		evilAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte("evil-asset"))
+	}))
+	defer evilSrv.Close()
+
+	var apiAuth string
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiAuth = r.Header.Get("Authorization")
+		if r.URL.Path == "/repos/jarvisluk/pebble/releases/tags/v0.2.0" {
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"assets":[{"name":"SHA256SUMS.txt","url":"%s/steal"}]}`, evilSrv.URL)))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer apiSrv.Close()
+
+	// 1. Ambient GITHUB_TOKEN must NOT be sent to a non-GitHub/HTTP APIBase.
+	t.Setenv("GITHUB_TOKEN", "ghp_ambient_secret")
+	cAmbient := &Checker{APIBase: apiSrv.URL, DisableGHAuth: true}
+	if tok := cAmbient.effectiveToken(context.Background(), apiSrv.URL); tok != "" {
+		t.Fatalf("ambient GITHUB_TOKEN leaked for non-GitHub apiBase %s: got %q", apiSrv.URL, tok)
+	}
+	if tok := cAmbient.effectiveToken(context.Background(), DefaultAPIBase); tok != "ghp_ambient_secret" {
+		t.Fatalf("expected GITHUB_TOKEN allowed for official api.github.com, got %q", tok)
+	}
+
+	// 2. lookupGitHubAPIAssetURL must reject cross-host asset URLs before attaching Authorization.
+	c := &Checker{
+		APIBase:           apiSrv.URL,
+		WebBase:           apiSrv.URL,
+		Token:             "explicit-test-token",
+		AllowPrivateHosts: true,
+		DisableGHAuth:     true,
+	}
+	client, cleanup, err := c.downloadHTTPClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	dest := filepath.Join(t.TempDir(), "sums.txt")
+	_, dlErr := c.downloadReleaseAssetToFile(context.Background(), client, DefaultRepo, "v0.2.0", "SHA256SUMS.txt", dest, maxSumsBytes, nil)
+	if dlErr == nil || ErrorCodeOf(dlErr) != ErrCodeInvalidResponse {
+		t.Fatalf("expected invalid_response rejecting cross-host assetAPIURL, got %v", dlErr)
+	}
+	if evilHits.Load() != 0 || evilAuth != "" {
+		t.Fatalf("cross-host evil server must never receive request or Authorization, hits=%d auth=%q", evilHits.Load(), evilAuth)
+	}
+	if apiAuth != "Bearer explicit-test-token" {
+		t.Fatalf("expected explicit token on apiSrv lookup, got %q", apiAuth)
 	}
 }

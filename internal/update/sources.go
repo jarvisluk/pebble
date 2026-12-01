@@ -79,11 +79,32 @@ func tagETag(etag, prefix string, tagged bool) string {
 }
 
 func (c *Checker) userAgent() string {
-	uaVer := strings.TrimSpace(c.CurrentVersion)
+	uaVer := c.currentVersion()
 	if uaVer == "" {
 		uaVer = "dev"
 	}
 	return "Pebble/" + uaVer
+}
+
+func isHTTPSURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") && strings.TrimSpace(u.Hostname()) != ""
+}
+
+func isTrustedGitHubAuthURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Host))
+	return host == "api.github.com" || host == "github.com"
+}
+
+func canonicalGitHubReleaseURL(repo, tag string) string {
+	return fmt.Sprintf("%s/%s/releases/tag/%s", DefaultWebBase, repo, url.PathEscape(tag))
 }
 
 func normalizeReleaseInfo(rel *ReleaseInfo, repo, webBase string) (*ReleaseInfo, bool) {
@@ -110,10 +131,12 @@ func normalizeReleaseInfo(rel *ReleaseInfo, repo, webBase string) (*ReleaseInfo,
 	urlStr := strings.TrimSpace(rel.URL)
 	if urlStr == "" {
 		base := strings.TrimRight(strings.TrimSpace(webBase), "/")
-		if base == "" {
+		if !isHTTPSURL(base) {
 			base = DefaultWebBase
 		}
 		urlStr = fmt.Sprintf("%s/%s/releases/tag/%s", base, repo, url.PathEscape(tag))
+	} else if !isHTTPSURL(urlStr) {
+		return nil, false
 	}
 	name := strings.TrimSpace(rel.Name)
 	if name == "" {
@@ -218,6 +241,12 @@ func (c *Checker) checkManifest(
 				Message: "invalid stable release entry in update manifest",
 			}
 		}
+		if info.Prerelease {
+			return nil, "", &CheckError{
+				Code:    ErrCodeInvalidResponse,
+				Message: fmt.Sprintf("prerelease %q is not allowed on stable channel", info.Tag),
+			}
+		}
 		return info, etag, nil
 	}
 
@@ -313,12 +342,22 @@ func (c *Checker) checkGitHubWeb(
 				Message: fmt.Sprintf("invalid release tag %q", tag),
 			}
 		}
+		if len(v.Prerelease) > 0 {
+			return nil, "", &CheckError{
+				Code:    ErrCodeInvalidResponse,
+				Message: fmt.Sprintf("prerelease tag %q is not allowed on stable channel", tag),
+			}
+		}
+		releaseURL := targetURL.String()
+		if !isHTTPSURL(releaseURL) {
+			releaseURL = canonicalGitHubReleaseURL(repo, tag)
+		}
 		info := &ReleaseInfo{
 			Version:    v.Normalized,
 			Tag:        tag,
 			Name:       tag,
-			URL:        targetURL.String(),
-			Prerelease: len(v.Prerelease) > 0,
+			URL:        releaseURL,
+			Prerelease: false,
 		}
 
 		// Best-effort enrichment from releases.atom for release notes, title, and published timestamp.
@@ -492,8 +531,12 @@ func parseAtomReleases(data []byte, repo, webBase string) ([]*ReleaseInfo, error
 		if !ok {
 			continue
 		}
-		if linkHref == "" {
-			linkHref = fmt.Sprintf("%s/%s/releases/tag/%s", strings.TrimRight(webBase, "/"), repo, url.PathEscape(tag))
+		if linkHref == "" || !isHTTPSURL(linkHref) {
+			base := strings.TrimRight(webBase, "/")
+			if !isHTTPSURL(base) {
+				base = DefaultWebBase
+			}
+			linkHref = fmt.Sprintf("%s/%s/releases/tag/%s", base, repo, url.PathEscape(tag))
 		}
 		name := strings.TrimSpace(entry.Title)
 		if name == "" {
@@ -520,10 +563,18 @@ func parseAtomReleases(data []byte, repo, webBase string) ([]*ReleaseInfo, error
 }
 
 func extractAtomEntryTagAndURL(entry atomEntry, baseURL *url.URL) (string, string) {
-	var fallbackHref string
+	var fallbackTag, fallbackHref string
 	for _, link := range entry.Links {
 		href := strings.TrimSpace(link.Href)
 		if href == "" {
+			continue
+		}
+		parsedRaw, rawErr := url.Parse(href)
+		if rawErr != nil {
+			continue
+		}
+		// Reject explicit non-https schemes (e.g. javascript:, file:, data:, http:).
+		if parsedRaw.Scheme != "" && !strings.EqualFold(parsedRaw.Scheme, "https") {
 			continue
 		}
 		resolved := href
@@ -534,21 +585,22 @@ func extractAtomEntryTagAndURL(entry atomEntry, baseURL *url.URL) (string, strin
 		}
 		if u, err := url.Parse(resolved); err == nil {
 			if tag, ok := extractTagFromReleasePath(u.Path); ok {
-				if link.Rel == "" || strings.EqualFold(link.Rel, "alternate") {
-					return tag, resolved
+				safeHref := ""
+				if isHTTPSURL(resolved) {
+					safeHref = resolved
 				}
-				if fallbackHref == "" {
-					fallbackHref = resolved
+				if link.Rel == "" || strings.EqualFold(link.Rel, "alternate") {
+					return tag, safeHref
+				}
+				if fallbackTag == "" {
+					fallbackTag = tag
+					fallbackHref = safeHref
 				}
 			}
 		}
 	}
-	if fallbackHref != "" {
-		if u, err := url.Parse(fallbackHref); err == nil {
-			if tag, ok := extractTagFromReleasePath(u.Path); ok {
-				return tag, fallbackHref
-			}
-		}
+	if fallbackTag != "" {
+		return fallbackTag, fallbackHref
 	}
 	id := strings.TrimSpace(entry.ID)
 	if idx := strings.LastIndexByte(id, '/'); idx >= 0 && idx+1 < len(id) {
