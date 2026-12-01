@@ -99,32 +99,8 @@ struct StageRippleView: View {
 
     var body: some View {
         let sectionFill = inWideStage ? p.s1 : p.card
-        VStack(spacing: 0) {
-            headerSection(fill: sectionFill)
-
-            HubSegmentedPicker(
-                selection: $tab,
-                options: [
-                    (.board, hub.t("rippleTabBoard")),
-                    (.members, hub.t("rippleTabMembers")),
-                    (.graph, hub.t("rippleTabGraph")),
-                ]
-            )
-            .padding(.horizontal, 16)
-            .padding(.bottom, 10)
-
-            if !err.isEmpty {
-                StatusText(text: err)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-            } else if !notice.isEmpty {
-                StatusText(text: notice, error: false)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-            }
-
+        let pageBg = inWideStage ? p.card : p.page
+        Group {
             switch tab {
             case .board:
                 boardSection(fill: sectionFill)
@@ -134,8 +110,36 @@ struct StageRippleView: View {
                 graphSection(fill: sectionFill)
             }
         }
+        .hubSafeAreaBar(edge: .top, fadeColor: pageBg) {
+            VStack(spacing: 0) {
+                headerSection(fill: sectionFill)
+
+                HubSegmentedPicker(
+                    selection: $tab,
+                    options: [
+                        (.board, hub.t("rippleTabBoard")),
+                        (.members, hub.t("rippleTabMembers")),
+                        (.graph, hub.t("rippleTabGraph")),
+                    ]
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+
+                if !err.isEmpty {
+                    StatusText(text: err)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                } else if !notice.isEmpty {
+                    StatusText(text: notice, error: false)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                }
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(inWideStage ? p.card : p.page)
+        .background(pageBg)
         .confirmAlert($confirm)
         .sheet(isPresented: $showAddMember) {
             addMemberSheet
@@ -252,19 +256,18 @@ struct StageRippleView: View {
         }
 
         return VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    filterButton(label: hub.t("rippleFilterAll"), value: "")
-                    ForEach(filterAliases, id: \.self) { alias in
-                        filterButton(label: "@\(alias)", value: alias)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-            }
-
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            filterButton(label: hub.t("rippleFilterAll"), value: "")
+                            ForEach(filterAliases, id: \.self) { alias in
+                                filterButton(label: "@\(alias)", value: alias)
+                            }
+                        }
+                    }
+                    .padding(.bottom, 2)
+
                     if filteredPosts.isEmpty {
                         Text(hub.t("rippleBoardEmpty"))
                             .font(.system(size: AppFont.secondary))
