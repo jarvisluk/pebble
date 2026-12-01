@@ -243,6 +243,10 @@ func (h *Hub) CreateBot(req CreateBotRequest) (*BotStatus, error) {
 	}
 
 	h.lanesMu.Lock()
+	if h.isClosed() {
+		h.lanesMu.Unlock()
+		return nil, ErrHubClosed
+	}
 
 	if _, exists := h.lanes[req.ID]; exists {
 		h.lanesMu.Unlock()
@@ -667,11 +671,11 @@ func (h *Hub) DeleteBot(botID string) error {
 		}
 	}
 	h.cfg.Bots = nextBots
+	// Begin stopping the removed lane before unlocking lanesMu so concurrent
+	// Hub.Close() (which waits on laneWG) cannot stall on an uncancelled lane.
+	lane.beginStop(errTurnUserStopped)
 	h.lanesMu.Unlock()
 
-	// Close stopCh BEFORE cancelling the running turn so runLane cannot race and
-	// dequeue a queued job uncancelled while DeleteBot waits on <-lane.stopped.
-	lane.beginStop(errTurnUserStopped)
 	h.cancelIsolatedByBot(botID)
 	h.cancelTasksByBot(botID)
 	if h.desktop != nil {

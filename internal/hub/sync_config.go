@@ -130,6 +130,7 @@ func (h *Hub) ApplyPortableBundle(bundle config.PortableBundle) (changed bool, a
 	for id, lane := range h.lanes {
 		if !cfgByID[id] {
 			delete(h.lanes, id)
+			lane.beginStop(errTurnUserStopped)
 			removed = append(removed, removedLane{botID: id, lane: lane})
 		}
 	}

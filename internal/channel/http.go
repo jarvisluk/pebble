@@ -57,8 +57,11 @@ type HTTPServer struct {
 	fallbackEngine   *desktop.EnginePool
 	syncOnce         sync.Once
 	syncSvc          *syncer.Syncer
-	fleetOnce        sync.Once
-	fleetRt          *cluster.FleetRuntime
+	fleetOnce       sync.Once
+	fleetRt         *cluster.FleetRuntime
+	fleetObsMu      sync.Mutex
+	fleetPeerObs    map[string]cluster.PeerObservation
+	fleetYieldUntil time.Time
 
 	mediaTicketsMu sync.Mutex
 	mediaTickets   map[string]mediaTicket
@@ -396,6 +399,7 @@ func (s *HTTPServer) Start() error {
 			defer cancel()
 			s.hub.WarmModelsCache(ctx)
 		}()
+		go s.runFleetHeartbeatLoop(s.serverBaseContext())
 	}
 	log.Printf("[http] Web UI & API listening on http://%s", s.srv.Addr)
 	err := s.srv.ListenAndServe()

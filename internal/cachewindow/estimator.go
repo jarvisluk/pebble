@@ -271,7 +271,7 @@ func isUnsupportedObservations(items []weightedObs) bool {
 		}
 		if it.obs.IdleSec <= unsupportedShortIdleSec {
 			shortMissWeight += it.weight
-			if it.obs.Source == SourceProbe {
+			if it.obs.Source == SourceProbe && it.weight >= minSupportWeight {
 				hasProbeSmokeMiss = true
 				if it.obs.ObservedAt.After(latestProbeSmoke) {
 					latestProbeSmoke = it.obs.ObservedAt
@@ -317,7 +317,7 @@ func computeLowerBound(items []weightedObs) int {
 			}
 		}
 	}
-	if len(hitTimes) == 0 {
+	if len(hitTimes) == 0 || maxHitWeight <= 0 {
 		return 0
 	}
 
@@ -363,7 +363,7 @@ func computeUpperBound(items []weightedObs, lowerBound int) int {
 			totalMissAbove += it.weight
 		}
 	}
-	if len(missTimes) == 0 {
+	if len(missTimes) == 0 || totalMissAbove <= 0 {
 		return 0
 	}
 
@@ -372,17 +372,12 @@ func computeUpperBound(items []weightedObs, lowerBound int) int {
 		minReq = totalMissAbove * 0.5
 	}
 
-	seen := -1
 	var cumWeight float64
 	for _, it := range items {
 		if it.obs.Hit || it.obs.IdleSec <= lowerBound {
 			continue
 		}
 		cumWeight += it.weight
-		if it.obs.IdleSec == seen {
-			continue
-		}
-		seen = it.obs.IdleSec
 		if cumWeight >= minReq {
 			return it.obs.IdleSec
 		}

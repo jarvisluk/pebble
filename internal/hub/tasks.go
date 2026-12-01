@@ -18,8 +18,9 @@ import (
 
 // TaskSpawnRequest configures a new durable BotTask execution under a Bot.
 type TaskSpawnRequest struct {
-	BotID           string            `json:"botId"`
-	Kind            string            `json:"kind,omitempty"`           // "worker" (default) | "routine" | "desktop"
+	BotID           string              `json:"botId"`
+	CallerBotID     string              `json:"callerBotId,omitempty"`
+	Kind            string              `json:"kind,omitempty"`           // "worker" (default) | "routine" | "desktop"
 	Title           string            `json:"title,omitempty"`
 	Prompt          string            `json:"prompt"`
 	DeviceID        string            `json:"deviceId,omitempty"`       // default "local"
@@ -65,6 +66,15 @@ func (r *activeTaskRun) isCancelled() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.cancelled
+}
+
+func (r *activeTaskRun) markFinishing() []string {
+	r.mu.Lock()
+	r.finishing = true
+	dropped := r.followUps
+	r.followUps = nil
+	r.mu.Unlock()
+	return dropped
 }
 
 func (r *activeTaskRun) invokeOnFinished(task state.BotTask) {
@@ -233,15 +243,38 @@ func (h *Hub) SpawnTask(ctx context.Context, req TaskSpawnRequest) (*state.BotTa
 	if parentID == "" {
 		parentID = callerTaskIDFromContext(ctx)
 	}
-	hop := h.effectiveCallerHop(botID, parentID, req.Hop)
+	callerBotID := strings.TrimSpace(req.CallerBotID)
+	if callerBotID == "" {
+		callerBotID = callerBotIDFromContext(ctx)
+	}
+	hopBotID := callerBotID
+	if hopBotID == "" {
+		hopBotID = botID
+	}
+	hop := h.effectiveCallerHop(hopBotID, parentID, req.Hop)
 	if parentID != "" {
+		parentHop := h.effectiveCallerHop(hopBotID, parentID, 0)
 		h.tasksMu.Lock()
-		if pr, ok := h.taskRuns[parentID]; ok && pr.hop > hop {
-			hop = pr.hop
+		if pr, ok := h.taskRuns[parentID]; ok && pr.hop > parentHop {
+			parentHop = pr.hop
 		}
 		h.tasksMu.Unlock()
+		if parentHop+1 > hop {
+			hop = parentHop + 1
+		}
+		if hop > MaxBotHopDepth {
+			return nil, fmt.Errorf("task spawn hop depth limit (%d) exceeded", MaxBotHopDepth)
+		}
 	}
 
+	if !h.tryAddTask() {
+		return nil, ErrHubClosed
+	}
+
+	// Atomically persist the queued BotTask and register its activeTaskRun under
+	// tasksMu so async node-reconnect orphan reconciliation can never settle a
+	// brand-new task before registerTaskRun runs.
+	h.tasksMu.Lock()
 	task, err := h.store.CreateBotTask(state.BotTask{
 		BotID:          botID,
 		Kind:           kind,
@@ -257,40 +290,51 @@ func (h *Hub) SpawnTask(ctx context.Context, req TaskSpawnRequest) (*state.BotTa
 		Isolation:      isolation,
 		Delivery:       delivery,
 		DependsOn:      deps,
-		ParentTaskID:   strings.TrimSpace(req.ParentTaskID),
+		ParentTaskID:   parentID,
 		RoutineID:      strings.TrimSpace(req.RoutineID),
 		RoutineName:    strings.TrimSpace(req.RoutineName),
 		Trigger:        strings.TrimSpace(req.Trigger),
 		SlotKey:        strings.TrimSpace(req.SlotKey),
 	})
 	if err != nil {
+		h.tasksMu.Unlock()
+		h.taskWg.Done()
 		return nil, err
 	}
+	run := h.registerTaskRunLocked(task, hop, req)
+	h.tasksMu.Unlock()
+	h.notifyDrainState()
 
 	if err := h.prepareTaskIsolation(ctx, &task); err != nil {
+		h.tasksMu.Lock()
+		if cur, ok := h.taskRuns[task.ID]; ok && cur == run {
+			delete(h.taskRuns, task.ID)
+		}
 		task.Status = state.TaskStatusFailed
 		task.Error = err.Error()
 		task.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 		_ = h.store.UpdateBotTask(task)
+		h.tasksMu.Unlock()
+		close(run.done)
+		h.notifyTaskWaiters(task.ID)
+		h.notifyDrainState()
+		h.taskWg.Done()
 		return nil, err
 	}
 	if task.WorktreePath != "" || task.WorktreeBranch != "" {
-		_ = h.store.UpdateBotTask(task)
-	}
-
-	if !h.tryAddTask() {
-		task.Status = state.TaskStatusCancelled
-		task.Error = ErrHubClosed.Error()
-		task.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		_ = h.store.UpdateBotTask(task)
-		return nil, ErrHubClosed
+		h.tasksMu.Lock()
+		if cur, ok, gErr := h.store.GetBotTask(task.ID); gErr == nil && ok && cur.Status != state.TaskStatusCancelled {
+			cur.WorktreePath = task.WorktreePath
+			cur.WorktreeBranch = task.WorktreeBranch
+			_ = h.store.UpdateBotTask(cur)
+		}
+		h.tasksMu.Unlock()
 	}
 
 	_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventStatus, map[string]any{
 		"status": state.TaskStatusQueued,
 	})
 
-	run := h.registerTaskRun(task, hop, req)
 	h.broadcast(Event{
 		Type:    "task_created",
 		BotID:   task.BotID,
@@ -323,14 +367,6 @@ func (h *Hub) registerTaskRunLocked(task state.BotTask, hop int, req TaskSpawnRe
 	return run
 }
 
-func (h *Hub) registerTaskRun(task state.BotTask, hop int, req TaskSpawnRequest) *activeTaskRun {
-	h.tasksMu.Lock()
-	run := h.registerTaskRunLocked(task, hop, req)
-	h.tasksMu.Unlock()
-	h.notifyDrainState()
-	return run
-}
-
 // SendToTask delivers a follow-up message to an existing BotTask while preserving
 // its runtimeSessionId (queuing onto an active task or re-activating a finished one).
 func (h *Hub) SendToTask(ctx context.Context, taskID, message string) (*state.BotTask, error) {
@@ -356,6 +392,9 @@ func (h *Hub) SendToTask(ctx context.Context, taskID, message string) (*state.Bo
 	if !ok {
 		return nil, fmt.Errorf("task %q not found: %w", taskID, state.ErrTaskNotFound)
 	}
+	if task.Kind != state.TaskKindWorker {
+		return nil, fmt.Errorf("cannot send follow-up message to %s task (only worker tasks support follow-ups)", task.Kind)
+	}
 	if task.Status == state.TaskStatusCancelled {
 		return nil, errors.New("cannot send message to cancelled task")
 	}
@@ -366,10 +405,24 @@ func (h *Hub) SendToTask(ctx context.Context, taskID, message string) (*state.Bo
 	}
 
 	callerTaskID := callerTaskIDFromContext(ctx)
-	hop := h.effectiveCallerHop(task.BotID, callerTaskID, 0)
+	callerBotID := callerBotIDFromContext(ctx)
+	hopBotID := callerBotID
+	if hopBotID == "" {
+		hopBotID = task.BotID
+	}
+	hop := h.effectiveCallerHop(hopBotID, callerTaskID, 0)
 
 	for {
 		h.tasksMu.Lock()
+		if waitRollback, rolling := h.rollingBackTasks[taskID]; rolling {
+			h.tasksMu.Unlock()
+			select {
+			case <-waitRollback:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		if run, active := h.taskRuns[taskID]; active {
 			run.mu.Lock()
 			if run.cancelled {
@@ -411,9 +464,23 @@ func (h *Hub) SendToTask(ctx context.Context, taskID, message string) (*state.Bo
 			h.tasksMu.Unlock()
 			return nil, fmt.Errorf("task %q not found: %w", taskID, state.ErrTaskNotFound)
 		}
+		if latest.Kind != state.TaskKindWorker {
+			h.tasksMu.Unlock()
+			return nil, fmt.Errorf("cannot send follow-up message to %s task (only worker tasks support follow-ups)", latest.Kind)
+		}
 		if latest.Status == state.TaskStatusCancelled {
 			h.tasksMu.Unlock()
 			return nil, errors.New("cannot send message to cancelled task")
+		}
+		if latest.Isolation == state.TaskIsolationWorktree || latest.Isolation == state.TaskIsolationTempDir {
+			if strings.TrimSpace(latest.WorktreePath) == "" {
+				h.tasksMu.Unlock()
+				return nil, errors.New("cannot send follow-up message to task whose isolated workspace was removed")
+			}
+			if info, statErr := os.Stat(latest.WorktreePath); statErr != nil || !info.IsDir() {
+				h.tasksMu.Unlock()
+				return nil, errors.New("cannot send follow-up message: isolated task workspace is missing")
+			}
 		}
 		if !h.tryAddTask() {
 			h.tasksMu.Unlock()
@@ -423,6 +490,7 @@ func (h *Hub) SendToTask(ctx context.Context, taskID, message string) (*state.Bo
 		latest.Status = state.TaskStatusQueued
 		latest.Error = ""
 		latest.FinishedAt = ""
+		latest.InjectedAt = ""
 		if uerr := h.store.UpdateBotTask(latest); uerr != nil {
 			h.tasksMu.Unlock()
 			h.taskWg.Done()
@@ -511,6 +579,7 @@ func (h *Hub) CancelTask(taskID string) (*state.BotTask, error) {
 	}
 	h.CancelApprovalsByTask(taskID)
 	h.CancelQuestionsByTask(taskID)
+	h.clearTaskSessionAllow(task.BotID, taskID)
 	if h.desktop != nil {
 		h.desktop.CancelTakeoversByTask(taskID)
 	}
@@ -654,25 +723,71 @@ func (h *Hub) setTaskWaitingState(taskID, botID, waitingStatus, eventType string
 	})
 }
 
+func (h *Hub) waitTaskRunStopped(taskID string, timeout time.Duration) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	h.tasksMu.Lock()
+	run := h.taskRuns[taskID]
+	h.tasksMu.Unlock()
+	if run == nil {
+		return
+	}
+	if timeout <= 0 {
+		<-run.done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-run.done:
+	case <-timer.C:
+	}
+}
+
+func (h *Hub) hasPendingTakeoverForTask(taskID string) bool {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || h.desktop == nil {
+		return false
+	}
+	for _, item := range h.desktop.ListTakeovers() {
+		if item.TaskID == taskID {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Hub) restoreTaskRunningState(taskID, botID, fromWaitingStatus string) {
 	if h.store == nil || taskID == "" {
 		return
 	}
+	nextStatus := state.TaskStatusRunning
+	switch {
+	case h.hasPendingApprovalForTask(taskID):
+		nextStatus = state.TaskStatusWaitingApproval
+	case h.hasPendingQuestionForTask(taskID):
+		nextStatus = state.TaskStatusWaitingQuestion
+	case h.hasPendingTakeoverForTask(taskID):
+		nextStatus = state.TaskStatusWaitingTakeover
+	}
+
 	h.tasksMu.Lock()
 	if run, ok := h.taskRuns[taskID]; ok && run.isCancelled() {
 		h.tasksMu.Unlock()
 		return
 	}
 	t, ok, err := h.store.GetBotTask(taskID)
-	if err != nil || !ok || t.Status != fromWaitingStatus {
+	if err != nil || !ok || t.Status != fromWaitingStatus || t.Status == nextStatus {
 		h.tasksMu.Unlock()
 		return
 	}
-	t.Status = state.TaskStatusRunning
+	t.Status = nextStatus
 	_ = h.store.UpdateBotTask(t)
 	h.tasksMu.Unlock()
 	_, _ = h.store.AppendBotTaskEvent(taskID, botID, state.TaskEventStatus, map[string]any{
-		"status": state.TaskStatusRunning,
+		"status": nextStatus,
 	})
 	h.broadcast(Event{
 		Type:    "task_updated",
@@ -764,6 +879,8 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 	taskCtx, cancel := context.WithCancel(baseCtx)
 	run.mu.Lock()
 	if run.cancelled {
+		run.finishing = true
+		run.followUps = nil
 		run.mu.Unlock()
 		cancel()
 		h.tasksMu.Lock()
@@ -786,6 +903,7 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 
 	if !isFollowUp && len(task.DependsOn) > 0 {
 		if err := h.waitForTaskDependencies(taskCtx, task); err != nil {
+			dropped := run.markFinishing()
 			if run.isCancelled() || errors.Is(err, context.Canceled) {
 				h.tasksMu.Lock()
 				latest, ok, _ := h.store.GetBotTask(task.ID)
@@ -797,7 +915,15 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 				h.finalizeTaskCancelled(&task, run, req)
 				return
 			}
-			h.finalizeTaskFailed(&task, err.Error(), run, req, run.hop)
+			errMsg := err.Error()
+			if len(dropped) > 0 {
+				errMsg = fmt.Sprintf("%s (%d queued follow-up message(s) aborted)", errMsg, len(dropped))
+				_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventError, map[string]any{
+					"error":            errMsg,
+					"droppedFollowUps": len(dropped),
+				})
+			}
+			h.finalizeTaskFailed(&task, errMsg, run, req, run.hop)
 			return
 		}
 	}
@@ -812,6 +938,7 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		alreadyCancelled := (hasLatest && latest.Status == state.TaskStatusCancelled)
 		if run.isCancelled() || taskCtx.Err() != nil || alreadyCancelled {
 			h.tasksMu.Unlock()
+			_ = run.markFinishing()
 			if alreadyCancelled {
 				h.removeRemoteBridge(task.ID)
 				run.invokeOnFinished(latest)
@@ -876,6 +1003,7 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 			}
 			_ = h.store.UpdateBotTask(task)
 			h.tasksMu.Unlock()
+			_ = run.markFinishing()
 			if dbCancelled {
 				h.removeRemoteBridge(task.ID)
 				run.invokeOnFinished(task)
@@ -887,7 +1015,16 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		h.tasksMu.Unlock()
 
 		if err != nil {
-			h.finalizeTaskFailed(&task, err.Error(), run, req, run.hop)
+			dropped := run.markFinishing()
+			errMsg := err.Error()
+			if len(dropped) > 0 {
+				errMsg = fmt.Sprintf("%s (%d queued follow-up message(s) aborted)", errMsg, len(dropped))
+				_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventError, map[string]any{
+					"error":            errMsg,
+					"droppedFollowUps": len(dropped),
+				})
+			}
+			h.finalizeTaskFailed(&task, errMsg, run, req, run.hop)
 			return
 		}
 
@@ -936,6 +1073,14 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 	task.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	_ = h.store.UpdateBotTask(task)
 	h.tasksMu.Unlock()
+
+	if isRemoteAgentTask(task.Kind, task.DeviceID) {
+		if task.Kind != state.TaskKindWorker {
+			h.removeRemoteBridge(task.ID)
+		} else {
+			h.markRemoteBridgeIdle(task.ID)
+		}
+	}
 
 	_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventStatus, map[string]any{
 		"status": state.TaskStatusCompleted,

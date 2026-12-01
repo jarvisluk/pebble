@@ -42,6 +42,14 @@ type gridTargetSlot struct {
 // It uses lightweight hash-deduped JPEG thumbnails (0 hardware H.264/HEVC encoder slots),
 // drops immediately to 0 FPS when paused, and never wakes frozen/stopped virtual screens.
 func (s *HTTPServer) handleDesktopGridWS(w http.ResponseWriter, r *http.Request) {
+	resetCh := s.sseResetChan()
+	select {
+	case <-resetCh:
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "token rotated"})
+		return
+	default:
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin verified by s.guard.
 	})
@@ -54,6 +62,16 @@ func (s *HTTPServer) handleDesktopGridWS(w http.ResponseWriter, r *http.Request)
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	// Tear down this Grid WebSocket immediately if the API token is rotated or the server shuts down.
+	go func() {
+		select {
+		case <-resetCh:
+			cancel()
+			_ = conn.Close(websocket.StatusPolicyViolation, "token rotated")
+		case <-ctx.Done():
+		}
+	}()
 
 	var (
 		mu       sync.Mutex

@@ -18,12 +18,16 @@ import (
 )
 
 const (
-	wsReadLimitBytes   = 16 << 20
-	wsHelloTimeout     = 10 * time.Second
-	wsWriteTimeout     = 5 * time.Second
-	wsKeepalivePeriod  = 20 * time.Second
-	wsPromptWaitLimit  = 15 * time.Minute
+	wsReadLimitBytes  = 16 << 20
+	wsHelloTimeout    = 10 * time.Second
+	wsWriteTimeout    = 5 * time.Second
+	wsKeepalivePeriod = 20 * time.Second
+	wsPromptWaitLimit = 15 * time.Minute
 )
+
+// wsMaxConcurrentPrompts caps concurrent in-flight approval/question handler
+// goroutines per node WebSocket connection to prevent prompt-flood DoS.
+var wsMaxConcurrentPrompts = 16
 
 // WebSocket JSON frame types between remote nodes and the Primary Hub.
 const (
@@ -289,7 +293,7 @@ func (r *Registry) ServeWSWithAuth(ctx context.Context, rawConn *websocket.Conn,
 		return
 	}
 	if prevWS != nil && prevWS != wsc {
-		prevWS.closeNormal("replaced by new connection")
+		go prevWS.closeNormal("replaced by new connection")
 	}
 
 	r.mu.Lock()
@@ -341,6 +345,12 @@ func (r *Registry) ServeWSWithAuth(ctx context.Context, rawConn *websocket.Conn,
 		}
 	}()
 
+	limit := wsMaxConcurrentPrompts
+	if limit <= 0 {
+		limit = 16
+	}
+	promptSem := make(chan struct{}, limit)
+
 	for {
 		frame, err := wsc.readFrame(connCtx)
 		if err != nil {
@@ -376,12 +386,38 @@ func (r *Registry) ServeWSWithAuth(ctx context.Context, rawConn *websocket.Conn,
 		case FrameAgentApprovalReq:
 			var req AgentApprovalRequest
 			if json.Unmarshal(frame.Payload, &req) == nil {
-				go r.handleAgentApprovalReq(nodeID, req)
+				select {
+				case promptSem <- struct{}{}:
+					go func(req AgentApprovalRequest) {
+						defer func() { <-promptSem }()
+						r.handleAgentApprovalReq(nodeID, req)
+					}(req)
+				default:
+					_ = wsc.writeFrame(connCtx, FrameAgentApprovalResp, AgentApprovalResponse{
+						RequestID: req.RequestID,
+						TaskID:    req.TaskID,
+						Error:     "too many concurrent approval prompts",
+						Response:  harness.PermissionResponse{Decision: "reject", Reason: "too many concurrent approval prompts"},
+					})
+				}
 			}
 		case FrameAgentQuestionReq:
 			var req AgentQuestionRequest
 			if json.Unmarshal(frame.Payload, &req) == nil {
-				go r.handleAgentQuestionReq(nodeID, req)
+				select {
+				case promptSem <- struct{}{}:
+					go func(req AgentQuestionRequest) {
+						defer func() { <-promptSem }()
+						r.handleAgentQuestionReq(nodeID, req)
+					}(req)
+				default:
+					_ = wsc.writeFrame(connCtx, FrameAgentQuestionResp, AgentQuestionResponse{
+						RequestID: req.RequestID,
+						TaskID:    req.TaskID,
+						Error:     "too many concurrent question prompts",
+						Response:  harness.QuestionResponse{Cancelled: true, Message: "too many concurrent question prompts"},
+					})
+				}
 			}
 		}
 	}
@@ -472,22 +508,29 @@ func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn, auth NodeAu
 	e.lastSeen = now
 
 	var orphaned []*agentTaskEntry
-	if len(e.activeTasks) > 0 {
-		reported := make(map[string]bool, len(hello.ActiveTaskIDs))
-		for _, tid := range hello.ActiveTaskIDs {
+	reported := make(map[string]bool, len(hello.ActiveTaskIDs))
+	for _, tid := range hello.ActiveTaskIDs {
+		if tid != "" {
 			reported[tid] = true
 		}
-		for tid := range e.activeTasks {
-			if !reported[tid] {
-				delete(e.activeTasks, tid)
-				if task, exists := r.agentTasks[tid]; exists && task.running {
-					task.running = false
-					if task.cancel != nil {
-						task.cancel()
-					}
-					orphaned = append(orphaned, task)
-				}
+	}
+	for tid, task := range r.agentTasks {
+		if task.nodeID != id || reported[tid] {
+			continue
+		}
+		delete(e.activeTasks, tid)
+		delete(r.agentTasks, tid)
+		if task.running {
+			task.running = false
+			if task.cancel != nil {
+				task.cancel()
 			}
+			orphaned = append(orphaned, task)
+		}
+	}
+	for tid := range e.activeTasks {
+		if !reported[tid] {
+			delete(e.activeTasks, tid)
 		}
 	}
 
@@ -671,23 +714,37 @@ func (r *Registry) SendAgentTask(ctx context.Context, nodeID string, req AgentSe
 		r.mu.Unlock()
 		return fmt.Errorf("node %q does not have an active WebSocket connection", resolvedID)
 	}
+	task = r.agentTasks[taskID]
+	if task == nil || task.nodeID != resolvedID {
+		r.mu.Unlock()
+		return fmt.Errorf("unknown remote agent task %q", taskID)
+	}
 	if e.activeTasks == nil {
 		e.activeTasks = make(map[string]struct{})
 	}
-	if task != nil {
-		if task.cancel != nil {
-			task.cancel()
-		}
-		taskCtx, taskCancel := context.WithCancel(context.Background())
-		task.ctx = taskCtx
-		task.cancel = taskCancel
-		task.running = true
-		e.activeTasks[taskID] = struct{}{}
+	if task.cancel != nil {
+		task.cancel()
 	}
+	taskCtx, taskCancel := context.WithCancel(context.Background())
+	task.ctx = taskCtx
+	task.cancel = taskCancel
+	task.running = true
+	task.doneAt = time.Time{}
+	e.activeTasks[taskID] = struct{}{}
 	wsc := e.ws
 	r.mu.Unlock()
 
-	return wsc.writeFrame(ctx, FrameAgentSend, req)
+	if err := wsc.writeFrame(ctx, FrameAgentSend, req); err != nil {
+		r.mu.Lock()
+		if cur, ok := r.agentTasks[taskID]; ok && cur == task {
+			cur.running = false
+		}
+		delete(e.activeTasks, taskID)
+		r.mu.Unlock()
+		taskCancel()
+		return err
+	}
+	return nil
 }
 
 // CancelAgentTask cancels an active remote agent task on nodeID.
@@ -714,12 +771,15 @@ func (r *Registry) CancelAgentTask(ctx context.Context, nodeID, taskID, reason s
 		if e != nil {
 			delete(e.activeTasks, taskID)
 		}
-		if task != nil && task.running {
-			task.running = false
-			if task.cancel != nil {
-				task.cancel()
+		if task != nil {
+			delete(r.agentTasks, taskID)
+			if task.running {
+				task.running = false
+				if task.cancel != nil {
+					task.cancel()
+				}
+				notifyErr = true
 			}
-			notifyErr = true
 		}
 		r.mu.Unlock()
 		if notifyErr && task.cb.OnEvent != nil {
@@ -739,6 +799,39 @@ func (r *Registry) CancelAgentTask(ctx context.Context, nodeID, taskID, reason s
 	})
 }
 
+func (r *Registry) pruneIdleAgentTasksLocked() {
+	limit := r.maxIdleAgentTasks
+	if limit <= 0 {
+		limit = defaultMaxIdleAgentTasks
+	}
+	type idleTask struct {
+		id     string
+		doneAt time.Time
+	}
+	var idle []idleTask
+	for tid, t := range r.agentTasks {
+		if !t.running {
+			idle = append(idle, idleTask{id: tid, doneAt: t.doneAt})
+		}
+	}
+	if len(idle) <= limit {
+		return
+	}
+	slices.SortFunc(idle, func(a, b idleTask) int {
+		if a.doneAt.Before(b.doneAt) {
+			return -1
+		}
+		if a.doneAt.After(b.doneAt) {
+			return 1
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	drop := len(idle) - limit
+	for i := 0; i < drop; i++ {
+		delete(r.agentTasks, idle[i].id)
+	}
+}
+
 func (r *Registry) handleAgentEvent(nodeID string, evt AgentEvent) {
 	r.mu.Lock()
 	task := r.agentTasks[evt.TaskID]
@@ -755,6 +848,12 @@ func (r *Registry) handleAgentEvent(nodeID string, evt AgentEvent) {
 		if task.cancel != nil {
 			task.cancel()
 		}
+		if evt.Type == AgentEventError {
+			delete(r.agentTasks, evt.TaskID)
+		} else {
+			task.doneAt = time.Now()
+			r.pruneIdleAgentTasksLocked()
+		}
 	}
 	onEvent := task.cb.OnEvent
 	r.mu.Unlock()
@@ -767,13 +866,17 @@ func (r *Registry) handleAgentEvent(nodeID string, evt AgentEvent) {
 func (r *Registry) handleAgentApprovalReq(nodeID string, req AgentApprovalRequest) {
 	r.mu.Lock()
 	task := r.agentTasks[req.TaskID]
-	if task == nil || task.nodeID != nodeID {
+	if task == nil || task.nodeID != nodeID || !task.running {
+		reason := "task does not belong to this node"
+		if task != nil && task.nodeID == nodeID && !task.running {
+			reason = "task is not running"
+		}
 		r.mu.Unlock()
 		_ = r.sendWSFrameToNode(context.Background(), nodeID, FrameAgentApprovalResp, AgentApprovalResponse{
 			RequestID: req.RequestID,
 			TaskID:    req.TaskID,
-			Error:     "task does not belong to this node",
-			Response:  harness.PermissionResponse{Decision: "reject", Reason: "task does not belong to this node"},
+			Error:     reason,
+			Response:  harness.PermissionResponse{Decision: "reject", Reason: reason},
 		})
 		return
 	}
@@ -807,13 +910,17 @@ func (r *Registry) handleAgentApprovalReq(nodeID string, req AgentApprovalReques
 func (r *Registry) handleAgentQuestionReq(nodeID string, req AgentQuestionRequest) {
 	r.mu.Lock()
 	task := r.agentTasks[req.TaskID]
-	if task == nil || task.nodeID != nodeID {
+	if task == nil || task.nodeID != nodeID || !task.running {
+		reason := "task does not belong to this node"
+		if task != nil && task.nodeID == nodeID && !task.running {
+			reason = "task is not running"
+		}
 		r.mu.Unlock()
 		_ = r.sendWSFrameToNode(context.Background(), nodeID, FrameAgentQuestionResp, AgentQuestionResponse{
 			RequestID: req.RequestID,
 			TaskID:    req.TaskID,
-			Error:     "task does not belong to this node",
-			Response:  harness.QuestionResponse{Cancelled: true, Message: "task does not belong to this node"},
+			Error:     reason,
+			Response:  harness.QuestionResponse{Cancelled: true, Message: reason},
 		})
 		return
 	}

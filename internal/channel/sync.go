@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -104,7 +105,17 @@ func (s *HTTPServer) handleSyncFileGet(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimSpace(r.URL.Query().Get("path"))
 	data, entry, err := syncer.ReadSyncedFile(s.hub.Config().ProjectRoot, rel)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		status := http.StatusNotFound
+		if strings.Contains(err.Error(), "exceeds max sync size") {
+			status = http.StatusRequestEntityTooLarge
+		} else if strings.Contains(err.Error(), "not syncable") {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	if int64(len(data)) > syncer.MaxSyncFileSize {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds max sync size"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -134,9 +145,15 @@ func (s *HTTPServer) handleSyncFilePut(w http.ResponseWriter, r *http.Request) {
 	}
 	var data []byte
 	if !deleted {
+		limited := http.MaxBytesReader(w, r.Body, syncer.MaxSyncFileSize+1)
 		var rErr error
-		data, rErr = io.ReadAll(io.LimitReader(r.Body, syncer.MaxSyncFileSize+1))
+		data, rErr = io.ReadAll(io.LimitReader(limited, syncer.MaxSyncFileSize+1))
 		if rErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(rErr, &maxErr) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds max sync size"})
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": rErr.Error()})
 			return
 		}
@@ -146,9 +163,14 @@ func (s *HTTPServer) handleSyncFilePut(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sha := strings.TrimSpace(r.URL.Query().Get("sha256"))
-	if !deleted && sha == "" {
+	if !deleted {
 		sum := sha256.Sum256(data)
-		sha = hex.EncodeToString(sum[:])
+		actualSHA := hex.EncodeToString(sum[:])
+		if sha != "" && !strings.EqualFold(sha, actualSHA) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sha256 mismatch"})
+			return
+		}
+		sha = actualSHA
 	}
 	entry := syncer.FileEntry{
 		Path:        rel,

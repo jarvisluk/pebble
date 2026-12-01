@@ -108,6 +108,7 @@ func (h *Hub) startLaneLocked(bot config.BotConfig) {
 	}
 	h.lanes[bot.ID] = lane
 	h.order = append(h.order, bot.ID)
+	h.laneWG.Add(1)
 	go h.runLane(lane)
 }
 
@@ -143,6 +144,7 @@ func (h *Hub) runLane(lane *botLane) {
 	defer func() {
 		h.drainQueuedLaneJobs(lane)
 		close(lane.stopped)
+		h.laneWG.Done()
 	}()
 	for {
 		// Prioritize stopCh over queued jobs when shutting down.

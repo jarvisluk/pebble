@@ -3,6 +3,7 @@ package channel
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"bot-hub/internal/cluster"
+	"bot-hub/internal/config"
 	"bot-hub/internal/state"
 	"bot-hub/internal/syncer"
 )
@@ -59,12 +61,154 @@ type clusterMobileView struct {
 	LastSeenAt     string `json:"lastSeenAt,omitempty"`
 }
 
+const (
+	fleetHeartbeatInterval = 10 * time.Second
+	fleetPeerProbeTimeout  = 3 * time.Second
+	fleetYieldDuration     = 30 * time.Second
+	fleetFailoverGrace     = 25 * time.Second
+)
+
 func (s *HTTPServer) fleetRuntime() *cluster.FleetRuntime {
 	s.fleetOnce.Do(func() {
 		hasPeers := len(s.configuredPeerHosts()) > 0
 		s.fleetRt = cluster.NewFleetRuntime(s.selfHostID(), hasPeers)
 	})
 	return s.fleetRt
+}
+
+func (s *HTTPServer) runFleetHeartbeatLoop(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if len(s.configuredPeerHosts()) > 0 {
+		s.evaluateFleetOwnership(ctx)
+	}
+	ticker := time.NewTicker(fleetHeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.evaluateFleetOwnership(ctx)
+		}
+	}
+}
+
+func (s *HTTPServer) probePeerClusterStatus(ctx context.Context, p config.SyncPeerConfig) (online bool, activeHostID string) {
+	pctx, cancel := context.WithTimeout(ctx, fleetPeerProbeTimeout)
+	defer cancel()
+	cli, base, tok, cleanup, err := s.dialPeerHTTP(pctx, p, fleetPeerProbeTimeout)
+	if err != nil {
+		return false, ""
+	}
+	defer cleanup()
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, base+"/api/cluster/status", nil)
+	if err != nil {
+		return false, ""
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return false, ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return false, ""
+	}
+	var payload struct {
+		ActiveHostID string `json:"activeHostId"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return true, ""
+	}
+	return true, strings.TrimSpace(payload.ActiveHostID)
+}
+
+// evaluateFleetOwnership probes configured Host Group peers, records real peer
+// reachability, and applies cluster.EvaluateOwnership to FleetRuntime.
+func (s *HTTPServer) evaluateFleetOwnership(ctx context.Context) {
+	selfHostID := s.selfHostID()
+	rt := s.fleetRuntime()
+	peers := s.configuredPeerHosts()
+
+	filtered := make([]config.SyncPeerConfig, 0, len(peers))
+	for _, p := range peers {
+		if p.ID == "" || p.ID == selfHostID {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+
+	if len(filtered) == 0 {
+		s.fleetObsMu.Lock()
+		s.fleetPeerObs = nil
+		s.fleetYieldUntil = time.Time{}
+		s.fleetObsMu.Unlock()
+		rt.SetState(cluster.RoleStandalone, selfHostID)
+		return
+	}
+
+	selfPriority := 10
+	if s.hub != nil {
+		selfPriority, _, _, _ = s.hub.ClusterSyncSnapshot()
+	}
+
+	now := time.Now()
+	s.fleetObsMu.Lock()
+	prevObs := make(map[string]cluster.PeerObservation, len(s.fleetPeerObs))
+	for k, v := range s.fleetPeerObs {
+		prevObs[k] = v
+	}
+	s.fleetObsMu.Unlock()
+
+	nextObs := make(map[string]cluster.PeerObservation, len(filtered))
+	obsSlice := make([]cluster.PeerObservation, 0, len(filtered))
+	for _, p := range filtered {
+		if ctx.Err() != nil {
+			return
+		}
+		online, peerActive := s.probePeerClusterStatus(ctx, p)
+		obs := cluster.PeerObservation{
+			HostID:       p.ID,
+			Priority:     p.Priority,
+			Online:       online,
+			ActiveHostID: peerActive,
+		}
+		if online {
+			obs.LastSeenAt = now
+		} else if prev, ok := prevObs[p.ID]; ok {
+			obs.LastSeenAt = prev.LastSeenAt
+		}
+		nextObs[p.ID] = obs
+		obsSlice = append(obsSlice, obs)
+	}
+
+	dec := cluster.EvaluateOwnership(selfHostID, selfPriority, obsSlice, now, fleetFailoverGrace)
+
+	s.fleetObsMu.Lock()
+	s.fleetPeerObs = nextObs
+	yieldUntil := s.fleetYieldUntil
+	if dec.State != cluster.RoleActive && !yieldUntil.IsZero() {
+		s.fleetYieldUntil = time.Time{}
+		yieldUntil = time.Time{}
+	} else if !yieldUntil.IsZero() && !now.Before(yieldUntil) {
+		s.fleetYieldUntil = time.Time{}
+		yieldUntil = time.Time{}
+	}
+	s.fleetObsMu.Unlock()
+
+	if !yieldUntil.IsZero() && now.Before(yieldUntil) && dec.State == cluster.RoleActive {
+		rt.SetState(cluster.RoleHandingBack, "")
+		return
+	}
+	rt.SetState(dec.State, dec.ActiveHostID)
 }
 
 func (s *HTTPServer) handleClusterStatus(w http.ResponseWriter, r *http.Request) {
@@ -134,6 +278,13 @@ func (s *HTTPServer) handleClusterStatus(w http.ResponseWriter, r *http.Request)
 		},
 	}
 
+	s.fleetObsMu.Lock()
+	peerObsSnap := make(map[string]cluster.PeerObservation, len(s.fleetPeerObs))
+	for k, v := range s.fleetPeerObs {
+		peerObsSnap[k] = v
+	}
+	s.fleetObsMu.Unlock()
+
 	peerIDs := make(map[string]bool)
 	for _, p := range s.configuredPeerHosts() {
 		if p.ID == "" || p.ID == selfHostID {
@@ -148,13 +299,17 @@ func (s *HTTPServer) handleClusterStatus(w http.ResponseWriter, r *http.Request)
 		if activeHostID == p.ID {
 			pState = cluster.RoleActive
 		}
+		peerOnline := false
+		if obs, ok := peerObsSnap[p.ID]; ok {
+			peerOnline = obs.Online
+		}
 		hosts = append(hosts, clusterHostView{
 			HostID:           p.ID,
 			Name:             label,
 			Priority:         p.Priority,
 			IsSelf:           false,
 			RoleState:        pState,
-			Online:           true,
+			Online:           peerOnline,
 			LastSyncAt:       lastSyncAt,
 			AllowPeerView:    true,
 			AllowPeerControl: true,
@@ -301,6 +456,9 @@ func (s *HTTPServer) handleClusterHostsRemove(w http.ResponseWriter, r *http.Req
 
 func (s *HTTPServer) handleClusterYield(w http.ResponseWriter, _ *http.Request) {
 	rt := s.fleetRuntime()
+	s.fleetObsMu.Lock()
+	s.fleetYieldUntil = time.Now().Add(fleetYieldDuration)
+	s.fleetObsMu.Unlock()
 	rt.SetState(cluster.RoleHandingBack, "")
 	if s.hub != nil {
 		s.hub.BroadcastEvent("cluster_handback", "", map[string]any{

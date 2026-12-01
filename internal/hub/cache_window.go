@@ -119,12 +119,15 @@ func (r *hubProbeRunner) registerRun(profileKey string, meta *probeRunMeta) {
 	r.mu.Unlock()
 }
 
-func (r *hubProbeRunner) unregisterRun(profileKey string) *probeRunMeta {
+func (r *hubProbeRunner) unregisterRun(profileKey string, expected *probeRunMeta) bool {
 	r.mu.Lock()
-	m := r.meta[profileKey]
-	delete(r.meta, profileKey)
+	removed := false
+	if cur, ok := r.meta[profileKey]; ok && cur == expected {
+		delete(r.meta, profileKey)
+		removed = true
+	}
 	r.mu.Unlock()
-	return m
+	return removed
 }
 
 func (r *hubProbeRunner) getRun(profileKey string) *probeRunMeta {
@@ -478,7 +481,7 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 			Message:       prog.Message,
 		}
 		h.probeJobsMu.Lock()
-		if _, active := h.probeJobs[profileKey]; active {
+		if cur, ok := h.probeRuns[profileKey]; ok && cur == runHandle {
 			h.probeJobs[profileKey] = job
 		}
 		h.probeJobsMu.Unlock()
@@ -494,6 +497,13 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 	})
 
 	go func() {
+		var cleanupOnce sync.Once
+		cleanupMeta := func() {
+			cleanupOnce.Do(func() {
+				h.probeRunner.unregisterRun(profileKey, meta)
+				meta.cleanup(runner)
+			})
+		}
 		defer h.bgWG.Done()
 		defer close(runHandle.done)
 		defer probeCancel()
@@ -505,11 +515,7 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 			h.activeEphemeralMu.Unlock()
 			h.flushPendingReload(target.Harness)
 		}()
-		defer func() {
-			if m := h.probeRunner.unregisterRun(profileKey); m != nil {
-				m.cleanup(runner)
-			}
-		}()
+		defer cleanupMeta()
 
 		res, runErr := h.cacheProber.StartProbe(probeCtx, target, opts)
 
@@ -531,10 +537,15 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 			}
 		}
 
+		// Unregister and clean up our own probeRunMeta BEFORE releasing the profileKey
+		// slot so a restarted probe for the same profileKey can never collide with or
+		// have its temp workspaces wiped by this exiting goroutine.
+		cleanupMeta()
+
 		h.probeJobsMu.Lock()
 		lastJob := h.probeJobs[profileKey]
-		delete(h.probeJobs, profileKey)
 		if cur, ok := h.probeRuns[profileKey]; ok && cur == runHandle {
+			delete(h.probeJobs, profileKey)
 			delete(h.probeRuns, profileKey)
 		}
 		h.probeJobsMu.Unlock()

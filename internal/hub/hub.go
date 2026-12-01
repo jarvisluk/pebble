@@ -78,6 +78,7 @@ type Hub struct {
 	lanesMu sync.RWMutex
 	lanes   map[string]*botLane
 	order   []string
+	laneWG  sync.WaitGroup
 
 	reloadMu      sync.Mutex
 	pendingReload map[string]bool
@@ -107,13 +108,14 @@ type Hub struct {
 	eventRing    []Event
 	eventRingCap int
 
-	taskBaseCtx    context.Context
-	taskBaseCancel context.CancelFunc
-	taskWg         sync.WaitGroup
-	tasksMu        sync.Mutex
-	taskRuns       map[string]*activeTaskRun
-	taskWaiters    map[string][]chan struct{}
-	remoteTasks    map[string]*remoteTaskBridge
+	taskBaseCtx      context.Context
+	taskBaseCancel   context.CancelFunc
+	taskWg           sync.WaitGroup
+	tasksMu          sync.Mutex
+	taskRuns         map[string]*activeTaskRun
+	taskWaiters      map[string][]chan struct{}
+	remoteTasks      map[string]*remoteTaskBridge
+	rollingBackTasks map[string]chan struct{}
 
 	push *push.Manager
 
@@ -223,6 +225,7 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		taskRuns:           make(map[string]*activeTaskRun),
 		taskWaiters:        make(map[string][]chan struct{}),
 		remoteTasks:        make(map[string]*remoteTaskBridge),
+		rollingBackTasks:   make(map[string]chan struct{}),
 		hops:               make(map[string]int),
 		taskHops:           make(map[string]int),
 		botTaskHops:        make(map[string]map[string]int),
@@ -407,6 +410,7 @@ func (h *Hub) Close() {
 	for _, lane := range lanes {
 		lane.waitStopped()
 	}
+	h.laneWG.Wait()
 	h.taskWg.Wait()
 	h.bgWG.Wait()
 	h.desktopTargetMu.Lock()

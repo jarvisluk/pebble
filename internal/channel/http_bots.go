@@ -14,11 +14,18 @@ import (
 	"time"
 )
 
-func (s *HTTPServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *HTTPServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	sts, err := s.hub.Status("")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
+	}
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
+		for i := range sts {
+			if s.hub.IsPrivateFor(sts[i].ID, p.BotID) {
+				sts[i].LatestStage = nil
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bots":   sts,
@@ -50,6 +57,10 @@ func (s *HTTPServer) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleBotDetail(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot details are private"})
+		return
+	}
 	detail, err := s.hub.GetBotDetail(botID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})

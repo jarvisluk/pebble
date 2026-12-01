@@ -26,6 +26,8 @@ var mentionBotRe = regexp.MustCompile(`(?s)^@([A-Za-z0-9_.-]+)\s+(.+)$`)
 
 type callerTaskIDCtxKey struct{}
 
+type callerBotIDCtxKey struct{}
+
 // WithCallerTaskID attaches the originating task ID to ctx so server-side hop
 // enforcement can resolve active task hop depth even when client env omits it.
 func WithCallerTaskID(ctx context.Context, taskID string) context.Context {
@@ -41,6 +43,24 @@ func callerTaskIDFromContext(ctx context.Context) string {
 		return ""
 	}
 	v, _ := ctx.Value(callerTaskIDCtxKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
+// WithCallerBotID attaches the server-verified originating bot ID to ctx so
+// task spawn and follow-up hop tracking attributes hops to the caller bot.
+func WithCallerBotID(ctx context.Context, botID string) context.Context {
+	botID = strings.TrimSpace(botID)
+	if botID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callerBotIDCtxKey{}, botID)
+}
+
+func callerBotIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(callerBotIDCtxKey{}).(string)
 	return strings.TrimSpace(v)
 }
 
@@ -668,12 +688,13 @@ func (h *Hub) MessageBotAsync(ctx context.Context, fromBotID, toBotID, message s
 
 	wrappedPrompt := fmt.Sprintf("[Message from bot:%s]\n%s", fromBotID, message)
 	return h.SpawnTask(ctx, TaskSpawnRequest{
-		BotID:    toBotID,
-		Kind:     state.TaskKindWorker,
-		Title:    fmt.Sprintf("Message from %s", fromBotID),
-		Prompt:   wrappedPrompt,
-		Delivery: state.TaskDeliverySilent,
-		Hop:      hop + 1,
+		BotID:       toBotID,
+		CallerBotID: fromBotID,
+		Kind:        state.TaskKindWorker,
+		Title:       fmt.Sprintf("Message from %s", fromBotID),
+		Prompt:      wrappedPrompt,
+		Delivery:    state.TaskDeliverySilent,
+		Hop:         hop + 1,
 		OnFinished: func(t state.BotTask) {
 			if fromBotID == "" {
 				return

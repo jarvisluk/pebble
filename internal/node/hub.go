@@ -301,11 +301,14 @@ type NodeAgentDispatcher interface {
 	CancelAgentTask(ctx context.Context, nodeID, taskID, reason string) error
 }
 
+const defaultMaxIdleAgentTasks = 64
+
 type agentTaskEntry struct {
 	nodeID  string
 	taskID  string
 	cb      AgentTaskCallbacks
 	running bool
+	doneAt  time.Time
 	ctx     context.Context
 	cancel  context.CancelFunc
 }
@@ -321,6 +324,7 @@ type Registry struct {
 	pending               map[string]chan Result
 	pendingNode           map[string]string
 	agentTasks            map[string]*agentTaskEntry
+	maxIdleAgentTasks     int
 	disconnectGracePeriod time.Duration
 	hooks                 NodeLifecycleHooks
 	onChange              func()
@@ -335,8 +339,33 @@ func NewRegistry(onChange func()) *Registry {
 		pending:               make(map[string]chan Result),
 		pendingNode:           make(map[string]string),
 		agentTasks:            make(map[string]*agentTaskEntry),
+		maxIdleAgentTasks:     defaultMaxIdleAgentTasks,
 		disconnectGracePeriod: defaultDisconnectGracePeriod,
 		onChange:              onChange,
+	}
+}
+
+// RemoveAgentTask removes taskID from the registry's tracked remote agent tasks
+// and cancels its prompt context if still active.
+func (r *Registry) RemoveAgentTask(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	r.mu.Lock()
+	task, ok := r.agentTasks[taskID]
+	var cancel context.CancelFunc
+	if ok {
+		delete(r.agentTasks, taskID)
+		if e, exists := r.nodes[task.nodeID]; exists {
+			delete(e.activeTasks, taskID)
+		}
+		task.running = false
+		cancel = task.cancel
+	}
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -663,7 +692,7 @@ drained:
 	r.mu.Unlock()
 
 	if ws != nil {
-		ws.closeNormal("node disconnected")
+		go ws.closeNormal("node disconnected")
 	}
 	for _, w := range waiters {
 		select {
@@ -678,19 +707,27 @@ drained:
 }
 
 func (r *Registry) failNodeTasksLocked(e *nodeEntry) ([]*agentTaskEntry, func(string, []string)) {
-	if len(e.activeTasks) == 0 {
-		return nil, nil
-	}
-	lost := make([]*agentTaskEntry, 0, len(e.activeTasks))
-	for tid := range e.activeTasks {
-		if task, ok := r.agentTasks[tid]; ok && task.running {
+	nodeID := e.info.ID
+	var lost []*agentTaskEntry
+	for tid, task := range r.agentTasks {
+		if task.nodeID != nodeID {
+			continue
+		}
+		if task.running {
 			task.running = false
 			if task.cancel != nil {
 				task.cancel()
 			}
 			lost = append(lost, task)
 		}
+		delete(r.agentTasks, tid)
 		delete(e.activeTasks, tid)
+	}
+	for tid := range e.activeTasks {
+		delete(e.activeTasks, tid)
+	}
+	if len(lost) == 0 {
+		return nil, nil
 	}
 	return lost, r.hooks.OnNodeOffline
 }

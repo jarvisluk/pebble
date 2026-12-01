@@ -50,6 +50,14 @@ func resolveWSProfileUpdate(curPreset, maxPreset, rawWant string) (nextCur, next
 }
 
 func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Request) {
+	resetCh := s.sseResetChan()
+	select {
+	case <-resetCh:
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "token rotated"})
+		return
+	default:
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin is already verified by s.guard.
 	})
@@ -60,16 +68,29 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 	defer s.wsWG.Done()
 	defer conn.CloseNow()
 
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	// Tear down this WebSocket immediately if the API token is rotated or the server shuts down.
+	go func() {
+		select {
+		case <-resetCh:
+			cancel()
+			_ = conn.Close(websocket.StatusPolicyViolation, "token rotated")
+		case <-ctx.Done():
+		}
+	}()
+
 	target := s.resolveDesktopTarget(r, "")
 	spec := desktop.ParseTarget(target)
 	selfHostID := s.selfHostID()
 	if !spec.IsLocalFor(selfHostID) {
-		s.serveRemoteDesktopWS(r.Context(), conn, selfHostID, target, spec)
+		s.serveRemoteDesktopWS(ctx, conn, selfHostID, target, spec)
 		return
 	}
 	eng, err := s.localDeskPool().ForSlot(spec.VirtualSlot)
 	if err != nil {
-		_ = sendWSError(r.Context(), conn, "", err.Error())
+		_ = sendWSError(ctx, conn, "", err.Error())
 		_ = conn.Close(websocket.StatusUnsupportedData, "unsupported slot")
 		return
 	}
@@ -83,9 +104,6 @@ func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Reques
 		maxPreset = resolved
 	}
 	reqCodec := desktop.NormalizeVideoCodec(r.URL.Query().Get("codec"))
-
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
 
 	var (
 		mu           sync.Mutex

@@ -33,6 +33,17 @@ func (s *HTTPServer) handleNodes(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *HTTPServer) handleNodeWS(w http.ResponseWriter, r *http.Request) {
+	auth := s.nodeAuthForRequest(r)
+	resetCh := s.sseResetChan()
+	if auth.TokenID == "" {
+		select {
+		case <-resetCh:
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "token rotated"})
+			return
+		default:
+		}
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin is already verified by s.guard.
 	})
@@ -41,7 +52,21 @@ func (s *HTTPServer) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	s.wsWG.Add(1)
 	defer s.wsWG.Done()
-	s.nodes().ServeWSWithAuth(r.Context(), conn, s.nodeAuthForRequest(r))
+
+	wsCtx, wsCancel := context.WithCancel(r.Context())
+	defer wsCancel()
+	if auth.TokenID == "" {
+		// Node WS authenticated via the master APIToken must close when APIToken rotates.
+		go func() {
+			select {
+			case <-resetCh:
+				wsCancel()
+				_ = conn.Close(websocket.StatusPolicyViolation, "token rotated")
+			case <-wsCtx.Done():
+			}
+		}()
+	}
+	s.nodes().ServeWSWithAuth(wsCtx, conn, auth)
 }
 
 func (s *HTTPServer) handleLocalNodeStub(w http.ResponseWriter, _ *http.Request) {

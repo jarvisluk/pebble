@@ -50,9 +50,15 @@ func (s *HTTPServer) handleSpawnTask(w http.ResponseWriter, r *http.Request) {
 	}
 	botID := r.PathValue("id")
 	p := authPrincipalFromRequest(r)
-	if p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot tasks are private"})
-		return
+	if p.Kind == principalScoped {
+		if p.BotID == "" || p.BotID != botID {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "scoped bot token cannot spawn tasks on another bot"})
+			return
+		}
+		if s.hub.IsPrivateFor(botID, p.BotID) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot tasks are private"})
+			return
+		}
 	}
 	var req hub.TaskSpawnRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
@@ -61,11 +67,17 @@ func (s *HTTPServer) handleSpawnTask(w http.ResponseWriter, r *http.Request) {
 	}
 	req.BotID = botID
 	ctx := r.Context()
-	if p.Kind == principalScoped && p.TaskID != "" {
-		ctx = hub.WithCallerTaskID(ctx, p.TaskID)
-		if strings.TrimSpace(req.ParentTaskID) == "" {
-			req.ParentTaskID = p.TaskID
+	if p.Kind == principalScoped {
+		req.CallerBotID = p.BotID
+		ctx = hub.WithCallerBotID(ctx, p.BotID)
+		if p.TaskID != "" {
+			ctx = hub.WithCallerTaskID(ctx, p.TaskID)
+			if strings.TrimSpace(req.ParentTaskID) == "" {
+				req.ParentTaskID = p.TaskID
+			}
 		}
+	} else if req.CallerBotID != "" {
+		ctx = hub.WithCallerBotID(ctx, req.CallerBotID)
 	}
 
 	task, err := s.hub.SpawnTask(ctx, req)
@@ -87,6 +99,22 @@ func (s *HTTPServer) ensureTaskAccessible(w http.ResponseWriter, r *http.Request
 	}
 	if s.hub.IsPrivateFor(task.BotID, p.BotID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot task is private"})
+		return false
+	}
+	return true
+}
+
+func (s *HTTPServer) ensureTaskOwned(w http.ResponseWriter, r *http.Request, taskID string) bool {
+	p := authPrincipalFromRequest(r)
+	if p.Kind != principalScoped {
+		return true
+	}
+	task, err := s.hub.GetTask(taskID)
+	if err != nil {
+		return true
+	}
+	if p.BotID == "" || task.BotID != p.BotID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "scoped bot token cannot control another bot's task"})
 		return false
 	}
 	return true
@@ -151,7 +179,7 @@ func (s *HTTPServer) handleSendToTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID := r.PathValue("taskId")
-	if !s.ensureTaskAccessible(w, r, taskID) {
+	if !s.ensureTaskOwned(w, r, taskID) {
 		return
 	}
 	var body struct {
@@ -161,7 +189,16 @@ func (s *HTTPServer) handleSendToTask(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	task, err := s.hub.SendToTask(r.Context(), taskID, body.Message)
+	ctx := r.Context()
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
+		if p.BotID != "" {
+			ctx = hub.WithCallerBotID(ctx, p.BotID)
+		}
+		if p.TaskID != "" {
+			ctx = hub.WithCallerTaskID(ctx, p.TaskID)
+		}
+	}
+	task, err := s.hub.SendToTask(ctx, taskID, body.Message)
 	if err != nil {
 		if errors.Is(err, state.ErrTaskNotFound) {
 			writeHubErr(w, err)
@@ -179,7 +216,7 @@ func (s *HTTPServer) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID := r.PathValue("taskId")
-	if !s.ensureTaskAccessible(w, r, taskID) {
+	if !s.ensureTaskOwned(w, r, taskID) {
 		return
 	}
 	task, err := s.hub.CancelTask(taskID)
@@ -213,7 +250,7 @@ func (s *HTTPServer) handleTaskRollback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	taskID := r.PathValue("taskId")
-	if !s.ensureTaskAccessible(w, r, taskID) {
+	if !s.ensureTaskOwned(w, r, taskID) {
 		return
 	}
 	var body struct {
