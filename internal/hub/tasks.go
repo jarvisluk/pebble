@@ -1725,6 +1725,14 @@ func (h *Hub) prepareTaskHarnessTurn(
 }
 
 func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt string, req TaskSpawnRequest, isFollowUp bool, startFromMailbox bool, firstClaimLimit int) {
+	var postCleanup []func()
+	defer func() {
+		for _, fn := range postCleanup {
+			fn()
+		}
+		h.notifyDrainState()
+		h.taskWg.Done()
+	}()
 	defer func() {
 		h.tasksMu.Lock()
 		if cur, ok := h.taskRuns[task.ID]; ok && cur == run {
@@ -1733,8 +1741,6 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		h.tasksMu.Unlock()
 		close(run.done)
 		h.notifyTaskWaiters(task.ID)
-		h.notifyDrainState()
-		h.taskWg.Done()
 	}()
 
 	baseCtx := h.taskBaseCtx
@@ -2058,11 +2064,16 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 				errMsg = fmt.Sprintf("%s (%d queued follow-up message(s) preserved)", errMsg, preserved)
 			}
 			if task.RippleID != "" && isRippleQuotaError(err) {
-				h.finalizeTaskPausedQuota(&task, errMsg, dispatchSeq, preserved)
+				if notify := h.finalizeTaskPausedQuota(&task, errMsg, dispatchSeq, preserved); notify != nil {
+					postCleanup = append(postCleanup, notify)
+				}
 				return
 			}
 			if h.finalizeTaskFailed(&task, errMsg, run, req, run.hop, dispatchSeq, preserved) && task.RippleID != "" {
-				h.notifyRippleWorkerFailed(task, errMsg)
+				failedTask := task
+				postCleanup = append(postCleanup, func() {
+					h.notifyRippleWorkerFailed(failedTask, errMsg)
+				})
 			}
 			return
 		}
@@ -2312,17 +2323,17 @@ func (h *Hub) finalizeTaskCancelled(task *state.BotTask, run *activeTaskRun, req
 	}
 }
 
-func (h *Hub) finalizeTaskPausedQuota(task *state.BotTask, errMsg string, dispatchSeq int64, preservedFollowUps int) {
+func (h *Hub) finalizeTaskPausedQuota(task *state.BotTask, errMsg string, dispatchSeq int64, preservedFollowUps int) func() {
 	h.tasksMu.Lock()
 	if cur, ok, _ := h.store.GetBotTask(task.ID); ok {
 		if cur.DispatchSeq != dispatchSeq {
 			h.tasksMu.Unlock()
 			log.Printf("[tasks] fenced out persisting paused_quota task=%s dispatchSeq=%d currentSeq=%d", task.ID, dispatchSeq, cur.DispatchSeq)
-			return
+			return nil
 		}
 		if cur.Status == state.TaskStatusCancelled {
 			h.tasksMu.Unlock()
-			return
+			return nil
 		}
 	}
 	task.Status = state.TaskStatusPausedQuota
@@ -2331,7 +2342,7 @@ func (h *Hub) finalizeTaskPausedQuota(task *state.BotTask, errMsg string, dispat
 	h.tasksMu.Unlock()
 	if uErr != nil || !updated {
 		log.Printf("[tasks] fenced out persisting paused_quota task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
-		return
+		return nil
 	}
 	if preservedFollowUps > 0 {
 		_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventError, map[string]any{
@@ -2347,14 +2358,18 @@ func (h *Hub) finalizeTaskPausedQuota(task *state.BotTask, errMsg string, dispat
 		"status": state.TaskStatusPausedQuota,
 	})
 	h.broadcast(Event{Type: "task_updated", BotID: task.BotID, Payload: *task})
-	_, _ = h.PostRippleBoard(context.Background(), task.RippleID, RipplePostRequest{
-		AuthorKind:  state.RippleAuthorSystem,
-		AuthorID:    "system",
-		AuthorAlias: "system",
-		Kind:        state.RipplePostKindSystem,
-		Mentions:    []string{"coordinator"},
-		Body:        fmt.Sprintf("@coordinator Member @%s paused due to model quota/rate limit (`%s/%s`): %s\nSwitch its model or harness (`pebble ripple model --id %s --alias %s --model <model>`) to resume.", task.Alias, task.Harness, task.Model, firstLineSummary(errMsg, 180), task.RippleID, task.Alias),
-	})
+	pausedTask := *task
+	return func() {
+		_, _ = h.PostRippleBoard(context.Background(), pausedTask.RippleID, RipplePostRequest{
+			AuthorKind:           state.RippleAuthorSystem,
+			AuthorID:             "system",
+			AuthorAlias:          "system",
+			Kind:                 state.RipplePostKindSystem,
+			Mentions:             []string{"coordinator"},
+			ExplicitMentionsOnly: true,
+			Body:                 fmt.Sprintf("@coordinator Member @%s paused due to model quota/rate limit (`%s/%s`): %s\nSwitch its model or harness (`pebble ripple model --id %s --alias %s --model <model>`) to resume.", pausedTask.Alias, pausedTask.Harness, pausedTask.Model, firstLineSummary(errMsg, 180), pausedTask.RippleID, pausedTask.Alias),
+		})
+	}
 }
 
 func (h *Hub) finalizeTaskFailed(task *state.BotTask, errMsg string, run *activeTaskRun, req TaskSpawnRequest, hop int, dispatchSeq int64, preservedFollowUps int) bool {

@@ -61,15 +61,16 @@ type RippleAddMembersRequest struct {
 
 // RipplePostRequest posts a public message onto a Ripple's shared board.
 type RipplePostRequest struct {
-	AuthorKind   string         `json:"authorKind,omitempty"` // coordinator | worker | user | system
-	AuthorID     string         `json:"authorId,omitempty"`
-	AuthorAlias  string         `json:"authorAlias,omitempty"`
-	Kind         string         `json:"kind,omitempty"` // brief | update | question | review | decision | system
-	Body         string         `json:"body"`
-	Mentions     []string       `json:"mentions,omitempty"`
-	Attachments  map[string]any `json:"attachments,omitempty"`
-	Hop          int            `json:"hop,omitempty"`
-	SuppressWake bool           `json:"-"`
+	AuthorKind           string         `json:"authorKind,omitempty"` // coordinator | worker | user | system
+	AuthorID             string         `json:"authorId,omitempty"`
+	AuthorAlias          string         `json:"authorAlias,omitempty"`
+	Kind                 string         `json:"kind,omitempty"` // brief | update | question | review | decision | system
+	Body                 string         `json:"body"`
+	Mentions             []string       `json:"mentions,omitempty"`
+	Attachments          map[string]any `json:"attachments,omitempty"`
+	Hop                  int            `json:"hop,omitempty"`
+	SuppressWake         bool           `json:"-"`
+	ExplicitMentionsOnly bool           `json:"-"`
 }
 
 // RippleModelSwitchRequest moves a waiting or quota-paused Ripple member onto a new model/harness.
@@ -757,7 +758,12 @@ func (h *Hub) PostRippleBoard(ctx context.Context, rippleID string, req RipplePo
 		}
 	}
 
-	mentions := parseRippleMentions(body, req.Mentions)
+	var mentions []string
+	if req.ExplicitMentionsOnly {
+		mentions = parseRippleMentions("", req.Mentions)
+	} else {
+		mentions = parseRippleMentions(body, req.Mentions)
+	}
 	// Restrict @all to coordinator/user/system so workers cannot fan-out wake everyone uncontrollably.
 	if authorKind == state.RippleAuthorWorker {
 		filtered := make([]string, 0, len(mentions))
@@ -1269,23 +1275,25 @@ func (h *Hub) pauseRippleTaskForQuota(task *state.BotTask, errMsg string) {
 	})
 	h.broadcast(Event{Type: "task_updated", BotID: task.BotID, Payload: *task})
 	_, _ = h.PostRippleBoard(context.Background(), task.RippleID, RipplePostRequest{
-		AuthorKind:  state.RippleAuthorSystem,
-		AuthorID:    "system",
-		AuthorAlias: "system",
-		Kind:        state.RipplePostKindSystem,
-		Mentions:    []string{"coordinator"},
-		Body:        fmt.Sprintf("@coordinator Member @%s paused due to model quota/rate limit (`%s/%s`): %s\nSwitch its model or harness (`pebble ripple model --id %s --alias %s --model <model>`) to resume.", task.Alias, task.Harness, task.Model, firstLineSummary(errMsg, 180), task.RippleID, task.Alias),
+		AuthorKind:           state.RippleAuthorSystem,
+		AuthorID:             "system",
+		AuthorAlias:          "system",
+		Kind:                 state.RipplePostKindSystem,
+		Mentions:             []string{"coordinator"},
+		ExplicitMentionsOnly: true,
+		Body:                 fmt.Sprintf("@coordinator Member @%s paused due to model quota/rate limit (`%s/%s`): %s\nSwitch its model or harness (`pebble ripple model --id %s --alias %s --model <model>`) to resume.", task.Alias, task.Harness, task.Model, firstLineSummary(errMsg, 180), task.RippleID, task.Alias),
 	})
 }
 
 func (h *Hub) notifyRippleWorkerFailed(task state.BotTask, errMsg string) {
 	_, _ = h.PostRippleBoard(context.Background(), task.RippleID, RipplePostRequest{
-		AuthorKind:  state.RippleAuthorSystem,
-		AuthorID:    "system",
-		AuthorAlias: "system",
-		Kind:        state.RipplePostKindSystem,
-		Mentions:    []string{"coordinator"},
-		Body:        fmt.Sprintf("@coordinator Member @%s failed: %s", task.Alias, firstLineSummary(errMsg, 200)),
+		AuthorKind:           state.RippleAuthorSystem,
+		AuthorID:             "system",
+		AuthorAlias:          "system",
+		Kind:                 state.RipplePostKindSystem,
+		Mentions:             []string{"coordinator"},
+		ExplicitMentionsOnly: true,
+		Body:                 fmt.Sprintf("@coordinator Member @%s failed: %s", task.Alias, firstLineSummary(errMsg, 200)),
 	})
 }
 
