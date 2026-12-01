@@ -352,7 +352,7 @@ web_wait_settle() {
     paint_ms="$SETTLE_MS"
   fi
   local settle_js
-  settle_js="$(python3 -c 'import sys; paint_ms=max(50, int(sys.argv[1])); print(f"(async()=>{{const deadline=Date.now()+4000;const isVis=el=>{{if(!el||!el.getClientRects||el.getClientRects().length===0)return false;const s=getComputedStyle(el);return s.display!==\"none\"&&s.visibility!==\"hidden\";}};await new Promise(r=>setTimeout(r,120));while(Date.now()<deadline){{const ready=document.readyState===\"complete\";const imgsDone=Array.from(document.querySelectorAll(\"img\")).every(i=>!isVis(i)||i.complete);const noSpinner=!Array.from(document.querySelectorAll(\".loading\")).some(isVis);if(ready&&imgsDone&&noSpinner)break;await new Promise(r=>setTimeout(r,80));}}await new Promise(r=>setTimeout(r,{paint_ms}));return true;}})()")' "$paint_ms")"
+  settle_js="$(python3 -c 'import sys; paint_ms=max(50, int(sys.argv[1])); print(f"(async()=>{{const deadline=Date.now()+4000;const isVis=el=>{{if(!el||!el.getClientRects||el.getClientRects().length===0)return false;const s=getComputedStyle(el);return s.display!==\"none\"&&s.visibility!==\"hidden\";}};await new Promise(r=>setTimeout(r,120));while(Date.now()<deadline){{const ready=document.readyState===\"complete\";const root=document.getElementById(\"root\");const hasRoot=Boolean(root&&root.childElementCount>0);const notBooting=!Array.from(document.querySelectorAll(\".dsetup-page\")).some(el=>isVis(el)&&!el.querySelector(\".dsetup-card\"));const imgsDone=Array.from(document.querySelectorAll(\"img\")).every(i=>!isVis(i)||i.complete);const noSpinner=!Array.from(document.querySelectorAll(\".loading\")).some(isVis);if(ready&&hasRoot&&notBooting&&imgsDone&&noSpinner)break;await new Promise(r=>setTimeout(r,80));}}await new Promise(r=>setTimeout(r,{paint_ms}));return true;}})()")' "$paint_ms")"
   if ! "$browser_bin" --session "$session_id" eval "$settle_js" >/dev/null 2>&1; then
     "$browser_bin" --session "$session_id" wait "$SETTLE_MS" >/dev/null 2>&1 || true
   fi
@@ -426,6 +426,7 @@ run_target_web() {
     "$browser_bin" --session "$session_id" reload >/dev/null 2>&1 || true
     "$browser_bin" --session "$session_id" wait 600 >/dev/null 2>&1 || true
   fi
+  web_wait_settle "$browser_bin" "$session_id"
 
   local any_ok=0
   local any_fail=0
