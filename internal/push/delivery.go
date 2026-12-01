@@ -311,7 +311,7 @@ func (m *Manager) pushAlert(alert APSAlert, level, collapseID, deepLink, botID, 
 		})
 		cancel()
 		if errors.Is(err, ErrInvalidToken) && parentCtx.Err() == nil {
-			_ = m.store.ClearInvalidPushToken(d.DeviceID, "push", "")
+			_ = m.store.ClearInvalidPushToken(d.DeviceID, "push", "", d.PushToken)
 		}
 	}
 }
@@ -399,7 +399,7 @@ func (m *Manager) pushLiveActivity(activityKey string, attrs LiveActivityAttribu
 		})
 		cancel()
 		if errors.Is(err, ErrInvalidToken) && parentCtx.Err() == nil {
-			_ = m.store.ClearInvalidPushToken(d.DeviceID, tokenField, activityKey)
+			_ = m.store.ClearInvalidPushToken(d.DeviceID, tokenField, activityKey, token)
 		}
 	}
 }
