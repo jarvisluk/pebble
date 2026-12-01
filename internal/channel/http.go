@@ -532,8 +532,17 @@ func (s *HTTPServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func webDistFS() fs.FS {
+	if dir := strings.TrimSpace(os.Getenv("PEBBLE_WEB_DIST_DIR")); dir != "" {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return os.DirFS(dir)
+		}
+	}
+	return web.DistFS()
+}
+
 func (s *HTTPServer) handleIndex(w http.ResponseWriter, r *http.Request) {
-	dist := web.DistFS()
+	dist := webDistFS()
 	clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 	if clean == "" || clean == "." {
 		data, err := fs.ReadFile(dist, "index.html")

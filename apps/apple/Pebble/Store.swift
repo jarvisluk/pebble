@@ -8,7 +8,8 @@ import AppKit
 @MainActor
 @Observable
 final class HubStore {
-    // 偏好
+    // Preferences
+    @ObservationIgnored var ephemeralPrefs: Bool = false
     var themePref: String {
         didSet {
             let normalized = normalizeThemePref(themePref)
@@ -16,21 +17,39 @@ final class HubStore {
                 themePref = normalized
                 return
             }
-            UserDefaults.standard.set(themePref, forKey: "bothub.theme")
+            if !ephemeralPrefs {
+                UserDefaults.standard.set(themePref, forKey: "bothub.theme")
+            }
             PlatformAppearance.shared.apply(themePref: themePref)
         }
     }
     var langPref: String {
         didSet {
-            UserDefaults.standard.set(langPref, forKey: "bothub.lang")
+            if !ephemeralPrefs {
+                UserDefaults.standard.set(langPref, forKey: "bothub.lang")
+            }
             L.lang = lang
             #if os(iOS)
-            PebbleSharedStore.setPreferredLang(lang)
+            if !ephemeralPrefs {
+                PebbleSharedStore.setPreferredLang(lang)
+            }
             #endif
         }
     }
-    var tsBound: Bool { didSet { UserDefaults.standard.set(tsBound, forKey: "bothub.tsBound") } }
-    var tsControlUrl: String { didSet { UserDefaults.standard.set(tsControlUrl, forKey: "bothub.tsControlUrl") } }
+    var tsBound: Bool {
+        didSet {
+            if !ephemeralPrefs {
+                UserDefaults.standard.set(tsBound, forKey: "bothub.tsBound")
+            }
+        }
+    }
+    var tsControlUrl: String {
+        didSet {
+            if !ephemeralPrefs {
+                UserDefaults.standard.set(tsControlUrl, forKey: "bothub.tsControlUrl")
+            }
+        }
+    }
 
     // 连接
     var servers: [ServerProfile] = []
@@ -147,24 +166,34 @@ final class HubStore {
     func dismissUpdateBanner() {
         guard let ver = updateStatus?.latest?.version, !ver.isEmpty else { return }
         dismissedUpdateVersion = ver
-        UserDefaults.standard.set(ver, forKey: "pebble.dismissedUpdate")
+        if !ephemeralPrefs {
+            UserDefaults.standard.set(ver, forKey: "pebble.dismissedUpdate")
+        }
     }
 
     static func isLocalDesktopTarget(_ target: String) -> Bool {
         target.isEmpty || target == "local" || target.hasPrefix("virtual:") || target.hasPrefix("local:virtual:")
     }
 
-    init(autoConnect: Bool = true) {
+    init(
+        autoConnect: Bool = true,
+        ephemeralPrefs: Bool = false,
+        initialThemePref: String? = nil,
+        initialLangPref: String? = nil
+    ) {
+        self.ephemeralPrefs = ephemeralPrefs
         let d = UserDefaults.standard
-        themePref = normalizeThemePref(d.string(forKey: "bothub.theme"))
-        langPref = d.string(forKey: "bothub.lang") ?? "system"
+        themePref = normalizeThemePref(initialThemePref ?? d.string(forKey: "bothub.theme"))
+        langPref = initialLangPref ?? d.string(forKey: "bothub.lang") ?? "system"
         tsBound = d.bool(forKey: "bothub.tsBound")
         tsControlUrl = d.string(forKey: "bothub.tsControlUrl") ?? ""
         dismissedUpdateVersion = d.string(forKey: "pebble.dismissedUpdate") ?? ""
         PlatformAppearance.shared.apply(themePref: themePref)
         L.lang = lang
         #if os(iOS)
-        PebbleSharedStore.setPreferredLang(lang)
+        if !ephemeralPrefs {
+            PebbleSharedStore.setPreferredLang(lang)
+        }
         #endif
         if autoConnect {
             if let data = SecureStore.read("servers"), let list = try? JSONDecoder().decode([ServerProfile].self, from: data) {
@@ -233,7 +262,7 @@ final class HubStore {
             return try await op(usedClient)
         } catch let err as HubError where err.unauthorized {
             #if os(macOS)
-            if managedMode {
+            if managedMode && DesktopHostManager.shared.ready {
                 await DesktopHostManager.shared.refreshStatus()
                 let snap = DesktopHostManager.shared.snapshot
                 let snapURL = normalizeEndpointURL(snap.activeUrl)
@@ -272,6 +301,7 @@ final class HubStore {
     }
 
     func persistServers() {
+        guard !ephemeralPrefs else { return }
         SecureStore.write("servers", try? JSONEncoder().encode(servers))
         UserDefaults.standard.set(activeServerId, forKey: "bothub.active")
     }

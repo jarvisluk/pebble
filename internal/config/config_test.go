@@ -161,7 +161,8 @@ func TestPlatformInstructionsAndOpenCodeSync(t *testing.T) {
 		!strings.Contains(string(pebbleMD), "search_history(") ||
 		!strings.Contains(string(pebbleMD), "recall_memory") || !strings.Contains(string(pebbleMD), "read_memory") ||
 		!strings.Contains(string(pebbleMD), "save_memory") || !strings.Contains(string(pebbleMD), "open_stage") ||
-		!strings.Contains(string(pebbleMD), "pebble memory") || !strings.Contains(string(pebbleMD), "Magpie Coexistence Boundary") ||
+		!strings.Contains(string(pebbleMD), "pebble memory") || !strings.Contains(string(pebbleMD), "External Memory Boundary") ||
+		strings.Contains(strings.ToLower(string(pebbleMD)), "magpie") ||
 		!strings.Contains(string(pebbleMD), "agent-desktop") || !strings.Contains(string(pebbleMD), "agent-browser") ||
 		!strings.Contains(string(pebbleMD), "request_takeover") || !strings.Contains(string(pebbleMD), "pebble bot") ||
 		!strings.Contains(string(pebbleMD), "pebble stage") || !strings.Contains(string(pebbleMD), "pebble task") ||

@@ -20,6 +20,7 @@ import (
 )
 
 func TestGuard(t *testing.T) {
+	t.Parallel()
 	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 
 	cases := []struct {
@@ -62,6 +63,7 @@ func TestGuard(t *testing.T) {
 }
 
 func TestSessionRecallRotatePrivateAndMemoryRoutes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {
@@ -131,7 +133,7 @@ func TestSessionRecallRotatePrivateAndMemoryRoutes(t *testing.T) {
 		t.Fatalf("expected 403 for private bot session recall, got %d %s", forbRec.Code, forbRec.Body.String())
 	}
 
-	// Memory route gracefully answers even if magpie isn't installed or gateway offline.
+	// Memory route returns native Pebble memory items.
 	memReq := httptest.NewRequest(http.MethodGet, "/api/memory?scope=global", nil)
 	memReq.Host = "127.0.0.1:3789"
 	memRec := httptest.NewRecorder()
@@ -142,6 +144,7 @@ func TestSessionRecallRotatePrivateAndMemoryRoutes(t *testing.T) {
 }
 
 func TestOutboundCollabAndMediaEndpoints(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, _ := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	msgStore, _ := state.NewMessageStore(filepath.Join(tmp, "messages"))
@@ -286,6 +289,7 @@ func TestOutboundCollabAndMediaEndpoints(t *testing.T) {
 }
 
 func TestHTTPCommandsMentionsAndAttachmentUpload(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "a")
 	_ = os.MkdirAll(ws, 0o755)
@@ -365,6 +369,7 @@ func TestHTTPCommandsMentionsAndAttachmentUpload(t *testing.T) {
 }
 
 func TestHTTPPushEndpoints(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {

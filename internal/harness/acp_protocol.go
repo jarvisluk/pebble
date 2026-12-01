@@ -1,0 +1,852 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"bot-hub/internal/config"
+)
+
+// rpcMessage is a JSON-RPC 2.0 frame shared by ACP and Codex app-server
+// stdio transports.
+type rpcMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (m rpcMessage) isRequest() bool {
+	return m.Method != "" && len(m.ID) > 0 && strings.TrimSpace(string(m.ID)) != "null"
+}
+
+func sendRPCRequest(p *lineProc, id any, method string, params any) error {
+	return p.send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+}
+
+func sendRPCResult(p *lineProc, rawID json.RawMessage, result any) {
+	if !p.alive() {
+		return
+	}
+	_ = p.send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      rawID,
+		"result":  result,
+	})
+}
+
+func sendRPCMethodNotSupported(p *lineProc, rawID json.RawMessage) {
+	if !p.alive() {
+		return
+	}
+	_ = p.send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      rawID,
+		"error": map[string]any{
+			"code":    -32601,
+			"message": "method not supported",
+		},
+	})
+}
+
+func sendACPCancel(p *lineProc, sessionID string) {
+	if sessionID == "" || !p.alive() {
+		return
+	}
+	_ = p.send(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/cancel",
+		"params":  map[string]any{"sessionId": sessionID},
+	})
+}
+
+func sendACPPermissionResult(p *lineProc, rawID json.RawMessage, outcome map[string]any) {
+	sendRPCResult(p, rawID, map[string]any{"outcome": outcome})
+}
+
+func acpInitializeParams() map[string]any {
+	return map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    config.MCPServerName,
+			"version": "1.0.0",
+		},
+	}
+}
+
+func acpPermissionCapabilities() PermissionCapabilities {
+	return PermissionCapabilities{
+		Modes: []string{
+			config.PermissionModeAuto,
+			config.PermissionModeAsk,
+			config.PermissionModePlan,
+		},
+		InteractiveApproval: true,
+		SupportsAllowAlways: true,
+	}
+}
+
+func acpMCPServers(opts RunOptions) []any {
+	if len(opts.MCPCommand) == 0 {
+		return []any{}
+	}
+	env := []map[string]string{}
+	for k, v := range opts.MCPEnv {
+		env = append(env, map[string]string{"name": k, "value": v})
+	}
+	return []any{map[string]any{
+		"name":    config.MCPServerName,
+		"command": opts.MCPCommand[0],
+		"args":    opts.MCPCommand[1:],
+		"env":     env,
+	}}
+}
+
+func acpPromptBlocks(opts RunOptions, includeImages bool) []map[string]any {
+	var blocks []map[string]any
+	if includeImages {
+		for _, img := range readImageAttachments(opts.Attachments) {
+			blocks = append(blocks, map[string]any{
+				"type":     "image",
+				"data":     img.DataB64,
+				"mimeType": img.MimeType,
+			})
+		}
+	}
+	blocks = append(blocks, map[string]any{
+		"type": "text",
+		"text": AppendAttachmentContext(opts.Prompt, opts.Attachments),
+	})
+	return blocks
+}
+
+// acpTurnState tracks active turn context/options and in-flight interactive
+// permission approvals so they can be resolved or cancelled cleanly on turn end.
+type acpTurnState struct {
+	turnMu      sync.Mutex
+	turnCtx     context.Context
+	turnOpts    RunOptions
+	permMu      sync.Mutex
+	activePerms map[string]context.CancelFunc
+}
+
+func (s *acpTurnState) setTurn(ctx context.Context, opts RunOptions) {
+	s.turnMu.Lock()
+	s.turnCtx = ctx
+	s.turnOpts = opts
+	s.turnMu.Unlock()
+}
+
+func (s *acpTurnState) clearTurn() {
+	s.cancelAllPerms()
+	s.setTurn(context.Background(), RunOptions{})
+}
+
+func (s *acpTurnState) cancelAllPerms() {
+	s.permMu.Lock()
+	for id, cancel := range s.activePerms {
+		cancel()
+		delete(s.activePerms, id)
+	}
+	s.permMu.Unlock()
+}
+
+func (s *acpTurnState) resolvePermission(key string, req PermissionRequest) PermissionResponse {
+	s.turnMu.Lock()
+	turnCtx := s.turnCtx
+	turnOpts := s.turnOpts
+	s.turnMu.Unlock()
+	if turnCtx == nil {
+		turnCtx = context.Background()
+	}
+
+	pCtx, pCancel := context.WithCancel(turnCtx)
+	s.permMu.Lock()
+	if s.activePerms == nil {
+		s.activePerms = make(map[string]context.CancelFunc)
+	}
+	if prev, ok := s.activePerms[key]; ok {
+		prev()
+	}
+	s.activePerms[key] = pCancel
+	s.permMu.Unlock()
+
+	resp := ResolveApprovalDecision(pCtx, turnOpts, req)
+	pCancel()
+
+	s.permMu.Lock()
+	delete(s.activePerms, key)
+	s.permMu.Unlock()
+	return resp
+}
+
+type acpPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}
+
+func buildACPPermissionRequest(raw json.RawMessage) (string, PermissionRequest, []acpPermissionOption) {
+	var params struct {
+		SessionID string                `json:"sessionId"`
+		Options   []acpPermissionOption `json:"options"`
+		ToolCall  *struct {
+			ToolCallID string         `json:"toolCallId"`
+			Name       string         `json:"name"`
+			ToolName   string         `json:"toolName"`
+			Title      string         `json:"title"`
+			Kind       string         `json:"kind"`
+			Args       map[string]any `json:"args"`
+			RawInput   map[string]any `json:"rawInput"`
+		} `json:"toolCall"`
+	}
+	_ = json.Unmarshal(raw, &params)
+
+	var toolName, title, rawKind string
+	var rawInput map[string]any
+	var callID string
+	if params.ToolCall != nil {
+		callID = params.ToolCall.ToolCallID
+		toolName = strings.TrimSpace(params.ToolCall.Name)
+		if toolName == "" {
+			toolName = strings.TrimSpace(params.ToolCall.ToolName)
+		}
+		title = strings.TrimSpace(params.ToolCall.Title)
+		if toolName == "" {
+			toolName = title
+		}
+		rawKind = params.ToolCall.Kind
+		if len(params.ToolCall.RawInput) > 0 {
+			rawInput = params.ToolCall.RawInput
+		} else if len(params.ToolCall.Args) > 0 {
+			rawInput = params.ToolCall.Args
+		}
+	}
+	if toolName == "" {
+		toolName = "tool"
+	}
+
+	kind := NormalizeToolKind(rawKind, toolName)
+	sumTitle, summary := SummarizeToolCall(toolName, rawInput)
+	if title == "" {
+		title = sumTitle
+	}
+	if summary == "" && title != "" && title != toolName {
+		summary = title
+	}
+
+	var opts []PermissionOption
+	hasAllowOnce := false
+	hasAllowAlways := false
+	hasReject := false
+	for _, o := range params.Options {
+		switch o.Kind {
+		case "allow_once":
+			hasAllowOnce = true
+			lbl := strings.TrimSpace(o.Name)
+			if lbl == "" {
+				lbl = "Allow once"
+			}
+			opts = append(opts, PermissionOption{ID: o.OptionID, Kind: "allow_once", Label: lbl})
+		case "allow_always":
+			hasAllowAlways = true
+			lbl := strings.TrimSpace(o.Name)
+			if lbl == "" {
+				lbl = "Allow for session"
+			}
+			opts = append(opts, PermissionOption{ID: o.OptionID, Kind: "allow_always", Label: lbl})
+		case "reject_once", "reject_always":
+			hasReject = true
+			lbl := strings.TrimSpace(o.Name)
+			if lbl == "" {
+				lbl = "Deny"
+			}
+			opts = append(opts, PermissionOption{ID: o.OptionID, Kind: "reject", Label: lbl})
+		}
+	}
+	if !hasAllowOnce && len(opts) == 0 {
+		opts = StandardPermissionOptions(true)
+	} else {
+		if !hasAllowAlways {
+			opts = append(opts, PermissionOption{ID: "session_allow", Kind: "allow_always", Label: "Allow for session"})
+		}
+		if !hasReject {
+			opts = append(opts, PermissionOption{ID: "reject", Kind: "reject", Label: "Deny"})
+		}
+	}
+
+	return params.SessionID, PermissionRequest{
+		ID:       callID,
+		ToolName: toolName,
+		Kind:     kind,
+		Title:    title,
+		Summary:  summary,
+		RawInput: rawInput,
+		Options:  opts,
+	}, params.Options
+}
+
+func buildACPPermissionOutcome(resp PermissionResponse, options []acpPermissionOption) map[string]any {
+	if resp.Decision == "cancelled" {
+		return map[string]any{"outcome": "cancelled"}
+	}
+
+	// Honour an explicit protocol optionId when valid (excluding synthetic session_allow).
+	if resp.OptionID != "" && resp.OptionID != "session_allow" {
+		for _, opt := range options {
+			if opt.OptionID == resp.OptionID {
+				return map[string]any{
+					"outcome":  "selected",
+					"optionId": opt.OptionID,
+				}
+			}
+		}
+	}
+
+	findByKinds := func(kinds ...string) string {
+		for _, want := range kinds {
+			for _, opt := range options {
+				if opt.Kind == want {
+					return opt.OptionID
+				}
+			}
+		}
+		return ""
+	}
+
+	var selected string
+	switch resp.Decision {
+	case "allow_always":
+		selected = findByKinds("allow_always", "allow_once")
+		if selected == "" && len(options) > 0 {
+			selected = options[0].OptionID
+		}
+	case "allow_once":
+		selected = findByKinds("allow_once", "allow_always")
+		if selected == "" && len(options) > 0 {
+			selected = options[0].OptionID
+		}
+	default:
+		selected = findByKinds("reject_once", "reject_always")
+	}
+	if selected == "" {
+		return map[string]any{"outcome": "cancelled"}
+	}
+	return map[string]any{
+		"outcome":  "selected",
+		"optionId": selected,
+	}
+}
+
+type acpAvailableCommand struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Input       *struct {
+		Hint string `json:"hint"`
+	} `json:"input"`
+}
+
+func parseACPCommands(raw []acpAvailableCommand) []SlashCommand {
+	list := make([]SlashCommand, 0, len(raw))
+	for _, c := range raw {
+		hint := ""
+		if c.Input != nil {
+			hint = c.Input.Hint
+		}
+		list = append(list, SlashCommand{
+			Name:         c.Name,
+			Description:  c.Description,
+			ArgumentHint: hint,
+			Source:       "harness",
+		})
+	}
+	return list
+}
+
+// acpCommandCache stores per-bot slash commands advertised via ACP
+// available_commands_update notifications. Zero value is ready to use.
+type acpCommandCache struct {
+	mu       sync.Mutex
+	commands map[string][]SlashCommand
+}
+
+func (c *acpCommandCache) get(botID string) []SlashCommand {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.commands == nil {
+		return nil
+	}
+	return append([]SlashCommand(nil), c.commands[botID]...)
+}
+
+func (c *acpCommandCache) set(botID string, cmds []SlashCommand) {
+	if botID == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.commands == nil {
+		c.commands = make(map[string][]SlashCommand)
+	}
+	c.commands[botID] = cmds
+	c.mu.Unlock()
+}
+
+func (c *acpCommandCache) captureNotification(botID string, msg rpcMessage) {
+	if params, ok := parseACPSessionUpdate(msg); ok && params.Update.SessionUpdate == "available_commands_update" {
+		c.set(botID, parseACPCommands(params.Update.AvailableCommands))
+	}
+}
+
+type acpSessionUpdateParams struct {
+	SessionID string           `json:"sessionId"`
+	Update    acpSessionUpdate `json:"update"`
+}
+
+type acpSessionUpdate struct {
+	SessionUpdate     string                `json:"sessionUpdate"`
+	Title             string                `json:"title"`
+	Kind              string                `json:"kind"`
+	ToolName          string                `json:"toolName"`
+	Content           json.RawMessage       `json:"content"`
+	Used              int                   `json:"used"`
+	Size              int                   `json:"size"`
+	AvailableCommands []acpAvailableCommand `json:"availableCommands"`
+}
+
+func parseACPSessionUpdate(msg rpcMessage) (acpSessionUpdateParams, bool) {
+	if msg.Method != "session/update" {
+		return acpSessionUpdateParams{}, false
+	}
+	var params acpSessionUpdateParams
+	if json.Unmarshal(msg.Params, &params) != nil {
+		return acpSessionUpdateParams{}, false
+	}
+	return params, true
+}
+
+func (u acpSessionUpdate) toolDisplayName() string {
+	if s := strings.TrimSpace(u.Title); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(u.ToolName); s != "" {
+		return s
+	}
+	return strings.TrimSpace(u.Kind)
+}
+
+func extractACPChunkText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var single struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &single) == nil && single.Text != "" {
+		if single.Type == "" || single.Type == "text" {
+			return single.Text
+		}
+		return ""
+	}
+	var list []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &list) == nil {
+		var sb strings.Builder
+		for _, item := range list {
+			if item.Text != "" && (item.Type == "" || item.Type == "text") {
+				sb.WriteString(item.Text)
+			}
+		}
+		return sb.String()
+	}
+	return ""
+}
+
+// acpTurnAccumulator collects streamed text, tool calls, usage context updates,
+// and advertised slash commands from ACP session/update notifications.
+type acpTurnAccumulator struct {
+	opts        RunOptions
+	onCommands  func([]SlashCommand)
+	textBuf     strings.Builder
+	tools       []string
+	contextUsed int
+	contextSize int
+}
+
+func (a *acpTurnAccumulator) handleNotification(msg rpcMessage) {
+	params, ok := parseACPSessionUpdate(msg)
+	if !ok {
+		return
+	}
+	a.applyUpdate(params.Update)
+}
+
+func (a *acpTurnAccumulator) applyUpdate(u acpSessionUpdate) {
+	switch u.SessionUpdate {
+	case "available_commands_update":
+		if a.onCommands != nil {
+			a.onCommands(parseACPCommands(u.AvailableCommands))
+		}
+	case "usage_update":
+		if u.Used > 0 {
+			a.contextUsed = u.Used
+		}
+		if u.Size > 0 {
+			a.contextSize = u.Size
+		}
+	case "agent_message_chunk":
+		if chunk := extractACPChunkText(u.Content); chunk != "" {
+			a.textBuf.WriteString(chunk)
+			if a.opts.OnText != nil {
+				a.opts.OnText(chunk)
+			}
+		}
+	case "tool_call", "tool_call_update":
+		if toolName := u.toolDisplayName(); toolName != "" {
+			a.tools = append(a.tools, toolName)
+			if a.opts.OnToolUse != nil {
+				a.opts.OnToolUse(toolName)
+			}
+		}
+	}
+}
+
+func (a *acpTurnAccumulator) text() string {
+	return strings.TrimSpace(a.textBuf.String())
+}
+
+func (a *acpTurnAccumulator) partialResult(botID, sessionID string) *TurnResult {
+	return &TurnResult{
+		BotID:     botID,
+		SessionID: sessionID,
+		Text:      a.text(),
+		Tools:     a.tools,
+	}
+}
+
+type acpUsagePayload struct {
+	TotalTokens         int `json:"totalTokens"`
+	InputTokens         int `json:"inputTokens"`
+	OutputTokens        int `json:"outputTokens"`
+	CachedReadTokens    int `json:"cachedReadTokens"`
+	CachedWriteTokens   int `json:"cachedWriteTokens"`
+	CacheCreationTokens int `json:"cacheCreationTokens"`
+}
+
+type acpPromptResult struct {
+	StopReason string           `json:"stopReason"`
+	Usage      *acpUsagePayload `json:"usage"`
+}
+
+func parseACPPromptResult(raw json.RawMessage) acpPromptResult {
+	var out acpPromptResult
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func (r acpPromptResult) toUsage(contextUsed, contextSize int, sawTools bool) Usage {
+	var usage Usage
+	if r.Usage != nil {
+		usage.InputTokens = r.Usage.InputTokens
+		usage.OutputTokens = r.Usage.OutputTokens
+		usage.CacheReadTokens = r.Usage.CachedReadTokens
+		usage.CacheWriteTokens = r.Usage.CachedWriteTokens
+		if usage.CacheWriteTokens == 0 && r.Usage.CacheCreationTokens > 0 {
+			usage.CacheWriteTokens = r.Usage.CacheCreationTokens
+		}
+		usage.InputIncludesCache = acpInputIncludesCache(
+			r.Usage.TotalTokens,
+			usage.InputTokens,
+			usage.OutputTokens,
+			usage.CacheReadTokens,
+			usage.CacheWriteTokens,
+		)
+	}
+	if contextUsed > 0 {
+		usage.ContextUsedTokens = contextUsed
+	}
+	if contextSize > 0 {
+		usage.ContextWindowTokens = contextSize
+	}
+	if sawTools && usage.FirstStep == nil {
+		usage.AggregatedOnly = true
+	}
+	return usage
+}
+
+func pickACPMode(available map[string]bool, permMode string) string {
+	if len(available) == 0 {
+		return ""
+	}
+	var candidates []string
+	switch permMode {
+	case config.PermissionModeAuto:
+		candidates = []string{"bypassPermissions", "bypass", "yolo", "auto"}
+	case config.PermissionModeAsk:
+		candidates = []string{"default", "ask", "manual"}
+	case config.PermissionModePlan:
+		candidates = []string{"plan"}
+	}
+	for _, c := range candidates {
+		if available[c] {
+			return c
+		}
+	}
+	return ""
+}
+
+func drainCancelAck(lines <-chan []byte, wantID string, maxWait time.Duration) {
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return
+		case line, ok := <-lines:
+			if !ok {
+				return
+			}
+			var msg rpcMessage
+			if json.Unmarshal(line, &msg) != nil {
+				continue
+			}
+			if msg.Method == "" && strings.TrimSpace(string(msg.ID)) == wantID {
+				return
+			}
+		}
+	}
+}
+
+type acpSessionInfo struct {
+	SessionID      string
+	AvailableModes map[string]bool
+	CurrentMode    string
+	CurrentModel   string
+}
+
+// acpClient drives a single-session ACP stdio process (used by ACPHarness and
+// AgyHarness's ACP mode).
+type acpClient struct {
+	*lineProc
+	acpTurnState
+	logPrefix      string
+	onInitLine     func([]byte) error
+	workspace      string
+	sessionID      string
+	nextID         atomic.Int64
+	availableModes map[string]bool
+	appliedMode    string
+}
+
+func newACPClient(lp *lineProc, workspace, logPrefix string, onInitLine func([]byte) error) *acpClient {
+	if logPrefix == "" {
+		logPrefix = "acp"
+	}
+	return &acpClient{
+		lineProc:       lp,
+		logPrefix:      logPrefix,
+		onInitLine:     onInitLine,
+		workspace:      workspace,
+		availableModes: make(map[string]bool),
+	}
+}
+
+func (c *acpClient) call(ctx context.Context, method string, params any, onMsg func(rpcMessage)) (json.RawMessage, error) {
+	id := c.nextID.Add(1)
+	if err := sendRPCRequest(c.lineProc, id, method, params); err != nil {
+		return nil, err
+	}
+	wantID := fmt.Sprintf("%d", id)
+	for {
+		select {
+		case <-ctx.Done():
+			c.cancelAllPerms()
+			if method == "session/prompt" && c.sessionID != "" && c.alive() {
+				sendACPCancel(c.lineProc, c.sessionID)
+				drainCancelAck(c.lines, wantID, 150*time.Millisecond)
+			}
+			return nil, ctx.Err()
+		case line, ok := <-c.lines:
+			if !ok {
+				c.cancelAllPerms()
+				return nil, fmt.Errorf("%s process exited: %s", c.logPrefix, c.exitDetail())
+			}
+			if method == "initialize" && c.onInitLine != nil {
+				if err := c.onInitLine(line); err != nil {
+					return nil, err
+				}
+			}
+			var msg rpcMessage
+			if json.Unmarshal(line, &msg) != nil {
+				continue
+			}
+			// Handle server-to-client requests (string or integer ID, e.g. session/request_permission).
+			if msg.isRequest() {
+				go c.handleServerRequest(msg)
+				continue
+			}
+			// Handle notifications.
+			if msg.Method != "" {
+				if onMsg != nil {
+					onMsg(msg)
+				}
+				continue
+			}
+			// Match response by ID.
+			if strings.TrimSpace(string(msg.ID)) == wantID {
+				if msg.Error != nil {
+					return nil, fmt.Errorf("%s %s error (%d): %s", c.logPrefix, method, msg.Error.Code, msg.Error.Message)
+				}
+				return msg.Result, nil
+			}
+		}
+	}
+}
+
+func (c *acpClient) handleServerRequest(msg rpcMessage) {
+	rawID := append(json.RawMessage(nil), msg.ID...)
+	if msg.Method == "session/request_permission" {
+		_, req, acpOpts := buildACPPermissionRequest(msg.Params)
+		resp := c.resolvePermission(strings.TrimSpace(string(rawID)), req)
+		sendACPPermissionResult(c.lineProc, rawID, buildACPPermissionOutcome(resp, acpOpts))
+		return
+	}
+	// Unsupported server request: respond with method not found so server does not hang.
+	sendRPCMethodNotSupported(c.lineProc, rawID)
+}
+
+func (c *acpClient) initialize(ctx context.Context) error {
+	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, err := c.call(initCtx, "initialize", acpInitializeParams(), nil)
+	return err
+}
+
+func (c *acpClient) openSession(ctx context.Context, workspace string, opts RunOptions, tryResume bool, fallbackPrefix string, onMsg func(rpcMessage)) (acpSessionInfo, error) {
+	sessCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cwd := workspace
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	mcpServers := acpMCPServers(opts)
+
+	var (
+		res json.RawMessage
+		err error
+		sid string
+	)
+	if tryResume && !opts.Ephemeral && opts.SessionID != "" {
+		res, err = c.call(sessCtx, "session/resume", map[string]any{
+			"sessionId":  opts.SessionID,
+			"cwd":        cwd,
+			"mcpServers": mcpServers,
+		}, onMsg)
+		if err != nil {
+			log.Printf("[%s] session/resume %s failed, creating new session: %v", c.logPrefix, opts.SessionID, err)
+			res = nil
+		} else {
+			sid = opts.SessionID
+		}
+	}
+	if res == nil {
+		res, err = c.call(sessCtx, "session/new", map[string]any{
+			"cwd":        cwd,
+			"mcpServers": mcpServers,
+		}, onMsg)
+		if err != nil {
+			return acpSessionInfo{}, err
+		}
+	}
+
+	var out struct {
+		SessionID string `json:"sessionId"`
+		Modes     *struct {
+			CurrentModeID  string `json:"currentModeId"`
+			AvailableModes []struct {
+				ID string `json:"id"`
+			} `json:"availableModes"`
+		} `json:"modes"`
+		Models *struct {
+			CurrentModelID string `json:"currentModelId"`
+		} `json:"models"`
+	}
+	_ = json.Unmarshal(res, &out)
+	if out.SessionID != "" {
+		sid = out.SessionID
+	}
+	if sid == "" {
+		sid = fmt.Sprintf("%s-%d", fallbackPrefix, time.Now().UnixNano())
+	}
+	modes := make(map[string]bool)
+	var currentMode string
+	if out.Modes != nil {
+		currentMode = strings.TrimSpace(out.Modes.CurrentModeID)
+		for _, m := range out.Modes.AvailableModes {
+			if m.ID != "" {
+				modes[m.ID] = true
+			}
+		}
+	}
+	var currentModel string
+	if out.Models != nil {
+		currentModel = strings.TrimSpace(out.Models.CurrentModelID)
+	}
+	c.sessionID = sid
+	c.availableModes = modes
+	return acpSessionInfo{
+		SessionID:      sid,
+		AvailableModes: modes,
+		CurrentMode:    currentMode,
+		CurrentModel:   currentModel,
+	}, nil
+}
+
+func (c *acpClient) setMode(ctx context.Context, modeID string) error {
+	if modeID == "" || c.appliedMode == modeID {
+		return nil
+	}
+	mCtx, mCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer mCancel()
+	if _, err := c.call(mCtx, "session/set_mode", map[string]any{
+		"sessionId": c.sessionID,
+		"modeId":    modeID,
+	}, nil); err != nil {
+		return err
+	}
+	c.appliedMode = modeID
+	return nil
+}
+
+func (c *acpClient) runPrompt(ctx context.Context, promptBlocks []map[string]any, acc *acpTurnAccumulator) (acpPromptResult, error) {
+	rawRes, err := c.call(ctx, "session/prompt", map[string]any{
+		"sessionId": c.sessionID,
+		"prompt":    promptBlocks,
+	}, acc.handleNotification)
+	if err != nil {
+		return acpPromptResult{}, err
+	}
+	return parseACPPromptResult(rawRes), nil
+}

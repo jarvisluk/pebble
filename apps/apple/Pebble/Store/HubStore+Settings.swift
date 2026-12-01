@@ -55,17 +55,19 @@ extension HubStore {
 
     func saveModelsSettings(
         changed: Bool,
-        defaultHarness: String,
+        defaultHarness: String? = nil,
         defaultPermissionMode: String? = nil,
-        defaultModel: String,
+        defaultModel: String? = nil,
         defaultModelsPatch: [String: String]? = nil,
         botUpdates: [(id: String, harness: String, model: String)]
     ) async throws {
+        var needsSettingsReload = false
         if changed {
-            var body: [String: Any] = [
-                "defaultModel": defaultModel,
-            ]
-            if !defaultHarness.isEmpty {
+            var body: [String: Any] = [:]
+            if let defaultModel {
+                body["defaultModel"] = defaultModel
+            }
+            if let defaultHarness, !defaultHarness.isEmpty {
                 body["defaultHarness"] = defaultHarness
             }
             if let defaultModelsPatch, !defaultModelsPatch.isEmpty {
@@ -75,11 +77,22 @@ extension HubStore {
                 let normalized = PermissionModes.normalize(defaultPermissionMode)
                 body["defaultPermissionMode"] = normalized.isEmpty ? defaultPermissionMode : normalized
             }
-            settings = try await callAPI("/api/settings", method: "PUT", body: body)
+            if !body.isEmpty {
+                let updated: SettingsData = try await callAPI("/api/settings", method: "PUT", body: body)
+                if updated.harnesses != nil || updated.defaultHarness != nil || updated.defaultModel != nil || updated.defaultPermissionMode != nil {
+                    settings = updated
+                } else {
+                    needsSettingsReload = true
+                }
+            }
         }
         for u in botUpdates { try await updateBot(u.id, ["harness": u.harness, "model": u.model]) }
-        try await loadSettings()
-        try await refreshBots()
+        if needsSettingsReload {
+            try await loadSettings()
+        }
+        if !botUpdates.isEmpty || defaultModel != nil || defaultModelsPatch != nil {
+            try await refreshBots()
+        }
     }
 
     func saveSessionContext(_ sessionContext: [String: Any]) async throws {

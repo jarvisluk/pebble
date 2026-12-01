@@ -10,6 +10,7 @@ import (
 )
 
 func TestCheckerStableAndETag(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := hits.Add(1)
@@ -57,6 +58,7 @@ func TestCheckerStableAndETag(t *testing.T) {
 }
 
 func TestCheckerPrereleaseAnd404AndRateLimit(t *testing.T) {
+	t.Parallel()
 	mode := "prerelease"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch mode {
@@ -108,6 +110,7 @@ func TestCheckerPrereleaseAnd404AndRateLimit(t *testing.T) {
 }
 
 func TestCheckerManifestStablePrereleaseAndETag(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	manifestDoc := Manifest{
 		SchemaVersion: 1,
@@ -196,6 +199,7 @@ func TestCheckerManifestStablePrereleaseAndETag(t *testing.T) {
 }
 
 func TestCheckerGitHubWebStableAndAtom(t *testing.T) {
+	t.Parallel()
 	const atomXML = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>Release notes from pebble</title>
@@ -292,6 +296,7 @@ func TestCheckerGitHubWebStableAndAtom(t *testing.T) {
 }
 
 func TestCheckerMultiSourceFallbackChain(t *testing.T) {
+	t.Parallel()
 	var manifestMode atomic.Int32 // 0 = 404, 1 = 200
 	var webMode atomic.Int32      // 0 = 200/302, 1 = 404 (private repo)
 	var manifestHits, webHits, apiHits atomic.Int32
@@ -396,6 +401,7 @@ func TestCheckerMultiSourceFallbackChain(t *testing.T) {
 }
 
 func TestHTMLToPlainText(t *testing.T) {
+	t.Parallel()
 	raw := `<!-- hidden --><h2>Highlights</h2><p>Improved &amp; fixed <code>&lt;tag&gt;</code> handling.<br/>Second line.</p><ul><li>
 <p>First item</p></li><li>Second &#39;item&#39;</li></ul><script>alert(1)</script><style>body{}</style>`
 	got := htmlToPlainText(raw)

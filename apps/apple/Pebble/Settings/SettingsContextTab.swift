@@ -154,13 +154,14 @@ struct SettingsContextTab: View {
                 registerHandlers()
             }
             .onDisappear {
-                router.settingsDirty = false
-                router.settingsSaveAction = nil
-                router.settingsDiscardAction = nil
+                router.clearSettingsHandlers(for: .context)
             }
             .onChange(of: dirty) { _, v in
-                router.settingsDirty = v
-                if v { registerHandlers() }
+                if v {
+                    registerHandlers()
+                } else {
+                    router.updateSettingsDirty(for: .context, dirty: false)
+                }
             }
             .onChange(of: hub.settings?.sessionContext) { _, _ in sync() }
             .onChange(of: hub.settings?.defaultHarness) { _, _ in sync() }
@@ -377,12 +378,15 @@ struct SettingsContextTab: View {
     }
 
     private func registerHandlers() {
-        router.settingsDirty = dirty
-        router.settingsSaveAction = { await saveAll() }
-        router.settingsDiscardAction = {
-            scTouched = false
-            sync()
-        }
+        router.registerSettingsHandlers(
+            for: .context,
+            dirty: dirty,
+            save: { await saveAll() },
+            discard: {
+                scTouched = false
+                sync()
+            }
+        )
     }
 
     private func saveAll() async -> Bool {
@@ -435,7 +439,7 @@ struct SettingsContextTab: View {
             try await hub.saveSessionContext(payload)
             scTouched = false
             sync()
-            router.settingsDirty = false
+            router.updateSettingsDirty(for: .context, dirty: false)
             saved = hub.t("settingsSaved")
             return true
         } catch {

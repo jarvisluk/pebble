@@ -56,6 +56,7 @@ func (h *taskHTTPHarness) RunTurn(ctx context.Context, opts harness.RunOptions) 
 }
 
 func TestHTTPTaskLifecycleAndCoordinatorApproval(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {
@@ -338,6 +339,7 @@ func TestSSEMonotonicSeqAndSinceReplay(t *testing.T) {
 }
 
 func TestHTTPTaskDiffAndRollback(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	repo := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(repo, 0o755); err != nil {

@@ -256,6 +256,7 @@ struct BotListView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("bot.row.\(bot.id)")
                 .contextMenu { botContextMenu(bot, pinned: pinned) }
 
                 if expanded {
@@ -328,6 +329,7 @@ struct BotListView: View {
                     )
                 }
                 .tag(bot.id)
+                .accessibilityIdentifier("bot.row.\(bot.id)")
                 .listRowInsets(EdgeInsets(top: 11, leading: 10, bottom: 11, trailing: 10))
                 .listRowBackground(router.selected == bot.id ? p.s1 : p.card)
                 .listRowSeparator(.hidden)

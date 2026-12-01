@@ -88,7 +88,15 @@ func TestParseRemoteTarget(t *testing.T) {
 
 func TestControlServerEndpointsAndAuth(t *testing.T) {
 	dir := t.TempDir()
-	host := New(dir, Hooks{})
+	resetDone := make(chan struct{}, 1)
+	host := New(dir, Hooks{
+		OnReset: func() {
+			select {
+			case resetDone <- struct{}{}:
+			default:
+			}
+		},
+	})
 	host.Load()
 	cs := newControlServer(host, "test-secret")
 	h := cs.handler()
@@ -202,6 +210,11 @@ func TestControlServerEndpointsAndAuth(t *testing.T) {
 	h.ServeHTTP(recReset, reqReset)
 	if recReset.Code != http.StatusOK {
 		t.Fatalf("POST /control/reset = %d, want 200", recReset.Code)
+	}
+	select {
+	case <-resetDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for async reset")
 	}
 }
 

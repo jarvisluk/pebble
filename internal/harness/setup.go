@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
@@ -29,8 +30,21 @@ type SetupTask struct {
 }
 
 type setupEntry struct {
-	task SetupTask
-	cmd  *exec.Cmd
+	task   SetupTask
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func killProcessGroup(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if errors.Is(err, syscall.ESRCH) {
+		return os.ErrProcessDone
+	}
+	return err
 }
 
 var (
@@ -170,6 +184,7 @@ func StartInstall(target string) (SetupTask, error) {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = augmentedEnv(nil)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return killProcessGroup(cmd) }
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
@@ -185,11 +200,16 @@ func StartInstall(target string) (SetupTask, error) {
 		return setTaskError(key, err), err
 	}
 
+	done := make(chan struct{})
 	setupMu.Lock()
 	ent.cmd = cmd
+	ent.cancel = cancel
+	ent.done = done
+	initial := cloneTask(ent.task)
 	setupMu.Unlock()
 
 	go func() {
+		defer close(done)
 		defer cancel()
 		var wg sync.WaitGroup
 		readPipe := func(r io.Reader) {
@@ -205,18 +225,16 @@ func StartInstall(target string) (SetupTask, error) {
 		wg.Wait()
 
 		waitErr := cmd.Wait()
-		if ctx.Err() == context.DeadlineExceeded && cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
 		InvalidateAuthCache()
 
 		setupMu.Lock()
 		defer setupMu.Unlock()
 		cur, ok := setupTasks[key]
-		if !ok {
+		if !ok || cur != ent {
 			return
 		}
 		cur.cmd = nil
+		cur.cancel = nil
 		cur.task.UpdatedAt = time.Now().UnixMilli()
 		if ctx.Err() == context.DeadlineExceeded {
 			cur.task.State = "error"
@@ -236,7 +254,7 @@ func StartInstall(target string) (SetupTask, error) {
 		cur.task.State = "done"
 	}()
 
-	return cloneTask(ent.task), nil
+	return initial, nil
 }
 
 // GetInstallStatus returns the current installation task state for target.
@@ -280,6 +298,7 @@ func StartLogin(kind string) (SetupTask, error) {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = augmentedEnv(nil)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return killProcessGroup(cmd) }
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
@@ -295,11 +314,16 @@ func StartLogin(kind string) (SetupTask, error) {
 		return setTaskError(key, err), err
 	}
 
+	done := make(chan struct{})
 	setupMu.Lock()
 	ent.cmd = cmd
+	ent.cancel = cancel
+	ent.done = done
+	initial := cloneTask(ent.task)
 	setupMu.Unlock()
 
 	go func() {
+		defer close(done)
 		defer cancel()
 		var wg sync.WaitGroup
 		var openedOnce sync.Once
@@ -312,7 +336,7 @@ func StartLogin(kind string) (SetupTask, error) {
 				if u := urlRegex.FindString(line); u != "" {
 					u = strings.TrimRight(u, ".,;)")
 					setupMu.Lock()
-					if cur, ok := setupTasks[key]; ok && cur.task.LoginURL == "" {
+					if cur, ok := setupTasks[key]; ok && cur == ent && cur.task.LoginURL == "" {
 						cur.task.LoginURL = u
 						cur.task.UpdatedAt = time.Now().UnixMilli()
 					}
@@ -329,18 +353,16 @@ func StartLogin(kind string) (SetupTask, error) {
 		wg.Wait()
 
 		waitErr := cmd.Wait()
-		if ctx.Err() == context.DeadlineExceeded && cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
 		status, detail := DetectHarnessAuth(context.Background(), kind)
 
 		setupMu.Lock()
 		defer setupMu.Unlock()
 		cur, ok := setupTasks[key]
-		if !ok {
+		if !ok || cur != ent {
 			return
 		}
 		cur.cmd = nil
+		cur.cancel = nil
 		cur.task.AuthStatus = status
 		cur.task.AuthDetail = detail
 		cur.task.UpdatedAt = time.Now().UnixMilli()
@@ -365,7 +387,7 @@ func StartLogin(kind string) (SetupTask, error) {
 		cur.task.Error = "login exited without valid credentials"
 	}()
 
-	return cloneTask(ent.task), nil
+	return initial, nil
 }
 
 // GetLoginStatus verifies real-time auth status for kind and updates the login task accordingly.
@@ -395,7 +417,9 @@ func GetLoginStatus(ctx context.Context, kind string) SetupTask {
 		ent.task.State = "done"
 		ent.task.UpdatedAt = time.Now().UnixMilli()
 		InvalidateAuthCache()
-		if ent.cmd != nil && ent.cmd.Process != nil {
+		if ent.cancel != nil {
+			ent.cancel()
+		} else if ent.cmd != nil && ent.cmd.Process != nil {
 			_ = syscall.Kill(-ent.cmd.Process.Pid, syscall.SIGKILL)
 		}
 	}

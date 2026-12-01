@@ -788,20 +788,6 @@ func firstLineSummary(s string, max int) string {
 	return truncateRunes(s, max)
 }
 
-// MagpieSessionFor formats the runtime session reference for magpie-sessions__read_session.
-func MagpieSessionFor(harness, runtimeSessionID string) string {
-	runtimeSessionID = strings.TrimSpace(runtimeSessionID)
-	if runtimeSessionID == "" {
-		return ""
-	}
-	switch harness {
-	case "opencode", "claude", "pi":
-		return harness + ":" + runtimeSessionID
-	default:
-		return ""
-	}
-}
-
 func (s *Store) migrateLegacyIfNeeded() error {
 	var done string
 	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'legacy_imported'`).Scan(&done)
@@ -1162,7 +1148,6 @@ func scanSessionRow(scanner interface{ Scan(...any) error }) (SessionRecord, err
 	rec.ID = hubID
 	rec.RuntimeSessionID = runtimeID
 	rec.SessionID = nonEmpty(runtimeID, hubID)
-	rec.MagpieSession = MagpieSessionFor(rec.Harness, runtimeID)
 	return rec, nil
 }
 
@@ -1189,7 +1174,6 @@ func toSummary(rec SessionRecord) SessionSummary {
 		CreatedAt:            rec.CreatedAt,
 		LastActiveAt:         rec.LastActiveAt,
 		EndedAt:              rec.EndedAt,
-		MagpieSession:        rec.MagpieSession,
 	}
 }
 

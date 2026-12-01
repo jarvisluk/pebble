@@ -147,6 +147,7 @@ func newCacheTestHub(t *testing.T, harnessImpl harness.Harness, bots []config.Bo
 }
 
 func TestCacheAwareAutoRotationAndRollingSeed(t *testing.T) {
+	t.Parallel()
 	mock := &cacheTestHarness{
 		kind: "claude",
 		nextSpecs: []cacheTestTurnSpec{
@@ -309,6 +310,7 @@ func TestCacheAwareAutoRotationAndRollingSeed(t *testing.T) {
 }
 
 func TestCacheRotationSkippedWhenSmallContextOrDisabled(t *testing.T) {
+	t.Parallel()
 	autoOff := false
 	mock := &cacheTestHarness{
 		kind: "claude",
@@ -378,6 +380,7 @@ func TestCacheRotationSkippedWhenSmallContextOrDisabled(t *testing.T) {
 }
 
 func TestPassiveCacheLearningUpdatesProfile(t *testing.T) {
+	t.Parallel()
 	mock := &cacheTestHarness{
 		kind: "pi",
 		nextSpecs: []cacheTestTurnSpec{
@@ -450,6 +453,7 @@ func TestPassiveCacheLearningUpdatesProfile(t *testing.T) {
 }
 
 func TestManualCacheProbeLifecycleCancelAndUnsupported(t *testing.T) {
+	t.Parallel()
 	// 1. Verify zero auto-probe on startup.
 	var probeTurnCount atomic.Int32
 	mock := &cacheTestHarness{
@@ -698,6 +702,7 @@ func setSessionTouchAt(t *testing.T, store *state.Store, sessionID string, ts ti
 }
 
 func TestMultiStepToolCallPreventsFalseHitAndTracksTrueContext(t *testing.T) {
+	t.Parallel()
 	// Turn 1: establishes 20,000 context tokens.
 	// Turn 2 (after 400s idle): 5-step tool call where Step 1 is a cache MISS
 	// (0 read, 20,500 write), and Steps 2..5 are intra-turn cache HITs!
@@ -820,6 +825,7 @@ func TestMultiStepToolCallPreventsFalseHitAndTracksTrueContext(t *testing.T) {
 }
 
 func TestEstimateSeedTokensColdStartOverheadAndRotationDividerBackfill(t *testing.T) {
+	t.Parallel()
 	mock := &cacheTestHarness{
 		kind: "claude",
 		nextSpecs: []cacheTestTurnSpec{

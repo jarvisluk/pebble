@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -195,6 +196,7 @@ fun MessageBubble(
 
             Surface(
                 modifier = modifier
+                    .testTag("chat.message.assistant")
                     .padding(end = if (inSidebar) 8.dp else 24.dp)
                     .widthIn(max = 680.dp),
                 color = if (inSidebar) p.s1 else p.card,
@@ -234,7 +236,7 @@ fun MessageBubble(
                 botId = botId,
                 inSidebar = inSidebar,
                 onPreviewMedia = onPreviewMedia,
-                modifier = modifier,
+                modifier = modifier.testTag("chat.message.agent_reply"),
             )
         }
         "bot_out", "bot_in" -> {

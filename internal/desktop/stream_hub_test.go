@@ -18,6 +18,7 @@ func (f *fakeStreamControl) SetBitrate(kbps int) { f.bitrate.Store(int32(kbps)) 
 func (f *fakeStreamControl) ForceKeyframe()      { f.keyframes.Add(1) }
 
 func TestStreamHubSingleEncoderFanOutAndZeroFPSRelease(t *testing.T) {
+	t.Parallel()
 	var starts atomic.Int32
 	var active atomic.Int32
 	ctrl := &fakeStreamControl{}
@@ -111,6 +112,7 @@ func TestStreamHubSingleEncoderFanOutAndZeroFPSRelease(t *testing.T) {
 }
 
 func TestCoordinatorControlClaimYieldAndNonEmptyResolve(t *testing.T) {
+	t.Parallel()
 	coord := NewCoordinator(nil, nil)
 	coord.SetControlLeaseTTL(120 * time.Millisecond)
 
@@ -176,6 +178,7 @@ func TestCoordinatorControlClaimYieldAndNonEmptyResolve(t *testing.T) {
 }
 
 func TestCanonicalTargetGrammarAndInputSession(t *testing.T) {
+	t.Parallel()
 	spec := ParseTarget("host:host_macmini")
 	if spec.Kind != TargetKindHost || spec.HostID != "host_macmini" || !spec.IsPeerHost("host_macbook") || spec.IsLocalFor("host_macbook") {
 		t.Fatalf("unexpected peer host parse: %+v", spec)

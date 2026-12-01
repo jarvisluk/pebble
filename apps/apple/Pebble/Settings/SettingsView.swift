@@ -15,6 +15,7 @@ struct SettingsView: View {
     @State private var showUnsavedAlert = false
     @State private var alertTargetTab: SettingsTab? = nil
     @State private var alertLeaveRequested = false
+    @State private var saveErrorMessage: String? = nil
 
     var body: some View {
         Form {
@@ -54,6 +55,7 @@ struct SettingsView: View {
                             Text(hub.t("back"))
                         }
                     }
+                    .disabled(saving)
                 }
             }
             if (tab == .models || tab == .context) && hub.isConnected {
@@ -61,10 +63,12 @@ struct SettingsView: View {
                     // Keep the same Button while saving so the toolbar item keeps its
                     // size and capsule; the spinner overlays the hidden title.
                     Button {
+                        guard !saving else { return }
                         Task {
-                            saving = true
-                            _ = await router.settingsSaveAction?()
-                            saving = false
+                            let ok = await runSaveAction()
+                            if !ok {
+                                await presentSaveError()
+                            }
                         }
                     } label: {
                         HubLoadingLabel(loading: saving) { Text(hub.t("save")) }
@@ -75,14 +79,16 @@ struct SettingsView: View {
         }
         .alert(hub.t("unsavedTitle"), isPresented: $showUnsavedAlert) {
             Button(hub.t(alertTargetTab != nil ? "saveAndSwitch" : "saveAndLeave")) {
+                guard !saving else { return }
                 let target = alertTargetTab
                 let leaving = alertLeaveRequested
                 clearUnsavedPrompt()
                 Task {
-                    saving = true
-                    let ok = await router.settingsSaveAction?() ?? true
-                    saving = false
-                    guard ok else { return }
+                    let ok = await runSaveAction()
+                    guard ok else {
+                        await presentSaveError(afterAlertDismiss: true)
+                        return
+                    }
                     if let target {
                         router.settingsTab = target
                     } else if leaving {
@@ -109,16 +115,33 @@ struct SettingsView: View {
             Text(hub.t("unsavedDesc"))
         }
         .confirmAlert($confirm)
+        .background {
+            Color.clear
+                .alert(
+                    hub.t("saveFailed"),
+                    isPresented: Binding(
+                        get: { saveErrorMessage != nil },
+                        set: { if !$0 { saveErrorMessage = nil } }
+                    ),
+                    presenting: saveErrorMessage
+                ) { _ in
+                    Button(hub.t("close"), role: .cancel) {}
+                } message: { msg in
+                    Text(msg)
+                }
+        }
         .onDisappear {
-            router.clearSettingsDirty()
+            router.clearSettingsHandlers(for: tab)
         }
         .onChange(of: tab) { _, _ in
             error = ""
             saved = ""
+            saveErrorMessage = nil
         }
         .onChange(of: router.requestLeaveSettings) { _, req in
             if req {
                 router.requestLeaveSettings = false
+                guard !saving else { return }
                 alertLeaveRequested = true
                 alertTargetTab = nil
                 showUnsavedAlert = true
@@ -127,11 +150,32 @@ struct SettingsView: View {
         .onChange(of: router.pendingSettingsTab) { _, next in
             if let next {
                 router.pendingSettingsTab = nil
+                guard !saving else { return }
                 alertTargetTab = next
                 alertLeaveRequested = false
                 showUnsavedAlert = true
             }
         }
+    }
+
+    private func runSaveAction() async -> Bool {
+        saving = true
+        router.settingsSaving = true
+        defer {
+            saving = false
+            router.settingsSaving = false
+        }
+        return await router.settingsSaveAction?() ?? true
+    }
+
+    private func presentSaveError(afterAlertDismiss: Bool = false) async {
+        let msg = error.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = msg.isEmpty ? hub.t("saveFailed") : msg
+        if afterAlertDismiss {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+        }
+        saveErrorMessage = resolved
     }
 
     private func clearUnsavedPrompt() {

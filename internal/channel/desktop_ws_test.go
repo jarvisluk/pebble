@@ -51,6 +51,7 @@ func TestDesktopStreamWSAuthAndUpgrade(t *testing.T) {
 }
 
 func TestResolveWSProfileUpdate(t *testing.T) {
+	t.Parallel()
 	// Promoting a preview stream to auto should immediately step up to high and unlock ultra.
 	cur, maxP, reconf := resolveWSProfileUpdate("preview", "preview", "auto")
 	if cur != "high" || maxP != "ultra" || !reconf {

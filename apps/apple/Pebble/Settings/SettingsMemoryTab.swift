@@ -41,6 +41,7 @@ struct SettingsMemoryTab: View {
     @State var cfgTouched = false
     @State var cfgSaving = false
     @State var embedExpanded = false
+    @State var advExpanded = false
 
     // Memory items browser
     @State var mem: MemoryList?
@@ -87,7 +88,7 @@ struct SettingsMemoryTab: View {
     }
 
     var effectiveMagpie: MemoryMagpieStatus? {
-        memStatus?.magpie ?? mem?.magpie
+        memStatus?.magpie
     }
 
     var effectiveSemantic: MemorySemanticStatus? {
@@ -127,9 +128,7 @@ struct SettingsMemoryTab: View {
                 registerHandlers()
             }
             .onDisappear {
-                router.settingsDirty = false
-                router.settingsSaveAction = nil
-                router.settingsDiscardAction = nil
+                router.clearSettingsHandlers(for: .memory)
             }
             .onChange(of: hub.settings?.sharedUserMd) { _, _ in
                 syncUserMd()
@@ -159,7 +158,11 @@ struct SettingsMemoryTab: View {
                 }
             }
             .onChange(of: anyDirty) { _, dirty in
-                router.settingsDirty = dirty
+                if dirty {
+                    registerHandlers()
+                } else {
+                    router.updateSettingsDirty(for: .memory, dirty: false)
+                }
             }
     }
 
@@ -364,7 +367,7 @@ struct SettingsMemoryTab: View {
                 .padding(.top, 8)
             }
         } header: {
-            Text(hub.t("magpieGlobalMem"))
+            Text(hub.t("memItemsTitle"))
         }
     }
 
@@ -402,22 +405,25 @@ struct SettingsMemoryTab: View {
     }
 
     private func registerHandlers() {
-        router.settingsDirty = anyDirty
-        router.settingsSaveAction = {
-            var ok = true
-            if userMdDirty { ok = await saveSharedUserMd() && ok }
-            if indexDirty { ok = await saveGlobalIndex() && ok }
-            if cfgTouched { ok = await saveMemorySettings() && ok }
-            return ok
-        }
-        router.settingsDiscardAction = {
-            userMdTouched = false
-            userMd = hub.settings?.sharedUserMd ?? ""
-            indexTouched = false
-            indexDraft = indexDoc?.content ?? ""
-            cfgTouched = false
-            syncMemoryConfig()
-        }
+        router.registerSettingsHandlers(
+            for: .memory,
+            dirty: anyDirty,
+            save: {
+                var ok = true
+                if ok && userMdDirty { ok = await saveSharedUserMd() }
+                if ok && indexDirty { ok = await saveGlobalIndex() }
+                if ok && cfgTouched { ok = await saveMemorySettings() }
+                return ok
+            },
+            discard: {
+                userMdTouched = false
+                userMd = hub.settings?.sharedUserMd ?? ""
+                indexTouched = false
+                indexDraft = indexDoc?.content ?? ""
+                cfgTouched = false
+                syncMemoryConfig()
+            }
+        )
     }
 
     func reloadAll() async {

@@ -3,7 +3,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_BASE="$ROOT/build/mobile/android/jniLibs"
-MOD_LIBS="$ROOT/apps/mobile/modules/bothub-tunnel/android/src/main/jniLibs"
 NATIVE_LIBS="$ROOT/apps/android/app/src/main/jniLibs"
 TAGS_FILE="$ROOT/scripts/go-build-tags.txt"
 
@@ -95,9 +94,6 @@ sync_all() {
   local abi
   for abi in "${ABIS[@]}"; do
     sync_abi_dir "$OUT_BASE/$abi" "$NATIVE_LIBS/$abi"
-    if [ "${SYNC_LEGACY_MOBILE:-0}" = "1" ]; then
-      sync_abi_dir "$OUT_BASE/$abi" "$MOD_LIBS/$abi"
-    fi
   done
 }
 

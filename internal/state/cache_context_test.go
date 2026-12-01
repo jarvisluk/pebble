@@ -9,6 +9,7 @@ import (
 )
 
 func TestOpenSQLiteMigratesLegacySessionsAndMessagesCacheColumns(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "hub.db")
 	legacyDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -115,6 +116,7 @@ CREATE TABLE messages (
 }
 
 func TestSessionCacheTouchAndMessageCacheMetadata(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(filepath.Join(t.TempDir(), "hub.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -244,6 +246,7 @@ func TestSessionCacheTouchAndMessageCacheMetadata(t *testing.T) {
 }
 
 func TestRecentContextMessages(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(filepath.Join(t.TempDir(), "hub.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -313,6 +316,7 @@ func TestRecentContextMessages(t *testing.T) {
 }
 
 func TestSearchHistoryFTSLikeAndFilters(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(filepath.Join(t.TempDir(), "hub.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -439,6 +443,7 @@ func TestSearchHistoryFTSLikeAndFilters(t *testing.T) {
 }
 
 func TestCacheWindowProfileAndObservationCRUDAndPruning(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(filepath.Join(t.TempDir(), "hub.db"))
 	if err != nil {
 		t.Fatal(err)

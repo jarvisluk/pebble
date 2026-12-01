@@ -30,10 +30,14 @@ import ai.pebble.android.ui.desktop.BotStageState
 import ai.pebble.android.ui.desktop.DesktopStreamHub
 import ai.pebble.android.ui.desktop.StageStateOps
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.ConnState
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.StageKind
@@ -52,6 +56,7 @@ import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.PebbleFont
 import androidx.compose.ui.res.painterResource
 import ai.pebble.android.ui.theme.PebbleIcons
+import kotlinx.coroutines.launch
 
 sealed interface SheetRoute {
     data class Connect(val scan: Boolean = false) : SheetRoute
@@ -66,6 +71,7 @@ data class DesktopPresentation(
 
 class PebbleRouter {
     var selectedBotId by mutableStateOf<String?>(null)
+    var pendingBotId by mutableStateOf<String?>(null)
     var sheet by mutableStateOf<SheetRoute?>(null)
     var detailOpen by mutableStateOf(false)
     var desktop by mutableStateOf<DesktopPresentation?>(null)
@@ -74,14 +80,34 @@ class PebbleRouter {
     var inSettings by mutableStateOf(false)
     var settingsTab by mutableStateOf<SettingsTab?>(null)
     var settingsDirty by mutableStateOf(false)
+    var settingsSaving by mutableStateOf(false)
     var requestLeaveSettings by mutableStateOf(false)
     var pendingSettingsTab by mutableStateOf<SettingsTab?>(null)
     var pendingBackToSidebar by mutableStateOf(false)
+    private var settingsHandlerOwner: SettingsTab? = null
     var settingsSaveAction: (suspend () -> Boolean)? = null
     var settingsDiscardAction: (() -> Unit)? = null
+    var isCompact: Boolean = false
+    var pendingDeepLink by mutableStateOf<DeepLinkAction?>(null)
     val desktopStream = DesktopStreamHub()
 
+    fun queueOpenBot(id: String) {
+        val trimmed = id.trim()
+        if (trimmed.isNotEmpty()) {
+            pendingBotId = trimmed
+        }
+    }
+
+    fun consumePendingBotIfAvailable(bots: List<BotStatus>) {
+        val target = pendingBotId?.trim().orEmpty()
+        if (target.isEmpty()) return
+        if (bots.none { it.id == target }) return
+        pendingBotId = null
+        openBot(target)
+    }
+
     fun openBot(id: String) {
+        if (pendingBotId == id) pendingBotId = null
         if (sheet is SheetRoute.BotInfo) sheet = null
         leaveSettings()
         selectedBotId = id
@@ -105,7 +131,7 @@ class PebbleRouter {
     }
 
     fun requestSelectSettingsTab(target: SettingsTab) {
-        if (target == settingsTab) return
+        if (target == settingsTab || settingsSaving) return
         if (settingsDirty) {
             pendingSettingsTab = target
         } else {
@@ -114,6 +140,7 @@ class PebbleRouter {
     }
 
     fun requestLeaveSettings(toSidebarOnly: Boolean = false) {
+        if (settingsSaving) return
         if (settingsDirty) {
             pendingBackToSidebar = toSidebarOnly
             requestLeaveSettings = true
@@ -124,11 +151,36 @@ class PebbleRouter {
         }
     }
 
+    fun registerSettingsHandlers(
+        tab: SettingsTab,
+        dirty: Boolean,
+        save: suspend () -> Boolean,
+        discard: () -> Unit,
+    ) {
+        settingsHandlerOwner = tab
+        settingsDirty = dirty
+        settingsSaveAction = save
+        settingsDiscardAction = discard
+    }
+
+    fun updateSettingsDirty(tab: SettingsTab, dirty: Boolean) {
+        if (settingsHandlerOwner != null && settingsHandlerOwner != tab) return
+        settingsHandlerOwner = tab
+        settingsDirty = dirty
+    }
+
+    fun clearSettingsHandlers(tab: SettingsTab) {
+        if (settingsHandlerOwner != tab) return
+        clearSettingsDirty()
+    }
+
     fun clearSettingsDirty() {
         settingsDirty = false
+        settingsSaving = false
         requestLeaveSettings = false
         pendingSettingsTab = null
         pendingBackToSidebar = false
+        settingsHandlerOwner = null
         settingsSaveAction = null
         settingsDiscardAction = null
     }
@@ -238,6 +290,9 @@ class PebbleRouter {
             sheet = null
             leaveSettings()
             detailOpen = false
+            if (selectedBotId != botId) {
+                selectedBotId = botId
+            }
             if (desktop == null || desktop?.botId != botId) {
                 desktop = DesktopPresentation(target = existing.activeTab?.target ?: "local", botId = botId)
             }
@@ -246,10 +301,10 @@ class PebbleRouter {
         openStage(botId = botId, tab = StageStateOps.newTab(title = translate("stageNewTab")), replaceNew = false)
     }
 
-    fun openDesktop(target: String = "local") {
+    fun openDesktop(target: String = "local", botId: String? = null) {
         val resolved = target.trim().ifEmpty { "local" }
         val tab = StageStateOps.desktopTab(target = resolved, title = translate("stageDesktopTab"))
-        openStage(botId = selectedBotId, tab = tab, replaceNew = false)
+        openStage(botId = botId ?: selectedBotId, tab = tab, replaceNew = false)
     }
 
     fun openFiles(botId: String, path: String? = null) {
@@ -302,9 +357,119 @@ class PebbleRouter {
             openStage(botId = bid.ifEmpty { null }, tab = tab, replaceNew = false)
         }
     }
+
+    fun applyDeepLink(
+        action: DeepLinkAction,
+        compact: Boolean = isCompact,
+        latestStageForBot: (String) -> StageRef? = { null },
+    ): Boolean {
+        when (action) {
+            is DeepLinkAction.Bot -> {
+                if (pendingBotId == action.botId) pendingBotId = null
+                when (action.panel) {
+                    DeepLinkBotPanel.CHAT -> {
+                        leaveSettings()
+                        desktop = null
+                        sheet = null
+                        detailOpen = false
+                        selectedBotId = action.botId
+                    }
+                    DeepLinkBotPanel.DETAIL -> {
+                        leaveSettings()
+                        desktop = null
+                        sheet = null
+                        selectedBotId = action.botId
+                        detailOpen = true
+                    }
+                    DeepLinkBotPanel.INFO -> {
+                        leaveSettings()
+                        desktop = null
+                        detailOpen = false
+                        selectedBotId = action.botId
+                        sheet = SheetRoute.BotInfo(action.botId)
+                    }
+                    DeepLinkBotPanel.FILES -> {
+                        openFiles(action.botId)
+                    }
+                    DeepLinkBotPanel.STAGE -> {
+                        selectedBotId = action.botId
+                        openLatestStage(action.botId, latestStageForBot(action.botId))
+                    }
+                }
+                return true
+            }
+            is DeepLinkAction.Settings -> {
+                sheet = null
+                desktop = null
+                detailOpen = false
+                clearSettingsDirty()
+                if (action.tab != null) {
+                    inSettings = true
+                    settingsTab = action.tab
+                } else {
+                    openSettings(compact = compact)
+                }
+                return true
+            }
+            DeepLinkAction.CloseSettings -> {
+                leaveSettings()
+                return true
+            }
+            DeepLinkAction.CreateBot -> {
+                leaveSettings()
+                desktop = null
+                detailOpen = false
+                sheet = SheetRoute.CreateBot
+                return true
+            }
+            is DeepLinkAction.Desktop -> {
+                openDesktop(target = action.target, botId = action.botId)
+                return true
+            }
+            is DeepLinkAction.Connect,
+            is DeepLinkAction.Interrupt,
+            DeepLinkAction.Appearance -> return false
+        }
+    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+internal fun dispatchConnectedDeepLink(
+    action: DeepLinkAction,
+    store: PebbleStore,
+    router: PebbleRouter,
+) {
+    when (action) {
+        is DeepLinkAction.Interrupt -> {
+            store.scope.launch {
+                runCatching { store.interruptBot(action.botId) }
+            }
+        }
+        is DeepLinkAction.Bot -> {
+            if (action.panel == DeepLinkBotPanel.CHAT && store.bots.none { it.id == action.botId }) {
+                router.queueOpenBot(action.botId)
+            } else {
+                router.applyDeepLink(
+                    action = action,
+                    compact = router.isCompact,
+                    latestStageForBot = { botId ->
+                        store.bots.firstOrNull { it.id == botId }?.latestStage
+                    },
+                )
+            }
+        }
+        else -> {
+            router.applyDeepLink(
+                action = action,
+                compact = router.isCompact,
+                latestStageForBot = { botId ->
+                    store.bots.firstOrNull { it.id == botId }?.latestStage
+                },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun RootScaffold(
     store: PebbleStore,
@@ -338,6 +503,12 @@ fun RootScaffold(
         store.consumePendingStageOpen()
     }
 
+    LaunchedEffect(store.connState, store.bots, router.pendingBotId) {
+        if (store.connState == ConnState.CONNECTED) {
+            router.consumePendingBotIfAvailable(store.bots)
+        }
+    }
+
     LaunchedEffect(store.bots) {
         val sel = router.selectedBotId
         if (sel != null && store.bots.isNotEmpty() && store.bots.none { it.id == sel }) {
@@ -345,12 +516,21 @@ fun RootScaffold(
         }
     }
 
+    LaunchedEffect(store.isConnected, showGate, router.pendingDeepLink) {
+        if (!store.isConnected || showGate) return@LaunchedEffect
+        val pending = router.pendingDeepLink ?: return@LaunchedEffect
+        router.pendingDeepLink = null
+        dispatchConnectedDeepLink(pending, store, router)
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
+            .semantics { testTagsAsResourceId = true }
             .background(p.page),
     ) {
         val compact = maxWidth < 600.dp
+        SideEffect { router.isCompact = compact }
         val hasInspectorSpace = maxWidth >= 1000.dp
         val sidebarWidth = if (maxWidth >= 1000.dp) 280.dp else 260.dp
 

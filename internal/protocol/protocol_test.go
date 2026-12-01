@@ -9,6 +9,7 @@ import (
 )
 
 func TestNormalizeProtocolAndParseClientMeta(t *testing.T) {
+	t.Parallel()
 	if got := NormalizeProtocol(0); got != 1 {
 		t.Fatalf("NormalizeProtocol(0) = %d, want 1", got)
 	}
@@ -45,6 +46,7 @@ func TestNormalizeProtocolAndParseClientMeta(t *testing.T) {
 }
 
 func TestCapabilityNormalizationAndBuilders(t *testing.T) {
+	t.Parallel()
 	norm := NormalizeCapabilities([]string{" b ", "", "a", "b", "c"})
 	if !slices.Equal(norm, []string{"a", "b", "c"}) {
 		t.Fatalf("unexpected NormalizeCapabilities: %v", norm)
@@ -75,6 +77,7 @@ func TestCapabilityNormalizationAndBuilders(t *testing.T) {
 }
 
 func TestWriteErrorPayload(t *testing.T) {
+	t.Parallel()
 	wrapped := fmt.Errorf("outer: %w", &UpgradeError{
 		Code:               ErrCodeNodeUpgradeRequired,
 		Message:            "upgrade node",

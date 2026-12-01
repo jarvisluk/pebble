@@ -111,7 +111,7 @@ pebble/
 
 <p><b>MCP 工具集与角色策略：</b>默认（<code>PEBBLE_MCP_TOOLSET=core</code>）在 <code>tools/list</code> 中仅暴露上述 10 个核心运行时原语；设置 <code>PEBBLE_MCP_TOOLSET=full</code>（或 <code>pebble mcp --toolset full</code>）可展开全部 18 个工具（补充 <code>forget_memory</code>、<code>node_exec</code>、<code>node_file</code>、<code>task_spawn</code>、<code>task_status</code>、<code>task_read</code>、<code>task_send</code>、<code>task_cancel</code>，以及开启 <code>PEBBLE_COORDINATOR_CAN_APPROVE=1</code> 时的 <code>task_approve</code>）。在 <code>PEBBLE_MCP_ROLE=computer_use</code> 桌面执行角色下，MCP 与 CLI 均强制收敛为严格白名单（MCP 仅开放 <code>node_exec</code>、<code>node_file</code>、<code>request_takeover</code>；CLI 仅开放 <code>node exec</code>、<code>node file</code>、<code>desktop takeover</code>）。</p>
 
-<p><b>全量 <code>pebble</code> CLI 超集</b>（按参数、环境变量、<code>.pebble/context.json</code> 与兼容 MCP 配置自动识别当前 Bot 上下文，输出 JSON）：<code>pebble bot list|get|create|update|delete|message|send</code>、<code>pebble settings get|models|set</code>、<code>pebble session list|search|recall|rotate</code>、<code>pebble cache list|probe|cancel|delete</code>、<code>pebble memory search|list|get|save|forget|status|dream|reindex|import-magpie|embed</code>、<code>pebble stage open</code>、<code>pebble task list|get|spawn|read|send|cancel|approve|diff|rollback|land</code>、<code>pebble ripple start|list|status|add|post|read|model|land|retire|close</code>、<code>pebble routine list|upsert|delete|run</code>、<code>pebble node list|exec|file</code>、<code>pebble desktop focus|targets|task|takeover|setup|power</code>。</p>
+<p><b>全量 <code>pebble</code> CLI 超集</b>（按参数、环境变量、<code>.pebble/context.json</code> 与兼容 MCP 配置自动识别当前 Bot 上下文，输出 JSON）：<code>pebble bot list|get|create|update|delete|message|send</code>、<code>pebble settings get|models|set</code>、<code>pebble session list|search|recall|rotate</code>、<code>pebble cache list|probe|cancel|delete</code>、<code>pebble memory search|list|get|save|forget|status|dream|reindex|embed</code>、<code>pebble stage open</code>、<code>pebble task list|get|spawn|read|send|cancel|approve|diff|rollback|land</code>、<code>pebble ripple start|list|status|add|post|read|model|land|retire|close</code>、<code>pebble routine list|upsert|delete|run</code>、<code>pebble node list|exec|file</code>、<code>pebble desktop focus|targets|task|takeover|setup|power</code>。</p>
 
 <p>桌面与网页自动化直接复用 <code>agent-desktop</code> 与 <code>agent-browser</code> CLI（远端设备经 <code>pebble node exec</code> / <code>node_exec</code> 调用）：浏览器优先用 <code>agent-browser --auto-connect --pin-tab</code> 接管正在运行的 Chromium 标签页，连不上时按需回退到无头模式或 <code>--headed --profile ~/.pebble/browsers/&lt;bot-id&gt;</code>。</p>
 
@@ -286,7 +286,7 @@ macOS 桌面端采用「系统 `PATH` 优先、App 内置 `Contents/Resources/bi
 - `POST /api/bots/{id}/rotate`：立即或预约本轮结束后归档当前会话（支持 `handoffNote` / `defer`）
 - `GET  /api/sessions`、`GET /api/bots/{id}/sessions`：检索或列举历史与活跃会话（支持 `?query=&limit=`）
 - `GET  /api/sessions/{sessionId}`、`GET /api/bots/{id}/sessions/{sessionId}`：切片召回指定或 `previous` 会话内容
-- `GET  /api/memory`、`POST /api/memory`、`DELETE /api/memory/{id}`：可选 Magpie Memory 记忆透传管理（全局与单 Bot，未安装时自动降级）
+- `GET  /api/memory`、`POST /api/memory`、`GET/PATCH/DELETE /api/memory/{id}`、`GET/PUT /api/memory/index`、`GET /api/memory/status`：Pebble 原生 Markdown 长期记忆、混合检索、Dream 整理与本地/自定义向量管理（全局与单 Bot）
 - `GET  /api/settings`、`PUT /api/settings`：读取或更新默认执行后端、权限模式与默认模型
 - `GET  /api/models`：列出指定 `?harness=` 可选的原生模型列表
 - `POST /api/login`：用 `http.apiToken` 换取 `HttpOnly` 登录 Cookie（Web UI 使用）

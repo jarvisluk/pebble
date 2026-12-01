@@ -93,6 +93,7 @@ Unrelated project fact without bot tag.
 }
 
 func TestMagpieDetectImportAndCoexistenceSnapshot(t *testing.T) {
+	t.Parallel()
 	magpieDir := seedMockMagpieDir(t)
 	ms, _, wsDir := newTestStore(t, Config{
 		Coexistence:     CoexistenceAuto,
@@ -195,6 +196,9 @@ func TestMagpieDetectImportAndCoexistenceSnapshot(t *testing.T) {
 	if !strings.Contains(snapAuto, "save_memory") || !strings.Contains(snapAuto, "privateSessions=true") {
 		t.Fatalf("expected coexistence boundary directive in snapshot:\n%s", snapAuto)
 	}
+	if strings.Contains(strings.ToLower(snapAuto), "magpie") {
+		t.Fatalf("expected vendor-neutral boundary directive without magpie mention:\n%s", snapAuto)
+	}
 
 	// Deterministic check: calling twice with same inputs yields byte-for-byte identical snapshot.
 	snapAuto2, _ := ms.BuildSnapshot(ctx, SnapshotOpts{
@@ -202,6 +206,15 @@ func TestMagpieDetectImportAndCoexistenceSnapshot(t *testing.T) {
 	})
 	if snapAuto != snapAuto2 {
 		t.Fatal("expected BuildSnapshot output to be deterministic")
+	}
+
+	// Search hot path omits Magpie detection metadata.
+	listResp, err := ms.Search(ctx, SearchOpts{Scope: ScopeGlobal, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listResp.Magpie != nil {
+		t.Fatalf("expected Search() hot path to omit Magpie metadata, got %+v", listResp.Magpie)
 	}
 
 	// Under isolated coexistence (canonical mode shared with Web/Apple/Android/Hub),
@@ -224,7 +237,7 @@ func TestMagpieDetectImportAndCoexistenceSnapshot(t *testing.T) {
 	if !strings.Contains(snapIsolated, "Prefer short direct replies") {
 		t.Fatalf("expected imported global item under isolated mode:\n%s", snapIsolated)
 	}
-	if strings.Contains(snapIsolated, "treat ambient Magpie memory as read-only") {
+	if strings.Contains(snapIsolated, "treat external harness memory tools as read-only") {
 		t.Fatalf("unexpected auto coexistence directive under isolated mode:\n%s", snapIsolated)
 	}
 
@@ -241,6 +254,7 @@ func TestMagpieDetectImportAndCoexistenceSnapshot(t *testing.T) {
 }
 
 func TestDreamConsolidationGuardsCursorAndFlush(t *testing.T) {
+	t.Parallel()
 	ms, _, _ := newTestStore(t, Config{})
 	ctx := context.Background()
 	now := time.Date(2026, 11, 27, 23, 0, 0, 0, time.UTC)
@@ -363,6 +377,7 @@ func TestDreamConsolidationGuardsCursorAndFlush(t *testing.T) {
 }
 
 func TestDreamCrossBotAndCrossScopeIsolation(t *testing.T) {
+	t.Parallel()
 	ms, _, _ := newTestStore(t, Config{})
 	ctx := context.Background()
 	now := time.Date(2026, 11, 27, 23, 30, 0, 0, time.UTC)

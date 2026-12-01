@@ -18,6 +18,7 @@ import (
 )
 
 func TestDesktopTargetsMachinesControlAndGridWS(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServer(t, `{
 		"http":{"apiToken":"tok"},
 		"sync":{"priority":10,"peers":[{"id":"mac-mini","label":"Mac mini","url":"http://127.0.0.1:19999","priority":20}]},
@@ -102,6 +103,7 @@ func TestDesktopTargetsMachinesControlAndGridWS(t *testing.T) {
 }
 
 func TestClusterStatusReorderRemoveAndSyncConflicts(t *testing.T) {
+	t.Parallel()
 	srv, h := newTestServer(t, `{
 		"http":{"apiToken":"tok"},
 		"sync":{"priority":10,"peers":[{"id":"mac-mini","label":"Mac mini","url":"http://127.0.0.1:19999","priority":20}]},
@@ -178,6 +180,7 @@ func TestClusterStatusReorderRemoveAndSyncConflicts(t *testing.T) {
 }
 
 func TestDesktopViewerFocusAPI(t *testing.T) {
+	t.Parallel()
 	srv, _ := newTestServer(t, `{
 		"http":{"apiToken":"tok"},
 		"bots":[{"id":"alpha","name":"Alpha"},{"id":"beta","name":"Beta"}]

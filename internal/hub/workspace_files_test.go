@@ -81,6 +81,7 @@ func newWorkspaceTestHub(t *testing.T) (*Hub, string, string) {
 }
 
 func TestListWorkspaceFilesAndSandbox(t *testing.T) {
+	t.Parallel()
 	h, _, _ := newWorkspaceTestHub(t)
 
 	// Default listing hides dotfiles, .git, .env, and escaping symlinks.
@@ -144,6 +145,7 @@ func TestListWorkspaceFilesAndSandbox(t *testing.T) {
 }
 
 func TestReadWorkspaceFileAndOpenStage(t *testing.T) {
+	t.Parallel()
 	h, _, _ := newWorkspaceTestHub(t)
 
 	md, err := h.ReadWorkspaceFile("helper", "memory/notes.md", 0)
@@ -237,6 +239,7 @@ func TestReadWorkspaceFileAndOpenStage(t *testing.T) {
 }
 
 func TestOpenBotStageTask(t *testing.T) {
+	t.Parallel()
 	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)

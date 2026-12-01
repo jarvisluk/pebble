@@ -220,7 +220,7 @@ fun ContextSettingsTab(
             )
             sessionCtxTouched = false
             sync()
-            router.settingsDirty = false
+            router.updateSettingsDirty(SettingsTab.CONTEXT, false)
             onSaved(store.t("settingsSaved"))
             true
         } catch (e: Throwable) {
@@ -232,7 +232,7 @@ fun ContextSettingsTab(
     }
 
     LaunchedEffect(dirty) {
-        router.settingsDirty = dirty
+        router.updateSettingsDirty(SettingsTab.CONTEXT, dirty)
     }
 
     LaunchedEffect(store.settings) {
@@ -254,15 +254,17 @@ fun ContextSettingsTab(
     }
 
     DisposableEffect(Unit) {
-        router.settingsSaveAction = { saveAll() }
-        router.settingsDiscardAction = {
-            sessionCtxTouched = false
-            sync()
-        }
+        router.registerSettingsHandlers(
+            tab = SettingsTab.CONTEXT,
+            dirty = dirty,
+            save = { saveAll() },
+            discard = {
+                sessionCtxTouched = false
+                sync()
+            },
+        )
         onDispose {
-            router.settingsDirty = false
-            router.settingsSaveAction = null
-            router.settingsDiscardAction = null
+            router.clearSettingsHandlers(SettingsTab.CONTEXT)
         }
     }
 

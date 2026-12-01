@@ -31,8 +31,7 @@ type AgyHarness struct {
 	acpProbeMu   sync.Mutex
 	acpSupported map[string]bool
 
-	cmdMu       sync.Mutex
-	botCommands map[string][]SlashCommand
+	commands acpCommandCache
 }
 
 type agyProc struct {
@@ -76,7 +75,6 @@ func NewAgyHarness() *AgyHarness {
 	return &AgyHarness{
 		binary:       resolveAgyBin(),
 		acpSupported: make(map[string]bool),
-		botCommands:  make(map[string][]SlashCommand),
 	}
 }
 
@@ -140,15 +138,7 @@ func inferAgyProvider(model string) string {
 }
 
 func (h *AgyHarness) PermissionCapabilities() PermissionCapabilities {
-	return PermissionCapabilities{
-		Modes: []string{
-			config.PermissionModeAuto,
-			config.PermissionModeAsk,
-			config.PermissionModePlan,
-		},
-		InteractiveApproval: true,
-		SupportsAllowAlways: true,
-	}
+	return acpPermissionCapabilities()
 }
 
 func (h *AgyHarness) ListCommands(_ context.Context, bot config.BotConfig) ([]SlashCommand, error) {
@@ -168,9 +158,7 @@ func (h *AgyHarness) ListCommands(_ context.Context, bot config.BotConfig) ([]Sl
 		{Name: "help", Description: "Show available commands", Source: "harness"},
 	}
 
-	h.cmdMu.Lock()
-	cached := append([]SlashCommand(nil), h.botCommands[bot.ID]...)
-	h.cmdMu.Unlock()
+	cached := h.commands.get(bot.ID)
 
 	var local []SlashCommand
 	if bot.Workspace != "" {
@@ -193,37 +181,6 @@ func (h *AgyHarness) ListAgents(_ context.Context, bot config.BotConfig) ([]Agen
 		local = append(local, scanAgentsDir(filepath.Join(home, ".gemini", "config", "agents"))...)
 	}
 	return mergeAgents(local), nil
-}
-
-func (h *AgyHarness) captureAvailableCommands(botID string, raw []struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Input       *struct {
-		Hint string `json:"hint"`
-	} `json:"input"`
-}) {
-	if botID == "" {
-		return
-	}
-	list := make([]SlashCommand, 0, len(raw))
-	for _, c := range raw {
-		hint := ""
-		if c.Input != nil {
-			hint = c.Input.Hint
-		}
-		list = append(list, SlashCommand{
-			Name:         c.Name,
-			Description:  c.Description,
-			ArgumentHint: hint,
-			Source:       "harness",
-		})
-	}
-	h.cmdMu.Lock()
-	if h.botCommands == nil {
-		h.botCommands = make(map[string][]SlashCommand)
-	}
-	h.botCommands[botID] = list
-	h.cmdMu.Unlock()
 }
 
 // Models lists model slugs from `agy models` (cached on success).

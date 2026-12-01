@@ -9,6 +9,7 @@ import (
 )
 
 func TestInstallWhitelistValidation(t *testing.T) {
+	t.Parallel()
 	if _, err := StartInstall("unknown-agent"); err == nil {
 		t.Fatal("expected error for unsupported install target")
 	}
@@ -18,21 +19,40 @@ func TestInstallWhitelistValidation(t *testing.T) {
 }
 
 func TestStartLoginExtractsURLAndVerifiesAuth(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("OPENAI_API_KEY", "")
+
 	origLookPath := lookPathFunc
 	origOpen := openBrowserFunc
 	origAuthCheck := runAuthCheckFunc
 	t.Cleanup(func() {
+		key := taskKey("codex", "login")
+		setupMu.Lock()
+		ent := setupTasks[key]
+		var (
+			cancel context.CancelFunc
+			done   <-chan struct{}
+		)
+		if ent != nil {
+			cancel = ent.cancel
+			done = ent.done
+		}
+		setupMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			<-done
+		}
+
+		setupMu.Lock()
+		delete(setupTasks, key)
+		setupMu.Unlock()
 		lookPathFunc = origLookPath
 		openBrowserFunc = origOpen
 		runAuthCheckFunc = origAuthCheck
-		setupMu.Lock()
-		delete(setupTasks, taskKey("codex", "login"))
-		setupMu.Unlock()
 	})
-
-	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
-	t.Setenv("OPENAI_API_KEY", "")
 
 	binDir := filepath.Join(fakeHome, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -57,9 +77,12 @@ sleep 5
 		return 1, "not logged in", os.ErrNotExist
 	}
 
-	var openedURL string
+	openedCh := make(chan string, 1)
 	openBrowserFunc = func(u string) error {
-		openedURL = u
+		select {
+		case openedCh <- u:
+		default:
+		}
 		return nil
 	}
 
@@ -71,15 +94,14 @@ sleep 5
 		t.Fatalf("initial state = %q, want running", task.State)
 	}
 
-	// Wait for URL extraction.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		st := GetLoginStatus(context.Background(), "codex")
-		if st.LoginURL != "" {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+	// Wait deterministically for URL extraction and browser-open callback.
+	var openedURL string
+	select {
+	case openedURL = <-openedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for openBrowserFunc")
 	}
+
 	st := GetLoginStatus(context.Background(), "codex")
 	if st.LoginURL != "https://auth.openai.com/device?code=XYZ" {
 		t.Fatalf("LoginURL = %q", st.LoginURL)

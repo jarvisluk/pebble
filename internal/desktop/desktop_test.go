@@ -12,6 +12,7 @@ import (
 )
 
 func TestCoordinatorTakeover(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var takeovers []TakeoverRequest
 	var states []ScreenState
@@ -107,6 +108,7 @@ func TestCoordinatorTakeover(t *testing.T) {
 }
 
 func TestToBotHostEvents(t *testing.T) {
+	t.Parallel()
 	x, y := 120.5, 240.5
 	evs, ok := toBotHostEvents(UnifiedInput{Kind: "click", X: &x, Y: &y})
 	if !ok || len(evs) != 2 || evs[0]["type"] != "down" || evs[1]["type"] != "up" {
@@ -119,6 +121,7 @@ func TestToBotHostEvents(t *testing.T) {
 }
 
 func TestEngineScreenRecordingDeniedCache(t *testing.T) {
+	t.Parallel()
 	eng := NewEngine()
 	eng.recordScreenRecording("denied")
 	eng.permMu.Lock()
@@ -138,6 +141,7 @@ func TestEngineScreenRecordingDeniedCache(t *testing.T) {
 }
 
 func TestClassifyScreencaptureError(t *testing.T) {
+	t.Parallel()
 	err := classifyScreencaptureError("could not create image from display")
 	if !errors.Is(err, ErrScreenRecordingDenied) {
 		t.Fatalf("expected errors.Is(ErrScreenRecordingDenied), got %v", err)
@@ -185,6 +189,7 @@ func TestEngineIsScreenRecordingDeniedNativeFallback(t *testing.T) {
 }
 
 func TestIsScreenRecordingDeniedError(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		err  error

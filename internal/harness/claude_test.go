@@ -12,6 +12,8 @@ import (
 )
 
 func TestClaudePermissionModesAndControlRequests(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -176,6 +178,8 @@ done
 }
 
 func TestClaudeInterruptCancelsPendingApproval(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	_ = os.MkdirAll(ws, 0o755)
@@ -192,7 +196,7 @@ done
 	h := &ClaudeHarness{binary: fakeClaude, cmdCache: make(map[string][]SlashCommand)}
 	defer h.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	unblocked := make(chan struct{})
 	permStarted := make(chan struct{})

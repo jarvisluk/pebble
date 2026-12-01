@@ -1,0 +1,217 @@
+package ai.pebble.android.ui.nav
+
+import ai.pebble.android.ui.settings.SettingsTab
+import java.io.ByteArrayOutputStream
+import java.util.Locale
+
+enum class DeepLinkBotPanel {
+    CHAT,
+    DETAIL,
+    INFO,
+    FILES,
+    STAGE,
+}
+
+sealed interface DeepLinkAction {
+    data class Connect(
+        val link: String,
+        val token: String = "",
+        val botId: String? = null,
+    ) : DeepLinkAction
+
+    data class Bot(
+        val botId: String,
+        val panel: DeepLinkBotPanel = DeepLinkBotPanel.CHAT,
+    ) : DeepLinkAction
+
+    data class Settings(
+        val tab: SettingsTab? = null,
+    ) : DeepLinkAction
+
+    data object CloseSettings : DeepLinkAction
+
+    data object CreateBot : DeepLinkAction
+
+    data class Desktop(
+        val target: String = "local",
+        val botId: String? = null,
+    ) : DeepLinkAction
+
+    data class Interrupt(
+        val botId: String,
+    ) : DeepLinkAction
+
+    data object Appearance : DeepLinkAction
+}
+
+data class DeepLinkRoute(
+    val action: DeepLinkAction,
+    val theme: String? = null,
+    val lang: String? = null,
+) {
+    companion object {
+        private val SUPPORTED_SCHEMES = setOf("pebble", "bothub")
+
+        fun parse(raw: String?): DeepLinkRoute? {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+
+            val schemeSep = trimmed.indexOf("://")
+            if (schemeSep <= 0) return null
+            val scheme = trimmed.substring(0, schemeSep).lowercase(Locale.ROOT)
+            if (scheme !in SUPPORTED_SCHEMES) return null
+
+            val afterScheme = trimmed.substring(schemeSep + 3)
+            val hashIdx = afterScheme.indexOf('#')
+            val withoutFragment = if (hashIdx >= 0) afterScheme.substring(0, hashIdx) else afterScheme
+
+            val queryIdx = withoutFragment.indexOf('?')
+            val authorityAndPath = if (queryIdx >= 0) withoutFragment.substring(0, queryIdx) else withoutFragment
+            val rawQuery = if (queryIdx >= 0) withoutFragment.substring(queryIdx + 1) else ""
+
+            val slashIdx = authorityAndPath.indexOf('/')
+            val rawHost = if (slashIdx >= 0) authorityAndPath.substring(0, slashIdx) else authorityAndPath
+            val rawPath = if (slashIdx >= 0) authorityAndPath.substring(slashIdx + 1) else ""
+
+            val host = percentDecode(rawHost).trim().lowercase(Locale.ROOT)
+            if (host.isEmpty()) return null
+
+            val pathSegments = rawPath
+                .split('/')
+                .filter { it.isNotEmpty() }
+                .map { percentDecode(it) }
+
+            val query = parseQuery(rawQuery)
+            val theme = parseTheme(query["theme"])
+            val lang = parseLang(query["lang"])
+
+            val action: DeepLinkAction = when (host) {
+                "connect" -> {
+                    val link = query["link"]?.trim().orEmpty()
+                    if (link.isEmpty()) return null
+                    val token = query["token"]?.trim().orEmpty()
+                    val botId = query["bot"]?.trim()?.takeIf { it.isNotEmpty() }
+                    DeepLinkAction.Connect(link = link, token = token, botId = botId)
+                }
+                "bot" -> {
+                    val botId = pathSegments.firstOrNull()?.trim().orEmpty()
+                    if (botId.isEmpty()) return null
+                    val panel = parseBotPanel(query["panel"])
+                    DeepLinkAction.Bot(botId = botId, panel = panel)
+                }
+                "settings" -> {
+                    when (pathSegments.size) {
+                        0 -> DeepLinkAction.Settings(tab = null)
+                        1 -> {
+                            val tab = parseSettingsTab(pathSegments[0]) ?: return null
+                            DeepLinkAction.Settings(tab = tab)
+                        }
+                        else -> return null
+                    }
+                }
+                "close-settings" -> DeepLinkAction.CloseSettings
+                "create-bot" -> DeepLinkAction.CreateBot
+                "desktop" -> {
+                    val target = query["target"]?.trim().orEmpty().ifEmpty { "local" }
+                    val botId = query["bot"]?.trim()?.takeIf { it.isNotEmpty() }
+                    DeepLinkAction.Desktop(target = target, botId = botId)
+                }
+                "interrupt" -> {
+                    val botId = pathSegments.firstOrNull()?.trim().orEmpty()
+                    if (botId.isEmpty()) return null
+                    DeepLinkAction.Interrupt(botId = botId)
+                }
+                "appearance" -> DeepLinkAction.Appearance
+                else -> return null
+            }
+
+            return DeepLinkRoute(
+                action = action,
+                theme = theme,
+                lang = lang,
+            )
+        }
+
+        internal fun parseQuery(rawQuery: String): Map<String, String> {
+            if (rawQuery.isEmpty()) return emptyMap()
+            val out = LinkedHashMap<String, String>()
+            for (part in rawQuery.split('&')) {
+                if (part.isEmpty()) continue
+                val eq = part.indexOf('=')
+                val keyRaw = if (eq >= 0) part.substring(0, eq) else part
+                val valRaw = if (eq >= 0) part.substring(eq + 1) else ""
+                val key = percentDecode(keyRaw).trim().lowercase(Locale.ROOT)
+                if (key.isEmpty()) continue
+                out[key] = percentDecode(valRaw)
+            }
+            return out
+        }
+
+        internal fun parseTheme(raw: String?): String? = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "dark" -> "dark"
+            "light" -> "light"
+            "system" -> "system"
+            else -> null
+        }
+
+        internal fun parseLang(raw: String?): String? = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "zh-cn", "zh_cn", "zh" -> "zh-CN"
+            "en" -> "en"
+            "system" -> "system"
+            else -> null
+        }
+
+        internal fun parseBotPanel(raw: String?): DeepLinkBotPanel = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "detail" -> DeepLinkBotPanel.DETAIL
+            "info" -> DeepLinkBotPanel.INFO
+            "files" -> DeepLinkBotPanel.FILES
+            "stage" -> DeepLinkBotPanel.STAGE
+            else -> DeepLinkBotPanel.CHAT
+        }
+
+        internal fun parseSettingsTab(raw: String?): SettingsTab? = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "general" -> SettingsTab.GENERAL
+            "models" -> SettingsTab.MODELS
+            "context" -> SettingsTab.CONTEXT
+            "memory" -> SettingsTab.MEMORY
+            "desktop" -> SettingsTab.DESKTOP
+            "remote" -> SettingsTab.REMOTE
+            else -> null
+        }
+
+        internal fun percentDecode(input: String): String {
+            if (!input.contains('%')) return input
+            val out = ByteArrayOutputStream(input.length)
+            var i = 0
+            while (i < input.length) {
+                val ch = input[i]
+                if (ch == '%' && i + 2 < input.length) {
+                    val hi = hexDigit(input[i + 1])
+                    val lo = hexDigit(input[i + 2])
+                    if (hi >= 0 && lo >= 0) {
+                        out.write((hi shl 4) or lo)
+                        i += 3
+                        continue
+                    }
+                }
+                if (ch.code < 0x80) {
+                    out.write(ch.code)
+                    i += 1
+                } else {
+                    val cp = Character.codePointAt(input, i)
+                    val count = Character.charCount(cp)
+                    out.write(input.substring(i, i + count).toByteArray(Charsets.UTF_8))
+                    i += count
+                }
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+
+        private fun hexDigit(ch: Char): Int = when (ch) {
+            in '0'..'9' -> ch - '0'
+            in 'a'..'f' -> ch - 'a' + 10
+            in 'A'..'F' -> ch - 'A' + 10
+            else -> -1
+        }
+    }
+}

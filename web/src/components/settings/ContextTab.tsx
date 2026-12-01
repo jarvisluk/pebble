@@ -327,7 +327,9 @@ export const ContextTab: React.FC<ContextTabProps> = ({
         const rawRecent = scRecentMessages.trim();
         const parsedRecent = rawRecent === '' ? DEFAULT_RECENT_MESSAGES : parseStrictInt(rawRecent);
         if (!Number.isFinite(parsedRecent) || parsedRecent < 0 || parsedRecent > 100) {
-          setErr(t('sessionContextRecentRangeErr'));
+          const msg = t('sessionContextRecentRangeErr');
+          setErr(msg);
+          onToast(msg);
           return false;
         }
         const rawWindow = scContextWindowTokens.trim();
@@ -338,7 +340,9 @@ export const ContextTab: React.FC<ContextTabProps> = ({
           parsedWindow < MIN_CONTEXT_WINDOW_TOKENS ||
           parsedWindow > MAX_CONTEXT_WINDOW_TOKENS
         ) {
-          setErr(t('ctxWindowRangeErr'));
+          const msg = t('ctxWindowRangeErr');
+          setErr(msg);
+          onToast(msg);
           return false;
         }
         const rawThreshold = scAutoCompactThresholdPct.trim();
@@ -349,7 +353,9 @@ export const ContextTab: React.FC<ContextTabProps> = ({
           parsedThreshold < MIN_AUTO_COMPACT_THRESHOLD_PCT ||
           parsedThreshold > MAX_AUTO_COMPACT_THRESHOLD_PCT
         ) {
-          setErr(t('ctxAutoCompactThresholdRangeErr'));
+          const msg = t('ctxAutoCompactThresholdRangeErr');
+          setErr(msg);
+          onToast(msg);
           return false;
         }
         const parsedMinTok = Number.parseInt(scMinRotateTokens.trim(), 10);
@@ -392,7 +398,10 @@ export const ContextTab: React.FC<ContextTabProps> = ({
       onToast(t('saved'));
       return true;
     } catch (e) {
-      if (e instanceof Error && e.message !== 'unauthorized') setErr(e.message);
+      if (e instanceof Error && e.message !== 'unauthorized') {
+        setErr(e.message);
+        onToast(e.message);
+      }
       return false;
     } finally {
       onSavingChange(false);

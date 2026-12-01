@@ -3,6 +3,7 @@ package cachewindow
 import "testing"
 
 func TestNormalizeTargetAndProfileKey(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name            string
 		harness         string
@@ -215,6 +216,7 @@ func TestNormalizeTargetAndProfileKey(t *testing.T) {
 }
 
 func TestProfileKeySanitizesDoubleColon(t *testing.T) {
+	t.Parallel()
 	got := ProfileKey("PI", "custom::proxy", "model::v1")
 	want := "pi::custom:proxy::model:v1"
 	if got != want {

@@ -199,6 +199,7 @@ func TestSetDefaultModelsBroadcastsPreviewAndValidation(t *testing.T) {
 }
 
 func TestModelsQueriesHarnessDirectly(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, _ := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	msgStore, _ := state.NewMessageStore(filepath.Join(tmp, "messages"))

@@ -148,13 +148,21 @@ export function useHubData(opts: UseHubDataOpts) {
     setServerInfo(data.server ?? null);
     const list = data.bots || [];
     setBots(list);
+    let requestedBot: string | null = null;
+    try {
+      requestedBot = new URLSearchParams(window.location.search).get('bot')?.trim() || null;
+    } catch {}
     let saved: string | null = null;
     try {
       saved = localStorage.getItem('bothub.active');
     } catch {}
     let nextActive = activeBotIdRef.current;
     if (!list.some((b) => b.id === nextActive)) {
-      nextActive = list.some((b) => b.id === saved) ? saved : list[0]?.id || null;
+      if (requestedBot && list.some((b) => b.id === requestedBot)) {
+        nextActive = requestedBot;
+      } else {
+        nextActive = list.some((b) => b.id === saved) ? saved : list[0]?.id || null;
+      }
       setActiveBotId(nextActive);
     }
     if (nextActive) {

@@ -104,7 +104,7 @@ extension HubStore {
                      onUnauthorized: { [weak self] in
                          guard let self else { return }
                          #if os(macOS)
-                         if self.managedMode {
+                         if self.managedMode && DesktopHostManager.shared.ready {
                              Task { @MainActor [weak self] in
                                  guard let self, self.managedMode, self.baseURL == url else { return }
                                  await DesktopHostManager.shared.refreshStatus()

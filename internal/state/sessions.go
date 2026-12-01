@@ -89,7 +89,6 @@ func (s *Store) EnsureActiveSession(botID, harness, model string) (SessionRecord
 				_, _ = tx.Exec(`UPDATE sessions SET harness = ?, model = ? WHERE id = ?`, nextHarness, nextModel, existing.ID)
 				existing.Harness = nextHarness
 				existing.Model = nextModel
-				existing.MagpieSession = MagpieSessionFor(existing.Harness, existing.RuntimeSessionID)
 			}
 			if err := tx.Commit(); err != nil {
 				return SessionRecord{}, err
@@ -182,7 +181,6 @@ func (s *Store) RecordTurn(botID, runtimeSessionID string, costUSD float64) (Ses
 			existing.LastCacheTouchAt = now
 			existing.TurnCount = nextTurns
 			existing.TotalCostUSD = nextCost
-			existing.MagpieSession = MagpieSessionFor(existing.Harness, nextRuntime)
 			return existing, nil
 		}
 		// Runtime session ID changed under our feet: archive old as superseded.
@@ -321,7 +319,6 @@ func (s *Store) RecordTurnDetail(sessionID string, upd TurnRecordUpdate) (Sessio
 	existing.LastCacheWriteTokens = nextCacheWrite
 	existing.LastContextTokens = nextContext
 	existing.LastCacheTouchAt = nextCacheTouchAt
-	existing.MagpieSession = MagpieSessionFor(nextHarness, nextRuntime)
 	return existing, nil
 }
 

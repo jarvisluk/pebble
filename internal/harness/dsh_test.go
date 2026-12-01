@@ -12,6 +12,8 @@ import (
 )
 
 func TestDshDrainsFinalTextChunksToOnText(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	fakeDsh := filepath.Join(tmp, "dsh")
 	script := `#!/bin/sh
@@ -61,6 +63,8 @@ done
 
 
 func TestDshConcurrentApprovalDoesNotBlockReadLoop(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	fakeDsh := filepath.Join(tmp, "dsh")
 	script := `#!/bin/sh

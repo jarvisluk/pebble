@@ -91,6 +91,7 @@ struct MessageBubble: View {
             .padding(.horizontal, hPad).padding(.vertical, vPad)
             .background(inSidebar ? p.s1 : p.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
             .padding(.trailing, inSidebar ? 8 : 24)
+            .accessibilityIdentifier("chat.message.assistant")
         case "agent_reply":
             AgentReplyBubble(
                 msg: msg,
@@ -98,6 +99,7 @@ struct MessageBubble: View {
                 inSidebar: inSidebar,
                 onPreviewMedia: onPreviewMedia
             )
+            .accessibilityIdentifier("chat.message.agent_reply")
         case "bot_out", "bot_in":
             let isOut = msg.role == "bot_out"
             let rawPeer = (isOut ? msg.to : msg.from) ?? ""

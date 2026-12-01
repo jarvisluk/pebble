@@ -241,6 +241,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         <textarea
           ref={inputRef}
           id={inDesktopSidebar ? undefined : 'input'}
+          data-testid={inDesktopSidebar ? undefined : 'chat.composer.input'}
           rows={1}
           placeholder={placeholder ?? (activeBot ? t('msgBotPh', { name: activeBot.name }) : t('msgPh'))}
           value={draft}
@@ -338,6 +339,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               <button
                 ref={modelBtnRef}
                 id={inDesktopSidebar ? undefined : 'composerModelBtn'}
+                data-testid="chat.composer.modelTrigger"
                 type="button"
                 className={`composer-model-btn${settingsOpen ? ' open' : ''}`}
                 aria-label={t('chatSettings')}
@@ -377,6 +379,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
             <button
               id={inDesktopSidebar ? undefined : 'sendBtn'}
+              data-testid={inDesktopSidebar ? undefined : 'chat.composer.send'}
               type="button"
               className={`send${stopMode ? ' stop' : ''}`}
               disabled={!canSend}

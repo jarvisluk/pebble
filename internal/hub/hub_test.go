@@ -20,6 +20,8 @@ type fakeHarness struct {
 	overlapFound  atomic.Bool
 	maxConcurrent atomic.Int32
 	currentGlobal atomic.Int32
+	overlapDone   chan struct{}
+	overlapOnce   sync.Once
 }
 
 func (f *fakeHarness) Kind() string { return "fake" }
@@ -45,6 +47,17 @@ func (f *fakeHarness) RunTurn(_ context.Context, opts harness.RunOptions) (*harn
 	}
 	defer f.currentGlobal.Add(-1)
 
+	if f.overlapDone != nil {
+		if cur >= 2 {
+			f.overlapOnce.Do(func() { close(f.overlapDone) })
+		} else {
+			select {
+			case <-f.overlapDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+
 	time.Sleep(f.delay)
 
 	sid := opts.SessionID
@@ -61,6 +74,7 @@ func (f *fakeHarness) RunTurn(_ context.Context, opts harness.RunOptions) (*harn
 }
 
 func TestHubSerializationConcurrencyCollabAndCreate(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {
@@ -71,7 +85,7 @@ func TestHubSerializationConcurrencyCollabAndCreate(t *testing.T) {
 		t.Fatalf("new message store: %v", err)
 	}
 
-	fake := &fakeHarness{delay: 40 * time.Millisecond}
+	fake := &fakeHarness{delay: 10 * time.Millisecond, overlapDone: make(chan struct{})}
 	reg := harness.NewRegistry()
 	reg.Register(fake)
 
@@ -200,6 +214,7 @@ func (f *failOnceHarness) RunTurn(_ context.Context, opts harness.RunOptions) (*
 }
 
 func TestFailedTurnKeepsSession(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, _ := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	msgStore, _ := state.NewMessageStore(filepath.Join(tmp, "messages"))
@@ -227,6 +242,7 @@ func TestFailedTurnKeepsSession(t *testing.T) {
 }
 
 func TestRunTurnInjectsPebbleEnvAndMCP(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {

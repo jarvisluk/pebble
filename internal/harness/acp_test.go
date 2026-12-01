@@ -89,6 +89,8 @@ func TestACPHarnessRunTurn(t *testing.T) {
 }
 
 func TestACPHarnessPassesMCPAndIsolatesEphemeral(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "acp.log")
 	script := filepath.Join(dir, "mock-acp")
@@ -206,6 +208,8 @@ func TestACPHarnessListCommandsAndAgents(t *testing.T) {
 
 
 func TestACPPermissionModesAndCancellation(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "acp-perm.log")
 	script := filepath.Join(dir, "mock-acp")
@@ -326,6 +330,8 @@ done
 }
 
 func TestACPUsageUpdateParsing(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	script := filepath.Join(dir, "mock-acp-usage")
 	body := `#!/bin/sh
@@ -365,6 +371,71 @@ done
 	}
 	if got := res.Usage.ContextTokens(); got != 184000 {
 		t.Fatalf("ContextTokens() = %d, want 184000 (preferring usage_update.used over cumulative inputTokens)", got)
+	}
+}
+
+func TestACPProtocolPrimitives(t *testing.T) {
+	if (rpcMessage{Method: "session/update"}).isRequest() {
+		t.Fatal("notification without id must not be a request")
+	}
+	if (rpcMessage{Method: "session/update", ID: json.RawMessage(`null`)}).isRequest() {
+		t.Fatal("notification with null id must not be a request")
+	}
+	if !(rpcMessage{Method: "session/request_permission", ID: json.RawMessage(`"req-1"`)}).isRequest() {
+		t.Fatal("server request with string id must be recognized")
+	}
+
+	if got := extractACPChunkText(json.RawMessage(`{"type":"text","text":"hello"}`)); got != "hello" {
+		t.Fatalf("single text chunk = %q, want hello", got)
+	}
+	if got := extractACPChunkText(json.RawMessage(`{"type":"resource","text":"ignore"}`)); got != "" {
+		t.Fatalf("non-text block = %q, want empty", got)
+	}
+	if got := extractACPChunkText(json.RawMessage(`[{"type":"text","text":"a"},{"type":"image","data":"x"},{"text":"b"}]`)); got != "ab" {
+		t.Fatalf("array text chunks = %q, want ab", got)
+	}
+
+	pr := parseACPPromptResult(json.RawMessage(`{"stopReason":"end_turn","usage":{"totalTokens":1200,"inputTokens":1000,"outputTokens":200,"cachedReadTokens":800,"cacheCreationTokens":100}}`))
+	usage := pr.toUsage(500, 200000, true)
+	if usage.InputTokens != 1000 || usage.OutputTokens != 200 || usage.CacheReadTokens != 800 || usage.CacheWriteTokens != 100 {
+		t.Fatalf("unexpected parsed usage: %+v", usage)
+	}
+	if !usage.InputIncludesCache || !usage.AggregatedOnly || usage.ContextUsedTokens != 500 || usage.ContextWindowTokens != 200000 {
+		t.Fatalf("unexpected usage flags/context: %+v", usage)
+	}
+
+	var cache acpCommandCache
+	cache.captureNotification("b1", rpcMessage{
+		Method: "session/update",
+		Params: json.RawMessage(`{"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"check","description":"Run checks","input":{"hint":"<pkg>"}}]}}`),
+	})
+	cmds := cache.get("b1")
+	if len(cmds) != 1 || cmds[0].Name != "check" || cmds[0].ArgumentHint != "<pkg>" {
+		t.Fatalf("unexpected cached commands: %+v", cmds)
+	}
+	cmds[0].Name = "mutated"
+	if got := cache.get("b1"); got[0].Name != "check" {
+		t.Fatalf("acpCommandCache.get did not return defensive copy: %+v", got)
+	}
+
+	var st acpTurnState
+	entered := make(chan struct{})
+	done := make(chan PermissionResponse, 1)
+	st.setTurn(context.Background(), RunOptions{
+		Bot: config.BotConfig{ID: "b1", PermissionMode: config.PermissionModeAsk},
+		OnPermission: func(ctx context.Context, _ PermissionRequest) (PermissionResponse, error) {
+			close(entered)
+			<-ctx.Done()
+			return PermissionResponse{Decision: "cancelled"}, ctx.Err()
+		},
+	})
+	go func() {
+		done <- st.resolvePermission("req-1", PermissionRequest{ToolName: "Bash"})
+	}()
+	<-entered
+	st.clearTurn()
+	if resp := <-done; resp.Decision != "cancelled" {
+		t.Fatalf("expected cancelled after clearTurn, got %+v", resp)
 	}
 }
 

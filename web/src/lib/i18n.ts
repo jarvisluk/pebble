@@ -1,6 +1,6 @@
 import type { LangPref, ResolvedLang } from '../types';
-import { en } from './i18n/en';
-import { zhCN } from './i18n/zh-CN';
+import { en } from './i18n/en.ts';
+import { zhCN } from './i18n/zh-CN.ts';
 
 export const I18N: Record<ResolvedLang, Record<string, string>> = {
   'zh-CN': zhCN,

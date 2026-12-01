@@ -10,6 +10,16 @@ import (
 	"bot-hub/internal/config"
 )
 
+// shellTestSem bounds concurrent #!/bin/sh mock harness tests so parallel runs
+// speed up internal/harness without saturating macOS exec/syspolicyd across sibling packages.
+var shellTestSem = make(chan struct{}, 4)
+
+func acquireShellSlot(t *testing.T) {
+	t.Helper()
+	shellTestSem <- struct{}{}
+	t.Cleanup(func() { <-shellTestSem })
+}
+
 func TestScanSkillDirsFollowsSymlinksAndSharedSkills(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -38,6 +48,7 @@ func TestScanSkillDirsFollowsSymlinksAndSharedSkills(t *testing.T) {
 }
 
 func TestScanAgentsDirMarkdownAndTOML(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "Explore.md"), []byte("---\nname: Explore\ndescription: 代码检索\n---\nbody\n"), 0o644); err != nil {
 		t.Fatal(err)

@@ -205,6 +205,8 @@ func TestRemoteBotTaskLifecycleApprovalsFollowUpAndCancel(t *testing.T) {
 		info, ok := h.Nodes().Get("mac-studio")
 		return ok && info.Connected && info.Transport == "ws"
 	}, "mac-studio ws connected")
+	// Let the initial WS connect's asynchronous onNodeReconnect settle before spawning tasks.
+	time.Sleep(25 * time.Millisecond)
 
 	// 3. Spawn remote task with WorkspaceID + Delivery="wake".
 	tk, err := h.SpawnTask(context.Background(), TaskSpawnRequest{
@@ -224,7 +226,8 @@ func TestRemoteBotTaskLifecycleApprovalsFollowUpAndCancel(t *testing.T) {
 	var pq PendingQuestion
 	waitForHubCondition(t, 5*time.Second, func() bool {
 		qs := h.ListQuestions("ops")
-		if len(qs) == 1 {
+		cur, _ := h.GetTask(tk.ID)
+		if len(qs) == 1 && cur != nil && cur.Status == state.TaskStatusWaitingQuestion {
 			pq = qs[0]
 			return true
 		}
@@ -244,7 +247,8 @@ func TestRemoteBotTaskLifecycleApprovalsFollowUpAndCancel(t *testing.T) {
 	var pa PendingApproval
 	waitForHubCondition(t, 5*time.Second, func() bool {
 		aprs := h.ListApprovals("ops")
-		if len(aprs) == 1 {
+		cur, _ := h.GetTask(tk.ID)
+		if len(aprs) == 1 && cur != nil && cur.Status == state.TaskStatusWaitingApproval {
 			pa = aprs[0]
 			return true
 		}
@@ -490,6 +494,7 @@ func initTestGitRepo(t *testing.T) string {
 }
 
 func TestBotTaskWorktreeIsolationCheckpointDiffAndRollback(t *testing.T) {
+	t.Parallel()
 	repo := initTestGitRepo(t)
 	origHead, err := runGit(context.Background(), repo, nil, "rev-parse", "HEAD")
 	if err != nil {
