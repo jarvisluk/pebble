@@ -497,6 +497,54 @@ enum DeepLinkRouteTests {
             }
         }
 
+        // MARK: - Cold-Launch Push Buffer, Buffered Interrupt & macOS Sheet Alert Host Tests
+
+        var pushBuf = DeepLinkBuffer()
+        var deliveredURLs: [URL] = []
+        let coldURL = URL(string: "pebble://bot/assistant?panel=stage")!
+        let liveURL = URL(string: "pebble://interrupt/coder")!
+        pushBuf.deliver(coldURL)
+        expectEqual(pushBuf.pendingURL, coldURL, "cold-launch push url buffered when handler is nil")
+        pushBuf.registerHandler { deliveredURLs.append($0) }
+        expectNil(pushBuf.pendingURL, "buffered push url cleared after handler registration")
+        expectEqual(deliveredURLs, [coldURL], "buffered push url replayed on handler registration")
+        pushBuf.deliver(liveURL)
+        expectEqual(deliveredURLs, [coldURL, liveURL], "subsequent push urls delivered immediately")
+        pushBuf.registerHandler { deliveredURLs.append($0) }
+        expectEqual(deliveredURLs.count, 2, "re-registering handler does not double-replay")
+
+        if let interruptRoute = DeepLinkRoute.parse("pebble://interrupt/assistant?theme=dark&lang=zh-CN") {
+            expectEqual(
+                DeepLinkRoute.pendingInterrupt(from: interruptRoute),
+                PendingDeepLinkInterrupt(botId: "assistant", theme: "dark", lang: "zh-CN"),
+                "buffered cold-launch interrupt converts to confirmation payload preserving theme/lang"
+            )
+        }
+        if let botRoute = DeepLinkRoute.parse("pebble://bot/assistant") {
+            expectNil(DeepLinkRoute.pendingInterrupt(from: botRoute), "non-interrupt route returns nil pendingInterrupt")
+        }
+
+        expectEqual(
+            DeepLinkRoute.shouldPresentConfirmationOnSheet(macStage: true, hasDesktop: true),
+            true,
+            "macOS SheetHost must stay active for confirmation alerts when inline Stage is open"
+        )
+        expectEqual(
+            DeepLinkRoute.shouldPresentConfirmationOnSheet(macStage: true, hasDesktop: false),
+            true,
+            "macOS SheetHost stays active when Stage is closed"
+        )
+        expectEqual(
+            DeepLinkRoute.shouldPresentConfirmationOnSheet(macStage: false, hasDesktop: true),
+            false,
+            "iOS SheetHost yields alert hosting to fullScreenCover desktop when desktop is open"
+        )
+        expectEqual(
+            DeepLinkRoute.shouldPresentConfirmationOnSheet(macStage: false, hasDesktop: false),
+            true,
+            "iOS SheetHost hosts confirmation alerts when desktop cover is closed"
+        )
+
         if failed > 0 {
             fputs("DeepLinkRouteTests: \(passed) passed, \(failed) failed\n", stderr)
             exit(1)

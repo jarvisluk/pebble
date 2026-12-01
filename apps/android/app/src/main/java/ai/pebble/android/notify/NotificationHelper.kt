@@ -172,6 +172,24 @@ object NotificationHelper {
         NotificationManagerCompat.from(context).cancel(approvalNotificationId(id))
     }
 
+    fun cancelAllActiveNotifications(
+        context: Context,
+        botIds: Collection<String>,
+        takeoverIds: Collection<String>,
+        approvalIds: Collection<String>,
+    ) {
+        val mgr = NotificationManagerCompat.from(context)
+        for (botId in botIds) {
+            runCatching { mgr.cancel(botNotificationId(botId)) }
+        }
+        for (id in takeoverIds) {
+            runCatching { mgr.cancel(takeoverNotificationId(id)) }
+        }
+        for (id in approvalIds) {
+            runCatching { mgr.cancel(approvalNotificationId(id)) }
+        }
+    }
+
     private fun interruptBotPendingIntent(context: Context, botId: String, reqCode: Int): PendingIntent {
         val intent = Intent(context, BotNotificationActionReceiver::class.java).apply {
             action = BotNotificationActionReceiver.ACTION_INTERRUPT_BOT
@@ -213,7 +231,7 @@ class BotNotificationActionReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         app.store.scope.launch {
             try {
-                runCatching { app.store.interruptBot(botId) }
+                app.store.interruptBotWhenReady(botId, timeoutMs = 8_000L)
             } finally {
                 pendingResult.finish()
             }

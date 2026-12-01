@@ -80,15 +80,18 @@ struct H264DisplayView: UIViewRepresentable {
 #elseif os(macOS)
 final class SampleBufferCanvasNSView: NSView {
     let displayLayer = AVSampleBufferDisplayLayer()
-    var mapPoint: ((CGPoint, CGSize) -> CGPoint?)?
+    var mapPoint: ((CGPoint, CGSize, Bool) -> CGPoint?)?
     var onInput: (([String: Any]) -> Void)? {
         didSet { syncTrackingArea() }
     }
     var isInputActive: Bool = true {
         didSet {
             guard oldValue != isInputActive else { return }
-            if !isInputActive, window?.firstResponder === self {
-                window?.makeFirstResponder(nil)
+            if !isInputActive {
+                releaseHeldButtons()
+                if window?.firstResponder === self {
+                    window?.makeFirstResponder(nil)
+                }
             }
             syncTrackingArea()
         }
@@ -96,14 +99,19 @@ final class SampleBufferCanvasNSView: NSView {
     override var isHidden: Bool {
         didSet {
             guard oldValue != isHidden else { return }
-            if isHidden, window?.firstResponder === self {
-                window?.makeFirstResponder(nil)
+            if isHidden {
+                releaseHeldButtons()
+                if window?.firstResponder === self {
+                    window?.makeFirstResponder(nil)
+                }
             }
             syncTrackingArea()
         }
     }
     private var trackingAreaRef: NSTrackingArea?
     private var lastMoveSent = Date.distantPast
+    private var heldButtons: Set<String> = []
+    private var lastMappedPoint: CGPoint?
     var cornerRadius: CGFloat = 0 {
         didSet {
             guard oldValue != cornerRadius else { return }
@@ -165,48 +173,84 @@ final class SampleBufferCanvasNSView: NSView {
         syncTrackingArea()
     }
 
-    private func mapped(_ event: NSEvent) -> CGPoint? {
+    private func mapped(_ event: NSEvent, clamp: Bool = false) -> CGPoint? {
         let pt = convert(event.locationInWindow, from: nil)
-        return mapPoint?(pt, bounds.size)
+        return mapPoint?(pt, bounds.size, clamp)
+    }
+
+    private func releaseHeldButtons() {
+        guard !heldButtons.isEmpty else { return }
+        let buttons = heldButtons
+        heldButtons.removeAll()
+        if let pt = lastMappedPoint {
+            for btn in buttons {
+                onInput?(["kind": "up", "x": pt.x, "y": pt.y, "button": btn])
+            }
+        }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        releaseHeldButtons()
+        return super.resignFirstResponder()
     }
 
     override func mouseMoved(with event: NSEvent) {
         guard isInputActive, !isHidden else { return }
-        guard Date().timeIntervalSince(lastMoveSent) >= 0.016, let pt = mapped(event) else { return }
+        guard Date().timeIntervalSince(lastMoveSent) >= 0.016, let pt = mapped(event, clamp: false) else { return }
         lastMoveSent = Date()
+        lastMappedPoint = pt
         onInput?(["kind": "move", "x": pt.x, "y": pt.y])
     }
 
     override func mouseDown(with event: NSEvent) {
         guard isInputActive, !isHidden else { return }
         window?.makeFirstResponder(self)
-        guard let pt = mapped(event) else { return }
+        guard let pt = mapped(event, clamp: false) else { return }
+        heldButtons.insert("left")
+        lastMappedPoint = pt
         onInput?(["kind": "down", "x": pt.x, "y": pt.y, "button": "left"])
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard isInputActive, !isHidden else { return }
-        guard Date().timeIntervalSince(lastMoveSent) >= 0.016, let pt = mapped(event) else { return }
+        guard Date().timeIntervalSince(lastMoveSent) >= 0.016,
+              let pt = mapped(event, clamp: heldButtons.contains("left")) else { return }
         lastMoveSent = Date()
+        lastMappedPoint = pt
         onInput?(["kind": "move", "x": pt.x, "y": pt.y])
     }
 
     override func mouseUp(with event: NSEvent) {
         guard isInputActive, !isHidden else { return }
-        guard let pt = mapped(event) else { return }
+        let wasHeld = heldButtons.remove("left") != nil
+        guard let pt = mapped(event, clamp: wasHeld) ?? (wasHeld ? lastMappedPoint : nil) else { return }
+        lastMappedPoint = pt
         onInput?(["kind": "up", "x": pt.x, "y": pt.y, "button": "left"])
     }
 
     override func rightMouseDown(with event: NSEvent) {
         guard isInputActive, !isHidden else { return }
         window?.makeFirstResponder(self)
-        guard let pt = mapped(event) else { return }
+        guard let pt = mapped(event, clamp: false) else { return }
+        heldButtons.insert("right")
+        lastMappedPoint = pt
         onInput?(["kind": "down", "x": pt.x, "y": pt.y, "button": "right"])
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        guard isInputActive, !isHidden else { return }
+        guard Date().timeIntervalSince(lastMoveSent) >= 0.016,
+              let pt = mapped(event, clamp: heldButtons.contains("right")) else { return }
+        lastMoveSent = Date()
+        lastMappedPoint = pt
+        onInput?(["kind": "move", "x": pt.x, "y": pt.y])
     }
 
     override func rightMouseUp(with event: NSEvent) {
         guard isInputActive, !isHidden else { return }
-        guard let pt = mapped(event) else { return }
+        let wasHeld = heldButtons.remove("right") != nil
+        guard let pt = mapped(event, clamp: wasHeld) ?? (wasHeld ? lastMappedPoint : nil) else { return }
+        lastMappedPoint = pt
         onInput?(["kind": "up", "x": pt.x, "y": pt.y, "button": "right"])
     }
 
@@ -246,7 +290,7 @@ struct H264DisplayView: NSViewRepresentable {
     var owner: DesktopStreamOwner = .stage
     var cornerRadius: CGFloat = 0
     var isActive: Bool = true
-    var mapPoint: ((CGPoint, CGSize) -> CGPoint?)? = nil
+    var mapPoint: ((CGPoint, CGSize, Bool) -> CGPoint?)? = nil
     var onInput: (([String: Any]) -> Void)? = nil
 
     final class Coordinator {
@@ -308,6 +352,7 @@ final class H264StreamController {
     @ObservationIgnored private var fpsTimer: Task<Void, Never>?
     @ObservationIgnored private var generation: Int = 0
     @ObservationIgnored private var hadFirstFrameInCurrentGen = false
+    @ObservationIgnored private var hadMetaInCurrentGen = false
     @ObservationIgnored private var reportedFailureInCurrentGen = false
 
     var isRunning: Bool { task != nil }
@@ -362,6 +407,7 @@ final class H264StreamController {
         screenRecordingDenied = false
         lastErrorCode = ""
         hadFirstFrameInCurrentGen = false
+        hadMetaInCurrentGen = false
         reportedFailureInCurrentGen = false
         decoder.reset(generation: gen, fpsScale: 60)
         let ws = hubWebSocketSession.webSocketTask(with: request)
@@ -386,6 +432,7 @@ final class H264StreamController {
         if connected { connected = false }
         if fps != 0 { fps = 0 }
         hadFirstFrameInCurrentGen = false
+        hadMetaInCurrentGen = false
         reportedFailureInCurrentGen = false
         decoder.stopAndFlush(generation: generation)
     }
@@ -456,6 +503,10 @@ final class H264StreamController {
                     let msg = error.localizedDescription
                     await MainActor.run { [weak self] in
                         guard let self, self.generation == gen, self.task === ws else { return }
+                        self.task = nil
+                        self.fpsTimer?.cancel()
+                        self.fpsTimer = nil
+                        if self.fps != 0 { self.fps = 0 }
                         if self.connected { self.connected = false }
                         if self.error.isEmpty { self.error = msg }
                         self.recordPreFrameFailure(code: "")
@@ -463,6 +514,14 @@ final class H264StreamController {
                 }
                 break
             }
+        }
+        await MainActor.run { [weak self] in
+            guard let self, self.generation == gen, self.task === ws else { return }
+            self.task = nil
+            self.fpsTimer?.cancel()
+            self.fpsTimer = nil
+            if self.fps != 0 { self.fps = 0 }
+            if self.connected { self.connected = false }
         }
     }
 
@@ -484,9 +543,15 @@ final class H264StreamController {
                 preset: obj["preset"] as? String ?? "",
                 bitrateKbps: (obj["bitrateKbps"] as? NSNumber)?.intValue ?? 0
             )
+            let isMidStream = hadMetaInCurrentGen || hadFirstFrameInCurrentGen
+            hadMetaInCurrentGen = true
             meta = newMeta
             decoder.updateFPSScale(Int32(newMeta.fps))
-            decoder.requestKeyframe()
+            if isMidStream {
+                requestKeyframe()
+            } else {
+                decoder.requestKeyframe()
+            }
             if !error.isEmpty { error = "" }
         } else if type == "error" {
             let code = obj["code"] as? String ?? ""
@@ -886,11 +951,13 @@ private final class H264DecoderWorker: @unchecked Sendable {
         }
 
         let renderer = layer.sampleBufferRenderer
-        if renderer.status == .failed {
+        if renderer.requiresFlushToResumeDecoding || renderer.status == .failed {
             renderer.flush()
-            needKeyframe = true
-            onNeedKeyframe()
-            return false
+            if !isKey {
+                needKeyframe = true
+                onNeedKeyframe()
+                return false
+            }
         }
         renderer.enqueue(sampleBuf)
         return true
@@ -910,6 +977,7 @@ final class DesktopStreamHub {
         var codec: String
         var preset: String
         var trackFPS: Bool
+        var reconnectGen: Int = 0
     }
 
     @ObservationIgnored private var leases: [DesktopStreamOwner: Lease] = [:]
@@ -918,6 +986,7 @@ final class DesktopStreamHub {
     @ObservationIgnored private var activePreset = ""
     @ObservationIgnored private var activeBaseURL = ""
     @ObservationIgnored private var activeAuthToken = ""
+    @ObservationIgnored private var activeReconnectGen = 0
     @ObservationIgnored private var stopGraceTask: Task<Void, Never>?
 
     func acquire(
@@ -926,11 +995,12 @@ final class DesktopStreamHub {
         target: String,
         codec: String,
         preset: String,
-        trackFPS: Bool
+        trackFPS: Bool,
+        reconnectGen: Int = 0
     ) {
         stopGraceTask?.cancel()
         stopGraceTask = nil
-        leases[owner] = Lease(target: target, codec: codec, preset: preset, trackFPS: trackFPS)
+        leases[owner] = Lease(target: target, codec: codec, preset: preset, trackFPS: trackFPS, reconnectGen: reconnectGen)
         reconcile(hub: hub)
     }
 
@@ -963,6 +1033,7 @@ final class DesktopStreamHub {
         activePreset = ""
         activeBaseURL = ""
         activeAuthToken = ""
+        activeReconnectGen = 0
         controller.stop()
     }
 
@@ -995,6 +1066,7 @@ final class DesktopStreamHub {
             && activeCodec == win.codec
             && activeBaseURL == hub.baseURL
             && activeAuthToken == hub.authToken
+            && activeReconnectGen == win.reconnectGen
             && controller.error.isEmpty
             && !controller.screenRecordingDenied
 
@@ -1017,6 +1089,7 @@ final class DesktopStreamHub {
         activePreset = win.preset
         activeBaseURL = hub.baseURL
         activeAuthToken = hub.authToken
+        activeReconnectGen = win.reconnectGen
         controller.start(request: req, trackFPS: win.trackFPS)
     }
 }
@@ -1059,12 +1132,13 @@ struct HubDesktopStageSurface: View {
     let isFramePolling: Bool
     let fallbackImage: PlatformImage?
     let boxSize: CGSize
-    let mapPoint: (CGPoint, CGSize) -> CGPoint?
+    let mapPoint: (CGPoint, CGSize, Bool) -> CGPoint?
     let onInput: ([String: Any]) -> Void
 
     @State private var pressStart = Date()
     @State private var isDragging = false
     @State private var lastDragSent = Date.distantPast
+    @State private var lastDragPoint: CGPoint?
 
     var body: some View {
         ZStack {
@@ -1093,14 +1167,17 @@ struct HubDesktopStageSurface: View {
                     if v.translation == .zero {
                         pressStart = Date()
                         isDragging = false
+                        lastDragPoint = nil
                     } else if !isDragging, hypot(v.translation.width, v.translation.height) >= 10 {
-                        isDragging = true
-                        if let startPt = mapPoint(v.startLocation, boxSize) {
+                        if let startPt = mapPoint(v.startLocation, boxSize, false) {
+                            isDragging = true
+                            lastDragPoint = startPt
                             onInput(["kind": "down", "x": startPt.x, "y": startPt.y, "button": "left"])
                         }
                     } else if isDragging, Date().timeIntervalSince(lastDragSent) >= 0.016 {
                         lastDragSent = Date()
-                        if let pt = mapPoint(v.location, boxSize) {
+                        if let pt = mapPoint(v.location, boxSize, true) {
+                            lastDragPoint = pt
                             onInput(["kind": "move", "x": pt.x, "y": pt.y])
                         }
                     }
@@ -1108,17 +1185,38 @@ struct HubDesktopStageSurface: View {
                 .onEnded { v in
                     if isDragging {
                         isDragging = false
-                        if let pt = mapPoint(v.location, boxSize) {
+                        let endPt = mapPoint(v.location, boxSize, true) ?? lastDragPoint
+                        lastDragPoint = nil
+                        if let pt = endPt {
                             onInput(["kind": "up", "x": pt.x, "y": pt.y, "button": "left"])
                         }
                         return
                     }
+                    lastDragPoint = nil
                     let kind = Date().timeIntervalSince(pressStart) > 0.5 ? "right_click" : "click"
-                    if let pt = mapPoint(v.startLocation, boxSize) {
+                    if let pt = mapPoint(v.startLocation, boxSize, false) {
                         onInput(["kind": kind, "x": pt.x, "y": pt.y])
                     }
                 }
         )
+        .onChange(of: isActive) { _, active in
+            if !active, isDragging {
+                isDragging = false
+                if let pt = lastDragPoint {
+                    onInput(["kind": "up", "x": pt.x, "y": pt.y, "button": "left"])
+                }
+                lastDragPoint = nil
+            }
+        }
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+                if let pt = lastDragPoint {
+                    onInput(["kind": "up", "x": pt.x, "y": pt.y, "button": "left"])
+                }
+                lastDragPoint = nil
+            }
+        }
         #endif
     }
 }

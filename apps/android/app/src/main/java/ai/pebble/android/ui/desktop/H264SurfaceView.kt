@@ -53,6 +53,7 @@ class DesktopStreamHub {
         val token: String,
         val preset: String,
         val trackFps: Boolean,
+        val reconnectGen: Int = 0,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -68,6 +69,7 @@ class DesktopStreamHub {
     private var activeToken: String = ""
     private var activePreset: String = "auto"
     private var activeTrackFps: Boolean = true
+    private var activeReconnectGen: Int = 0
     private var connected: Boolean = false
     private var hadFirstFrame: Boolean = false
     private var reportedPreFrameError: Boolean = false
@@ -176,6 +178,7 @@ class DesktopStreamHub {
         preset: String,
         active: Boolean,
         trackFps: Boolean,
+        reconnectGen: Int = 0,
     ) {
         if (!active || url.isBlank() || streamKey.isBlank()) {
             releaseLease(owner, immediate = !active)
@@ -188,6 +191,7 @@ class DesktopStreamHub {
             token = token,
             preset = preset.ifBlank { "auto" },
             trackFps = trackFps,
+            reconnectGen = reconnectGen,
         )
         reconcile()
     }
@@ -231,6 +235,7 @@ class DesktopStreamHub {
             activeKey = ""
             activeToken = ""
             activePreset = "auto"
+            activeReconnectGen = 0
             connected = false
             hadFirstFrame = false
             reportedPreFrameError = false
@@ -296,7 +301,10 @@ class DesktopStreamHub {
         var sendPresetSocket: WebSocket? = null
         var replayView: H264NativeSurfaceView? = null
         val canReuse = synchronized(stateLock) {
-            val reusable = ws != null && activeKey == win.streamKey && activeToken == win.token
+            val reusable = ws != null &&
+                activeKey == win.streamKey &&
+                activeToken == win.token &&
+                activeReconnectGen == win.reconnectGen
             if (reusable) {
                 if (activeTrackFps != win.trackFps) {
                     activeTrackFps = win.trackFps
@@ -342,6 +350,7 @@ class DesktopStreamHub {
             activeToken = lease.token
             activePreset = lease.preset
             activeTrackFps = lease.trackFps
+            activeReconnectGen = lease.reconnectGen
             connected = false
             hadFirstFrame = false
             reportedPreFrameError = false
@@ -571,6 +580,7 @@ fun H264SurfaceView(
     preset: String = "auto",
     active: Boolean = true,
     trackFps: Boolean = true,
+    reconnectGen: Int = 0,
     owner: DesktopStreamOwner = DesktopStreamOwner.STAGE,
     streamHub: DesktopStreamHub? = null,
     controller: H264StreamController? = null,
@@ -600,14 +610,14 @@ fun H264SurfaceView(
                 view.onMeta = onMeta
                 view.onStatus = onStatus
                 view.onStreamError = onStreamError
-                view.updateConfig(streamKey, url, token, preset, active, trackFps)
+                view.updateConfig(streamKey, url, token, preset, active, trackFps, reconnectGen)
             }
         },
         update = { view ->
             view.onMeta = onMeta
             view.onStatus = onStatus
             view.onStreamError = onStreamError
-            view.updateConfig(streamKey, url, token, preset, active, trackFps)
+            view.updateConfig(streamKey, url, token, preset, active, trackFps, reconnectGen)
         },
     )
 }
@@ -634,6 +644,7 @@ internal class H264NativeSurfaceView(
     private var preset: String = "auto"
     private var active: Boolean = false
     private var trackFps: Boolean = true
+    private var reconnectGen: Int = 0
     private var lastReportedConnected: Boolean? = null
     private var lastReportedFps: Int = -1
 
@@ -705,6 +716,7 @@ internal class H264NativeSurfaceView(
         nextPreset: String,
         nextActive: Boolean,
         nextTrackFps: Boolean = true,
+        nextReconnectGen: Int = 0,
     ) {
         streamKey = nextKey
         url = nextUrl
@@ -712,8 +724,9 @@ internal class H264NativeSurfaceView(
         preset = nextPreset.ifBlank { "auto" }
         active = nextActive
         trackFps = nextTrackFps
+        reconnectGen = nextReconnectGen
         if (surface != null) {
-            hub.updateLease(owner, streamKey, url, token, preset, active, trackFps)
+            hub.updateLease(owner, streamKey, url, token, preset, active, trackFps, reconnectGen)
         }
     }
 
@@ -746,7 +759,7 @@ internal class H264NativeSurfaceView(
         }
         updateTextureTransform(width, height)
         hub.attachView(owner, this)
-        hub.updateLease(owner, streamKey, url, token, preset, active, trackFps)
+        hub.updateLease(owner, streamKey, url, token, preset, active, trackFps, reconnectGen)
     }
 
     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {

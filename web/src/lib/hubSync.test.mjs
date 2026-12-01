@@ -5,7 +5,9 @@ import {
   appendBoundedTaskChunk,
   extractBoundedChunkDelta,
   extractPersistedTurnChunks,
+  isSyntheticLocalMessage,
   mergeFetchedMessages,
+  mergeMessageUpdate,
   mergeTaskEventsBySeq,
   nextSseReconnectDelayMs,
   reconcileLiveTailWithPersisted,
@@ -35,6 +37,71 @@ test('mergeFetchedMessages preserves concurrently arrived SSE messages without r
   // If no concurrent unseen messages arrived, return fetched directly.
   const noConcurrent = mergeFetchedMessages(fetched, [msg('m1'), msg('m2')], preFetchIds);
   assert.equal(noConcurrent, fetched);
+});
+
+test('mergeFetchedMessages preserves synthetic local command/error replies even when in preFetchIds', () => {
+  const cmd = {
+    id: 'command_1700000000_1',
+    botId: 'bot1',
+    role: 'system',
+    from: 'command',
+    text: 'Session reset.',
+    createdAt: '2026-01-01T00:00:01Z',
+  };
+  const err = {
+    id: 'error_1700000000_2',
+    botId: 'bot1',
+    role: 'system',
+    from: 'error',
+    text: 'Network error',
+    createdAt: '2026-01-01T00:00:02Z',
+  };
+  const localPrefixed = {
+    id: 'local-ephemeral-1',
+    botId: 'bot1',
+    role: 'system',
+    text: 'Mode switched',
+    createdAt: '2026-01-01T00:00:03Z',
+  };
+  assert.equal(isSyntheticLocalMessage(cmd), true);
+  assert.equal(isSyntheticLocalMessage(err), true);
+  assert.equal(isSyntheticLocalMessage(localPrefixed), true);
+  assert.equal(isSyntheticLocalMessage(msg('m1')), false);
+
+  const fetched = [msg('m2')];
+  const current = [msg('m1'), msg('m2'), cmd, err, localPrefixed];
+  const preFetchIds = new Set(['m1', 'm2', cmd.id, err.id, localPrefixed.id]);
+
+  const merged = mergeFetchedMessages(fetched, current, preFetchIds);
+  assert.deepEqual(
+    merged.map((m) => m.id),
+    ['m2', cmd.id, err.id, localPrefixed.id]
+  );
+});
+
+test('mergeFetchedMessages keeps newer SSE message_updated payloads over stale fetched snapshots', () => {
+  const stale = { ...msg('m2', 'Answer'), durationMs: 0, outputTokens: 0 };
+  const updated = { ...msg('m2', 'Answer'), durationMs: 1420, outputTokens: 512 };
+  const fetched = [msg('m1'), stale];
+  const current = [msg('m1'), updated];
+  const preFetchIds = new Set(['m1', 'm2']);
+  const updatedIds = new Set(['m2']);
+
+  const merged = mergeFetchedMessages(fetched, current, preFetchIds, updatedIds);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[1].durationMs, 1420);
+  assert.equal(merged[1].outputTokens, 512);
+});
+
+test('mergeMessageUpdate preserves existing text when incoming update has empty text', () => {
+  const existing = { ...msg('m1', 'Streamed answer'), durationMs: 0 };
+  const metaOnly = { ...msg('m1', ''), durationMs: 900 };
+  const merged = mergeMessageUpdate(existing, metaOnly);
+  assert.equal(merged.text, 'Streamed answer');
+  assert.equal(merged.durationMs, 900);
+
+  const fullUpdate = { ...msg('m1', 'Final answer'), durationMs: 950 };
+  assert.equal(mergeMessageUpdate(existing, fullUpdate).text, 'Final answer');
 });
 
 test('appendBoundedTaskChunk caps per-task buffer length and evicts oldest task entries', () => {

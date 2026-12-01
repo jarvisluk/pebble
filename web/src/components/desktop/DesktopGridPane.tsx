@@ -97,9 +97,18 @@ export const DesktopGridPane: React.FC<DesktopGridPaneProps> = ({
 
   useEffect(() => {
     if (!active) return;
-    void loadDirectory();
-    const timer = window.setInterval(() => void loadDirectory(), 8000);
-    return () => window.clearInterval(timer);
+    if (!document.hidden) void loadDirectory();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadDirectory();
+    }, 8000);
+    const onVisibility = () => {
+      if (!document.hidden) void loadDirectory();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [active, loadDirectory]);
 
   const visibleScreens = useMemo(() => {

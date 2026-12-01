@@ -22,6 +22,7 @@ import { checkAuthStatus } from '../lib/api';
 import {
   advanceEventSeqCursor,
   appendBoundedTaskChunk,
+  mergeMessageUpdate,
   nextSseReconnectDelayMs,
 } from '../lib/hubSync';
 import { isAgentReplyShadowedByAssistant, messageTurnKey } from '../lib/messagePreview';
@@ -45,6 +46,7 @@ export interface UseHubEventsOpts {
   loginOpenRef: React.MutableRefObject<boolean>;
   loadBots: () => Promise<void>;
   loadMessages?: (id: string, initial?: boolean) => Promise<void>;
+  markMessageUpdated?: (msgId: string) => void;
   loadSettings: (fresh?: boolean) => Promise<SettingsData>;
   refreshNodes: () => Promise<void>;
   refreshTakeovers: () => Promise<void>;
@@ -320,16 +322,21 @@ export function useHubEvents(opts: UseHubEventsOpts) {
     on('message_updated', ({ payload: m }: { payload?: ChatMessage }) => {
       if (!m?.botId || !m.id) return;
       const cur = optsRef.current;
+      cur.markMessageUpdated?.(m.id);
       cur.setMsgsMap((prev) => {
         const list = prev[m.botId];
         if (!list) return prev;
         const idx = list.findIndex((x) => x.id === m.id);
         if (idx < 0) return prev;
         const copy = [...list];
-        copy[idx] = m;
+        copy[idx] = mergeMessageUpdate(list[idx], m);
         return { ...prev, [m.botId]: copy };
       });
-      cur.setLastMap((prev) => (prev[m.botId]?.id === m.id ? { ...prev, [m.botId]: m } : prev));
+      cur.setLastMap((prev) => {
+        const existing = prev[m.botId];
+        if (!existing || existing.id !== m.id) return prev;
+        return { ...prev, [m.botId]: mergeMessageUpdate(existing, m) };
+      });
     });
 
     on('bot_status', ({ payload: st }: { payload?: BotStatus }) => {

@@ -24,6 +24,9 @@ struct PebbleActivityAttributes: ActivityAttributes {
 }
 
 enum PebbleSharedStore {
+    static let pendingInterruptDarwinName = "ai.pebble.pendingInterrupt"
+    static let pendingInterruptNotification = Notification.Name("ai.pebble.pendingInterrupt")
+
     static var appGroupID: String {
         let bundleID = Bundle.main.bundleIdentifier ?? "local.pebble.mobile"
         if bundleID.hasSuffix(".LiveActivity") {
@@ -39,6 +42,17 @@ enum PebbleSharedStore {
 
     static func setPendingInterrupt(botId: String?) {
         defaults?.set(botId, forKey: "pendingInterruptBotId")
+        defaults?.synchronize()
+        if let botId, !botId.isEmpty {
+            NotificationCenter.default.post(name: pendingInterruptNotification, object: nil)
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(pendingInterruptDarwinName as CFString),
+                nil,
+                nil,
+                true
+            )
+        }
     }
 
     static func consumePendingInterrupt() -> String? {

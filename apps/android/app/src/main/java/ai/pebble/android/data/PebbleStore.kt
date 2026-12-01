@@ -14,8 +14,10 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 
 class PebbleStore(context: Context) {
@@ -214,6 +216,8 @@ class PebbleStore(context: Context) {
     internal val activeBusyBots = mutableSetOf<String>()
     internal val activeTakeoverIds = mutableSetOf<String>()
     internal val activeApprovalIds = mutableSetOf<String>()
+    internal val pendingNotificationInterrupts = LinkedHashSet<String>()
+    internal var initialConnectJob: Job? = null
     internal val modelLoadJobs = mutableMapOf<String, Deferred<List<String>>>()
     internal val messageLoadSeq = mutableMapOf<String, Int>()
     internal val taskLoadSeq = mutableMapOf<String, Int>()
@@ -235,7 +239,7 @@ class PebbleStore(context: Context) {
             }
         }
         if (target != null) {
-            scope.launch { connectProfile(target) }
+            initialConnectJob = scope.launch { connectProfile(target) }
         }
     }
 
@@ -343,6 +347,75 @@ class PebbleStore(context: Context) {
             BotActivityService.stop(appContext)
         } else {
             syncBackgroundService()
+        }
+    }
+
+    fun onActivityResumed() {
+        inForeground = true
+        BotActivityService.stop(appContext)
+    }
+
+    fun prepareBackgroundServiceForPause() {
+        val busyNames = bots.filter { it.isBusy }.map { it.displayName }
+        if (isConnected && busyNames.isNotEmpty()) {
+            BotActivityService.start(appContext, busyNames)
+        }
+    }
+
+    internal fun clearActiveNotificationsAndService() {
+        val botIds = (activeBusyBots + bots.map { it.id }).toSet()
+        NotificationHelper.cancelAllActiveNotifications(
+            context = appContext,
+            botIds = botIds,
+            takeoverIds = activeTakeoverIds.toList(),
+            approvalIds = activeApprovalIds.toList(),
+        )
+        activeBusyBots.clear()
+        botSteps.clear()
+        activeTakeoverIds.clear()
+        activeApprovalIds.clear()
+        pendingNotificationInterrupts.clear()
+        BotActivityService.stop(appContext)
+    }
+
+    suspend fun interruptBotWhenReady(botId: String, timeoutMs: Long = 8_000L) {
+        val trimmed = botId.trim()
+        if (trimmed.isEmpty()) return
+        if (isConnected && baseURL.isNotEmpty()) {
+            pendingNotificationInterrupts.remove(trimmed)
+            runCatching { interruptBot(trimmed) }
+            return
+        }
+        pendingNotificationInterrupts.add(trimmed)
+        val server = activeServer
+        if (server == null) {
+            pendingNotificationInterrupts.remove(trimmed)
+            return
+        }
+        val activeJob = initialConnectJob
+        val jobToAwait = when {
+            activeJob != null && activeJob.isActive -> activeJob
+            connState != ConnState.UNAUTHORIZED -> {
+                scope.launch { connectProfile(server) }.also { initialConnectJob = it }
+            }
+            else -> null
+        }
+        if (jobToAwait != null) {
+            withTimeoutOrNull(timeoutMs) { jobToAwait.join() }
+        }
+        if (isConnected && baseURL.isNotEmpty() && pendingNotificationInterrupts.remove(trimmed)) {
+            runCatching { interruptBot(trimmed) }
+        }
+    }
+
+    internal fun drainPendingNotificationInterrupts() {
+        if (!isConnected || baseURL.isEmpty() || pendingNotificationInterrupts.isEmpty()) return
+        val queued = pendingNotificationInterrupts.toList()
+        pendingNotificationInterrupts.clear()
+        for (botId in queued) {
+            scope.launch {
+                runCatching { interruptBot(botId) }
+            }
         }
     }
 

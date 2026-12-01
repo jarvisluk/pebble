@@ -59,6 +59,7 @@ extension HubStore {
     private func handleConnectError(_ error: Error) {
         usingStandby = false
         if let e = error as? HubError, e.unauthorized {
+            LiveActivityManager.shared.endAll()
             connState = .unauthorized
             connError = e.message
         } else {
@@ -123,6 +124,7 @@ extension HubStore {
             PushManager.shared.activeChatBotId = { [weak self] in self?.activeChat }
             PushManager.shared.configureConnection(base: url, token: tok)
             LiveActivityManager.shared.startObservingTokens()
+            LiveActivityManager.shared.syncBots(list)
             startStream(url, tok)
         } catch {
             guard seq == connSeq else { throw error }
@@ -214,6 +216,7 @@ extension HubStore {
             serverInfo = d.server
             let list = d.bots ?? []
             bots = list
+            LiveActivityManager.shared.syncBots(list)
             startStream(baseURL, authToken)
             if let bid = activeChat {
                 let m: MessagesResp = try await callAPI("/api/bots/\(enc(bid))/messages?limit=200")
@@ -269,13 +272,20 @@ extension HubStore {
                                    fallbackHosts: fallbacks.isEmpty ? nil : fallbacks)
             servers.insert(target, at: 0)
         }
+        let switchingServer = activeServerId != target.id
         activeServerId = target.id
         persistServers()
+        if switchingServer {
+            LiveActivityManager.shared.endAll()
+        }
         await connectProfile(target)
     }
 
     func selectServer(_ id: String) async {
         guard let target = servers.first(where: { $0.id == id }) else { return }
+        if activeServerId != id {
+            LiveActivityManager.shared.endAll()
+        }
         activeServerId = id
         persistServers()
         await connectProfile(target)
@@ -287,6 +297,7 @@ extension HubStore {
         if removingActive { activeServerId = servers.first?.id }
         persistServers()
         guard removingActive else { return }
+        LiveActivityManager.shared.endAll()
         if let next = servers.first {
             await connectProfile(next)
         } else {
@@ -377,6 +388,7 @@ extension HubStore {
         baseURL = ""
         authToken = ""
         PushManager.shared.configureConnection(base: "", token: "")
+        LiveActivityManager.shared.endAll()
         bots = []
         msgs = [:]
         last = [:]

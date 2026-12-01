@@ -43,6 +43,7 @@ import { StageTabBar } from './stage/StageTabBar';
 import { StageTaskPane } from './stage/StageTaskPane';
 
 interface StageShellProps {
+  authenticated?: boolean;
   deskOpen: boolean;
   deskChatOpen: boolean;
   botStageState?: BotStageState;
@@ -114,6 +115,7 @@ interface StageShellProps {
 }
 
 export const StageShell: React.FC<StageShellProps> = ({
+  authenticated = true,
   deskOpen,
   deskChatOpen,
   botStageState,
@@ -181,6 +183,9 @@ export const StageShell: React.FC<StageShellProps> = ({
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
   const [gridLayout, setGridLayout] = useState<GridLayoutMode>('grid');
   const viewerClientIdRef = useRef(`web-${Math.random().toString(36).slice(2, 10)}`);
+  const hadReportedFocusRef = useRef(false);
+  const authenticatedRef = useRef(authenticated);
+  authenticatedRef.current = authenticated;
 
   const stageState = ensureNonEmptyStageState(botStageState, t);
   const activeTab =
@@ -192,16 +197,25 @@ export const StageShell: React.FC<StageShellProps> = ({
   // Report current Stage screen focus so bots can inspect via `pebble desktop focus`.
   useEffect(() => {
     const clientId = viewerClientIdRef.current;
+    if (!authenticated) {
+      hadReportedFocusRef.current = false;
+      return;
+    }
     const isDesktop = deskOpen && activeTab?.kind === 'desktop';
     const isGrid = deskOpen && activeTab?.kind === 'desktop_grid';
     if (!isDesktop && !isGrid) {
-      api('/api/desktop/viewer', {
-        method: 'POST',
-        body: { clientId, clear: true },
-      }).catch(() => {});
+      if (hadReportedFocusRef.current) {
+        hadReportedFocusRef.current = false;
+        api('/api/desktop/viewer', {
+          method: 'POST',
+          body: { clientId, clear: true },
+        }).catch(() => {});
+      }
       return;
     }
     const sendFocus = () => {
+      if (document.hidden) return;
+      hadReportedFocusRef.current = true;
       const payload = isGrid
         ? {
             clientId,
@@ -228,15 +242,23 @@ export const StageShell: React.FC<StageShellProps> = ({
     };
     sendFocus();
     const timer = window.setInterval(sendFocus, 45_000);
+    const onVisibility = () => {
+      if (!document.hidden) sendFocus();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [deskOpen, activeTab?.kind, activeTab?.title, activeDesktopTarget, activeBotId, nodes]);
+  }, [authenticated, deskOpen, activeTab?.kind, activeTab?.title, activeDesktopTarget, activeBotId, nodes]);
 
   useEffect(() => {
     const clientId = viewerClientIdRef.current;
     return () => {
-      api('/api/desktop/viewer', { method: 'POST', body: { clientId, clear: true } }).catch(() => {});
+      if (hadReportedFocusRef.current && authenticatedRef.current) {
+        hadReportedFocusRef.current = false;
+        api('/api/desktop/viewer', { method: 'POST', body: { clientId, clear: true } }).catch(() => {});
+      }
     };
   }, []);
   const activeBotTasks = activeBotId ? tasksMap[activeBotId] || [] : [];

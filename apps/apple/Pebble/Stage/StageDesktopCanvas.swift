@@ -26,6 +26,7 @@ struct StageDesktopCanvas: View {
     }
 
     @State private var fallbackMeta: H264StreamMeta?
+    @State private var retrySeq = 0
 
     private let stageBg = Color.black
     private let pillBg = Color(hex: "#1f1d1b")
@@ -114,7 +115,8 @@ struct StageDesktopCanvas: View {
                     target: target,
                     codec: codec,
                     preset: "auto",
-                    trackFPS: true
+                    trackFPS: true,
+                    reconnectGen: retrySeq
                 )
             }
         }
@@ -144,7 +146,7 @@ struct StageDesktopCanvas: View {
             guard !Task.isCancelled, isActive, windowVisible else { return }
             await pollState()
         }
-        .task(id: "\(target)-\(streaming)-\(streamMode)-\(isActive)-\(windowVisible)") {
+        .task(id: "\(target)-\(streaming)-\(streamMode)-\(isActive)-\(windowVisible)-\(retrySeq)") {
             if !isActive || !streaming || !windowVisible {
                 hub.desktopStream.release(owner: .stage, hub: hub, immediate: true)
                 return
@@ -171,7 +173,8 @@ struct StageDesktopCanvas: View {
                     target: target,
                     codec: codec,
                     preset: "auto",
-                    trackFPS: true
+                    trackFPS: true,
+                    reconnectGen: retrySeq
                 )
             case .framePolling:
                 hub.desktopStream.release(owner: .stage, hub: hub, immediate: true)
@@ -216,7 +219,7 @@ struct StageDesktopCanvas: View {
                     isFramePolling: streamMode == .framePolling,
                     fallbackImage: fallbackImage,
                     boxSize: geo.size,
-                    mapPoint: { pt, size in map(pt, in: size) },
+                    mapPoint: { pt, size, clamp in map(pt, in: size, clamp: clamp) },
                     onInput: { send($0) }
                 )
                 if !isDisplayReady {
@@ -230,6 +233,7 @@ struct StageDesktopCanvas: View {
                                 fallbackImage = nil
                                 streamMode = preferredStreamMode
                                 streaming = true
+                                retrySeq += 1
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
@@ -287,14 +291,18 @@ struct StageDesktopCanvas: View {
         row.glassRowContainer(spacing: 10)
     }
 
-    private func map(_ loc: CGPoint, in box: CGSize) -> CGPoint? {
+    private func map(_ loc: CGPoint, in box: CGSize, clamp: Bool = false) -> CGPoint? {
         let meta = streamMode == .framePolling ? fallbackMeta : streamCtrl.meta
         guard let m = meta, m.imageWidth > 0, m.imageHeight > 0, box.width > 0, box.height > 0 else { return nil }
         let scale = min(box.width / m.imageWidth, box.height / m.imageHeight)
         let dw = m.imageWidth * scale, dh = m.imageHeight * scale
-        let rx = (loc.x - (box.width - dw) / 2) / dw
-        let ry = (loc.y - (box.height - dh) / 2) / dh
-        guard (0...1).contains(rx), (0...1).contains(ry) else { return nil }
+        var rx = (loc.x - (box.width - dw) / 2) / dw
+        var ry = (loc.y - (box.height - dh) / 2) / dh
+        if !(0...1).contains(rx) || !(0...1).contains(ry) {
+            guard clamp else { return nil }
+            rx = min(max(rx, 0), 1)
+            ry = min(max(ry, 0), 1)
+        }
         return CGPoint(x: m.logicalX + rx * m.logicalWidth, y: m.logicalY + ry * m.logicalHeight)
     }
 

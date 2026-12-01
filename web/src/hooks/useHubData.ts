@@ -15,7 +15,7 @@ import type {
 } from '../types';
 import { api, fetchBotTasks, fetchNodes } from '../lib/api';
 import { mergeFetchedMessages } from '../lib/hubSync';
-import { pickLastPreviewMessage } from '../lib/messagePreview';
+import { isAgentReplyShadowedByAssistant, pickLastPreviewMessage } from '../lib/messagePreview';
 import type { BotStageState } from '../lib/stageTabs';
 
 export interface UseHubDataOpts {
@@ -23,6 +23,7 @@ export interface UseHubDataOpts {
   showToast: (msg: string) => void;
   botsRef?: React.MutableRefObject<BotStatus[]>;
   msgsMapRef?: React.MutableRefObject<Record<string, ChatMessage[]>>;
+  lastMapRef?: React.MutableRefObject<Record<string, ChatMessage>>;
   tasksMapRef?: React.MutableRefObject<Record<string, BotTask[]>>;
   activeBotIdRef: React.MutableRefObject<string | null>;
   activeBotDesktopTargetRef: React.MutableRefObject<string>;
@@ -63,6 +64,7 @@ export function useHubData(opts: UseHubDataOpts) {
     showToast,
     botsRef,
     msgsMapRef,
+    lastMapRef,
     tasksMapRef,
     activeBotIdRef,
     activeBotDesktopTargetRef,
@@ -98,12 +100,41 @@ export function useHubData(opts: UseHubDataOpts) {
   } = opts;
 
   const msgLoadSeqRef = useRef<Record<string, number>>({});
+  const previewLoadSeqRef = useRef<Record<string, number>>({});
   const taskLoadSeqRef = useRef<Record<string, number>>({});
+  const msgUpdateSeqRef = useRef(0);
+  const msgUpdatedVerRef = useRef<Map<string, number>>(new Map());
+
+  const markMessageUpdated = useCallback((msgId: string) => {
+    if (!msgId) return;
+    const ver = ++msgUpdateSeqRef.current;
+    const map = msgUpdatedVerRef.current;
+    map.delete(msgId);
+    map.set(msgId, ver);
+    if (map.size > 2000) {
+      const oldest = map.keys().next().value;
+      if (oldest) map.delete(oldest);
+    }
+  }, []);
+
+  const collectUpdatedSince = useCallback((items: ChatMessage[], sinceVer: number): Set<string> | undefined => {
+    if (msgUpdateSeqRef.current <= sinceVer || items.length === 0) return undefined;
+    let updated: Set<string> | undefined;
+    const map = msgUpdatedVerRef.current;
+    for (const m of items) {
+      if (m.id && (map.get(m.id) ?? 0) > sinceVer) {
+        if (!updated) updated = new Set<string>();
+        updated.add(m.id);
+      }
+    }
+    return updated;
+  }, []);
 
   const loadMessages = useCallback(
     async (id: string, initial = false) => {
       const seq = (msgLoadSeqRef.current[id] || 0) + 1;
       msgLoadSeqRef.current[id] = seq;
+      const fetchStartUpdateSeq = msgUpdateSeqRef.current;
       const preFetchIds = new Set(
         (msgsMapRef?.current[id] || []).map((m) => m.id).filter(Boolean)
       );
@@ -113,15 +144,17 @@ export function useHubData(opts: UseHubDataOpts) {
         );
         if (msgLoadSeqRef.current[id] !== seq) return;
         const list = data.messages || [];
-        setMsgsMap((prev) => ({
-          ...prev,
-          [id]: mergeFetchedMessages(list, prev[id] || [], preFetchIds),
-        }));
-        const mergedForPreview = mergeFetchedMessages(
-          list,
-          msgsMapRef?.current[id] || [],
-          preFetchIds
-        );
+        setMsgsMap((prev) => {
+          const curList = prev[id] || [];
+          const updatedIds = collectUpdatedSince(curList, fetchStartUpdateSeq);
+          return {
+            ...prev,
+            [id]: mergeFetchedMessages(list, curList, preFetchIds, updatedIds),
+          };
+        });
+        const curSnap = msgsMapRef?.current[id] || [];
+        const snapUpdatedIds = collectUpdatedSince(curSnap, fetchStartUpdateSeq);
+        const mergedForPreview = mergeFetchedMessages(list, curSnap, preFetchIds, snapUpdatedIds);
         const lastVisible = pickLastPreviewMessage(mergedForPreview);
         if (lastVisible) {
           setLastMap((prev) => {
@@ -134,7 +167,23 @@ export function useHubData(opts: UseHubDataOpts) {
             ) {
               return prev;
             }
+            if (
+              cur?.id &&
+              cur.id === lastVisible.id &&
+              (msgUpdatedVerRef.current.get(cur.id) ?? 0) > fetchStartUpdateSeq
+            ) {
+              return prev;
+            }
             return { ...prev, [id]: lastVisible };
+          });
+        } else {
+          setLastMap((prev) => {
+            const cur = prev[id];
+            if (!cur) return prev;
+            if (cur.id && !preFetchIds.has(cur.id)) return prev;
+            const copy = { ...prev };
+            delete copy[id];
+            return copy;
           });
         }
         if (initial) {
@@ -147,7 +196,7 @@ export function useHubData(opts: UseHubDataOpts) {
         if (e instanceof Error && e.message !== 'unauthorized') showToast(e.message);
       }
     },
-    [showToast]
+    [collectUpdatedSince, showToast]
   );
 
   const loadBotTasks = useCallback(async (id: string) => {
@@ -197,16 +246,50 @@ export function useHubData(opts: UseHubDataOpts) {
       list
         .filter((b) => b.id !== nextActive)
         .map(async (b) => {
+          const previewSeq = (previewLoadSeqRef.current[b.id] || 0) + 1;
+          previewLoadSeqRef.current[b.id] = previewSeq;
+          const activeMsgSeqAtStart = msgLoadSeqRef.current[b.id] || 0;
+          const preFetchLastId = lastMapRef?.current[b.id]?.id || '';
+          const fetchStartUpdateSeq = msgUpdateSeqRef.current;
           try {
             const d = await api<{ messages?: ChatMessage[] }>(
               `/api/bots/${encodeURIComponent(b.id)}/messages?limit=10`
             );
+            if (
+              previewLoadSeqRef.current[b.id] !== previewSeq ||
+              (msgLoadSeqRef.current[b.id] || 0) !== activeMsgSeqAtStart
+            ) {
+              return;
+            }
             const items = d.messages || [];
             items.forEach((item) => {
               if (item.id) seenIdsRef.current.add(item.id);
             });
             const m = pickLastPreviewMessage(items);
-            if (m) setLastMap((prev) => ({ ...prev, [b.id]: m }));
+            setLastMap((prev) => {
+              const cur = prev[b.id];
+              if (!m) {
+                if (!cur) return prev;
+                if (cur.id && cur.id !== preFetchLastId) return prev;
+                const copy = { ...prev };
+                delete copy[b.id];
+                return copy;
+              }
+              if (cur?.id && cur.id !== preFetchLastId && !items.some((item) => item.id === cur.id)) {
+                return prev;
+              }
+              if (
+                cur?.id &&
+                cur.id === m.id &&
+                (msgUpdatedVerRef.current.get(cur.id) ?? 0) > fetchStartUpdateSeq
+              ) {
+                return prev;
+              }
+              if (isAgentReplyShadowedByAssistant(m, { currentLast: cur })) {
+                return prev;
+              }
+              return { ...prev, [b.id]: m };
+            });
           } catch {}
         })
     );
@@ -436,6 +519,7 @@ export function useHubData(opts: UseHubDataOpts) {
 
   return {
     loadMessages,
+    markMessageUpdated,
     loadBotTasks,
     loadBots,
     loadSettings,

@@ -21,6 +21,7 @@ internal fun PebbleStore.startStreamImpl(url: String, tok: String) {
             if (seq != connSeq) return@start
             connState = ConnState.UNAUTHORIZED
             connError = L.t("needsToken")
+            clearActiveNotificationsAndService()
         },
         onEvent = { type, payload ->
             if (seq != connSeq) return@start

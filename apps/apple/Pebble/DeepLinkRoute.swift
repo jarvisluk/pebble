@@ -73,6 +73,27 @@ struct PendingDeepLinkInterrupt: Identifiable, Equatable, Sendable {
     var id: String { botId }
 }
 
+struct DeepLinkBuffer {
+    private(set) var pendingURL: URL?
+    private var handler: ((URL) -> Void)?
+
+    mutating func deliver(_ url: URL) {
+        if let handler {
+            handler(url)
+        } else {
+            pendingURL = url
+        }
+    }
+
+    mutating func registerHandler(_ newHandler: ((URL) -> Void)?) {
+        handler = newHandler
+        if let newHandler, let pending = pendingURL {
+            pendingURL = nil
+            newHandler(pending)
+        }
+    }
+}
+
 enum DeepLinkDecision: Equatable, Sendable {
     case reject
     case confirmConnect(PendingDeepLinkConnect)
@@ -337,6 +358,22 @@ struct DeepLinkRoute: Equatable, Sendable {
         default:
             return .apply(route)
         }
+    }
+
+    /// Converts a buffered cold-launch `.interrupt` route into a confirmation payload
+    /// without mutating theme/lang prior to explicit user confirmation.
+    static func pendingInterrupt(from route: DeepLinkRoute) -> PendingDeepLinkInterrupt? {
+        guard case let .interrupt(botId) = route.action else { return nil }
+        let trimmed = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return PendingDeepLinkInterrupt(botId: trimmed, theme: route.theme, lang: route.lang)
+    }
+
+    /// On macOS, Stage (`router.desktop`) renders inline in the window while sheets present
+    /// above it, so SheetHost must host confirmation alerts even when Stage is open.
+    /// On iOS, `router.desktop` is presented as a `.fullScreenCover` which hosts alerts itself.
+    static func shouldPresentConfirmationOnSheet(macStage: Bool, hasDesktop: Bool) -> Bool {
+        macStage || !hasDesktop
     }
 
     static func normalizeTheme(_ raw: String?) -> String? {

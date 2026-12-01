@@ -4,10 +4,12 @@ import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.StageKind
 import ai.pebble.android.data.StageRef
 import ai.pebble.android.ui.nav.DeepLinkAction
+import ai.pebble.android.ui.nav.DeepLinkAppearance
 import ai.pebble.android.ui.nav.DeepLinkBotPanel
 import ai.pebble.android.ui.nav.DeepLinkRoute
 import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.nav.SheetRoute
+import ai.pebble.android.ui.nav.routeIncomingDeepLink
 import ai.pebble.android.ui.settings.SettingsTab
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -441,5 +443,89 @@ class DeepLinkRouteTest {
         val confirmedInterrupt = router.confirmPendingInterrupt()
         assertEquals(interrupt, confirmedInterrupt)
         assertNull(router.pendingInterrupt)
+    }
+
+    @Test
+    fun routeIncomingDeepLinkDefersThemeLangUntilConfirmedAndBuffersColdStartInterrupt() {
+        val router = PebbleRouter()
+        router.translate = { it }
+        val appliedAppearances = mutableListOf<Pair<String?, String?>>()
+        val dispatched = mutableListOf<DeepLinkAction>()
+
+        // 1. Unconfirmed pebble://connect MUST NOT mutate theme/lang before confirmation.
+        val connectRoute = DeepLinkRoute.parse(
+            "pebble://connect?link=https%3A%2F%2Fhub.example%3A3789&token=tok&theme=dark&lang=en",
+        )!!
+        routeIncomingDeepLink(
+            route = connectRoute,
+            isConnected = true,
+            router = router,
+            applyAppearance = { th, lg -> appliedAppearances += th to lg },
+            dispatchConnected = { dispatched += it },
+        )
+        assertTrue("connect must not apply appearance before confirmation", appliedAppearances.isEmpty())
+        assertTrue(dispatched.isEmpty())
+        assertNotNull(router.pendingConnect)
+        assertEquals(DeepLinkAppearance("dark", "en"), router.pendingConnectAppearance)
+
+        // Dismissing clears pending appearance without applying it.
+        router.dismissPendingConnect()
+        assertNull(router.pendingConnectAppearance)
+
+        // Confirming returns preserved appearance to apply post-confirmation.
+        routeIncomingDeepLink(
+            route = connectRoute,
+            isConnected = false,
+            router = router,
+            applyAppearance = { th, lg -> appliedAppearances += th to lg },
+            dispatchConnected = { dispatched += it },
+        )
+        val confirmedConnect = router.confirmPendingConnectWithAppearance()
+        assertNotNull(confirmedConnect)
+        assertEquals(DeepLinkAppearance("dark", "en"), confirmedConnect?.second)
+        assertTrue(appliedAppearances.isEmpty())
+
+        // 2. Cold-launch pebble://interrupt when disconnected MUST buffer instead of dropping,
+        //    and MUST NOT mutate theme/lang before confirmation.
+        val interruptRoute = DeepLinkRoute.parse("pebble://interrupt/assistant?theme=light&lang=zh-CN")!!
+        routeIncomingDeepLink(
+            route = interruptRoute,
+            isConnected = false,
+            router = router,
+            applyAppearance = { th, lg -> appliedAppearances += th to lg },
+            dispatchConnected = { dispatched += it },
+        )
+        assertTrue("cold-start interrupt must not mutate appearance", appliedAppearances.isEmpty())
+        assertEquals(DeepLinkAction.Interrupt("assistant"), router.pendingDeepLink)
+        assertEquals(DeepLinkAppearance("light", "zh-CN"), router.pendingDeepLinkAppearance)
+        assertNull(router.pendingInterrupt)
+
+        // Connected pebble://interrupt requests confirmation with preserved appearance, still no pre-confirm mutation.
+        routeIncomingDeepLink(
+            route = interruptRoute,
+            isConnected = true,
+            router = router,
+            applyAppearance = { th, lg -> appliedAppearances += th to lg },
+            dispatchConnected = { dispatched += it },
+        )
+        assertTrue("connected interrupt must not mutate appearance before confirm", appliedAppearances.isEmpty())
+        assertNull(router.pendingDeepLink)
+        assertEquals(DeepLinkAction.Interrupt("assistant"), router.pendingInterrupt)
+        assertEquals(DeepLinkAppearance("light", "zh-CN"), router.pendingInterruptAppearance)
+        val confirmedInterrupt = router.confirmPendingInterruptWithAppearance()
+        assertEquals(DeepLinkAction.Interrupt("assistant"), confirmedInterrupt?.first)
+        assertEquals(DeepLinkAppearance("light", "zh-CN"), confirmedInterrupt?.second)
+
+        // 3. Non-destructive route applies appearance immediately.
+        val botRoute = DeepLinkRoute.parse("pebble://bot/coder?theme=dark&lang=en")!!
+        routeIncomingDeepLink(
+            route = botRoute,
+            isConnected = true,
+            router = router,
+            applyAppearance = { th, lg -> appliedAppearances += th to lg },
+            dispatchConnected = { dispatched += it },
+        )
+        assertEquals(listOf("dark" to "en"), appliedAppearances)
+        assertEquals(listOf(DeepLinkAction.Bot("coder", DeepLinkBotPanel.CHAT)), dispatched)
     }
 }

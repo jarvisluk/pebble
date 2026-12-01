@@ -6,11 +6,17 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal fun shouldRunBackgroundService(
+    inForeground: Boolean,
+    isConnected: Boolean,
+    busyCount: Int,
+): Boolean = !inForeground && isConnected && busyCount > 0
+
 internal fun PebbleStore.syncBackgroundServiceImpl() {
     val busyNames = bots.filter { it.isBusy }.map { it.displayName }
-    if (!inForeground && busyNames.isNotEmpty() && isConnected) {
+    if (shouldRunBackgroundService(inForeground = inForeground, isConnected = isConnected, busyCount = busyNames.size)) {
         BotActivityService.start(appContext, busyNames)
-    } else if (busyNames.isEmpty()) {
+    } else {
         BotActivityService.stop(appContext)
     }
 }
@@ -72,9 +78,11 @@ private fun PebbleStore.handleConnectError(error: Throwable) {
     if (error is HubException && error.unauthorized) {
         connState = ConnState.UNAUTHORIZED
         connError = error.message
+        clearActiveNotificationsAndService()
     } else {
         connState = ConnState.ERROR
         connError = errText(error, L.t("connFailed"))
+        syncBackgroundService()
     }
 }
 
@@ -138,6 +146,8 @@ private suspend fun PebbleStore.connectEndpoint(
         usingStandby = isStandby
         connState = ConnState.CONNECTED
         connError = ""
+        syncBackgroundService()
+        drainPendingNotificationInterrupts()
 
         for (b in list) {
             scope.launch {
@@ -194,6 +204,7 @@ internal suspend fun PebbleStore.resumeImpl() {
         serverInfo = d.server
         val botList = d.bots.orEmpty()
         bots = botList
+        syncBackgroundService()
         startStream(url, tok)
         activeChat?.let { bid ->
             val m = client.call<MessagesResp>("/api/bots/${encodeURIComponent(bid)}/messages?limit=200")
@@ -294,16 +305,24 @@ internal suspend fun PebbleStore.addAndConnectServerImpl(
         )
         list.add(0, target)
     }
+    val switchingServer = activeServerId != target.id
     servers = list
     activeServerId = target.id
     persistServers()
+    if (switchingServer) {
+        clearActiveNotificationsAndService()
+    }
     connectProfile(target)
 }
 
 internal suspend fun PebbleStore.selectServerImpl(id: String) {
     val target = servers.firstOrNull { it.id == id } ?: return
+    val switchingServer = activeServerId != id
     activeServerId = id
     persistServers()
+    if (switchingServer) {
+        clearActiveNotificationsAndService()
+    }
     connectProfile(target)
 }
 
@@ -314,6 +333,7 @@ internal suspend fun PebbleStore.removeServerImpl(id: String) {
     if (removingActive) activeServerId = list.firstOrNull()?.id
     persistServers()
     if (!removingActive) return
+    clearActiveNotificationsAndService()
     val next = list.firstOrNull()
     if (next != null) {
         connectProfile(next)
@@ -331,6 +351,7 @@ internal suspend fun PebbleStore.removeServerImpl(id: String) {
         cacheWindowProfiles = emptyList(); activeCacheProbes = emptyList(); lastCacheProbeEvent = null; contextStats = null; localEmbedStatus = null
         connState = ConnState.IDLE
         connError = ""
+        syncBackgroundService()
     }
 }
 

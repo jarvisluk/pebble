@@ -30,8 +30,7 @@ export function normalizeStageKind(kind: StageKind, path?: string): StageKind {
 }
 
 export function createNewTab(t: TranslateFn, idSuffix?: string): StageTab {
-  newTabCounter += 1;
-  const suffix = idSuffix || `${Date.now()}_${newTabCounter}`;
+  const suffix = idSuffix || `${Date.now()}_${++newTabCounter}`;
   return {
     id: `new:${suffix}`,
     kind: 'new',
@@ -242,7 +241,7 @@ export function ensureNonEmptyStageState(state: BotStageState | undefined, t: Tr
     if (state.tabs.some((x) => x.id === state.activeTabId)) return state;
     return { ...state, activeTabId: state.tabs[0].id };
   }
-  const fresh = createNewTab(t);
+  const fresh = createNewTab(t, 'default');
   return {
     tabs: [fresh],
     activeTabId: fresh.id,

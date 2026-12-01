@@ -28,7 +28,11 @@ interface CurveSpec {
   color?: string;
 }
 
-type SelectedDevice =
+type SelectedDeviceKey =
+  | { kind: 'host'; id: string }
+  | { kind: 'node'; id: string };
+
+type ResolvedSelectedDevice =
   | { kind: 'host'; host: ClusterHostView }
   | { kind: 'node'; node: ClusterNodeView };
 
@@ -44,7 +48,7 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
 
   const [status, setStatus] = useState<ClusterStatus | null>(null);
   const [conflicts, setConflicts] = useState<SyncConflictDetail[]>([]);
-  const [selected, setSelected] = useState<SelectedDevice | null>(null);
+  const [selectedKey, setSelectedKey] = useState<SelectedDeviceKey | null>(null);
   const [conflictOpen, setConflictOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [curves, setCurves] = useState<CurveSpec[]>([]);
@@ -53,6 +57,16 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
   const stageRef = useRef<HTMLDivElement>(null);
   const hostRefs = useRef<Record<string, HTMLElement | null>>({});
   const nodeRefs = useRef<Record<string, HTMLElement | null>>({});
+
+  const selected: ResolvedSelectedDevice | null = (() => {
+    if (!selectedKey || !status) return null;
+    if (selectedKey.kind === 'host') {
+      const host = status.hosts.find((h) => h.hostId === selectedKey.id);
+      return host ? { kind: 'host', host } : null;
+    }
+    const node = status.nodes.find((n) => n.id === selectedKey.id);
+    return node ? { kind: 'node', node } : null;
+  })();
 
   const refresh = useCallback(async () => {
     try {
@@ -67,22 +81,44 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
 
   useEffect(() => {
     if (!active) return;
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 10000);
-    return () => window.clearInterval(timer);
+    if (!document.hidden) void refresh();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, 10000);
+    const onVisibility = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [active, refresh]);
 
   useEffect(() => {
-    if (!active || refreshSeq <= 0) return;
+    if (!active || refreshSeq <= 0 || document.hidden) return;
     void refresh();
   }, [active, refreshSeq, refresh]);
+
+  useEffect(() => {
+    if (selectedKey && status && !selected) {
+      setSelectedKey(null);
+    }
+  }, [selectedKey, status, selected]);
+
+  useEffect(() => {
+    if (conflictOpen && conflicts.every((c) => c.status === 'resolved')) {
+      setConflictOpen(false);
+    }
+  }, [conflictOpen, conflicts]);
 
   useEffect(() => {
     if (!selected && !conflictOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (document.querySelector('.dlg-wrap.open')) return;
         e.stopPropagation();
-        setSelected(null);
+        setSelectedKey(null);
         setConflictOpen(false);
       }
     };
@@ -90,13 +126,13 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
     return () => document.removeEventListener('keydown', onKeyDown, true);
   }, [selected, conflictOpen]);
 
-  const openSelected = useCallback((device: SelectedDevice) => {
+  const openSelected = useCallback((device: SelectedDeviceKey) => {
     setConflictOpen(false);
-    setSelected(device);
+    setSelectedKey(device);
   }, []);
 
   const openConflicts = useCallback(() => {
-    setSelected(null);
+    setSelectedKey(null);
     setConflictOpen(true);
   }, []);
 
@@ -197,7 +233,7 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
             method: 'POST',
             body: { hostId: host.hostId, confirmLocalAuth: true },
           });
-          setSelected(null);
+          setSelectedKey(null);
           await refresh();
           onToast(t('devicesRemoved'));
         } catch (err) {
@@ -338,7 +374,7 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
                     <button
                       type="button"
                       className="dev-chip-main"
-                      onClick={() => openSelected({ kind: 'host', host })}
+                      onClick={() => openSelected({ kind: 'host', id: host.hostId })}
                     >
                       <span className="dev-chip-rank">#{host.rank}</span>
                       <span className="dev-chip-txt">
@@ -396,7 +432,7 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
                       <button
                         type="button"
                         className="dev-chip-main"
-                        onClick={() => openSelected({ kind: 'node', node })}
+                        onClick={() => openSelected({ kind: 'node', id: node.id })}
                       >
                         <span className="dev-chip-txt">
                           <span className="dev-chip-name">{node.name || node.id}</span>
@@ -440,7 +476,7 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
             <div
               className="shade open"
               onClick={() => {
-                setSelected(null);
+                setSelectedKey(null);
                 setConflictOpen(false);
               }}
             />
@@ -453,7 +489,7 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
                     type="button"
                     className="ghost"
                     aria-label={t('close')}
-                    onClick={() => setSelected(null)}
+                    onClick={() => setSelectedKey(null)}
                   >
                     ×
                   </button>
@@ -465,9 +501,11 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
                         <div className="dev-drawer-lbl">{t('devicesRoleAndPriority')}</div>
                         <div className="dev-drawer-val">
                           {t('devicesPriorityRank', { rank: selected.host.rank })} ·{' '}
-                          {selected.host.hostId === status.activeHostId
-                            ? t('devicesActiveHost')
-                            : t('devicesStandbyHost')}
+                          {!selected.host.online
+                            ? t('devicesOfflineHost')
+                            : selected.host.hostId === status.activeHostId
+                              ? t('devicesActiveHost')
+                              : t('devicesStandbyHost')}
                         </div>
                       </div>
                       <div className="dev-drawer-sec">
@@ -482,7 +520,7 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
                           className="btn go"
                           onClick={() => {
                             const target = selected.host.isSelf ? 'local' : `host:${selected.host.hostId}`;
-                            setSelected(null);
+                            setSelectedKey(null);
                             onOpenDesktopTarget(target);
                           }}
                         >
@@ -529,7 +567,7 @@ export const DevicesMatrixCard: React.FC<DevicesMatrixCardProps> = ({
                             className="btn go"
                             onClick={() => {
                               const target = selected.node.id;
-                              setSelected(null);
+                              setSelectedKey(null);
                               onOpenDesktopTarget(target);
                             }}
                           >

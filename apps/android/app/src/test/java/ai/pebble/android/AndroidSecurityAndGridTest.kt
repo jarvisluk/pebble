@@ -12,11 +12,14 @@ import ai.pebble.android.data.asStringList
 import ai.pebble.android.data.isCleartextHostAllowed
 import ai.pebble.android.data.isCleartextUrlAllowed
 import ai.pebble.android.data.sanitizeTempFileName
+import ai.pebble.android.data.shouldRunBackgroundService
 import ai.pebble.android.data.validateExternalHttpUrl
+import ai.pebble.android.ui.desktop.DesktopStreamMeta
 import ai.pebble.android.ui.desktop.GridServerEvent
 import ai.pebble.android.ui.desktop.WS_GRID_FRAME_JPEG
 import ai.pebble.android.ui.desktop.buildGridSubscribePayload
 import ai.pebble.android.ui.desktop.computeH264MaxInputSize
+import ai.pebble.android.ui.desktop.mapDesktopCanvasPoint
 import ai.pebble.android.ui.desktop.parseGridBinaryFrame
 import ai.pebble.android.ui.desktop.parseGridTextMessage
 import kotlinx.serialization.json.jsonObject
@@ -365,5 +368,55 @@ class AndroidSecurityAndGridTest {
         // Large keyframe exceeding w*h scales to 2x packetSize (capped at 16 MiB)
         assertEquals(4 * 1024 * 1024, computeH264MaxInputSize(1280, 720, 2 * 1024 * 1024))
         assertEquals(16 * 1024 * 1024, computeH264MaxInputSize(7680, 4320, 12 * 1024 * 1024))
+    }
+
+    @Test
+    fun mapDesktopCanvasPointHandlesLetterboxRejectionAndDragClamp() {
+        // 16:9 stream inside a 1000x1000 square canvas -> video occupies y in [218.75, 781.25].
+        val meta = DesktopStreamMeta(
+            imageWidth = 1920.0,
+            imageHeight = 1080.0,
+            logicalX = 100.0,
+            logicalY = 50.0,
+            logicalWidth = 1440.0,
+            logicalHeight = 900.0,
+        )
+
+        // Center maps cleanly to center of logical screen.
+        val center = mapDesktopCanvasPoint(500f, 500f, 1000f, 1000f, meta, clamp = false)
+        assertNotNull(center)
+        assertEquals(100.0 + 720.0, center!!.first, 0.5)
+        assertEquals(50.0 + 450.0, center.second, 0.5)
+
+        // Tap inside top/bottom letterbox returns null when clamp=false.
+        assertNull(mapDesktopCanvasPoint(500f, 10f, 1000f, 1000f, meta, clamp = false))
+        assertNull(mapDesktopCanvasPoint(500f, 990f, 1000f, 1000f, meta, clamp = false))
+
+        // Drag/release inside top/bottom letterbox clamps to edge when clamp=true so mouse-up is never dropped.
+        val topClamped = mapDesktopCanvasPoint(500f, 10f, 1000f, 1000f, meta, clamp = true)
+        assertNotNull(topClamped)
+        assertEquals(100.0 + 720.0, topClamped!!.first, 0.5)
+        assertEquals(50.0, topClamped.second, 0.5)
+
+        val bottomClamped = mapDesktopCanvasPoint(1200f, 990f, 1000f, 1000f, meta, clamp = true)
+        assertNotNull(bottomClamped)
+        assertEquals(100.0 + 1440.0, bottomClamped!!.first, 0.5)
+        assertEquals(50.0 + 900.0, bottomClamped.second, 0.5)
+
+        // Updated canvas dimensions immediately remap without stale box coordinates.
+        val rotated = mapDesktopCanvasPoint(960f, 540f, 1920f, 1080f, meta, clamp = false)
+        assertNotNull(rotated)
+        assertEquals(100.0 + 720.0, rotated!!.first, 0.5)
+        assertEquals(50.0 + 450.0, rotated.second, 0.5)
+    }
+
+    @Test
+    fun shouldRunBackgroundServiceRequiresBackgroundConnectedAndBusy() {
+        assertTrue(shouldRunBackgroundService(inForeground = false, isConnected = true, busyCount = 1))
+        assertTrue(shouldRunBackgroundService(inForeground = false, isConnected = true, busyCount = 3))
+        assertFalse(shouldRunBackgroundService(inForeground = true, isConnected = true, busyCount = 2))
+        assertFalse(shouldRunBackgroundService(inForeground = false, isConnected = false, busyCount = 2))
+        assertFalse(shouldRunBackgroundService(inForeground = false, isConnected = true, busyCount = 0))
+        assertFalse(shouldRunBackgroundService(inForeground = true, isConnected = false, busyCount = 0))
     }
 }

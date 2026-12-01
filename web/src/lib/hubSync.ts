@@ -19,29 +19,86 @@ export function nextSseReconnectDelayMs(
 }
 
 /**
+ * Identifies client-only synthetic system messages (e.g. instant `/reset`,
+ * `/mode`, `/status`, `/bots` replies and local error notices) that are never
+ * persisted to the hub DB and must survive history reloads.
+ */
+export function isSyntheticLocalMessage(m: ChatMessage | undefined | null): boolean {
+  if (!m) return false;
+  if (m.role === 'system' && (m.from === 'command' || m.from === 'error')) {
+    return true;
+  }
+  const id = m.id || '';
+  return (
+    id.startsWith('local-') ||
+    id.startsWith('local_') ||
+    id.startsWith('command_') ||
+    id.startsWith('error_')
+  );
+}
+
+/**
+ * Merges a `message_updated` SSE payload into an existing message without
+ * clobbering newer non-empty text if the update payload omits/empties text.
+ */
+export function mergeMessageUpdate(existing: ChatMessage, incoming: ChatMessage): ChatMessage {
+  if (!incoming.text && existing.text) {
+    return { ...existing, ...incoming, text: existing.text };
+  }
+  return { ...existing, ...incoming };
+}
+
+/**
  * Merges fetched bot message history with any SSE/local messages that arrived
  * concurrently while the fetch was in flight. Messages that existed prior to the
  * fetch (`preFetchIds`) and are absent from `fetched` (e.g. after `/reset` or
- * history trimming) are not resurrected.
+ * history trimming) are not resurrected, except client-only synthetic command/error
+ * replies (`isSyntheticLocalMessage`). Messages updated via SSE `message_updated`
+ * while the fetch was in flight (`updatedIds`) keep their newer in-memory payload.
  */
 export function mergeFetchedMessages(
   fetched: ChatMessage[],
   current: ChatMessage[],
-  preFetchIds: ReadonlySet<string>
+  preFetchIds: ReadonlySet<string>,
+  updatedIds?: ReadonlySet<string>
 ): ChatMessage[] {
   if (current.length === 0) return fetched;
   const fetchedIds = new Set<string>();
   for (const m of fetched) {
     if (m.id) fetchedIds.add(m.id);
   }
-  const concurrent: ChatMessage[] = [];
-  for (const m of current) {
-    if (m.id && !fetchedIds.has(m.id) && !preFetchIds.has(m.id)) {
-      concurrent.push(m);
+  let currentUpdatedById: Map<string, ChatMessage> | null = null;
+  if (updatedIds && updatedIds.size > 0) {
+    currentUpdatedById = new Map<string, ChatMessage>();
+    for (const m of current) {
+      if (m.id && updatedIds.has(m.id)) {
+        currentUpdatedById.set(m.id, m);
+      }
     }
   }
-  if (concurrent.length === 0) return fetched;
-  return [...fetched, ...concurrent];
+  let replacedAny = false;
+  const mergedFetched =
+    currentUpdatedById && currentUpdatedById.size > 0
+      ? fetched.map((m) => {
+          if (m.id) {
+            const newer = currentUpdatedById.get(m.id);
+            if (newer) {
+              replacedAny = true;
+              return newer;
+            }
+          }
+          return m;
+        })
+      : fetched;
+  const preserved: ChatMessage[] = [];
+  for (const m of current) {
+    if (!m.id || fetchedIds.has(m.id)) continue;
+    if (!preFetchIds.has(m.id) || isSyntheticLocalMessage(m)) {
+      preserved.push(m);
+    }
+  }
+  if (!replacedAny && preserved.length === 0) return fetched;
+  return preserved.length === 0 ? mergedFetched : [...mergedFetched, ...preserved];
 }
 
 /**

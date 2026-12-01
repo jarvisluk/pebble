@@ -174,6 +174,7 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    frameRef.current = null;
   }, []);
 
   const refreshTargets = useCallback(async () => {
@@ -526,7 +527,13 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
       let lastLost = 0;
       statsTimerRef.current = window.setInterval(async () => {
         if (pcRef.current !== pc || document.hidden) return;
-        const stats = await pc.getStats();
+        let stats: RTCStatsReport;
+        try {
+          stats = await pc.getStats();
+        } catch {
+          return;
+        }
+        if (pcRef.current !== pc || document.hidden) return;
         let curRtt = 0;
         let curLossPct = 0;
         stats.forEach((r) => {

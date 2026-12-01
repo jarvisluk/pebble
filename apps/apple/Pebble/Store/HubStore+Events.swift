@@ -118,6 +118,7 @@ extension HubStore {
                                      return
                                  }
                                  self.online = false
+                                 LiveActivityManager.shared.endAll()
                                  self.connState = .unauthorized
                                  self.connError = L.t("needsToken")
                              }
@@ -125,6 +126,7 @@ extension HubStore {
                          }
                          #endif
                          self.online = false
+                         LiveActivityManager.shared.endAll()
                          self.connState = .unauthorized
                          self.connError = L.t("needsToken")
                      },

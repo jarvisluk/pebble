@@ -421,6 +421,7 @@ export default function App() {
 
   const {
     loadMessages,
+    markMessageUpdated,
     loadBotTasks,
     loadBots,
     loadSettings,
@@ -439,6 +440,7 @@ export default function App() {
     showToast,
     botsRef,
     msgsMapRef,
+    lastMapRef,
     tasksMapRef,
     activeBotIdRef,
     activeBotDesktopTargetRef,
@@ -671,6 +673,7 @@ export default function App() {
     loginOpenRef,
     loadBots,
     loadMessages,
+    markMessageUpdated,
     loadSettings,
     refreshNodes,
     refreshTakeovers,
@@ -1227,6 +1230,7 @@ export default function App() {
 
 
       <StageShell
+        authenticated={bootReady && !loginOpen}
         deskOpen={deskOpen}
         deskChatOpen={deskChatOpen}
         botStageState={activeBotId ? botStages[activeBotId] : undefined}

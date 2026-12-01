@@ -693,12 +693,43 @@ final class Router {
     }
 }
 
+#if os(iOS)
+private final class PendingInterruptDarwinObserver {
+    static let shared = PendingInterruptDarwinObserver()
+    private var started = false
+
+    private init() {}
+
+    func start() {
+        guard !started else { return }
+        started = true
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterAddObserver(
+            center,
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, _, _, _, _ in
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(
+                        name: PebbleSharedStore.pendingInterruptNotification,
+                        object: nil
+                    )
+                }
+            },
+            PebbleSharedStore.pendingInterruptDarwinName as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+}
+#endif
+
 struct RootView: View {
     @Environment(HubStore.self) private var hub
     @Environment(Router.self) private var router
     @Environment(\.horizontalSizeClass) private var hsc
     @Environment(\.scenePhase) private var phase
     @Environment(\.hubWindowVisible) private var windowVisible
+    @State private var resumingFromBackground = false
 
     private var showGate: Bool {
         if hub.managedMode {
@@ -824,7 +855,12 @@ struct RootView: View {
         .environment(\.colorScheme, resolvedScheme)
         .sheet(item: $r.sheet) { route in
             SheetHost(route: route)
-                .deepLinkConfirmationAlerts(active: router.desktop == nil)
+                .deepLinkConfirmationAlerts(
+                    active: DeepLinkRoute.shouldPresentConfirmationOnSheet(
+                        macStage: macStage,
+                        hasDesktop: router.desktop != nil
+                    )
+                )
                 .environment(\.palette, palette)
                 .environment(\.hubCompact, compact)
                 .environment(\.hubWindowVisible, windowVisible)
@@ -875,14 +911,25 @@ struct RootView: View {
         }
         .onChange(of: phase) { old, new in
             if new == .active {
-                if old == .background { Task { await hub.resume() } }
-                #if os(iOS)
-                drainPendingIntentInterruptIfConnected()
-                #endif
+                if old == .background {
+                    resumingFromBackground = true
+                    Task {
+                        await hub.resume()
+                        resumingFromBackground = false
+                        #if os(iOS)
+                        drainPendingIntentInterruptIfConnected()
+                        #endif
+                    }
+                } else {
+                    #if os(iOS)
+                    drainPendingIntentInterruptIfConnected()
+                    #endif
+                }
             }
         }
         .onAppear {
             #if os(iOS)
+            PendingInterruptDarwinObserver.shared.start()
             PushManager.shared.onDeepLink = { url in
                 handleAppDeepLink(url, hub: hub, router: router, compact: compact)
             }
@@ -894,6 +941,9 @@ struct RootView: View {
             }
         }
         #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: PebbleSharedStore.pendingInterruptNotification)) { _ in
+            drainPendingIntentInterruptIfConnected()
+        }
         .onOpenURL { url in
             handleAppDeepLink(url, hub: hub, router: router, compact: compact)
         }
@@ -924,7 +974,7 @@ struct RootView: View {
 
     #if os(iOS)
     private func drainPendingIntentInterruptIfConnected() {
-        guard hub.isConnected else { return }
+        guard hub.isConnected, !resumingFromBackground else { return }
         if let pendingBotId = PebbleSharedStore.consumePendingInterrupt() {
             Task { _ = try? await hub.interruptBot(pendingBotId) }
         }
@@ -934,6 +984,10 @@ struct RootView: View {
     private func applyPendingDeepLinkIfReady(compact: Bool) {
         guard hub.isConnected, !showGate, let pending = router.pendingDeepLink else { return }
         router.pendingDeepLink = nil
+        if let pendingInterrupt = DeepLinkRoute.pendingInterrupt(from: pending) {
+            router.pendingInterruptConfirm = pendingInterrupt
+            return
+        }
         if let theme = pending.theme {
             hub.themePref = theme
         }
@@ -1048,8 +1102,12 @@ private func handleAppDeepLink(
         router.pendingConnectConfirm = pending
         return
     case let .confirmInterrupt(pending):
-        guard hub.isConnected else { return }
-        router.pendingInterruptConfirm = pending
+        if hub.isConnected && canNavigate {
+            router.pendingDeepLink = nil
+            router.pendingInterruptConfirm = pending
+        } else {
+            router.pendingDeepLink = route
+        }
         return
     case let .apply(approvedRoute):
         if let theme = approvedRoute.theme {

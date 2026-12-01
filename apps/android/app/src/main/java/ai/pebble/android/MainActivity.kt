@@ -16,11 +16,13 @@ import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.SharedHttp
 import ai.pebble.android.data.openExternalHttpUrl
 import ai.pebble.android.i18n.L
-import ai.pebble.android.ui.nav.DeepLinkAction
+import ai.pebble.android.ui.nav.DeepLinkAppearance
 import ai.pebble.android.ui.nav.DeepLinkRoute
 import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.nav.RootScaffold
+import ai.pebble.android.ui.nav.applyDeepLinkAppearance
 import ai.pebble.android.ui.nav.dispatchConnectedDeepLink
+import ai.pebble.android.ui.nav.routeIncomingDeepLink
 import ai.pebble.android.ui.theme.PebbleTheme
 import coil3.ImageLoader
 import coil3.PlatformContext
@@ -102,6 +104,18 @@ class MainActivity : ComponentActivity() {
         appStore.onForegroundChanged(true)
     }
 
+    override fun onResume() {
+        super.onResume()
+        appStore.onActivityResumed()
+    }
+
+    override fun onPause() {
+        if (!isChangingConfigurations) {
+            appStore.prepareBackgroundServiceForPause()
+        }
+        super.onPause()
+    }
+
     override fun onStop() {
         super.onStop()
         appStore.onForegroundChanged(false)
@@ -123,34 +137,16 @@ class MainActivity : ComponentActivity() {
 
     private fun handleDeepLink(rawUrl: String) {
         val route = DeepLinkRoute.parse(rawUrl) ?: return
-        route.theme?.let { theme ->
-            if (appStore.themePref != theme) {
-                appStore.updateThemePref(theme)
-            }
-        }
-        route.lang?.let { lang ->
-            if (appStore.langPref != lang || L.lang != appStore.resolvedLang) {
-                appStore.updateLangPref(lang)
-            }
-        }
-        when (val action = route.action) {
-            DeepLinkAction.Appearance -> Unit
-            is DeepLinkAction.Connect -> {
-                router.requestConnectConfirmation(action)
-            }
-            is DeepLinkAction.Interrupt -> {
-                if (appStore.isConnected && appStore.activeServer != null) {
-                    router.requestInterruptConfirmation(action)
-                }
-            }
-            else -> {
-                if (appStore.isConnected && appStore.activeServer != null) {
-                    router.pendingDeepLink = null
-                    dispatchConnectedDeepLink(action, appStore, router)
-                } else {
-                    router.pendingDeepLink = action
-                }
-            }
-        }
+        routeIncomingDeepLink(
+            route = route,
+            isConnected = appStore.isConnected && appStore.activeServer != null,
+            router = router,
+            applyAppearance = { theme, lang ->
+                applyDeepLinkAppearance(DeepLinkAppearance(theme, lang), appStore)
+            },
+            dispatchConnected = { action ->
+                dispatchConnectedDeepLink(action, appStore, router)
+            },
+        )
     }
 }

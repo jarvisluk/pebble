@@ -115,6 +115,12 @@ export const DesktopStage: React.FC<DesktopStageProps> = ({
   windowsRef.current = windows;
 
   useEffect(() => {
+    setSelectedWindowId('');
+    selectedWindowIdRef.current = '';
+    frameRef.current = null;
+  }, [target]);
+
+  useEffect(() => {
     if (liveScreen && open && liveScreen.target === target) {
       setScreen(liveScreen);
     }
@@ -323,9 +329,12 @@ export const DesktopStage: React.FC<DesktopStageProps> = ({
                 id="deskWindow"
                 className="d-sel"
                 aria-label={t('deskWindow')}
-                value={selectedWindowId}
+                disabled={mode === 'ws-h264'}
+                value={mode === 'ws-h264' ? '' : selectedWindowId}
                 onChange={(e) => {
                   const wid = e.target.value;
+                  selectedWindowIdRef.current = wid;
+                  frameRef.current = null;
                   setSelectedWindowId(wid);
                   const app = windows.find((w) => w.id === wid)?.app || '';
                   if (app) {
