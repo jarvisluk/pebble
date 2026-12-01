@@ -328,3 +328,45 @@ func TestClearInvalidPushTokenCAS(t *testing.T) {
 		t.Fatalf("legacy 3-arg clear did not clear tokens: %+v", got4)
 	}
 }
+
+func TestGetOrCreateHostIDConcurrencyAndCacheCoherency(t *testing.T) {
+	t.Parallel()
+	store, err := NewStore(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	const workers = 16
+	ids := make([]string, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ids[idx] = store.GetOrCreateHostID("desktop-host")
+		}(i)
+	}
+	wg.Wait()
+
+	first := ids[0]
+	if first == "" {
+		t.Fatal("expected non-empty host ID")
+	}
+	for i, id := range ids {
+		if id != first {
+			t.Fatalf("concurrent GetOrCreateHostID mismatch at %d: got %q, want %q", i, id, first)
+		}
+	}
+	if meta := store.GetMeta("sync_host_id"); meta != first {
+		t.Fatalf("meta sync_host_id = %q, want %q", meta, first)
+	}
+
+	// Explicit SetMeta("sync_host_id", ...) must refresh the in-memory cache immediately.
+	if err := store.SetMeta("sync_host_id", "override-host-01"); err != nil {
+		t.Fatalf("SetMeta override: %v", err)
+	}
+	if got := store.GetOrCreateHostID("desktop-host"); got != "override-host-01" {
+		t.Fatalf("cached host ID stale after SetMeta: got %q, want %q", got, "override-host-01")
+	}
+}

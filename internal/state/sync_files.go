@@ -25,13 +25,24 @@ func (s *Store) GetOrCreateHostID(fallback string) string {
 	if s == nil || s.db == nil {
 		return sanitizeSyncHost(fallback)
 	}
-	if cur := strings.TrimSpace(s.GetMeta("sync_host_id")); cur != "" {
-		return cur
+	s.hostIDMu.Lock()
+	defer s.hostIDMu.Unlock()
+	if s.hostID != "" {
+		return s.hostID
+	}
+	var cur string
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'sync_host_id'`).Scan(&cur); err == nil {
+		if cur = strings.TrimSpace(cur); cur != "" {
+			s.hostID = cur
+			return cur
+		}
 	}
 	b := make([]byte, 2)
 	_, _ = rand.Read(b)
 	id := sanitizeSyncHost(fallback) + "-" + hex.EncodeToString(b)
-	_ = s.SetMeta("sync_host_id", id)
+	if err := s.setMetaLocked("sync_host_id", id); err == nil {
+		s.hostID = id
+	}
 	return id
 }
 

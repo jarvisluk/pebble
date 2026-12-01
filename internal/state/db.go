@@ -416,7 +416,7 @@ func randomIDSuffix(numBytes int) string {
 
 func sqliteDSN(dbPath string) (string, error) {
 	if dbPath == ":memory:" {
-		return "file::memory:?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)", nil
+		return "file::memory:?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", nil
 	}
 	absPath, err := filepath.Abs(dbPath)
 	if err != nil {
@@ -429,7 +429,7 @@ func sqliteDSN(dbPath string) (string, error) {
 	u := url.URL{
 		Scheme:   "file",
 		Path:     slash,
-		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=cache_size(-8000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)",
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
 	}
 	return u.String(), nil
 }
@@ -446,7 +446,7 @@ func sqliteReadOnlyDSN(dbPath string) (string, error) {
 	u := url.URL{
 		Scheme:   "file",
 		Path:     slash,
-		RawQuery: "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-8000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)",
+		RawQuery: "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-4000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(33554432)",
 	}
 	return u.String(), nil
 }
@@ -460,13 +460,12 @@ func openSQLiteReadOnly(dbPath string) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite ro %s: %w", dbPath, err)
 	}
-	conns := max(4, runtime.NumCPU())
-	db.SetMaxOpenConns(conns)
-	db.SetMaxIdleConns(conns)
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("ping sqlite ro %s: %w", dbPath, err)
-	}
+	// Cap the WAL reader pool conservatively so concurrent modernc.org/sqlite readers
+	// do not starve the single writer or multiply per-store memory/libc lock contention.
+	maxOpen := min(max(4, runtime.NumCPU()/3), 6)
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxOpen)
+	db.SetConnMaxIdleTime(30 * time.Second)
 	return db, nil
 }
 

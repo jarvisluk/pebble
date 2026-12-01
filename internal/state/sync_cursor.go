@@ -100,6 +100,19 @@ func (s *Store) SetMeta(key, value string) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	if key == "sync_host_id" {
+		s.hostIDMu.Lock()
+		defer s.hostIDMu.Unlock()
+		err := s.setMetaLocked(key, value)
+		if err == nil {
+			s.hostID = strings.TrimSpace(value)
+		}
+		return err
+	}
+	return s.setMetaLocked(key, value)
+}
+
+func (s *Store) setMetaLocked(key, value string) error {
 	_, err := s.db.Exec(`
 		INSERT INTO meta(key, value) VALUES (?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value

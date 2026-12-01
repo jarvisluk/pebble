@@ -148,6 +148,9 @@ type Store struct {
 
 	closeMu sync.Mutex
 	closed  bool
+
+	hostIDMu sync.Mutex
+	hostID   string
 }
 
 // NewStore opens the SQLite state store (hub.db next to filePath when a legacy
