@@ -186,10 +186,15 @@ func newUUID() string {
 func procEnv(cmd *exec.Cmd, opts RunOptions) []string {
 	env := cmd.Environ()
 	for k, v := range opts.Bot.Env {
-		env = append(env, k+"="+v)
+		env = setEnvVar(env, k, v)
+	}
+	if opts.Ephemeral || opts.NoPool {
+		for k, v := range opts.MCPEnv {
+			env = setEnvVar(env, k, v)
+		}
 	}
 	for k, v := range opts.ExtraEnv {
-		env = append(env, k+"="+v)
+		env = setEnvVar(env, k, v)
 	}
 	return env
 }
@@ -345,6 +350,7 @@ type procEntry[P poolProc] struct {
 	proc     P
 	inUse    int
 	lastUsed time.Time
+	evicted  bool
 }
 
 // procPool manages long-lived per-bot CLI processes. Idle reaping is off by
@@ -415,6 +421,33 @@ func (p *procPool[P]) unpooledReleaseFunc(proc P) func() {
 			proc.kill()
 		})
 	}
+}
+
+func (p *procPool[P]) acquireUnpooled(start func() (P, error)) (P, func(), error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		var zero P
+		return zero, nil, errors.New("harness closed")
+	}
+	p.mu.Unlock()
+
+	proc, err := start()
+	if err != nil {
+		var zero P
+		return zero, nil, err
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		proc.kill()
+		var zero P
+		return zero, nil, errors.New("harness closed")
+	}
+	p.trackUnpooledLocked(proc)
+	p.mu.Unlock()
+	return proc, p.unpooledReleaseFunc(proc), nil
 }
 
 func (p *procPool[P]) acquire(botID string, reusable func(P) bool, start func() (P, error)) (P, func(), error) {
@@ -503,14 +536,20 @@ func (p *procPool[P]) releaseFunc(botID string, entry *procEntry[P]) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			var killProc bool
 			p.mu.Lock()
-			if cur := p.entries[botID]; cur == entry {
-				if cur.inUse > 0 {
-					cur.inUse--
-				}
-				cur.lastUsed = time.Now()
+			if entry.inUse > 0 {
+				entry.inUse--
+			}
+			entry.lastUsed = time.Now()
+			if entry.evicted && entry.inUse == 0 {
+				delete(p.unpooled, entry.proc)
+				killProc = true
 			}
 			p.mu.Unlock()
+			if killProc {
+				entry.proc.kill()
+			}
 		})
 	}
 }
@@ -548,8 +587,14 @@ func (p *procPool[P]) clear() {
 	var toKill []P
 	p.mu.Lock()
 	for id, e := range p.entries {
-		toKill = append(toKill, e.proc)
 		delete(p.entries, id)
+		if e.inUse > 0 {
+			// Active turn in flight: let it finish and kill on release (or Close).
+			e.evicted = true
+			p.trackUnpooledLocked(e.proc)
+		} else {
+			toKill = append(toKill, e.proc)
+		}
 	}
 	p.mu.Unlock()
 	for _, proc := range toKill {

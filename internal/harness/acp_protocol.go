@@ -617,6 +617,15 @@ func (r acpPromptResult) toUsage(contextUsed, contextSize int, sawTools bool) Us
 	return usage
 }
 
+func isACPBypassMode(modeID string) bool {
+	switch strings.ToLower(strings.TrimSpace(modeID)) {
+	case "bypasspermissions", "bypass", "yolo", "auto":
+		return true
+	default:
+		return false
+	}
+}
+
 func pickACPMode(available map[string]bool, permMode string) string {
 	if len(available) == 0 {
 		return ""
@@ -679,6 +688,7 @@ type acpClient struct {
 	nextID         atomic.Int64
 	availableModes map[string]bool
 	appliedMode    string
+	bypassSession  bool
 }
 
 func newACPClient(lp *lineProc, workspace, logPrefix string, onInitLine func([]byte) error) *acpClient {
@@ -837,6 +847,10 @@ func (c *acpClient) openSession(ctx context.Context, workspace string, opts RunO
 	}
 	c.sessionID = sid
 	c.availableModes = modes
+	c.appliedMode = currentMode
+	if isACPBypassMode(currentMode) {
+		c.bypassSession = true
+	}
 	return acpSessionInfo{
 		SessionID:      sid,
 		AvailableModes: modes,
@@ -858,6 +872,9 @@ func (c *acpClient) setMode(ctx context.Context, modeID string) error {
 		return err
 	}
 	c.appliedMode = modeID
+	if isACPBypassMode(modeID) {
+		c.bypassSession = true
+	}
 	return nil
 }
 

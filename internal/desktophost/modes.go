@@ -370,11 +370,18 @@ func (h *Host) startRemote(ctx context.Context, rawLink, overrideToken string, d
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/local-node", h.HandleLocalNode)
+	// Never expose local-node mutation or proxy upstream /api/local-node on the
+	// untrusted remote-Hub origin; local-node control lives exclusively on the
+	// authenticated daemon /control/local-node API or native Go tray/bindings.
+	mux.HandleFunc("/api/local-node", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"local-node control is not exposed on remote proxy"}`))
+	})
 	mux.Handle("/", rp)
 
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           requireLoopbackHost(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -405,25 +412,19 @@ func (h *Host) startRemote(ctx context.Context, rawLink, overrideToken string, d
 	return localURL + "/", tok, nil
 }
 
-// syncRemoteTokenFromResponse adopts a browser login or cookie-authenticated token
-// without letting a stale host cookie overwrite an explicit Authorization Bearer token.
+// syncRemoteTokenFromResponse adopts a browser login token strictly from a
+// successful POST /api/login Set-Cookie response, never from arbitrary request cookies.
 func (h *Host) syncRemoteTokenFromResponse(resp *http.Response) {
 	if resp == nil || resp.StatusCode != http.StatusOK || resp.Request == nil {
 		return
 	}
-	if resp.Request.URL.Path == "/api/login" {
-		for _, c := range resp.Cookies() {
-			if c.Name == "bot_hub_token" && c.Value != "" {
-				h.setRemoteToken(c.Value)
-				break
-			}
-		}
+	if resp.Request.Method != http.MethodPost || resp.Request.URL.Path != "/api/login" {
 		return
 	}
-	if strings.HasPrefix(resp.Request.URL.Path, "/api/") &&
-		strings.TrimSpace(resp.Request.Header.Get("Authorization")) == "" {
-		if c, err := resp.Request.Cookie("bot_hub_token"); err == nil && c.Value != "" {
+	for _, c := range resp.Cookies() {
+		if c.Name == "bot_hub_token" && strings.TrimSpace(c.Value) != "" {
 			h.setRemoteToken(c.Value)
+			break
 		}
 	}
 }
@@ -542,12 +543,6 @@ func (h *Host) FailbackToRemote() {
 
 	p.Mode = "remote"
 	h.Start(p)
-}
-
-func (h *Host) remoteToken() string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.prefs.RemoteToken
 }
 
 func (h *Host) setRemoteToken(tok string) {

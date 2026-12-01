@@ -689,3 +689,129 @@ done
 		}
 	})
 }
+
+func TestAgyEphemeralAndNoPoolDoNotOverwriteSharedMCPConfig(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	bot := config.BotConfig{ID: "agy-r4", Workspace: ws}
+	if err := writeAgyWorkspaceFiles(ws, RunOptions{
+		Bot:        bot,
+		MCPCommand: []string{"/usr/local/bin/pebble", "mcp", "--bot-id", "agy-r4"},
+		MCPEnv:     map[string]string{"PEBBLE_API_TOKEN": "main-agy-token"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mcpPath := filepath.Join(ws, ".agents", "mcp_config.json")
+	beforeRaw, err := os.ReadFile(mcpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ACP mode: ephemeral & NoPool must pass per-run mcpServers via ACP without overwriting .agents/mcp_config.json.
+	acpLog := filepath.Join(tmp, "acp-mcp.log")
+	fakeACP := filepath.Join(tmp, "agy-acp")
+	acpScript := `#!/bin/sh
+if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then
+  echo "Agent Client Protocol"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      echo "$line" >> "` + acpLog + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-iso-1"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeACP, []byte(acpScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hACP := &AgyHarness{binary: fakeACP, acpSupported: map[string]bool{fakeACP: true}}
+	defer hACP.Close()
+
+	for _, tc := range []struct {
+		ephemeral bool
+		noPool    bool
+		tok       string
+	}{
+		{ephemeral: true, tok: "pbl_s_acp_eph"},
+		{noPool: true, tok: "pbl_s_acp_wrk"},
+	} {
+		if _, err := hACP.RunTurn(context.Background(), RunOptions{
+			Bot:        bot,
+			Prompt:     "hi",
+			Ephemeral:  tc.ephemeral,
+			NoPool:     tc.noPool,
+			MCPCommand: []string{"/usr/local/bin/pebble", "mcp"},
+			MCPEnv:     map[string]string{"PEBBLE_API_TOKEN": tc.tok, "PEBBLE_MCP_ROLE": "computer_use"},
+		}); err != nil {
+			t.Fatalf("agy ACP isolated turn failed: %v", err)
+		}
+	}
+
+	// 2. Legacy stream-json mode: ephemeral & NoPool must pass MCPEnv via env without overwriting .agents/mcp_config.json.
+	streamLog := filepath.Join(tmp, "stream-env.log")
+	fakeStream := filepath.Join(tmp, "agy-stream")
+	streamScript := `#!/bin/sh
+printf 'TOK=%s ROLE=%s\n' "$PEBBLE_API_TOKEN" "$PEBBLE_MCP_ROLE" >> "` + streamLog + `"
+while IFS= read -r line; do
+  echo '{"event":"result","result":{"conversation_id":"conv-iso","status":"SUCCESS","response":"ok"}}'
+done
+`
+	if err := os.WriteFile(fakeStream, []byte(streamScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hStream := &AgyHarness{binary: fakeStream, acpSupported: map[string]bool{fakeStream: false}}
+	defer hStream.Close()
+
+	for _, tc := range []struct {
+		ephemeral bool
+		noPool    bool
+		tok       string
+	}{
+		{ephemeral: true, tok: "pbl_s_stream_eph"},
+		{noPool: true, tok: "pbl_s_stream_wrk"},
+	} {
+		if _, err := hStream.RunTurn(context.Background(), RunOptions{
+			Bot:        bot,
+			Prompt:     "hi",
+			Ephemeral:  tc.ephemeral,
+			NoPool:     tc.noPool,
+			MCPCommand: []string{"/usr/local/bin/pebble", "mcp"},
+			MCPEnv:     map[string]string{"PEBBLE_API_TOKEN": tc.tok, "PEBBLE_MCP_ROLE": "computer_use"},
+		}); err != nil {
+			t.Fatalf("agy stream isolated turn failed: %v", err)
+		}
+	}
+
+	afterRaw, err := os.ReadFile(mcpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(beforeRaw) != string(afterRaw) {
+		t.Fatalf("Ephemeral/NoPool clobbered shared .agents/mcp_config.json:\nbefore:\n%s\nafter:\n%s", beforeRaw, afterRaw)
+	}
+	acpRaw, _ := os.ReadFile(acpLog)
+	if !strings.Contains(string(acpRaw), "pbl_s_acp_eph") || !strings.Contains(string(acpRaw), "pbl_s_acp_wrk") {
+		t.Fatalf("expected ACP session/new mcpServers to carry per-run tokens, got:\n%s", acpRaw)
+	}
+	streamRaw, _ := os.ReadFile(streamLog)
+	if !strings.Contains(string(streamRaw), "TOK=pbl_s_stream_eph ROLE=computer_use") ||
+		!strings.Contains(string(streamRaw), "TOK=pbl_s_stream_wrk ROLE=computer_use") {
+		t.Fatalf("expected legacy stream-json child env to carry per-run MCPEnv, got:\n%s", streamRaw)
+	}
+}

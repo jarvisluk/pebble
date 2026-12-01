@@ -579,3 +579,125 @@ sleep 30
 		}
 	})
 }
+
+func TestCodexTransientErrorRecoveryAndInterruptedUsageBaseline(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+
+	t.Run("app-server recovers after transient error and updates usage baseline on interrupted turn", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		script := filepath.Join(dir, "mock-codex-p1-10")
+		body := `#!/bin/sh
+if [ "$1" = "app-server" ] && [ "$2" = "--help" ]; then
+  echo "Usage: codex app-server --stdio"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*|*'"method":"thread/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr-p1-10","model":"gpt-5.4","modelProvider":"openai"}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      if printf '%s' "$line" | grep -q "case_retry_recover"; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
+        printf '{"jsonrpc":"2.0","method":"error","params":{"message":"Reconnecting... 1/5","willRetry":true}}\n'
+        printf '{"jsonrpc":"2.0","method":"error","params":{"message":"transient upstream blip"}}\n'
+        printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"recovered answer"}}\n'
+        printf '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":100,"outputTokens":20,"cachedInputTokens":50},"total":{"inputTokens":100,"outputTokens":20,"cachedInputTokens":50}}}}\n'
+        printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed"}}}\n'
+      elif printf '%s' "$line" | grep -q "case_interrupted"; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-2"}}}\n' "$id"
+        printf '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":400,"outputTokens":80,"cachedInputTokens":150},"total":{"inputTokens":500,"outputTokens":100,"cachedInputTokens":200}}}}\n'
+        printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-2","status":"interrupted"}}}\n'
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-3"}}}\n' "$id"
+        printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"turn 3 ok"}}\n'
+        printf '{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":200,"outputTokens":50,"cachedInputTokens":50},"total":{"inputTokens":700,"outputTokens":150,"cachedInputTokens":250}}}}\n'
+        printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-3","status":"completed"}}}\n'
+      fi
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewCodexHarness()
+		h.binary = script
+		defer h.Close()
+
+		bot := config.BotConfig{ID: "cx-p1-10", Workspace: dir, PermissionMode: config.PermissionModeAuto}
+
+		// Turn 1: transient errors followed by status="completed" must succeed.
+		res1, err := h.RunTurn(context.Background(), RunOptions{Bot: bot, Prompt: "case_retry_recover"})
+		if err != nil {
+			t.Fatalf("Turn 1 after transient retry errors failed: %v", err)
+		}
+		if res1.Text != "recovered answer" || res1.Usage.InputTokens != 100 || res1.Usage.OutputTokens != 20 {
+			t.Fatalf("unexpected Turn 1 result: %+v", res1)
+		}
+
+		// Turn 2: server-reported interrupted consumes tokens (total 500/100/200) and updates baseline.
+		if _, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:       bot,
+			SessionID: res1.SessionID,
+			Prompt:    "case_interrupted",
+		}); err == nil || !strings.Contains(err.Error(), "interrupted") {
+			t.Fatalf("Turn 2 expected interrupted error, got %v", err)
+		}
+
+		// Turn 3 on same pooled proc: delta usage must be 700-500=200 in, 150-100=50 out, 250-200=50 cached (NOT double-charged!).
+		res3, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:       bot,
+			SessionID: res1.SessionID,
+			Prompt:    "case_after_interrupt",
+		})
+		if err != nil {
+			t.Fatalf("Turn 3 failed: %v", err)
+		}
+		if res3.Usage.InputTokens != 200 || res3.Usage.OutputTokens != 50 || res3.Usage.CacheReadTokens != 50 {
+			t.Fatalf("Turn 3 double-charged interrupted turn tokens: got %+v, want in=200 out=50 cached=50", res3.Usage)
+		}
+	})
+
+	t.Run("exec fallback recovers after transient retry error", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		script := filepath.Join(dir, "mock-codex-exec-retry")
+		body := `#!/bin/sh
+if [ "$1" = "app-server" ]; then
+  exit 1
+fi
+cat >/dev/null
+printf '{"type":"thread.started","thread_id":"thr-exec-1"}\n'
+printf '{"type":"error","message":"Reconnecting... 1/5","willRetry":true}\n'
+printf '{"type":"error","message":"temporary glitch"}\n'
+printf '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"exec recovered"}}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":10,"cached_input_tokens":5}}\n'
+`
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewCodexHarness()
+		h.binary = script
+		defer h.Close()
+
+		res, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:    config.BotConfig{ID: "cx-exec-r", Workspace: dir, PermissionMode: config.PermissionModeAuto},
+			Prompt: "hi",
+		})
+		if err != nil {
+			t.Fatalf("exec turn after transient retry error failed: %v", err)
+		}
+		if res.Text != "exec recovered" || res.Usage.InputTokens != 40 || res.Usage.OutputTokens != 10 {
+			t.Fatalf("unexpected exec recovery result: %+v", res)
+		}
+	})
+}

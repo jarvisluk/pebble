@@ -330,10 +330,17 @@ func (h *AgyHarness) setACPSupported(bin string, supported bool) {
 
 // writeAgyWorkspaceFiles configures workspace-local .agents/mcp_config.json and
 // .agents/rules/pebble.md for Antigravity CLI without touching global configs.
+// Ephemeral, NoPool, and Probe runs skip mutating shared .agents/mcp_config.json
+// so concurrent main-lane sessions are never clobbered with short-lived tokens or roles.
 func writeAgyWorkspaceFiles(workspace string, opts RunOptions) error {
+	if opts.ProbeMode {
+		return nil
+	}
 	agentsDir := filepath.Join(workspace, ".agents")
-	if err := upsertMCPConfig(filepath.Join(agentsDir, "mcp_config.json"), opts); err != nil {
-		return err
+	if !opts.Ephemeral && !opts.NoPool {
+		if err := upsertMCPConfig(filepath.Join(agentsDir, "mcp_config.json"), opts); err != nil {
+			return err
+		}
 	}
 
 	if opts.PlatformInstructionsPath != "" {

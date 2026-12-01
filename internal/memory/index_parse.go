@@ -43,12 +43,10 @@ func parseDiskDoc(meta diskFileMeta, raw, sum string) parsedDoc {
 		fm, body, hasFM := ParseMarkdownItem(raw)
 		if hasFM {
 			bodyOffset = frontmatterBodyStartLine(raw)
-			doc.docID = strings.TrimSpace(fm.ID)
-			if fm.Scope == ScopeGlobal || fm.Scope == ScopeBot {
-				doc.scope = fm.Scope
-			}
-			if fm.BotID != "" && doc.scope == ScopeBot {
-				doc.botID = fm.BotID
+			// Filesystem path (meta.scope, meta.botID) is strictly authoritative;
+			// ignore untrusted frontmatter scope/bot_id and reserved doc_id prefixes.
+			if candID := strings.TrimSpace(fm.ID); candID != "" && !isReservedMemoryDocID(candID) {
+				doc.docID = candID
 			}
 			doc.kind = NormalizeKind(fm.Kind)
 			doc.title = DeriveTitle(fm.Title, body)
@@ -137,7 +135,21 @@ func (s *Store) upsertParsedDocLocked(ctx context.Context, doc parsedDoc) error 
 	return tx.Commit()
 }
 
+func isReservedMemoryDocID(id string) bool {
+	return strings.HasPrefix(id, "index:") || strings.HasPrefix(id, "daily:") || strings.HasPrefix(id, "dream:")
+}
+
 func upsertParsedDocTx(ctx context.Context, tx *sql.Tx, doc parsedDoc, preserved map[embCacheKey]savedEmbedding, replaceExisting bool) error {
+	// Reject cross-owner doc_id collisions before allowing ON CONFLICT(doc_id) DO UPDATE
+	// so one bot cannot overwrite or hijack global or sibling-bot rows via crafted frontmatter id.
+	var existPath, existScope, existBotID string
+	if qErr := tx.QueryRowContext(ctx, `SELECT path, scope, bot_id FROM memory_docs WHERE doc_id = ? LIMIT 1`, doc.docID).Scan(&existPath, &existScope, &existBotID); qErr == nil {
+		if existScope != doc.scope || existBotID != doc.botID {
+			return fmt.Errorf("%w: %q owned by %s/%s (%s), rejected from %s/%s (%s)",
+				ErrDocIDCollision, doc.docID, existScope, existBotID, existPath, doc.scope, doc.botID, doc.relPath)
+		}
+	}
+
 	if replaceExisting {
 		var oldDocID string
 		if tx.QueryRowContext(ctx, `SELECT doc_id FROM memory_docs WHERE path = ? AND doc_id != ?`, doc.relPath, doc.docID).Scan(&oldDocID) == nil && oldDocID != "" {

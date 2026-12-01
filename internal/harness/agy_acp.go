@@ -142,10 +142,15 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 	mode := EffectivePermissionMode(opts)
 	skipPerms := mode == config.PermissionModeAuto
 
-	var p *agyACPProc
-	unpooled := opts.Ephemeral || opts.NoPool
+	var (
+		p        *agyACPProc
+		release  func()
+		unpooled = opts.Ephemeral || opts.NoPool
+	)
 	if unpooled {
-		p, err = h.startACPProc(ctx, bin, opts, skipPerms)
+		p, release, err = h.acpPool.acquireUnpooled(func() (*agyACPProc, error) {
+			return h.startACPProc(ctx, bin, opts, skipPerms)
+		})
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, false, ctxErr(ctx, bot.ID, bot.TimeoutSec)
@@ -155,9 +160,8 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 			}
 			return nil, false, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
-		var release func()
 		p, release, err = h.acpProcFor(ctx, bin, opts, skipPerms)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -173,7 +177,7 @@ func (h *AgyHarness) runACPTurn(ctx context.Context, bin string, opts RunOptions
 
 	dropProc := func() {
 		if unpooled {
-			p.kill()
+			release()
 		} else {
 			h.acpPool.drop(bot.ID, p)
 		}

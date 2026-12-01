@@ -233,7 +233,10 @@ func (s *Store) appendDreamDiary(
 
 	s.mu.Lock()
 	var existing string
-	if raw, err := os.ReadFile(absPath); err == nil {
+	if safeAbs, _, safeErr := s.resolveSafeReadPath(relPath, scope, botID); safeErr != nil {
+		s.mu.Unlock()
+		return "", safeErr
+	} else if raw, err := os.ReadFile(safeAbs); err == nil {
 		existing = strings.ReplaceAll(string(raw), "\r\n", "\n")
 	}
 	next := fmt.Sprintf("# Dream Audit Diary %s\n\n%s", dateStr, entry.String())

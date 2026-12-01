@@ -19,9 +19,22 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 	ctx, cancel := withTurnTimeout(ctx, bot.TimeoutSec, opts)
 	defer cancel()
 
-	srv, err := h.ensure(ctx)
-	if err != nil {
-		return nil, err
+	var (
+		srv *ocServer
+		err error
+	)
+	if h.needsIsolatedServer(opts) {
+		var releaseServer func()
+		srv, releaseServer, err = h.startIsolatedServer(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseServer()
+	} else {
+		srv, err = h.ensure(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	api := h.apiClient(srv.baseURL, srv.password)
 	model := modelRef(bot.Model)
@@ -126,8 +139,8 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 		Provider:  initProv,
 		Model:     initModel,
 	}
-	sub := h.subscribe(sid)
-	defer func() { h.unsubscribe(partial.SessionID, sub) }()
+	sub := srv.subscribe(sid)
+	defer func() { srv.unsubscribe(partial.SessionID, sub) }()
 	sseResync := srv.resyncChan()
 
 	var ocFiles []map[string]any
@@ -187,14 +200,15 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 	isCompact, code, turnExecID, err := sendTurn(sid)
 	if err != nil && code == http.StatusNotFound && reusedKnown {
 		h.applied.Delete(sid)
-		h.unsubscribe(sid, sub)
+		h.appliedAgent.Delete(sid)
+		srv.unsubscribe(sid, sub)
 		newSID, cerr := createSession()
 		if cerr != nil {
 			return partial, cerr
 		}
 		sid = newSID
 		partial.SessionID = sid
-		sub = h.subscribe(sid)
+		sub = srv.subscribe(sid)
 		sseResync = srv.resyncChan()
 		isCompact, _, turnExecID, err = sendTurn(sid)
 	}
@@ -510,11 +524,15 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 				_, _ = api.do(ctx, http.MethodPost, "/api/session/"+sid+"/form/"+url.PathEscape(formID)+"/reply", map[string]any{"answer": resp.Answers}, nil)
 			}()
 		case "form.replied", "form.cancelled":
-			if d.ID != "" {
+			targetFormID := strings.TrimSpace(d.ID)
+			if targetFormID == "" && d.Form != nil {
+				targetFormID = strings.TrimSpace(d.Form.ID)
+			}
+			if targetFormID != "" {
 				formMu.Lock()
-				if cancel, ok := activeForms[d.ID]; ok {
+				if cancel, ok := activeForms[targetFormID]; ok {
 					cancel()
-					delete(activeForms, d.ID)
+					delete(activeForms, targetFormID)
 				}
 				formMu.Unlock()
 			}
@@ -597,8 +615,41 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 			if r, e, done := drainBuffered(); done {
 				return r, e, true
 			}
-			h.clearPendingInterrupt(sid)
-			return finishSuccess(), nil, true
+			if isCompact {
+				h.clearPendingInterrupt(sid)
+				return finishSuccess(), nil, true
+			}
+			msgCtx, msgCancel := context.WithTimeout(ctx, 5*time.Second)
+			fetched, fetchedOK := fetchLatestOpenCodeAssistantMessage(msgCtx, api, sid, turnExecID, started)
+			msgCancel()
+			if ctx.Err() != nil {
+				return nil, nil, false
+			}
+			if !sawTurnActivity {
+				// Before any turn activity has been observed, only treat "idle" as completed
+				// if the server explicitly has an assistant message verified for THIS turn
+				// (matching turnExecID or created after turn start). Otherwise keep waiting
+				// on the reconnected SSE stream instead of returning an empty turn.
+				if !fetchedOK || !fetched.verifiedForTurn || fetched.text == "" {
+					return nil, nil, false
+				}
+				texts = []string{fetched.text}
+				applyFetchedOpenCodeMeta(partial, &usage, fetched)
+				h.clearPendingInterrupt(sid)
+				return finishSuccess(), nil, true
+			}
+			if fetchedOK && fetched.text != "" {
+				texts = []string{fetched.text}
+				applyFetchedOpenCodeMeta(partial, &usage, fetched)
+				h.clearPendingInterrupt(sid)
+				return finishSuccess(), nil, true
+			}
+			if len(texts) > 0 {
+				h.clearPendingInterrupt(sid)
+				return finishSuccess(), nil, true
+			}
+			partial.Text = strings.Join(texts, "\n")
+			return partial, fmt.Errorf("opencode turn for bot %q lost final output after event stream disconnect", bot.ID), true
 		default:
 			return nil, nil, false
 		}
@@ -631,6 +682,13 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 					if evt.Type == "session.execution.interrupted" ||
 						evt.Type == "session.execution.succeeded" ||
 						evt.Type == "session.execution.failed" {
+						var d struct {
+							ExecutionID string `json:"executionID"`
+						}
+						_ = json.Unmarshal(evt.Data, &d)
+						if turnExecID != "" && d.ExecutionID != "" && d.ExecutionID != turnExecID {
+							continue
+						}
 						sawTerminal = true
 						break waitAck
 					}
@@ -748,6 +806,171 @@ func parseOpenCodeSessionStatus(raw []byte) (state string, errMsg string) {
 		return "idle", errMsg
 	}
 	return "", errMsg
+}
+
+type ocFetchedMessage struct {
+	text            string
+	providerID      string
+	modelID         string
+	cost            float64
+	hasTokens       bool
+	inputTokens     int
+	outputTokens    int
+	cacheRead       int
+	cacheWrite      int
+	verifiedForTurn bool
+}
+
+func applyFetchedOpenCodeMeta(partial *TurnResult, usage *Usage, m ocFetchedMessage) {
+	if partial != nil {
+		if m.providerID != "" {
+			partial.Provider = m.providerID
+		}
+		if m.modelID != "" {
+			partial.Model = m.modelID
+		}
+	}
+	if usage != nil && usage.Steps == 0 {
+		if m.cost > 0 && usage.CostUSD == 0 {
+			usage.CostUSD = m.cost
+		}
+		if m.hasTokens {
+			usage.RecordStep(m.inputTokens, m.outputTokens, m.cacheRead, m.cacheWrite)
+		}
+	}
+}
+
+func fetchLatestOpenCodeAssistantMessage(ctx context.Context, api *ocAPI, sid, turnExecID string, started time.Time) (ocFetchedMessage, bool) {
+	code, raw, err := api.doRaw(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sid)+"/message", nil)
+	if err != nil || code < 200 || code >= 300 || len(raw) == 0 {
+		return ocFetchedMessage{}, false
+	}
+	return parseLatestOpenCodeAssistantMessage(raw, turnExecID, started)
+}
+
+func parseLatestOpenCodeAssistantMessage(raw []byte, turnExecID string, started time.Time) (ocFetchedMessage, bool) {
+	type ocTokens struct {
+		Input  int `json:"input"`
+		Output int `json:"output"`
+		Cache  struct {
+			Read  int `json:"read"`
+			Write int `json:"write"`
+		} `json:"cache"`
+	}
+	type ocPart struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	type ocMsgMeta struct {
+		Role        string    `json:"role"`
+		ExecutionID string    `json:"executionID"`
+		ProviderID  string    `json:"providerID"`
+		ModelID     string    `json:"modelID"`
+		Cost        float64   `json:"cost"`
+		Tokens      *ocTokens `json:"tokens"`
+		CreatedAt   any       `json:"createdAt"`
+		Time        *struct {
+			Created   any `json:"created"`
+			Completed any `json:"completed"`
+		} `json:"time"`
+	}
+	type ocMsgEntry struct {
+		ocMsgMeta
+		Info    *ocMsgMeta `json:"info"`
+		Text    string     `json:"text"`
+		Content string     `json:"content"`
+		Parts   []ocPart   `json:"parts"`
+	}
+
+	items, ok := decodeOpenCodeDataList[ocMsgEntry](raw)
+	if !ok || len(items) == 0 {
+		return ocFetchedMessage{}, false
+	}
+
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		meta := it.ocMsgMeta
+		if it.Info != nil {
+			meta = *it.Info
+		}
+		if !strings.EqualFold(strings.TrimSpace(meta.Role), "assistant") {
+			continue
+		}
+		execID := strings.TrimSpace(meta.ExecutionID)
+		if turnExecID != "" && execID != "" && execID != turnExecID {
+			continue
+		}
+		var textParts []string
+		for _, p := range it.Parts {
+			if (p.Type == "" || p.Type == "text") && strings.TrimSpace(p.Text) != "" {
+				textParts = append(textParts, strings.TrimSpace(p.Text))
+			}
+		}
+		text := strings.Join(textParts, "\n")
+		if text == "" {
+			text = strings.TrimSpace(it.Text)
+		}
+		if text == "" {
+			text = strings.TrimSpace(it.Content)
+		}
+		verified := false
+		if turnExecID != "" && execID == turnExecID {
+			verified = true
+		} else {
+			var tsVal any = meta.CreatedAt
+			if meta.Time != nil {
+				if meta.Time.Completed != nil {
+					tsVal = meta.Time.Completed
+				} else if meta.Time.Created != nil {
+					tsVal = meta.Time.Created
+				}
+			}
+			if msgTime, ok := parseOpenCodeTimestamp(tsVal); ok && !started.IsZero() && !msgTime.Before(started.Add(-250*time.Millisecond)) {
+				verified = true
+			}
+		}
+		out := ocFetchedMessage{
+			text:            text,
+			providerID:      strings.TrimSpace(meta.ProviderID),
+			modelID:         strings.TrimSpace(meta.ModelID),
+			cost:            meta.Cost,
+			verifiedForTurn: verified,
+		}
+		if meta.Tokens != nil {
+			out.hasTokens = true
+			out.inputTokens = meta.Tokens.Input
+			out.outputTokens = meta.Tokens.Output
+			out.cacheRead = meta.Tokens.Cache.Read
+			out.cacheWrite = meta.Tokens.Cache.Write
+		}
+		return out, true
+	}
+	return ocFetchedMessage{}, false
+}
+
+func parseOpenCodeTimestamp(v any) (time.Time, bool) {
+	switch x := v.(type) {
+	case float64:
+		if x <= 0 {
+			return time.Time{}, false
+		}
+		if x > 1e12 {
+			return time.UnixMilli(int64(x)), true
+		}
+		return time.Unix(int64(x), 0), true
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return time.Time{}, false
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t, true
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // CleanupSession deletes an isolated OpenCode session (e.g. after a multi-turn probe).

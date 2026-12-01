@@ -338,3 +338,90 @@ func TestStartLineProcDoesNotSignalAfterReap(t *testing.T) {
 		t.Fatal("kill() must not send SIGKILL after process has already been reaped")
 	}
 }
+
+func TestProcPoolClearPreservesActiveTurnsAndKillsOnReleaseOrClose(t *testing.T) {
+	t.Parallel()
+	pool := &procPool[*fakePoolProc]{}
+	defer pool.close()
+
+	pIdle, relIdle, err := pool.acquire("idle-bot", nil, func() (*fakePoolProc, error) {
+		return newFakePoolProc(), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relIdle()
+
+	pActive, relActive, err := pool.acquire("active-bot", nil, func() (*fakePoolProc, error) {
+		return newFakePoolProc(), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// clear() must kill idle procs immediately but keep in-use procs alive until release.
+	pool.clear()
+	if !pIdle.killed.Load() {
+		t.Fatal("expected idle proc to be killed by clear()")
+	}
+	if pActive.killed.Load() {
+		t.Fatal("clear() must not kill an in-use proc while active")
+	}
+
+	// New acquire for the same bot after clear() must spawn a fresh proc without reusing pActive.
+	pFresh, relFresh, err := pool.acquire("active-bot", nil, func() (*fakePoolProc, error) {
+		return newFakePoolProc(), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pFresh == pActive {
+		t.Fatal("expected fresh proc after clear() evicted pActive")
+	}
+
+	// Releasing evicted pActive must now kill it.
+	relActive()
+	if !pActive.killed.Load() {
+		t.Fatal("expected evicted proc to be killed on release")
+	}
+
+	// Evict pFresh while still active and verify close() terminates it even before release.
+	pool.clear()
+	if pFresh.killed.Load() {
+		t.Fatal("clear() must not kill active pFresh")
+	}
+	pool.close()
+	if !pFresh.killed.Load() {
+		t.Fatal("expected close() to kill evicted active proc tracked in unpooled")
+	}
+	relFresh()
+}
+
+func TestProcPoolAcquireUnpooledRespectsCloseAndKillsOnClose(t *testing.T) {
+	t.Parallel()
+	pool := &procPool[*fakePoolProc]{}
+
+	pUnpooled, relUnpooled, err := pool.acquireUnpooled(func() (*fakePoolProc, error) {
+		return newFakePoolProc(), nil
+	})
+	if err != nil {
+		t.Fatalf("acquireUnpooled failed: %v", err)
+	}
+
+	pool.close()
+	if !pUnpooled.killed.Load() {
+		t.Fatal("expected close() to terminate active unpooled proc")
+	}
+	relUnpooled()
+
+	startCalled := false
+	if _, _, err := pool.acquireUnpooled(func() (*fakePoolProc, error) {
+		startCalled = true
+		return newFakePoolProc(), nil
+	}); err == nil {
+		t.Fatal("expected acquireUnpooled on closed pool to fail")
+	}
+	if startCalled {
+		t.Fatal("acquireUnpooled on closed pool must not invoke start()")
+	}
+}

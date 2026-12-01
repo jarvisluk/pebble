@@ -354,3 +354,183 @@ done
 		t.Fatalf("RunTurn after Reload failed: %v", err)
 	}
 }
+
+func TestDshCancelDeadlineRecyclesWedgedConnAndClearsSessionToBot(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	tmp := t.TempDir()
+	pidLog := filepath.Join(tmp, "dsh-pids.log")
+	promptStarted := filepath.Join(tmp, "prompt-started")
+	fakeDsh := filepath.Join(tmp, "dsh-wedge")
+	script := `#!/bin/sh
+echo "$$" >> "` + pidLog + `"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses-wedge-%s"}}\n' "$id" "$$"
+      ;;
+    *'"method":"session/prompt"'*)
+      if printf '%s' "$line" | grep -q "wedge_me"; then
+        : > "` + promptStarted + `"
+        # Ignore session/cancel and hang forever until killed.
+        sleep 30
+      else
+        sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"recovered"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeDsh, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &DshHarness{binary: fakeDsh, cancelWait: 80 * time.Millisecond}
+	defer h.Close()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(promptStarted); err == nil {
+				cancel1()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel1()
+	}()
+	partial, err := h.RunTurn(ctx1, RunOptions{
+		Bot:    config.BotConfig{ID: "b-wedge", Workspace: tmp},
+		Prompt: "wedge_me",
+	})
+	if err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("expected interrupted error on cancelDeadline, got %v", err)
+	}
+
+	h.mu.Lock()
+	connAfter := h.conn
+	_, staleMap := h.sessionToBot[partial.SessionID]
+	h.mu.Unlock()
+	if connAfter != nil {
+		t.Fatal("expected h.conn cleared after cancelDeadline killed wedged process")
+	}
+	if staleMap {
+		t.Fatalf("expected sessionToBot[%q] deleted after cancelDeadline", partial.SessionID)
+	}
+
+	// Subsequent turn must cleanly spawn a brand-new dsh process and succeed.
+	res2, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b-wedge", Workspace: tmp},
+		Prompt: "fresh_ok",
+	})
+	if err != nil || res2.Text != "recovered" {
+		t.Fatalf("expected recovery turn after wedged conn kill to succeed, got res=%+v err=%v", res2, err)
+	}
+
+	rawPids, err := os.ReadFile(pidLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pids := strings.Split(strings.TrimSpace(string(rawPids)), "\n")
+	if len(pids) != 2 || pids[0] == pids[1] {
+		t.Fatalf("expected 2 distinct dsh PIDs after recycling wedged conn, got %q", string(rawPids))
+	}
+}
+
+func TestDshCloseAndReloadAbortInFlightEnsure(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+
+	for _, action := range []string{"close", "reload"} {
+		action := action
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+			tmp := t.TempDir()
+			initEntered := filepath.Join(tmp, "init-entered")
+			unblockFlag := filepath.Join(tmp, "unblock")
+			fakeDsh := filepath.Join(tmp, "dsh-hang-init")
+			script := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      : > "` + initEntered + `"
+      if [ -f "` + unblockFlag + `" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      else
+        sleep 30
+      fi
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses-after-reload"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+			if err := os.WriteFile(fakeDsh, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			h := &DshHarness{binary: fakeDsh}
+			defer h.Close()
+
+			ensureDone := make(chan error, 1)
+			go func() {
+				_, err := h.ensure(context.Background())
+				ensureDone <- err
+			}()
+
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(initEntered); err == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			if action == "close" {
+				h.Close()
+			} else {
+				h.Reload()
+			}
+
+			select {
+			case err := <-ensureDone:
+				if err == nil {
+					t.Fatalf("expected ensure() to abort on %s()", action)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("ensure() hung after %s()", action)
+			}
+
+			h.mu.Lock()
+			gotConn := h.conn
+			h.mu.Unlock()
+			if gotConn != nil {
+				t.Fatalf("expected h.conn == nil after %s() aborted ensure()", action)
+			}
+
+			if action == "reload" {
+				if err := os.WriteFile(unblockFlag, []byte("1"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.RunTurn(context.Background(), RunOptions{
+					Bot:    config.BotConfig{ID: "b-reload", Workspace: tmp},
+					Prompt: "ok",
+				}); err != nil {
+					t.Fatalf("expected RunTurn after Reload() to succeed, got %v", err)
+				}
+			}
+		})
+	}
+}

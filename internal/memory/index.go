@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,9 +22,16 @@ type diskFileMeta struct {
 
 type existingDocState struct {
 	docID string
+	scope string
+	botID string
 	mtime int64
 	size  int64
 	sha   string
+}
+
+type docOwner struct {
+	scope string
+	botID string
 }
 
 type parsedDoc struct {
@@ -96,6 +104,19 @@ func (s *Store) syncFromDiskLocked(ctx context.Context) (SyncStats, error) {
 		return stats, err
 	}
 
+	presentPaths := make(map[string]bool, len(files))
+	for _, f := range files {
+		presentPaths[f.relPath] = true
+	}
+	// Pre-populate doc_id owners for still-present files so a newly written file in
+	// another bot workspace (even one sorting alphabetically earlier) cannot hijack an existing doc_id.
+	claimedOwners := make(map[string]docOwner, len(existing))
+	for relPath, prev := range existing {
+		if presentPaths[relPath] {
+			claimedOwners[prev.docID] = docOwner{scope: prev.scope, botID: prev.botID}
+		}
+	}
+
 	seen := make(map[string]bool, len(files))
 	seenDocIDs := make(map[string]bool, len(files))
 	for _, f := range files {
@@ -104,7 +125,7 @@ func (s *Store) syncFromDiskLocked(ctx context.Context) (SyncStats, error) {
 		}
 		seen[f.relPath] = true
 		prev, hasPrev := existing[f.relPath]
-		if hasPrev && prev.mtime == f.mtime && prev.size == f.size {
+		if hasPrev && prev.mtime == f.mtime && prev.size == f.size && prev.scope == f.scope && prev.botID == f.botID {
 			seenDocIDs[prev.docID] = true
 			stats.Unchanged++
 			continue
@@ -119,7 +140,7 @@ func (s *Store) syncFromDiskLocked(ctx context.Context) (SyncStats, error) {
 			return stats, readErr
 		}
 		sum := sha256Hex(rawBytes)
-		if hasPrev && prev.sha == sum {
+		if hasPrev && prev.sha == sum && prev.scope == f.scope && prev.botID == f.botID {
 			if _, err := s.db.ExecContext(ctx, `UPDATE memory_docs SET mtime_unix = ?, size = ? WHERE doc_id = ?`, f.mtime, f.size, prev.docID); err != nil {
 				return stats, err
 			}
@@ -129,12 +150,23 @@ func (s *Store) syncFromDiskLocked(ctx context.Context) (SyncStats, error) {
 		}
 
 		doc := parseDiskDoc(f, string(rawBytes), sum)
+		owner := docOwner{scope: doc.scope, botID: doc.botID}
+		if existingOwner, ok := claimedOwners[doc.docID]; ok && existingOwner != owner {
+			// Cross-owner doc_id collision: reject hijack without touching the legitimate owner.
+			delete(seen, f.relPath)
+			continue
+		}
 		if seenDocIDs[doc.docID] {
 			continue
 		}
 		if err := s.upsertParsedDocLocked(ctx, doc); err != nil {
+			if errors.Is(err, ErrDocIDCollision) {
+				delete(seen, f.relPath)
+				continue
+			}
 			return stats, err
 		}
+		claimedOwners[doc.docID] = owner
 		seenDocIDs[doc.docID] = true
 		stats.Indexed++
 		stats.Chunks += len(doc.chunks)
@@ -184,8 +216,19 @@ func (s *Store) reindexAtomicLocked(ctx context.Context) (SyncStats, error) {
 	}
 	stats.Scanned = len(files)
 
-	docs := make([]parsedDoc, 0, len(files))
-	seenDocIDs := make(map[string]bool, len(files))
+	existing, _ := s.loadExistingDocStates(ctx)
+	presentPaths := make(map[string]bool, len(files))
+	for _, f := range files {
+		presentPaths[f.relPath] = true
+	}
+	prevOwnerByDocID := make(map[string]docOwner, len(existing))
+	for relPath, prev := range existing {
+		if presentPaths[relPath] {
+			prevOwnerByDocID[prev.docID] = docOwner{scope: prev.scope, botID: prev.botID}
+		}
+	}
+
+	candidates := make([]parsedDoc, 0, len(files))
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return SyncStats{}, err
@@ -197,7 +240,33 @@ func (s *Store) reindexAtomicLocked(ctx context.Context) (SyncStats, error) {
 			}
 			return SyncStats{}, readErr
 		}
-		doc := parseDiskDoc(f, string(rawBytes), sha256Hex(rawBytes))
+		candidates = append(candidates, parseDiskDoc(f, string(rawBytes), sha256Hex(rawBytes)))
+	}
+	// Resolve doc_id precedence deterministically:
+	// 1. Global (_shared) always beats bot workspaces.
+	// 2. Existing authoritative owner in SQLite beats newcomers attempting a doc_id hijack.
+	// 3. Earlier mtime, then relPath.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if (a.scope == ScopeGlobal) != (b.scope == ScopeGlobal) {
+			return a.scope == ScopeGlobal
+		}
+		aPrev, aHas := prevOwnerByDocID[a.docID]
+		bPrev, bHas := prevOwnerByDocID[b.docID]
+		aOwned := aHas && aPrev == (docOwner{scope: a.scope, botID: a.botID})
+		bOwned := bHas && bPrev == (docOwner{scope: b.scope, botID: b.botID})
+		if aOwned != bOwned {
+			return aOwned
+		}
+		if a.mtime != b.mtime {
+			return a.mtime < b.mtime
+		}
+		return a.relPath < b.relPath
+	})
+
+	docs := make([]parsedDoc, 0, len(candidates))
+	seenDocIDs := make(map[string]bool, len(candidates))
+	for _, doc := range candidates {
 		if seenDocIDs[doc.docID] {
 			continue
 		}
@@ -427,7 +496,12 @@ func (s *Store) discoverMemoryFiles() ([]diskFileMeta, error) {
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].relPath < out[j].relPath })
+	sort.Slice(out, func(i, j int) bool {
+		if (out[i].scope == ScopeGlobal) != (out[j].scope == ScopeGlobal) {
+			return out[i].scope == ScopeGlobal
+		}
+		return out[i].relPath < out[j].relPath
+	})
 	return out, nil
 }
 
@@ -476,7 +550,7 @@ func (s *Store) classifyMemoryFile(absPath string, info os.FileInfo) (diskFileMe
 }
 
 func (s *Store) loadExistingDocStates(ctx context.Context) (map[string]existingDocState, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, path, mtime_unix, size, sha256 FROM memory_docs`)
+	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, path, scope, bot_id, mtime_unix, size, sha256 FROM memory_docs`)
 	if err != nil {
 		return nil, err
 	}
@@ -486,7 +560,7 @@ func (s *Store) loadExistingDocStates(ctx context.Context) (map[string]existingD
 	for rows.Next() {
 		var path string
 		var st existingDocState
-		if err := rows.Scan(&st.docID, &path, &st.mtime, &st.size, &st.sha); err != nil {
+		if err := rows.Scan(&st.docID, &path, &st.scope, &st.botID, &st.mtime, &st.size, &st.sha); err != nil {
 			return nil, err
 		}
 		out[path] = st

@@ -223,3 +223,132 @@ done
 		t.Fatal("OnPermission was not cancelled on turn interrupt")
 	}
 }
+
+func TestClaudeSkipsSubagentContentAndEnforcesPoolHygiene(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	tmp := t.TempDir()
+	ws1 := filepath.Join(tmp, "ws1")
+	ws2 := filepath.Join(tmp, "ws2")
+	_ = os.MkdirAll(ws1, 0o755)
+	_ = os.MkdirAll(ws2, 0o755)
+	pidLog := filepath.Join(tmp, "claude-pids.log")
+	stdinLog := filepath.Join(tmp, "claude-stdin.log")
+	fakeClaude := filepath.Join(tmp, "claude")
+
+	script := `#!/bin/sh
+echo "$$:$PWD" >> "` + pidLog + `"
+while IFS= read -r line; do
+  echo "$line" >> "` + stdinLog + `"
+  case "$line" in
+    *'"type":"user"'*)
+      if printf '%s' "$line" | grep -q "subagent_leak"; then
+        printf '{"type":"assistant","session_id":"cl-s1","parent_tool_use_id":"toolu_sub","isSidechain":true,"message":{"id":"m-sub","model":"claude-haiku-4-5","content":[{"type":"text","text":"SECRET_SUBAGENT_TEXT"},{"type":"tool_use","name":"SubTool"}]}}\n'
+        printf '{"type":"assistant","session_id":"cl-s1","message":{"id":"m-main","model":"claude-opus-4","content":[{"type":"text","text":"main reply"}]}}\n'
+        printf '{"type":"result","session_id":"cl-s1","is_error":false,"result":""}\n'
+      elif printf '%s' "$line" | grep -q "stale_perm"; then
+        # Emit control_request and finish turn immediately before OnPermission answers.
+        printf '{"type":"control_request","request_id":"req-stale","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo hi"}}}\n'
+        printf '{"type":"result","session_id":"cl-s1","is_error":false,"result":"finished early"}\n'
+      elif printf '%s' "$line" | grep -q "err_turn"; then
+        printf '{"type":"result","session_id":"cl-s1","is_error":true,"result":"rate limited"}\n'
+      else
+        printf '{"type":"result","session_id":"cl-s1","is_error":false,"result":"ok"}\n'
+      fi
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &ClaudeHarness{binary: fakeClaude, cmdCache: make(map[string][]SlashCommand)}
+	defer h.Close()
+
+	// 1. Subagent assistant content (text & tool_use) must NOT leak to OnText, result.Text, or OnToolUse.
+	var streamed strings.Builder
+	var tools []string
+	res1, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "c-hyg", Workspace: ws1, PermissionMode: config.PermissionModeAsk},
+		Prompt:    "subagent_leak",
+		OnText:    func(s string) { streamed.WriteString(s) },
+		OnToolUse: func(n string) { tools = append(tools, n) },
+	})
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	if strings.Contains(res1.Text, "SECRET_SUBAGENT_TEXT") || strings.Contains(streamed.String(), "SECRET_SUBAGENT_TEXT") {
+		t.Fatalf("subagent text leaked: result=%q streamed=%q", res1.Text, streamed.String())
+	}
+	if res1.Text != "main reply" || len(tools) != 0 {
+		t.Fatalf("unexpected result=%q tools=%+v", res1.Text, tools)
+	}
+
+	// 2. Turn ending with a pending control_request must suppress stale control_response writes into the pooled proc.
+	permCancelled := make(chan struct{})
+	res2, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "c-hyg", Workspace: ws1, PermissionMode: config.PermissionModeAsk},
+		SessionID: res1.SessionID,
+		Prompt:    "stale_perm",
+		OnPermission: func(pCtx context.Context, _ PermissionRequest) (PermissionResponse, error) {
+			<-pCtx.Done()
+			close(permCancelled)
+			return PermissionResponse{Decision: "cancelled"}, pCtx.Err()
+		},
+	})
+	if err != nil || res2.Text != "finished early" {
+		t.Fatalf("turn 2 failed: res=%+v err=%v", res2, err)
+	}
+	select {
+	case <-permCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("expected pending OnPermission cancelled on turn end")
+	}
+	time.Sleep(60 * time.Millisecond)
+	stdinRaw, _ := os.ReadFile(stdinLog)
+	if strings.Contains(string(stdinRaw), `"request_id":"req-stale"`) {
+		t.Fatalf("stale control_response was written into live pooled claude proc:\n%s", stdinRaw)
+	}
+
+	// 3. Result with is_error=true must drop the pooled proc so the next turn starts fresh.
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "c-hyg", Workspace: ws1, PermissionMode: config.PermissionModeAsk},
+		SessionID: res1.SessionID,
+		Prompt:    "err_turn",
+	}); err == nil || !strings.Contains(err.Error(), "rate limited") {
+		t.Fatalf("expected err_turn to fail with rate limited, got %v", err)
+	}
+
+	// 4. Next turn after err_turn spawns PID #2; changing workspace spawns PID #3; empty SessionID spawns PID #4.
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "c-hyg", Workspace: ws1, PermissionMode: config.PermissionModeAsk},
+		SessionID: res1.SessionID,
+		Prompt:    "after_err",
+	}); err != nil {
+		t.Fatalf("after_err failed: %v", err)
+	}
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "c-hyg", Workspace: ws2, PermissionMode: config.PermissionModeAsk},
+		SessionID: res1.SessionID,
+		Prompt:    "new_ws",
+	}); err != nil {
+		t.Fatalf("new_ws failed: %v", err)
+	}
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "c-hyg", Workspace: ws2, PermissionMode: config.PermissionModeAsk},
+		Prompt: "fresh_empty_sid",
+	}); err != nil {
+		t.Fatalf("fresh_empty_sid failed: %v", err)
+	}
+
+	rawPids, err := os.ReadFile(pidLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidLines := strings.Split(strings.TrimSpace(string(rawPids)), "\n")
+	// Turn 1 & 2 share PID #1; Turn 3 fails and drops PID #1; Turn 4 = PID #2; Turn 5 (ws2) = PID #3; Turn 6 (empty sid) = PID #4.
+	if len(pidLines) != 4 {
+		t.Fatalf("expected 4 distinct claude launches (1+2 shared, drop on IsError, workspace change, empty SessionID), got %d:\n%s", len(pidLines), rawPids)
+	}
+}

@@ -77,17 +77,19 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 	bot := opts.Bot
 	var (
 		p        *agyProc
+		release  func()
 		err      error
 		unpooled = opts.Ephemeral || opts.NoPool
 	)
 	if unpooled {
-		p, err = h.startProc(bin, opts, opts.Ephemeral)
+		p, release, err = h.pool.acquireUnpooled(func() (*agyProc, error) {
+			return h.startProc(bin, opts, opts.Ephemeral)
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
-		var release func()
 		p, release, err = h.proc(bin, opts)
 		if err != nil {
 			return nil, err
@@ -96,7 +98,7 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 	}
 	dropProc := func() {
 		if unpooled {
-			p.kill()
+			release()
 		} else {
 			h.drop(bot.ID, p)
 		}

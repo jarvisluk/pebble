@@ -296,7 +296,7 @@ func (h *PiHarness) proc(opts RunOptions, sessionID string) (*piProc, func(), er
 
 func (h *PiHarness) startProc(opts RunOptions, sessionID string, ephemeral bool) (*piProc, error) {
 	bot := opts.Bot
-	if !opts.ProbeMode {
+	if !opts.ProbeMode && !opts.Ephemeral && !opts.NoPool {
 		if err := h.writePiMCPConfig(bot.Workspace, opts); err != nil {
 			return nil, err
 		}
@@ -334,8 +334,12 @@ func (h *PiHarness) startProc(opts RunOptions, sessionID string, ephemeral bool)
 
 // writePiMCPConfig exposes the bot-hub MCP server through the workspace's
 // .pi/mcp.json while preserving any user-configured servers. It may hold the
-// hub API token, so it is written with 0600 permissions.
+// hub API token, so it is written with 0600 permissions. Ephemeral/NoPool/Probe
+// runs never overwrite the shared workspace config.
 func (h *PiHarness) writePiMCPConfig(workspace string, opts RunOptions) error {
+	if opts.Ephemeral || opts.NoPool || opts.ProbeMode {
+		return nil
+	}
 	return upsertMCPConfig(filepath.Join(workspace, ".pi", "mcp.json"), opts)
 }
 
@@ -347,31 +351,35 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 	var (
 		sessionID string
 		p         *piProc
+		release   func()
 		err       error
 		unpooled  = opts.Ephemeral || opts.NoPool
 	)
 	if opts.Ephemeral {
-		p, err = h.startProc(opts, "", true)
+		p, release, err = h.pool.acquireUnpooled(func() (*piProc, error) {
+			return h.startProc(opts, "", true)
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer p.kill()
+		defer release()
 	} else if opts.NoPool {
 		sessionID = opts.SessionID
 		if sessionID == "" {
 			sessionID = newUUID()
 		}
-		p, err = h.startProc(opts, sessionID, false)
+		p, release, err = h.pool.acquireUnpooled(func() (*piProc, error) {
+			return h.startProc(opts, sessionID, false)
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
 		sessionID = opts.SessionID
 		if sessionID == "" {
 			sessionID = newUUID()
 		}
-		var release func()
 		p, release, err = h.proc(opts, sessionID)
 		if err != nil {
 			return nil, err
@@ -380,7 +388,7 @@ func (h *PiHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult, 
 	}
 	dropProc := func() {
 		if unpooled {
-			p.kill()
+			release()
 		} else {
 			h.drop(bot.ID, p)
 		}

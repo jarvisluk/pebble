@@ -18,11 +18,15 @@ import (
 // `dsh --profile acp` process (Agent Client Protocol over stdio). Every bot
 // is one ACP session on that connection.
 type DshHarness struct {
-	binary  string
-	startMu sync.Mutex // serializes process start + initialize
+	binary     string
+	cancelWait time.Duration // 0 = 15s default cancelDeadline
+	startMu    sync.Mutex    // serializes process start + initialize
 
 	mu           sync.Mutex
 	closed       bool
+	closeCh      chan struct{}
+	reloadCh     chan struct{}
+	reloadGen    uint64
 	conn         *dshConn
 	models       []string
 	sessionToBot map[string]string
@@ -113,9 +117,31 @@ func (h *DshHarness) ModelDisplayNames(context.Context) map[string]string {
 	}
 }
 
+func (h *DshHarness) effectiveCancelWait() time.Duration {
+	if h.cancelWait > 0 {
+		return h.cancelWait
+	}
+	return 15 * time.Second
+}
+
+func (h *DshHarness) ensureChannelsLocked() (closeCh, reloadCh <-chan struct{}, gen uint64) {
+	if h.closeCh == nil {
+		h.closeCh = make(chan struct{})
+	}
+	if h.reloadCh == nil {
+		h.reloadCh = make(chan struct{})
+	}
+	return h.closeCh, h.reloadCh, h.reloadGen
+}
+
 func (h *DshHarness) Close() {
 	h.mu.Lock()
-	h.closed = true
+	if !h.closed {
+		h.closed = true
+		if h.closeCh != nil {
+			close(h.closeCh)
+		}
+	}
 	c := h.conn
 	h.conn = nil
 	h.mu.Unlock()
@@ -127,6 +153,11 @@ func (h *DshHarness) Close() {
 // Reload terminates the shared dsh ACP process so the next turn picks up updated configs.
 func (h *DshHarness) Reload() {
 	h.mu.Lock()
+	h.reloadGen++
+	if h.reloadCh != nil {
+		close(h.reloadCh)
+		h.reloadCh = make(chan struct{})
+	}
 	c := h.conn
 	h.conn = nil
 	h.models = nil
@@ -174,7 +205,12 @@ func (h *DshHarness) ensure(ctx context.Context) (*dshConn, error) {
 		h.mu.Unlock()
 		return c, nil
 	}
+	closeCh, reloadCh, startGen := h.ensureChannelsLocked()
 	h.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	cmd := exec.Command(h.binary, "--profile", "acp")
 	p, err := startLineProc(cmd)
@@ -184,8 +220,27 @@ func (h *DshHarness) ensure(ctx context.Context) (*dshConn, error) {
 	c := newDshConn(p)
 	go h.readLoop(c)
 
-	if _, err := c.request(ctx, "initialize", acpInitializeParams()); err != nil {
+	initCtx, cancelInit := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-closeCh:
+			cancelInit()
+		case <-reloadCh:
+			cancelInit()
+		case <-initCtx.Done():
+		}
+	}()
+	_, err = c.request(initCtx, "initialize", acpInitializeParams())
+	cancelInit()
+	if err != nil {
 		p.kill()
+		select {
+		case <-closeCh:
+			return nil, fmt.Errorf("dsh harness closed")
+		case <-reloadCh:
+			return nil, fmt.Errorf("dsh harness reloaded during initialize")
+		default:
+		}
 		return nil, fmt.Errorf("dsh acp initialize: %w", err)
 	}
 
@@ -194,6 +249,11 @@ func (h *DshHarness) ensure(ctx context.Context) (*dshConn, error) {
 		h.mu.Unlock()
 		p.kill()
 		return nil, fmt.Errorf("dsh harness closed")
+	}
+	if h.reloadGen != startGen {
+		h.mu.Unlock()
+		p.kill()
+		return nil, fmt.Errorf("dsh harness reloaded during initialize")
 	}
 	if !p.alive() {
 		h.mu.Unlock()
@@ -429,6 +489,9 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 			c.mu.Lock()
 			delete(c.open, ephemeralSID)
 			c.mu.Unlock()
+			h.mu.Lock()
+			delete(h.sessionToBot, ephemeralSID)
+			h.mu.Unlock()
 		}(sid)
 	}
 	initProv, initModel := splitProviderModel(bot.Model)
@@ -523,12 +586,19 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 			cancelled = true
 			s.cancelAllPerms()
 			sendACPCancel(c.proc, sid)
-			cancelDeadline = time.After(15 * time.Second)
+			cancelDeadline = time.After(h.effectiveCancelWait())
 		case <-cancelDeadline:
 			cancelReq()
 			c.mu.Lock()
 			delete(c.open, sid)
 			c.mu.Unlock()
+			h.mu.Lock()
+			delete(h.sessionToBot, sid)
+			if h.conn == c {
+				h.conn = nil
+			}
+			h.mu.Unlock()
+			c.proc.kill()
 			partial.Text = strings.TrimSpace(texts.String())
 			return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
 		case u := <-updates:

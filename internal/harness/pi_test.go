@@ -431,3 +431,86 @@ done
 		t.Fatalf("expected 3 distinct pi processes (dropped after prompt cancel and compact error), got %d:\n%s", len(lines), raw)
 	}
 }
+
+func TestPiEphemeralAndNoPoolDoNotOverwriteSharedMCPConfig(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	dir := t.TempDir()
+	envLog := filepath.Join(dir, "env.log")
+	script := filepath.Join(dir, "fake-pi-mcp.sh")
+	sh := fmt.Sprintf(`#!/bin/sh
+printf 'TOK=%%s ROLE=%%s\n' "$PEBBLE_API_TOKEN" "$PEBBLE_MCP_ROLE" >> %q
+while IFS= read -r line; do
+  id=$(printf '%%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_commands"'*)
+      printf '{"type":"response","id":"%%s","command":"get_commands","success":true,"data":{"commands":[]}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%%s","command":"prompt","success":true}\n' "$id"
+      printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
+      printf '{"type":"agent_settled"}\n'
+      ;;
+  esac
+done
+`, envLog)
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &PiHarness{binary: script, commands: make(map[string][]SlashCommand)}
+	defer h.Close()
+
+	// Seed shared .pi/mcp.json with the main bot's persistent token.
+	bot := config.BotConfig{ID: "pi-r4", Workspace: dir}
+	if err := h.writePiMCPConfig(dir, RunOptions{
+		Bot:        bot,
+		MCPCommand: []string{"/usr/local/bin/pebble", "mcp", "--bot-id", "pi-r4"},
+		MCPEnv:     map[string]string{"PEBBLE_API_TOKEN": "main-bot-token"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mcpPath := filepath.Join(dir, ".pi", "mcp.json")
+	beforeBytes, err := os.ReadFile(mcpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		ephemeral bool
+		noPool    bool
+		tok       string
+	}{
+		{name: "ephemeral", ephemeral: true, tok: "pbl_s_ephemeral_cu"},
+		{name: "nopool", noPool: true, tok: "pbl_s_worker_tok"},
+	} {
+		if _, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:        bot,
+			Prompt:     tc.name,
+			Ephemeral:  tc.ephemeral,
+			NoPool:     tc.noPool,
+			MCPCommand: []string{"/usr/local/bin/pebble", "mcp", "--bot-id", "pi-r4"},
+			MCPEnv:     map[string]string{"PEBBLE_API_TOKEN": tc.tok, "PEBBLE_MCP_ROLE": "computer_use"},
+		}); err != nil {
+			t.Fatalf("%s RunTurn failed: %v", tc.name, err)
+		}
+	}
+
+	afterBytes, err := os.ReadFile(mcpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("Ephemeral/NoPool clobbered shared .pi/mcp.json:\nbefore:\n%s\nafter:\n%s", beforeBytes, afterBytes)
+	}
+	envRaw, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envStr := string(envRaw)
+	if !strings.Contains(envStr, "TOK=pbl_s_ephemeral_cu ROLE=computer_use") ||
+		!strings.Contains(envStr, "TOK=pbl_s_worker_tok ROLE=computer_use") {
+		t.Fatalf("expected isolated MCPEnv passed to child process env, got:\n%s", envStr)
+	}
+}

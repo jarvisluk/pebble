@@ -17,11 +17,13 @@ import (
 )
 
 type codexEvent struct {
-	Type     string `json:"type"`
-	ThreadID string `json:"thread_id"`
-	Model    string `json:"model"`
-	Message  string `json:"message"`
-	Error    *struct {
+	Type           string `json:"type"`
+	ThreadID       string `json:"thread_id"`
+	Model          string `json:"model"`
+	Message        string `json:"message"`
+	WillRetry      bool   `json:"willRetry"`
+	WillRetrySnake bool   `json:"will_retry"`
+	Error          *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 	Item *struct {
@@ -66,10 +68,15 @@ func (h *CodexHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResul
 
 func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts RunOptions, started time.Time) (res *TurnResult, fallback bool, err error) {
 	bot := opts.Bot
-	var p *codexAppProc
-	unpooled := opts.Ephemeral || opts.NoPool
+	var (
+		p        *codexAppProc
+		release  func()
+		unpooled = opts.Ephemeral || opts.NoPool
+	)
 	if unpooled {
-		p, err = h.startAppServerProc(ctx, bin, opts, opts.Ephemeral)
+		p, release, err = h.pool.acquireUnpooled(func() (*codexAppProc, error) {
+			return h.startAppServerProc(ctx, bin, opts, opts.Ephemeral)
+		})
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, false, ctxErr(ctx, bot.ID, bot.TimeoutSec)
@@ -79,9 +86,8 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 			}
 			return nil, false, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
-		var release func()
 		p, release, err = h.appProcFor(ctx, bin, opts)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -97,7 +103,7 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 
 	dropProc := func() {
 		if unpooled {
-			p.kill()
+			release()
 		} else {
 			h.pool.drop(bot.ID, p)
 		}
@@ -306,12 +312,15 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 				if turnID == "" || tc.Turn.ID == "" || tc.Turn.ID == turnID {
 					turnDone = true
 					switch tc.Turn.Status {
+					case "completed":
+						// Turn succeeded (including after any earlier transient retry errors).
+						turnFailed = ""
 					case "interrupted":
 						interrupted = true
 					case "failed":
 						if tc.Turn.Error != nil && tc.Turn.Error.Message != "" {
 							turnFailed = tc.Turn.Error.Message
-						} else {
+						} else if turnFailed == "" {
 							turnFailed = "turn failed"
 						}
 					}
@@ -319,10 +328,24 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 			}
 		case "error":
 			var e struct {
-				Message string `json:"message"`
+				Message        string `json:"message"`
+				WillRetry      bool   `json:"willRetry"`
+				WillRetrySnake bool   `json:"will_retry"`
+				Error          *struct {
+					Message string `json:"message"`
+				} `json:"error"`
 			}
-			if json.Unmarshal(msg.Params, &e) == nil && strings.TrimSpace(e.Message) != "" {
-				turnFailed = e.Message
+			if json.Unmarshal(msg.Params, &e) == nil {
+				if e.WillRetry || e.WillRetrySnake {
+					break
+				}
+				errText := strings.TrimSpace(e.Message)
+				if errText == "" && e.Error != nil {
+					errText = strings.TrimSpace(e.Error.Message)
+				}
+				if errText != "" {
+					turnFailed = errText
+				}
 			}
 		}
 	}
@@ -391,6 +414,12 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 	} else if opts.OnText == nil && fallbackMsg != "" && len(fallbackMsg) > len(finalText) {
 		finalText = fallbackMsg
 	}
+	if hasLatestTotal {
+		p.prevTotalInput = latestTotalIn
+		p.prevTotalOutput = latestTotalOut
+		p.prevTotalCacheRead = latestTotalCached
+		p.hasTotalBaseline = true
+	}
 	partial.Tools = tools
 	if interrupted {
 		partial.Text = finalText
@@ -398,13 +427,8 @@ func (h *CodexHarness) runAppServerTurn(ctx context.Context, bin string, opts Ru
 	}
 	if turnFailed != "" {
 		partial.Text = finalText
+		dropProc()
 		return partial, false, fmt.Errorf("codex failed for bot %q: %s", bot.ID, turnFailed)
-	}
-	if hasLatestTotal {
-		p.prevTotalInput = latestTotalIn
-		p.prevTotalOutput = latestTotalOut
-		p.prevTotalCacheRead = latestTotalCached
-		p.hasTotalBaseline = true
 	}
 	res = finish(partial, finalText, usage, started)
 	res.Tools = tools
@@ -542,6 +566,8 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 						}
 					}
 				case "turn.completed":
+					// A completed turn recovered from any earlier transient error notifications.
+					errMsg = ""
 					if evt.Usage != nil {
 						usage.InputTokens = evt.Usage.InputTokens
 						usage.OutputTokens = evt.Usage.OutputTokens
@@ -551,6 +577,9 @@ func (h *CodexHarness) runExecTurn(ctx context.Context, bin string, opts RunOpti
 						usage.AggregatedOnly = true
 					}
 				case "error":
+					if evt.WillRetry || evt.WillRetrySnake {
+						break
+					}
 					if evt.Message != "" {
 						errMsg = evt.Message
 					} else if evt.Error != nil && evt.Error.Message != "" {

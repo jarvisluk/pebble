@@ -6,11 +6,9 @@ import (
 	"bot-hub/internal/protocol"
 	"bot-hub/internal/tunnel"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -281,87 +279,31 @@ func (h *Host) SetLocalNode(enabled *bool, name *string, perms []string) map[str
 	}
 }
 
-// authorizeLocalNode authenticates requests to /api/local-node against the
-// active remote token, failing closed whenever no remote token is configured.
-func (h *Host) authorizeLocalNode(w http.ResponseWriter, r *http.Request) bool {
-	tok := strings.TrimSpace(h.remoteToken())
-	if tok == "" {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+// isLoopbackHost reports whether a Host header value targets loopback only.
+func isLoopbackHost(hostport string) bool {
+	host := strings.TrimSpace(hostport)
+	if host == "" {
 		return false
 	}
-	var got string
-	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
-		got = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
-	if got == "" {
-		if c, err := r.Cookie("bot_hub_token"); err == nil {
-			got = strings.TrimSpace(c.Value)
-		}
-	}
-	if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(tok)) != 1 {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-		return false
-	}
-	return true
+	host = strings.Trim(strings.ToLower(host), "[]")
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
-// HandleLocalNode serves GET/POST /api/local-node on the remote proxy.
-func (h *Host) HandleLocalNode(w http.ResponseWriter, r *http.Request) {
-	host := r.Host
-	if h2, _, err := net.SplitHostPort(host); err == nil {
-		host = h2
-	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		http.Error(w, `{"error":"invalid host"}`, http.StatusForbidden)
-		return
-	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || u.Host != r.Host {
-			http.Error(w, `{"error":"cross-origin request rejected"}`, http.StatusForbidden)
+// requireLoopbackHost wraps next so requests with a non-loopback Host header
+// (such as DNS-rebinding attempts) are rejected with 403 Forbidden.
+func requireLoopbackHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"invalid host"}`))
 			return
 		}
-	}
-	if !h.authorizeLocalNode(w, r) {
-		return
-	}
-
-	switch r.Method {
-	case http.MethodGet:
-		h.mu.Lock()
-		agent := h.nodeAgent
-		h.mu.Unlock()
-		if agent == nil {
-			WriteJSON(w, map[string]any{"available": false})
-			return
-		}
-		st := agent.Status()
-		WriteJSON(w, map[string]any{
-			"available":   true,
-			"enabled":     st.Enabled,
-			"connected":   st.Connected,
-			"status":      st.Status,
-			"error":       st.Error,
-			"nodeId":      st.NodeID,
-			"name":        st.Name,
-			"permissions": st.Permissions,
-		})
-
-	case http.MethodPost:
-		var req struct {
-			Enabled     *bool    `json:"enabled"`
-			Name        *string  `json:"name"`
-			Permissions []string `json:"permissions"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
-			http.Error(w, `{"error":"invalid json body"}`, http.StatusBadRequest)
-			return
-		}
-		WriteJSON(w, h.SetLocalNode(req.Enabled, req.Name, req.Permissions))
-
-	default:
-		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
-	}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Halt stops the active local server or remote proxy.

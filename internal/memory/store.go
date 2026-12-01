@@ -291,7 +291,10 @@ func (s *Store) appendDailyEntry(ctx context.Context, scope, botID string, req S
 
 	s.mu.Lock()
 	var existing string
-	if raw, err := os.ReadFile(absPath); err == nil {
+	if safeAbs, _, safeErr := s.resolveSafeReadPath(relPath, scope, botID); safeErr != nil {
+		s.mu.Unlock()
+		return nil, safeErr
+	} else if raw, err := os.ReadFile(safeAbs); err == nil {
 		existing = strings.ReplaceAll(string(raw), "\r\n", "\n")
 	}
 	next := fmt.Sprintf("# Daily Log %s\n\n%s", dateStr, entry.String())

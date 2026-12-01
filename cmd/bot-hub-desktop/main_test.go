@@ -141,11 +141,25 @@ func TestServeSetupAssetsAndSPAFallback(t *testing.T) {
 			if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
 				t.Fatalf("GET %s Content-Type = %q, want text/html", p, ct)
 			}
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("GET %s X-Content-Type-Options = %q, want nosniff", p, got)
+			}
+			if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+				t.Fatalf("GET %s X-Frame-Options = %q, want DENY", p, got)
+			}
+			if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+				t.Fatalf("GET %s Referrer-Policy = %q, want no-referrer", p, got)
+			}
+			if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+				t.Fatalf("GET %s unexpected CSP = %q", p, csp)
+			}
 			body := rec.Body.String()
 			if !strings.Contains(body, `<div id="root"></div>`) {
 				t.Fatalf("GET %s expected React index.html root mount", p)
 			}
-			if !strings.Contains(body, "__bothubMacShell") || !strings.Contains(body, "mac-app") {
+			hasInlineBootstrap := strings.Contains(body, "__bothubMacShell") && strings.Contains(body, "mac-app")
+			hasExternalBootstrap := strings.Contains(body, "theme-init.js")
+			if !hasInlineBootstrap && !hasExternalBootstrap {
 				t.Fatalf("GET %s expected Wails macOS shell bootstrap markers in index.html", p)
 			}
 		})
@@ -572,7 +586,7 @@ func TestServeSetupRemoteStartProxyAndTraySync(t *testing.T) {
 		t.Fatalf("RemoteToken = %q, want %q", got, "tok-from-link")
 	}
 
-	// Verify reverse proxy forwards upstream traffic and serves /api/local-node.
+	// Verify reverse proxy forwards upstream traffic and blocks /api/local-node on the remote origin.
 	resp, err := http.Get(proxyURL + "api/ping")
 	if err != nil {
 		t.Fatalf("GET proxy /api/ping: %v", err)
@@ -583,19 +597,22 @@ func TestServeSetupRemoteStartProxyAndTraySync(t *testing.T) {
 		t.Fatalf("unexpected proxy /api/ping response: %d %s", resp.StatusCode, string(bodyBytes))
 	}
 
-	nodeReq, err := http.NewRequest(http.MethodGet, proxyURL+"api/local-node", nil)
+	nodeReq, err := http.NewRequest(http.MethodPost, proxyURL+"api/local-node", strings.NewReader(`{"enabled":true}`))
 	if err != nil {
-		t.Fatalf("new GET proxy /api/local-node request: %v", err)
+		t.Fatalf("new POST proxy /api/local-node request: %v", err)
 	}
 	nodeReq.Header.Set("Authorization", "Bearer tok-from-link")
 	nodeResp, err := http.DefaultClient.Do(nodeReq)
 	if err != nil {
-		t.Fatalf("GET proxy /api/local-node: %v", err)
+		t.Fatalf("POST proxy /api/local-node: %v", err)
 	}
 	nodeBody, _ := io.ReadAll(nodeResp.Body)
 	nodeResp.Body.Close()
-	if nodeResp.StatusCode != http.StatusOK || !strings.Contains(string(nodeBody), `"available":true`) {
-		t.Fatalf("unexpected proxy /api/local-node response: %d %s", nodeResp.StatusCode, string(nodeBody))
+	if nodeResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected POST proxy /api/local-node blocked with 403, got %d %s", nodeResp.StatusCode, string(nodeBody))
+	}
+	if d.host.Prefs().AllowNode {
+		t.Fatal("expected AllowNode to remain false after blocked remote-proxy /api/local-node POST")
 	}
 
 	// Verify tray menu synced for active remote mode (node toggle + failover visible, failback hidden).

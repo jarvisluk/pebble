@@ -42,20 +42,24 @@ func (s *Store) indexPathAndLimit(scope, botID string) (absPath, relPath string,
 // ReadIndex reads global or bot MEMORY.md along with line-count metadata.
 func (s *Store) ReadIndex(ctx context.Context, scope, botID string) (*IndexDoc, error) {
 	_ = ctx
-	absPath, relPath, maxLines, _, err := s.indexPathAndLimit(scope, botID)
+	_, relPath, maxLines, _, err := s.indexPathAndLimit(scope, botID)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(absPath)
+	safeAbs, safeRel, err := s.resolveSafeReadPath(relPath, scope, botID)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(safeAbs)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return &IndexDoc{Path: relPath, Content: "", Lines: 0, MaxLines: maxLines}, nil
+			return &IndexDoc{Path: safeRel, Content: "", Lines: 0, MaxLines: maxLines}, nil
 		}
 		return nil, err
 	}
 	content := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	return &IndexDoc{
-		Path:     relPath,
+		Path:     safeRel,
 		Content:  content,
 		Lines:    countNonEmptyOrLines(content),
 		MaxLines: maxLines,
@@ -130,6 +134,7 @@ func (s *Store) Get(ctx context.Context, opts GetOpts) (*GetResult, error) {
 	var itemPtr *Item
 	if strings.Contains(relPath, "/memory/items/") {
 		if fm, body, hasFM := ParseMarkdownItem(string(raw)); hasFM {
+			fm.Scope, fm.BotID = ownerFromRelPath(relPath)
 			it := itemFromFrontmatter(fm, relPath, body, OriginMemory)
 			itemPtr = &it
 			if fm.ID != "" {
@@ -227,18 +232,22 @@ func (s *Store) loadItemByID(ctx context.Context, id string) (absPath, relPath s
 		return "", "", Frontmatter{}, "", readErr
 	}
 	fm, body, _ = ParseMarkdownItem(string(raw))
-	if fm.ID == "" {
-		fm.ID = id
-	}
-	if fm.Scope == "" {
-		if strings.HasPrefix(relPath, "_shared/") {
-			fm.Scope = ScopeGlobal
-		} else {
-			fm.Scope = ScopeBot
-			fm.BotID = strings.Split(relPath, "/")[0]
-		}
-	}
+	// Filesystem path is strictly authoritative over untrusted frontmatter scope/bot_id/id.
+	fm.ID = id
+	fm.Scope, fm.BotID = ownerFromRelPath(relPath)
 	return absPath, relPath, fm, body, nil
+}
+
+func ownerFromRelPath(relPath string) (scope, botID string) {
+	cleaned := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(relPath), "./"))
+	if cleaned == "_shared/USER.md" || strings.HasPrefix(cleaned, "_shared/") {
+		return ScopeGlobal, ""
+	}
+	parts := strings.Split(cleaned, "/")
+	if len(parts) > 0 && parts[0] != "" {
+		return ScopeBot, parts[0]
+	}
+	return ScopeGlobal, ""
 }
 
 func (s *Store) resolveSafeReadPath(rawPath, scope, botID string) (absPath, relPath string, err error) {

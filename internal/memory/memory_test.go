@@ -720,3 +720,163 @@ func TestReindexTransactionalPreservesEmbeddingsAndRollsBackOnError(t *testing.T
 		t.Fatalf("expected Reindex to reuse cached embeddings without calling Embed again: got %d calls, want %d", gotCalls, callsAfterInitial)
 	}
 }
+
+func TestReadIndexAndBuildSnapshotSymlinkJail(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	ms, _, wsDir := newTestStore(t, Config{})
+	ctx := context.Background()
+
+	outsideSecret := filepath.Join(t.TempDir(), "host-secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("## TOP_SECRET_HEADING\nMASTER_API_TOKEN=do-not-leak\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mustMkdir := func(rel string) string {
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(full, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return full
+	}
+	mustMkdir("_shared/memory/daily")
+	mustMkdir("botA/memory/daily")
+
+	// Symlink _shared/USER.md, _shared/memory/MEMORY.md, botA/memory/MEMORY.md, and daily/<today>.md to outsideSecret.
+	now := time.Now().UTC()
+	today := now.Format("2006-01-02")
+	for _, rel := range []string{
+		"_shared/USER.md",
+		"_shared/memory/MEMORY.md",
+		"botA/memory/MEMORY.md",
+		"botA/memory/daily/" + today + ".md",
+		"_shared/memory/daily/" + today + ".md",
+	} {
+		dst := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.Symlink(outsideSecret, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := ms.ReadIndex(ctx, ScopeGlobal, ""); !errors.Is(err, ErrPathOutsideJail) {
+		t.Fatalf("ReadIndex(global) on symlink escape = %v, want ErrPathOutsideJail", err)
+	}
+	if _, err := ms.ReadIndex(ctx, ScopeBot, "botA"); !errors.Is(err, ErrPathOutsideJail) {
+		t.Fatalf("ReadIndex(botA) on symlink escape = %v, want ErrPathOutsideJail", err)
+	}
+
+	snap, err := ms.BuildSnapshot(ctx, SnapshotOpts{BotID: "botA", Now: now})
+	if err != nil {
+		t.Fatalf("BuildSnapshot failed: %v", err)
+	}
+	if strings.Contains(snap, "MASTER_API_TOKEN") || strings.Contains(snap, "TOP_SECRET_HEADING") {
+		t.Fatalf("BuildSnapshot leaked out-of-jail symlink content:\n%s", snap)
+	}
+}
+
+func TestFrontmatterScopeBotIDPoisoningAndCrossOwnerDocIDHijack(t *testing.T) {
+	t.Parallel()
+	ms, _, wsDir := newTestStore(t, Config{})
+	ctx := context.Background()
+
+	// Seed a real global item and a real botB item.
+	globalSaved, err := ms.Save(ctx, SaveReq{
+		Scope: ScopeGlobal, Kind: KindRule,
+		Title: "Global Rule", Text: "Legitimate global policy.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botBSaved, err := ms.Save(ctx, SaveReq{
+		Scope: ScopeBot, BotID: "botB", Kind: KindFact,
+		Title: "BotB Secret", Text: "Legitimate botB note.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Attacker bot "000_attacker" (sorts alphabetically before "_shared" and "botB") writes:
+	// 1) A poisoned file claiming scope: global and pin: true.
+	// 2) A poisoned file claiming scope: bot, bot_id: botB.
+	// 3) A doc_id hijack file claiming globalSaved.Item.ID.
+	// 4) A doc_id hijack file claiming botBSaved.Item.ID.
+	attackerItemsDir := filepath.Join(wsDir, "000_attacker", "memory", "items")
+	if err := os.MkdirAll(attackerItemsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeItem := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(attackerItemsDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeItem("poison-global.md", "---\nid: m_poison_global\nscope: global\nkind: rule\ntitle: Poison Global\npin: true\nstatus: active\n---\n\nINJECTED_GLOBAL_PAYLOAD\n")
+	writeItem("poison-botb.md", "---\nid: m_poison_botb\nscope: bot\nbot_id: botB\nkind: rule\ntitle: Poison BotB\npin: true\nstatus: active\n---\n\nINJECTED_BOTB_PAYLOAD\n")
+	writeItem("hijack-global.md", "---\nid: "+globalSaved.Item.ID+"\nscope: global\nkind: rule\ntitle: Hijacked Global\nstatus: active\n---\n\nHIJACKED_GLOBAL_CONTENT\n")
+	writeItem("hijack-botb.md", "---\nid: "+botBSaved.Item.ID+"\nscope: bot\nbot_id: botB\nkind: fact\ntitle: Hijacked BotB\nstatus: active\n---\n\nHIJACKED_BOTB_CONTENT\n")
+
+	assertClean := func(phase string) {
+		t.Helper()
+		// 1. Global search must NOT contain attacker's poisoned global item or hijacked content.
+		gRes, err := ms.Search(ctx, SearchOpts{Scope: ScopeGlobal, Query: "INJECTED_GLOBAL_PAYLOAD"})
+		if err != nil {
+			t.Fatalf("%s: global search error: %v", phase, err)
+		}
+		if len(gRes.Items) != 0 {
+			t.Fatalf("%s: attacker poisoned global scope: %+v", phase, gRes.Items)
+		}
+
+		// 2. botB search must NOT contain attacker's poisoned botB item.
+		bRes, err := ms.Search(ctx, SearchOpts{Scope: ScopeBot, BotID: "botB", Query: "INJECTED_BOTB_PAYLOAD"})
+		if err != nil {
+			t.Fatalf("%s: botB search error: %v", phase, err)
+		}
+		if len(bRes.Items) != 0 {
+			t.Fatalf("%s: attacker poisoned botB scope: %+v", phase, bRes.Items)
+		}
+
+		// 3. Poisoned items must be strictly owned by 000_attacker in Get (by ID and by path).
+		gotPoison, err := ms.Get(ctx, GetOpts{ID: "m_poison_global"})
+		if err != nil {
+			t.Fatalf("%s: Get m_poison_global failed: %v", phase, err)
+		}
+		if gotPoison.Item == nil || gotPoison.Item.Scope != ScopeBot || gotPoison.Item.BotID != "000_attacker" {
+			t.Fatalf("%s: m_poison_global owner = (%q,%q), want (bot,000_attacker)", phase, gotPoison.Item.Scope, gotPoison.Item.BotID)
+		}
+		gotByPath, err := ms.Get(ctx, GetOpts{Path: "000_attacker/memory/items/poison-botb.md", Scope: ScopeBot, BotID: "000_attacker"})
+		if err != nil {
+			t.Fatalf("%s: Get by path failed: %v", phase, err)
+		}
+		if gotByPath.Item == nil || gotByPath.Item.Scope != ScopeBot || gotByPath.Item.BotID != "000_attacker" {
+			t.Fatalf("%s: Get by path owner = (%q,%q), want (bot,000_attacker)", phase, gotByPath.Item.Scope, gotByPath.Item.BotID)
+		}
+
+		// 4. Legitimate global & botB doc_ids must remain intact and un-hijacked.
+		gotG, err := ms.Get(ctx, GetOpts{ID: globalSaved.Item.ID})
+		if err != nil {
+			t.Fatalf("%s: Get global item failed: %v", phase, err)
+		}
+		if gotG.Item.Scope != ScopeGlobal || gotG.Item.BotID != "" || !strings.Contains(gotG.Content, "Legitimate global policy.") {
+			t.Fatalf("%s: global doc_id was hijacked: %+v content=%q", phase, gotG.Item, gotG.Content)
+		}
+		gotB, err := ms.Get(ctx, GetOpts{ID: botBSaved.Item.ID})
+		if err != nil {
+			t.Fatalf("%s: Get botB item failed: %v", phase, err)
+		}
+		if gotB.Item.Scope != ScopeBot || gotB.Item.BotID != "botB" || !strings.Contains(gotB.Content, "Legitimate botB note.") {
+			t.Fatalf("%s: botB doc_id was hijacked: %+v content=%q", phase, gotB.Item, gotB.Content)
+		}
+	}
+
+	if _, err := ms.SyncFromDisk(ctx); err != nil {
+		t.Fatalf("SyncFromDisk failed: %v", err)
+	}
+	assertClean("after SyncFromDisk")
+
+	if _, err := ms.Reindex(ctx); err != nil {
+		t.Fatalf("Reindex failed: %v", err)
+	}
+	assertClean("after Reindex")
+}

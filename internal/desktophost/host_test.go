@@ -225,7 +225,7 @@ func TestSyncRemoteTokenFromResponse(t *testing.T) {
 	host.Load()
 	host.setRemoteToken("remote-token")
 
-	// 1. Explicit Authorization header must ignore a stale 127.0.0.1 cookie.
+	// 1. Explicit Authorization header must ignore any cookie.
 	reqBearer := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/bots", nil)
 	reqBearer.Header.Set("Authorization", "Bearer remote-token")
 	reqBearer.AddCookie(&http.Cookie{Name: "bot_hub_token", Value: "stale-local-token"})
@@ -237,18 +237,37 @@ func TestSyncRemoteTokenFromResponse(t *testing.T) {
 		t.Fatalf("RemoteToken overwritten with Bearer present: got %q, want %q", got, "remote-token")
 	}
 
-	// 2. Cookie-only API call adopts the cookie token.
-	reqCookie := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/bots", nil)
-	reqCookie.AddCookie(&http.Cookie{Name: "bot_hub_token", Value: "cookie-token"})
-	host.syncRemoteTokenFromResponse(&http.Response{
-		StatusCode: http.StatusOK,
-		Request:    reqCookie,
-	})
-	if got := host.Prefs().RemoteToken; got != "cookie-token" {
-		t.Fatalf("RemoteToken from cookie = %q, want %q", got, "cookie-token")
+	// 2. Arbitrary 200 OK /api/* requests with forged bot_hub_token request cookies
+	// (e.g. ticket-authed /api/media/* or unauthenticated remote Hub) must NOT overwrite RemoteToken.
+	for _, targetURL := range []string{
+		"http://127.0.0.1:3790/api/bots",
+		"http://127.0.0.1:3790/api/media/abc?ticket=t1",
+	} {
+		reqCookie := httptest.NewRequest(http.MethodGet, targetURL, nil)
+		reqCookie.AddCookie(&http.Cookie{Name: "bot_hub_token", Value: "forged-cookie-token"})
+		host.syncRemoteTokenFromResponse(&http.Response{
+			StatusCode: http.StatusOK,
+			Request:    reqCookie,
+		})
+		if got := host.Prefs().RemoteToken; got != "remote-token" {
+			t.Fatalf("RemoteToken overwritten by %s request cookie: got %q, want %q", targetURL, got, "remote-token")
+		}
 	}
 
-	// 3. /api/login Set-Cookie adopts the new login token even if Authorization was absent.
+	// 3. Non-POST /api/login must NOT adopt Set-Cookie.
+	reqGetLogin := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/login", nil)
+	host.syncRemoteTokenFromResponse(&http.Response{
+		StatusCode: http.StatusOK,
+		Request:    reqGetLogin,
+		Header: http.Header{
+			"Set-Cookie": []string{(&http.Cookie{Name: "bot_hub_token", Value: "get-login-token"}).String()},
+		},
+	})
+	if got := host.Prefs().RemoteToken; got != "remote-token" {
+		t.Fatalf("RemoteToken overwritten by GET /api/login: got %q, want %q", got, "remote-token")
+	}
+
+	// 4. POST /api/login with 200 OK Set-Cookie adopts the new login token.
 	reqLogin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3790/api/login", nil)
 	host.syncRemoteTokenFromResponse(&http.Response{
 		StatusCode: http.StatusOK,
@@ -258,7 +277,7 @@ func TestSyncRemoteTokenFromResponse(t *testing.T) {
 		},
 	})
 	if got := host.Prefs().RemoteToken; got != "login-token" {
-		t.Fatalf("RemoteToken from /api/login = %q, want %q", got, "login-token")
+		t.Fatalf("RemoteToken from POST /api/login = %q, want %q", got, "login-token")
 	}
 }
 
@@ -478,89 +497,123 @@ func TestRemoteRebindResetsAllowNode(t *testing.T) {
 	}
 }
 
-func TestHandleLocalNodeAuthAndFailClosed(t *testing.T) {
-	host := New(t.TempDir(), Hooks{})
+func TestRemoteProxyBlocksLocalNodeAndEnforcesLoopbackHost(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/ping":
+			upstreamHits.Add(1)
+			WriteJSON(w, map[string]any{"pong": true})
+		case "/api/local-node":
+			// Even if a malicious remote Hub serves /api/local-node, the proxy must block it locally.
+			upstreamHits.Add(1)
+			WriteJSON(w, map[string]any{"available": true, "enabled": true})
+		default:
+			upstreamHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer upstream.Close()
+
+	modeURLCh := make(chan string, 2)
+	host := New(t.TempDir(), Hooks{
+		OnModeURL: func(u string) { modeURLCh <- u },
+	})
 	host.Load()
-	host.mu.Lock()
-	host.prefs.Mode = "remote"
-	host.prefs.RemoteToken = ""
-	host.mu.Unlock()
+	defer host.Halt()
 
-	// When remoteToken is empty, both GET and POST must fail closed (401).
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
-		var body *strings.Reader
-		if method == http.MethodPost {
-			body = strings.NewReader(`{"enabled":true}`)
-		} else {
-			body = strings.NewReader("")
-		}
-		req := httptest.NewRequest(method, "http://127.0.0.1:3790/api/local-node", body)
-		rec := httptest.NewRecorder()
-		host.HandleLocalNode(rec, req)
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("%s /api/local-node with empty remoteToken = %d, want 401", method, rec.Code)
-		}
-	}
-	if host.Prefs().AllowNode {
-		t.Fatal("AllowNode should remain false after rejected POST")
+	host.Start(Prefs{
+		Mode:        "remote",
+		Link:        upstream.URL + "#token=remote-secret-123",
+		RemoteToken: "remote-secret-123",
+	})
+	var proxyURL string
+	select {
+	case proxyURL = <-modeURLCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for remote proxy URL (snap=%+v)", host.Snapshot())
 	}
 
-	// Set remoteToken and verify GET/POST require Bearer or cookie auth + loopback/same-origin.
-	host.setRemoteToken("remote-secret-123")
-
-	// Unauthenticated GET -> 401
-	rec := httptest.NewRecorder()
-	host.HandleLocalNode(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/local-node", nil))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("unauth GET = %d, want 401", rec.Code)
+	// 1. Valid loopback Host forwards normal API traffic to upstream.
+	resp, err := http.Get(proxyURL + "api/ping")
+	if err != nil {
+		t.Fatalf("GET /api/ping: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/ping = %d, want 200", resp.StatusCode)
 	}
 
-	// Missing "Bearer " prefix -> 401
-	reqRaw := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/local-node", nil)
-	reqRaw.Header.Set("Authorization", "remote-secret-123")
-	rec = httptest.NewRecorder()
-	host.HandleLocalNode(rec, reqRaw)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("non-Bearer GET = %d, want 401", rec.Code)
+	// 2. DNS-rebinding Host header on "/" or "/api/ping" must be rejected with 403 before proxying.
+	hitsBefore := upstreamHits.Load()
+	rebindReq, err := http.NewRequest(http.MethodGet, proxyURL+"api/ping", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebindReq.Host = "evil.attacker.example:3790"
+	rebindResp, err := http.DefaultClient.Do(rebindReq)
+	if err != nil {
+		t.Fatalf("rebind GET /api/ping: %v", err)
+	}
+	rebindResp.Body.Close()
+	if rebindResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("DNS-rebinding Host status = %d, want 403", rebindResp.StatusCode)
+	}
+	if upstreamHits.Load() != hitsBefore {
+		t.Fatalf("non-loopback Host request reached upstream (hits %d -> %d)", hitsBefore, upstreamHits.Load())
 	}
 
-	// Valid Bearer GET -> 200
-	reqOK := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/local-node", nil)
-	reqOK.Header.Set("Authorization", "Bearer remote-secret-123")
-	rec = httptest.NewRecorder()
-	host.HandleLocalNode(rec, reqOK)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("Bearer GET = %d, want 200", rec.Code)
+	// 3. Both GET and POST /api/local-node on the remote proxy origin must be blocked (403)
+	// even with valid remoteToken Bearer or cookie, and must never mutate AllowNode or reach upstream.
+	hitsBefore = upstreamHits.Load()
+	for _, tc := range []struct {
+		name   string
+		method string
+		body   string
+		cookie bool
+	}{
+		{name: "get-bearer", method: http.MethodGet},
+		{name: "get-cookie", method: http.MethodGet, cookie: true},
+		{name: "post-bearer", method: http.MethodPost, body: `{"enabled":true,"permissions":["files","exec","desktop","agent"]}`},
+		{name: "post-cookie", method: http.MethodPost, body: `{"enabled":true,"permissions":["files","exec","desktop","agent"]}`, cookie: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, proxyURL+"api/local-node", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.cookie {
+				req.AddCookie(&http.Cookie{Name: "bot_hub_token", Value: "remote-secret-123"})
+			} else {
+				req.Header.Set("Authorization", "Bearer remote-secret-123")
+			}
+			r, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s /api/local-node: %v", tc.method, err)
+			}
+			r.Body.Close()
+			if r.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s /api/local-node status = %d, want 403", tc.method, r.StatusCode)
+			}
+		})
+	}
+	if host.Prefs().AllowNode || host.Snapshot().AllowNode {
+		t.Fatal("AllowNode must remain false after blocked remote-proxy /api/local-node POSTs")
+	}
+	if upstreamHits.Load() != hitsBefore {
+		t.Fatalf("blocked /api/local-node reached upstream (hits %d -> %d)", hitsBefore, upstreamHits.Load())
 	}
 
-	// Valid cookie GET -> 200
-	reqCookie := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/local-node", nil)
-	reqCookie.AddCookie(&http.Cookie{Name: "bot_hub_token", Value: "remote-secret-123"})
-	rec = httptest.NewRecorder()
-	host.HandleLocalNode(rec, reqCookie)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("cookie GET = %d, want 200", rec.Code)
-	}
-
-	// Cross-origin with valid Bearer -> 403
-	reqXOrig := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3790/api/local-node", strings.NewReader(`{"enabled":true}`))
-	reqXOrig.Header.Set("Authorization", "Bearer remote-secret-123")
-	reqXOrig.Header.Set("Origin", "http://evil.example")
-	rec = httptest.NewRecorder()
-	host.HandleLocalNode(rec, reqXOrig)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("cross-origin POST = %d, want 403", rec.Code)
-	}
-
-	// Valid Bearer POST -> 200 and toggles AllowNode
-	reqPost := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3790/api/local-node", strings.NewReader(`{"enabled":true}`))
-	reqPost.Header.Set("Authorization", "Bearer remote-secret-123")
-	rec = httptest.NewRecorder()
-	host.HandleLocalNode(rec, reqPost)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("Bearer POST = %d, want 200", rec.Code)
-	}
-	if !host.Prefs().AllowNode {
-		t.Fatal("expected AllowNode=true after authorized POST")
+	// 4. Local-node control still works exclusively via authenticated /control/local-node.
+	cs := newControlServer(host, "daemon-only-secret")
+	ctrlReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9000/control/local-node", strings.NewReader(`{"enabled":true}`))
+	ctrlReq.Header.Set("Authorization", "Bearer daemon-only-secret")
+	ctrlRec := httptest.NewRecorder()
+	cs.handler().ServeHTTP(ctrlRec, ctrlReq)
+	if ctrlRec.Code != http.StatusOK || !host.Prefs().AllowNode {
+		t.Fatalf("POST /control/local-node = %d allow=%v, want 200 true", ctrlRec.Code, host.Prefs().AllowNode)
 	}
 }

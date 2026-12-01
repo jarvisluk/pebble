@@ -174,10 +174,22 @@ func (d *desktop) syncTrayFromSnapshot(snap desktophost.Snapshot) {
 	}
 }
 
+const desktopSetupCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+
+func setSetupSecurityHeaders(w http.ResponseWriter, includeCSP bool) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if includeCSP {
+		w.Header().Set("Content-Security-Policy", desktopSetupCSP)
+	}
+}
+
 // serveSetup is the in-app page shown before a mode runs (wails:// origin).
 func (d *desktop) serveSetup(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api/desktop" && r.Method == http.MethodGet:
+		setSetupSecurityHeaders(w, false)
 		snap := d.host.Snapshot()
 		desktophost.WriteJSON(w, map[string]any{
 			"mode":        snap.Mode,
@@ -188,6 +200,7 @@ func (d *desktop) serveSetup(w http.ResponseWriter, r *http.Request) {
 			"dataDir":     snap.DataDir,
 		})
 	case r.URL.Path == "/api/desktop/start" && r.Method == http.MethodPost:
+		setSetupSecurityHeaders(w, false)
 		var req struct {
 			Mode        string `json:"mode"`
 			Link        string `json:"link"`
@@ -206,9 +219,11 @@ func (d *desktop) serveSetup(w http.ResponseWriter, r *http.Request) {
 		go d.host.Start(p)
 		desktophost.WriteJSON(w, map[string]any{"ok": true})
 	case r.URL.Path == "/api/desktop/tailscale" && r.Method == http.MethodGet:
+		setSetupSecurityHeaders(w, false)
 		includePeers := r.URL.Query().Get("peers") == "1"
 		desktophost.WriteJSON(w, d.host.TailscaleStatus(r.Context(), includePeers))
 	case r.URL.Path == "/api/desktop/tailscale/start" && r.Method == http.MethodPost:
+		setSetupSecurityHeaders(w, false)
 		var req struct {
 			AuthKey    string `json:"authKey"`
 			ControlURL string `json:"controlUrl"`
@@ -217,12 +232,14 @@ func (d *desktop) serveSetup(w http.ResponseWriter, r *http.Request) {
 		st, _ := d.host.TailscaleStart(r.Context(), req.AuthKey, req.ControlURL, true)
 		desktophost.WriteJSON(w, st)
 	case r.URL.Path == "/api/desktop/tailscale/logout" && r.Method == http.MethodPost:
+		setSetupSecurityHeaders(w, false)
 		desktophost.WriteJSON(w, d.host.TailscaleLogout(r.Context()))
 	default:
 		distFS := webassets.DistFS()
 		clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		if clean != "" && clean != "." {
 			if info, err := fs.Stat(distFS, clean); err == nil && !info.IsDir() {
+				setSetupSecurityHeaders(w, false)
 				http.FileServer(http.FS(distFS)).ServeHTTP(w, r)
 				return
 			}
@@ -232,6 +249,7 @@ func (d *desktop) serveSetup(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "desktop setup assets missing", http.StatusInternalServerError)
 			return
 		}
+		setSetupSecurityHeaders(w, true)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(raw)
 	}
