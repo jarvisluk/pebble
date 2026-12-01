@@ -353,8 +353,8 @@ struct FileAttachmentRow: View {
         Task {
             do {
                 let data = try await hub.fetchMediaData(file.url)
-                let safeName = (displayName as NSString).lastPathComponent
-                let fname = safeName.isEmpty ? file.id : safeName
+                let safeId = sanitizeTempFileName(file.id, fallback: UUID().uuidString)
+                let fname = sanitizeTempFileName(displayName, fallback: safeId)
                 #if os(macOS)
                 let panel = NSSavePanel()
                 panel.nameFieldStringValue = fname
@@ -362,9 +362,12 @@ struct FileAttachmentRow: View {
                     try data.write(to: dst, options: .atomic)
                 }
                 #else
-                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pebble-files-\(file.id)", isDirectory: true)
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pebble-files-\(safeId)", isDirectory: true)
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let dst = dir.appendingPathComponent(fname)
+                let dst = dir.appendingPathComponent(fname, isDirectory: false)
+                guard dst.standardizedFileURL.path.hasPrefix(dir.standardizedFileURL.path + "/") else {
+                    throw HubError(message: hub.t("downloadFailed"))
+                }
                 try data.write(to: dst, options: .atomic)
                 shareItem = SharedFileURL(url: dst)
                 #endif
@@ -401,12 +404,12 @@ struct AuthMediaImage: View {
     @Environment(HubStore.self) private var hub
     @Environment(\.palette) private var p
     var path: String
-    @State private var data: Data?
+    @State private var image: PlatformImage?
 
     var body: some View {
         Group {
-            if let data, let img = PlatformImage(data: data) {
-                Image(platform: img)
+            if let image {
+                Image(platform: image)
                     .resizable()
                     .scaledToFill()
             } else {
@@ -417,7 +420,11 @@ struct AuthMediaImage: View {
             }
         }
         .task(id: path) {
-            data = try? await hub.fetchMediaData(path)
+            image = nil
+            guard let data = try? await hub.fetchMediaData(path), !Task.isCancelled else { return }
+            let decoded = await decodePlatformImage(from: data, maxPixelSize: 1024)
+            guard !Task.isCancelled else { return }
+            image = decoded
         }
     }
 }
@@ -426,14 +433,14 @@ struct MediaPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(HubStore.self) private var hub
     var media: MessageMedia
-    @State private var data: Data?
+    @State private var image: PlatformImage?
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Color.black.ignoresSafeArea()
-                if let data, let img = PlatformImage(data: data) {
-                    Image(platform: img)
+                if let image {
+                    Image(platform: image)
                         .resizable()
                         .scaledToFit()
                         .padding()
@@ -448,7 +455,11 @@ struct MediaPreviewSheet: View {
                 }
             }
             .task(id: media.url) {
-                data = try? await hub.fetchMediaData(media.url)
+                image = nil
+                guard let data = try? await hub.fetchMediaData(media.url), !Task.isCancelled else { return }
+                let decoded = await decodePlatformImage(from: data, maxPixelSize: 2048)
+                guard !Task.isCancelled else { return }
+                image = decoded
             }
         }
     }

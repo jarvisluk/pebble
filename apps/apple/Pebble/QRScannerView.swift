@@ -207,7 +207,7 @@ struct QRScannerBox: View {
                 if authStatus == .notDetermined {
                     requestCameraPermission()
                 } else if let url = URL(string: UIApplication.openSettingsURLString) {
-                    openExternalURL(url)
+                    openSystemSettingsURL(url)
                 }
             } label: {
                 Text(hub.t("scanGrantCamera"))

@@ -18,7 +18,7 @@ final class DesktopGridClient {
         subscribedTargets = targets
         isPaused = false
 
-        let ws = URLSession.shared.webSocketTask(with: request)
+        let ws = hubWebSocketSession.webSocketTask(with: request)
         task = ws
         ws.resume()
         sendSubscribe(targets: targets, maxDim: maxDim, maxFps: maxFps)

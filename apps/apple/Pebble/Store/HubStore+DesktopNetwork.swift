@@ -78,7 +78,7 @@ extension HubStore {
         var st = await Tunnel.tailscaleStart(controlUrl: ctrl, authKey: key)
         mobileTailscale = st
         var openedAuth = ""
-        if st.state == "needs_login", let auth = st.authUrl, !auth.isEmpty, let u = URL(string: auth) {
+        if st.state == "needs_login", let auth = st.authUrl, !auth.isEmpty, let u = validatedExternalWebURL(auth) {
             openedAuth = auth
             openExternalURL(u)
         }
@@ -87,7 +87,7 @@ extension HubStore {
             try? await Task.sleep(for: .milliseconds(1500))
             st = await Tunnel.tailscaleStatus(includePeers: true)
             mobileTailscale = st
-            if st.state == "needs_login", let auth = st.authUrl, !auth.isEmpty, auth != openedAuth, let u = URL(string: auth) {
+            if st.state == "needs_login", let auth = st.authUrl, !auth.isEmpty, auth != openedAuth, let u = validatedExternalWebURL(auth) {
                 openedAuth = auth
                 openExternalURL(u)
             }
@@ -261,7 +261,7 @@ extension HubStore {
         var body: [String: Any] = ["decision": decision]
         if let optionId, !optionId.isEmpty { body["optionId"] = optionId }
         if let reason, !reason.isEmpty { body["reason"] = reason }
-        let r: ApprovalsResp = try await api.call("/api/approvals/\(enc(id))/reply", method: "POST", body: body)
+        let r: ApprovalsResp = try await callAPI("/api/approvals/\(enc(id))/reply", method: "POST", body: body)
         approvals = r.items ?? []
         LiveActivityManager.shared.handleApprovals(approvals, bots: bots)
     }

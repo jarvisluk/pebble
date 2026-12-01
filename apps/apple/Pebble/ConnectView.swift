@@ -1,12 +1,11 @@
 import SwiftUI
 
-private let desktopDownloadURL = URL(string: "https://github.com/pebble-ai/bot-hub/releases/latest")!
+private let desktopDownloadURL = URL(string: "https://github.com/jarvisluk/pebble/releases/latest")!
 
 struct ConnectView: View {
     @Environment(HubStore.self) private var hub
     @Environment(Router.self) private var router
     @Environment(\.palette) private var p
-    @Environment(\.openURL) private var openURL
     var startScan: Bool
     var isGate = false
 
@@ -226,7 +225,7 @@ struct ConnectView: View {
                             .font(.system(size: AppFont.caption))
                             .foregroundStyle(p.mute)
                         HStack(spacing: 10) {
-                            Button(hub.t("downloadDesktop")) { openURL(desktopDownloadURL) }
+                            Button(hub.t("downloadDesktop")) { openExternalURL(desktopDownloadURL) }
                             Text("·").foregroundStyle(p.mute)
                             ShareLink(item: desktopDownloadURL) {
                                 Text(hub.t("sendToComputer"))
@@ -461,8 +460,8 @@ struct ConnectView: View {
                     Label(hub.t("tsNeedsLogin"), systemImage: "person.badge.key")
                         .foregroundStyle(p.accent)
                     Spacer()
-                    if let auth = ts?.authUrl, let url = URL(string: auth) {
-                        Button(hub.t("tsOpenLogin")) { openURL(url) }
+                    if let auth = ts?.authUrl, let url = validatedExternalWebURL(auth) {
+                        Button(hub.t("tsOpenLogin")) { openExternalURL(url) }
                             .buttonStyle(.borderedProminent).controlSize(.small)
                     }
                 }

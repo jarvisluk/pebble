@@ -2,6 +2,8 @@ import Foundation
 import Security
 #if os(iOS)
 import PebbleTunnelC
+#else
+import Darwin
 #endif
 
 struct HubError: LocalizedError {
@@ -111,6 +113,17 @@ let hubAPISession: URLSession = {
     cfg.httpCookieAcceptPolicy = .never
     cfg.httpCookieStorage = nil
     cfg.timeoutIntervalForRequest = 3600
+    return URLSession(configuration: cfg)
+}()
+
+/// 独立的 Ephemeral WebSocket 会话，不读写共享 Cookie、缓存与凭据存储。
+let hubWebSocketSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.httpShouldSetCookies = false
+    cfg.httpCookieAcceptPolicy = .never
+    cfg.httpCookieStorage = nil
+    cfg.urlCache = nil
+    cfg.urlCredentialStorage = nil
     return URLSession(configuration: cfg)
 }()
 
@@ -225,8 +238,13 @@ struct APIClient {
         }
         let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("pebble-files", isDirectory: true)
         try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-        let safeName = fileName.replacingOccurrences(of: "/", with: "_")
-        let dest = destDir.appendingPathComponent(safeName)
+        let safeName = sanitizeTempFileName(fileName, fallback: "download")
+        let dest = destDir.appendingPathComponent(safeName, isDirectory: false)
+        let stdDir = destDir.standardizedFileURL.path
+        let stdDest = dest.standardizedFileURL.path
+        guard stdDest.hasPrefix(stdDir + "/") else {
+            throw HubError(message: L.t("downloadFailed"))
+        }
         if FileManager.default.fileExists(atPath: dest.path) {
             try? FileManager.default.removeItem(at: dest)
         }
@@ -303,7 +321,9 @@ final class EventStream {
                     let (bytes, resp) = try await hubAPISession.bytes(for: req)
                     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                     if code == 401 {
+                        if Task.isCancelled { return }
                         await onStatus(false)
+                        if Task.isCancelled { return }
                         await onUnauthorized()
                         return
                     }
@@ -313,11 +333,13 @@ final class EventStream {
                     var eventId: UInt64 = 0
                     var dataLines: [String] = []
                     for try await byte in bytes {
+                        if Task.isCancelled { return }
                         if byte != 10 { buf.append(byte); continue }
                         var line = String(decoding: buf, as: UTF8.self)
                         buf.removeAll(keepingCapacity: true)
                         if line.hasSuffix("\r") { line.removeLast() }
                         if line.isEmpty {
+                            if Task.isCancelled { return }
                             if event == "ready" {
                                 delay = 1
                                 await onStatus(true)
@@ -350,6 +372,7 @@ final class EventStream {
                 } catch {
                     if Task.isCancelled { return }
                 }
+                if Task.isCancelled { return }
                 await onStatus(false)
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 delay = min(delay * 1.8, 12)
@@ -491,6 +514,7 @@ enum SecureStore {
             dir = pebbleDir
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         let safeKey = key.replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
         return dir.appendingPathComponent("apple-\(safeKey).json")
     }
@@ -500,11 +524,47 @@ enum SecureStore {
         return try? Data(contentsOf: url)
     }
 
+    private static func writeAtomicPrivate(_ data: Data, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        let tmpName = ".\(url.lastPathComponent).\(UUID().uuidString).tmp"
+        let tmpURL = dir.appendingPathComponent(tmpName)
+        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var succeeded = false
+        defer {
+            close(fd)
+            if !succeeded {
+                unlink(tmpURL.path)
+            }
+        }
+        _ = fchmod(fd, mode_t(0o600))
+        try data.withUnsafeBytes { rawBuf in
+            guard let basePtr = rawBuf.baseAddress else { return }
+            var remaining = rawBuf.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, basePtr.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+        _ = fsync(fd)
+        guard rename(tmpURL.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        succeeded = true
+    }
+
     static func write(_ key: String, _ data: Data?) {
         guard let url = fileURL(key) else { return }
         if let data {
-            try? data.write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try? writeAtomicPrivate(data, to: url)
         } else {
             try? FileManager.default.removeItem(at: url)
         }

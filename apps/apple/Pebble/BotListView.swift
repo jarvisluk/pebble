@@ -354,7 +354,7 @@ struct BotListView: View {
                 .font(.system(size: AppFont.secondary))
                 .foregroundStyle(p.text2)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if let rawURL = latest?.url, let u = URL(string: rawURL) {
+            if let rawURL = latest?.url, let u = validatedExternalWebURL(rawURL) {
                 Button {
                     openExternalURL(u)
                 } label: {

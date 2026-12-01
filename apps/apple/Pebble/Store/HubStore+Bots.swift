@@ -43,8 +43,7 @@ extension HubStore {
     }
 
     func fetchMentions(_ botId: String, query: String) async throws -> [MentionCandidate] {
-        let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-        let resp: MentionsResp = try await callAPI("/api/bots/\(enc(botId))/mentions?q=\(q)")
+        let resp: MentionsResp = try await callAPI("/api/bots/\(enc(botId))/mentions?q=\(enc(query))")
         return resp.items ?? []
     }
 

@@ -101,10 +101,14 @@ extension HubStore {
 
     @discardableResult
     func loadContextStats(botId: String? = nil, days: Int = 30, limit: Int = 20) async throws -> ContextStatsSummary {
+        let trimmedBotId = botId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveBotId = (trimmedBotId?.isEmpty == false) ? trimmedBotId : nil
         let stats = try await performAPI {
-            try await $0.loadContextStats(botId: botId, days: days, limit: limit)
+            try await $0.loadContextStats(botId: effectiveBotId, days: days, limit: limit)
         }
-        contextStats = stats
+        if effectiveBotId == nil {
+            contextStats = stats
+        }
         return stats
     }
 

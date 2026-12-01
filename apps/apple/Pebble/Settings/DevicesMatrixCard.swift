@@ -30,7 +30,12 @@ struct DevicesMatrixCard: View {
         } header: {
             Text(hub.t("devicesCardTitle"))
         }
-        .task(id: "\(hub.activeServerId ?? "")|\(hub.authToken)") {
+        .task(id: "\(hub.isConnected)|\(hub.baseURL)|\(hub.activeServerId ?? "")|\(hub.authToken)") {
+            if !hub.isConnected {
+                status = nil
+                conflicts = []
+                return
+            }
             await refresh()
         }
         .sheet(item: $selectedHost) { host in

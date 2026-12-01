@@ -153,14 +153,7 @@ private struct MacWindowRootView: View {
             router: router,
             compact: false,
             canNavigate: !showSetup && !showMacPermsUnbox,
-            regressionConfig: regressionConfig,
-            onMacConnect: { link, token in
-                if host.ready {
-                    Task { await host.startRemote(link: link, token: token) }
-                } else {
-                    pendingRemoteConnect = (link: link, token: token)
-                }
-            }
+            regressionConfig: regressionConfig
         )
     }
 
@@ -183,9 +176,17 @@ private struct MacWindowRootView: View {
         .hubApplyTheme(hub.themePref)
         .hubTrackWindowVisibility()
         .macSeamlessWindowToolbar()
+        .deepLinkConfirmationAlerts(active: router.sheet == nil)
         .onAppear {
             appDelegate.onReopenWindow = {
                 openWindow(id: "main")
+            }
+            router.onMacConfirmedConnect = { link, token in
+                if host.ready {
+                    Task { await host.startRemote(link: link, token: token) }
+                } else {
+                    pendingRemoteConnect = (link: link, token: token)
+                }
             }
             if let envBot = ProcessInfo.processInfo.environment["PEBBLE_E2E_BOT_ID"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -411,6 +412,9 @@ final class Router {
     var pendingSettingsTab: SettingsTab? = nil
     @ObservationIgnored private var settingsHandlerOwner: SettingsTab? = nil
     var pendingDeepLink: DeepLinkRoute? = nil
+    var pendingConnectConfirm: PendingDeepLinkConnect? = nil
+    var pendingInterruptConfirm: PendingDeepLinkInterrupt? = nil
+    @ObservationIgnored var onMacConfirmedConnect: ((String, String) -> Void)? = nil
     @ObservationIgnored var deepLinkRouteSeq = 0
     @ObservationIgnored var settingsSaveAction: (() async -> Bool)? = nil
     @ObservationIgnored var settingsDiscardAction: (() -> Void)? = nil
@@ -820,6 +824,7 @@ struct RootView: View {
         .environment(\.colorScheme, resolvedScheme)
         .sheet(item: $r.sheet) { route in
             SheetHost(route: route)
+                .deepLinkConfirmationAlerts(active: router.desktop == nil)
                 .environment(\.palette, palette)
                 .environment(\.hubCompact, compact)
                 .environment(\.hubWindowVisible, windowVisible)
@@ -834,11 +839,13 @@ struct RootView: View {
             if id == nil { router.detailOpen = false }
         }
         #if os(iOS)
+        .deepLinkConfirmationAlerts(active: router.sheet == nil && router.desktop == nil)
         .fullScreenCover(item: $r.desktop) { pres in
             DesktopView(
                 initialTarget: pres.target,
                 initialBotId: pres.botId ?? router.selected
             )
+            .deepLinkConfirmationAlerts(active: true)
             .environment(\.palette, palette)
             .environment(\.hubCompact, compact)
             .environment(\.hubWindowVisible, windowVisible)
@@ -870,9 +877,7 @@ struct RootView: View {
             if new == .active {
                 if old == .background { Task { await hub.resume() } }
                 #if os(iOS)
-                if let pendingBotId = PebbleSharedStore.consumePendingInterrupt() {
-                    Task { _ = try? await hub.interruptBot(pendingBotId) }
-                }
+                drainPendingIntentInterruptIfConnected()
                 #endif
             }
         }
@@ -881,6 +886,7 @@ struct RootView: View {
             PushManager.shared.onDeepLink = { url in
                 handleAppDeepLink(url, hub: hub, router: router, compact: compact)
             }
+            drainPendingIntentInterruptIfConnected()
             #endif
             applyPendingDeepLinkIfReady(compact: compact)
             if hub.connState == .connected {
@@ -901,6 +907,9 @@ struct RootView: View {
             applyPendingDeepLinkIfReady(compact: compact)
             if st == .connected {
                 router.consumePendingBotIfAvailable(bots: hub.bots)
+                #if os(iOS)
+                drainPendingIntentInterruptIfConnected()
+                #endif
             }
         }
         .onChange(of: router.pendingDeepLink) { _, _ in
@@ -912,6 +921,15 @@ struct RootView: View {
             }
         }
     }
+
+    #if os(iOS)
+    private func drainPendingIntentInterruptIfConnected() {
+        guard hub.isConnected else { return }
+        if let pendingBotId = PebbleSharedStore.consumePendingInterrupt() {
+            Task { _ = try? await hub.interruptBot(pendingBotId) }
+        }
+    }
+    #endif
 
     private func applyPendingDeepLinkIfReady(compact: Bool) {
         guard hub.isConnected, !showGate, let pending = router.pendingDeepLink else { return }
@@ -926,6 +944,91 @@ struct RootView: View {
     }
 }
 
+private struct DeepLinkConfirmationAlertsModifier: ViewModifier {
+    @Environment(HubStore.self) private var hub
+    @Environment(Router.self) private var router
+    var active: Bool
+
+    func body(content: Content) -> some View {
+        let connectBinding = Binding<Bool>(
+            get: { active && router.pendingConnectConfirm != nil },
+            set: { presented in
+                if !presented { router.pendingConnectConfirm = nil }
+            }
+        )
+        let interruptBinding = Binding<Bool>(
+            get: { active && router.pendingConnectConfirm == nil && router.pendingInterruptConfirm != nil },
+            set: { presented in
+                if !presented { router.pendingInterruptConfirm = nil }
+            }
+        )
+        content
+            .alert(hub.t("connectHost"), isPresented: connectBinding, presenting: router.pendingConnectConfirm) { pending in
+                Button(hub.t("cancel"), role: .cancel) {
+                    router.pendingConnectConfirm = nil
+                }
+                Button(hub.t("connect")) {
+                    router.pendingConnectConfirm = nil
+                    executeConfirmedConnect(pending)
+                }
+            } message: { pending in
+                Text("\(hub.t("connAddr")): \(pending.displayTarget)")
+            }
+            .alert(hub.t("stopOutput"), isPresented: interruptBinding, presenting: router.pendingInterruptConfirm) { pending in
+                Button(hub.t("cancel"), role: .cancel) {
+                    router.pendingInterruptConfirm = nil
+                }
+                Button(hub.t("stopOutput"), role: .destructive) {
+                    router.pendingInterruptConfirm = nil
+                    executeConfirmedInterrupt(pending)
+                }
+            } message: { pending in
+                let botName = hub.bots.first(where: { $0.id == pending.botId })?.displayName ?? pending.botId
+                Text(botName)
+            }
+    }
+
+    private func executeConfirmedConnect(_ pending: PendingDeepLinkConnect) {
+        if let theme = pending.theme {
+            hub.themePref = theme
+        }
+        if let lang = pending.lang {
+            hub.langPref = lang
+        }
+        if let botId = pending.botId, !botId.isEmpty {
+            router.queueOpenBot(botId)
+        }
+        #if os(iOS)
+        if !normalizeAddress(pending.link).cleanAddress.isEmpty {
+            hub.connState = .connecting
+        }
+        Task { try? await hub.addAndConnectServer(label: "", address: pending.link, token: pending.token) }
+        #else
+        if let handler = router.onMacConfirmedConnect {
+            handler(pending.link, pending.token)
+        } else {
+            Task { await DesktopHostManager.shared.startRemote(link: pending.link, token: pending.token) }
+        }
+        #endif
+    }
+
+    private func executeConfirmedInterrupt(_ pending: PendingDeepLinkInterrupt) {
+        if let theme = pending.theme {
+            hub.themePref = theme
+        }
+        if let lang = pending.lang {
+            hub.langPref = lang
+        }
+        Task { _ = try? await hub.interruptBot(pending.botId) }
+    }
+}
+
+private extension View {
+    func deepLinkConfirmationAlerts(active: Bool) -> some View {
+        modifier(DeepLinkConfirmationAlertsModifier(active: active))
+    }
+}
+
 @MainActor
 private func handleAppDeepLink(
     _ url: URL,
@@ -933,53 +1036,58 @@ private func handleAppDeepLink(
     router: Router,
     compact: Bool,
     canNavigate: Bool = true,
-    regressionConfig: RegressionLaunchConfig? = nil,
-    onMacConnect: ((String, String) -> Void)? = nil
+    regressionConfig: RegressionLaunchConfig? = nil
 ) {
     guard let route = DeepLinkRoute.parse(url) else { return }
 
-    if let theme = route.theme {
-        hub.themePref = theme
-    }
-    if let lang = route.lang {
-        hub.langPref = lang
-    }
-
-    switch route.action {
-    case .appearance:
+    switch DeepLinkRoute.decide(route, regressionConfig: regressionConfig) {
+    case .reject:
         return
-    case let .connect(link, token, botId):
+    case let .confirmConnect(pending):
         router.pendingDeepLink = nil
-        if let botId, !botId.isEmpty {
-            router.queueOpenBot(botId)
+        router.pendingConnectConfirm = pending
+        return
+    case let .confirmInterrupt(pending):
+        guard hub.isConnected else { return }
+        router.pendingInterruptConfirm = pending
+        return
+    case let .apply(approvedRoute):
+        if let theme = approvedRoute.theme {
+            hub.themePref = theme
         }
-        #if os(iOS)
-        if !normalizeAddress(link).cleanAddress.isEmpty {
-            hub.connState = .connecting
+        if let lang = approvedRoute.lang {
+            hub.langPref = lang
         }
-        Task { try? await hub.addAndConnectServer(label: "", address: link, token: token ?? "") }
-        #else
-        if regressionConfig != nil {
-            if let validURL = RegressionLaunchConfig.validateLoopbackURL(link) {
-                hub.connState = .connecting
-                Task { await hub.connectManagedEndpoint(url: validURL, token: token ?? "", isRemote: false) }
+
+        switch approvedRoute.action {
+        case .appearance, .interrupt:
+            return
+        case let .connect(link, token, botId):
+            // Only reachable when regressionConfig is active and link passed strict loopback validation.
+            router.pendingDeepLink = nil
+            if let botId, !botId.isEmpty {
+                router.queueOpenBot(botId)
             }
-        } else if let onMacConnect {
-            onMacConnect(link, token ?? "")
-        } else {
-            Task { await DesktopHostManager.shared.startRemote(link: link, token: token ?? "") }
+            #if os(macOS)
+            hub.connState = .connecting
+            Task { await hub.connectManagedEndpoint(url: link, token: token ?? "", isRemote: false) }
+            #else
+            if !normalizeAddress(link).cleanAddress.isEmpty {
+                hub.connState = .connecting
+            }
+            Task { try? await hub.addAndConnectServer(label: "", address: link, token: token ?? "") }
+            #endif
+            return
+        default:
+            break
         }
-        #endif
-        return
-    default:
-        break
-    }
 
-    if hub.isConnected && canNavigate {
-        router.pendingDeepLink = nil
-        applyDeepLinkAction(route.action, hub: hub, router: router, compact: compact)
-    } else {
-        router.pendingDeepLink = route
+        if hub.isConnected && canNavigate {
+            router.pendingDeepLink = nil
+            applyDeepLinkAction(approvedRoute.action, hub: hub, router: router, compact: compact)
+        } else {
+            router.pendingDeepLink = approvedRoute
+        }
     }
 }
 
@@ -994,7 +1102,7 @@ private func applyDeepLinkAction(
     let routeSeq = router.deepLinkRouteSeq
 
     switch action {
-    case .connect, .appearance:
+    case .connect, .interrupt, .appearance:
         break
     case let .bot(botId, panel):
         switch panel {
@@ -1061,8 +1169,6 @@ private func applyDeepLinkAction(
         router.sheet = .createBot
     case let .desktop(target, botId):
         router.openDesktop(target, botId: botId)
-    case let .interrupt(botId):
-        Task { _ = try? await hub.interruptBot(botId) }
     }
 }
 

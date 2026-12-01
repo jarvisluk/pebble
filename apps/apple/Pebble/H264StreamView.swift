@@ -322,7 +322,7 @@ final class H264StreamController {
         hadFirstFrameInCurrentGen = false
         reportedFailureInCurrentGen = false
         decoder.reset(generation: gen, fpsScale: 60)
-        let ws = URLSession.shared.webSocketTask(with: request)
+        let ws = hubWebSocketSession.webSocketTask(with: request)
         task = ws
         ws.resume()
 
