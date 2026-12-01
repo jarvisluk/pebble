@@ -290,7 +290,7 @@ func Load(projectRoot, explicitPath string) (*HubConfig, string, error) {
 			b.Schedules[j].PermissionMode = rpm
 		}
 
-		NormalizeBot(b, &cfg)
+		normalizeBot(b, &cfg, true)
 		if err := EnsureWorkspace(b, &cfg, ""); err != nil {
 			return nil, cfgPath, fmt.Errorf("init workspace for bot %q: %w", b.ID, err)
 		}

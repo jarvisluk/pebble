@@ -18,7 +18,7 @@ import (
 
 const (
 	maxBinaryExtractBytes = 256 << 20 // 256 MiB
-	binaryVerifyTimeout   = 5 * time.Second
+	binaryVerifyTimeout   = 15 * time.Second
 	codesignVerifyTimeout = 15 * time.Second
 )
 

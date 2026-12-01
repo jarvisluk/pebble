@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -391,5 +392,175 @@ func TestDataDirResolutionAndLegacyFallback(t *testing.T) {
 	got, err = DataDir()
 	if err != nil || got != customPebble {
 		t.Fatalf("DataDir primary = (%q, %v), want %q", got, err, customPebble)
+	}
+}
+
+func TestRemoteRebindResetsAllowNode(t *testing.T) {
+	var srvBNodeHits atomic.Int32
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/nodes") {
+			srvBNodeHits.Add(1)
+		}
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvB.Close()
+
+	modeURLCh := make(chan string, 4)
+	host := New(t.TempDir(), Hooks{
+		OnModeURL: func(u string) { modeURLCh <- u },
+	})
+	host.Load()
+	defer host.Halt()
+
+	cs := newControlServer(host, "ctrl-secret")
+	h := cs.handler()
+
+	postStart := func(link, token string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"mode":"remote","link":%q,"remoteToken":%q}`, link, token)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9000/control/start", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer ctrl-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /control/start = %d: %s", rec.Code, rec.Body.String())
+		}
+		select {
+		case <-modeURLCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for start (%s), snap=%+v", link, host.Snapshot())
+		}
+	}
+
+	// 1. Pre-enabling AllowNode before first remote link must still reset on first remote bind.
+	allow := true
+	host.SetLocalNode(&allow, nil, nil)
+	postStart(srvA.URL+"#token=tok-a", "")
+	if host.Prefs().AllowNode || host.Snapshot().AllowNode {
+		t.Fatalf("expected AllowNode=false on first remote bind, got prefs=%v snap=%v", host.Prefs().AllowNode, host.Snapshot().AllowNode)
+	}
+
+	// 2. Enable AllowNode while connected to srvA, then rebind to srvB.
+	host.SetLocalNode(&allow, nil, nil)
+	if !host.Prefs().AllowNode {
+		t.Fatal("expected AllowNode=true after explicit SetLocalNode")
+	}
+	postStart(srvB.URL+"#token=tok-b", "")
+	if host.Prefs().AllowNode || host.Snapshot().AllowNode {
+		t.Fatalf("expected AllowNode reset to false on remote rebind to srvB, got prefs=%v snap=%v", host.Prefs().AllowNode, host.Snapshot().AllowNode)
+	}
+	// Give any erroneously enabled agent a brief window to attempt connecting.
+	time.Sleep(150 * time.Millisecond)
+	if hits := srvBNodeHits.Load(); hits != 0 {
+		t.Fatalf("expected 0 /api/nodes hits on srvB after rebind, got %d", hits)
+	}
+
+	// 3. Reconnecting to the same remote link (even with trailing slash / new token) keeps AllowNode=true.
+	host.SetLocalNode(&allow, nil, nil)
+	postStart(srvB.URL+"/#token=tok-b-2", "")
+	if !host.Prefs().AllowNode || !host.Snapshot().AllowNode {
+		t.Fatalf("expected AllowNode preserved on same-link reconnect, got prefs=%v snap=%v", host.Prefs().AllowNode, host.Snapshot().AllowNode)
+	}
+}
+
+func TestHandleLocalNodeAuthAndFailClosed(t *testing.T) {
+	host := New(t.TempDir(), Hooks{})
+	host.Load()
+	host.mu.Lock()
+	host.prefs.Mode = "remote"
+	host.prefs.RemoteToken = ""
+	host.mu.Unlock()
+
+	// When remoteToken is empty, both GET and POST must fail closed (401).
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		var body *strings.Reader
+		if method == http.MethodPost {
+			body = strings.NewReader(`{"enabled":true}`)
+		} else {
+			body = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, "http://127.0.0.1:3790/api/local-node", body)
+		rec := httptest.NewRecorder()
+		host.HandleLocalNode(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s /api/local-node with empty remoteToken = %d, want 401", method, rec.Code)
+		}
+	}
+	if host.Prefs().AllowNode {
+		t.Fatal("AllowNode should remain false after rejected POST")
+	}
+
+	// Set remoteToken and verify GET/POST require Bearer or cookie auth + loopback/same-origin.
+	host.setRemoteToken("remote-secret-123")
+
+	// Unauthenticated GET -> 401
+	rec := httptest.NewRecorder()
+	host.HandleLocalNode(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/local-node", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth GET = %d, want 401", rec.Code)
+	}
+
+	// Missing "Bearer " prefix -> 401
+	reqRaw := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/local-node", nil)
+	reqRaw.Header.Set("Authorization", "remote-secret-123")
+	rec = httptest.NewRecorder()
+	host.HandleLocalNode(rec, reqRaw)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("non-Bearer GET = %d, want 401", rec.Code)
+	}
+
+	// Valid Bearer GET -> 200
+	reqOK := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/local-node", nil)
+	reqOK.Header.Set("Authorization", "Bearer remote-secret-123")
+	rec = httptest.NewRecorder()
+	host.HandleLocalNode(rec, reqOK)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("Bearer GET = %d, want 200", rec.Code)
+	}
+
+	// Valid cookie GET -> 200
+	reqCookie := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3790/api/local-node", nil)
+	reqCookie.AddCookie(&http.Cookie{Name: "bot_hub_token", Value: "remote-secret-123"})
+	rec = httptest.NewRecorder()
+	host.HandleLocalNode(rec, reqCookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cookie GET = %d, want 200", rec.Code)
+	}
+
+	// Cross-origin with valid Bearer -> 403
+	reqXOrig := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3790/api/local-node", strings.NewReader(`{"enabled":true}`))
+	reqXOrig.Header.Set("Authorization", "Bearer remote-secret-123")
+	reqXOrig.Header.Set("Origin", "http://evil.example")
+	rec = httptest.NewRecorder()
+	host.HandleLocalNode(rec, reqXOrig)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin POST = %d, want 403", rec.Code)
+	}
+
+	// Valid Bearer POST -> 200 and toggles AllowNode
+	reqPost := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3790/api/local-node", strings.NewReader(`{"enabled":true}`))
+	reqPost.Header.Set("Authorization", "Bearer remote-secret-123")
+	rec = httptest.NewRecorder()
+	host.HandleLocalNode(rec, reqPost)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("Bearer POST = %d, want 200", rec.Code)
+	}
+	if !host.Prefs().AllowNode {
+		t.Fatal("expected AllowNode=true after authorized POST")
 	}
 }

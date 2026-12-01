@@ -22,8 +22,9 @@ type tunnelResp struct {
 }
 
 var (
-	tunnelMu sync.Mutex
-	active   *tunnelInstance
+	tunnelOpMu sync.Mutex
+	tunnelMu   sync.Mutex
+	active     *tunnelInstance
 )
 
 type tunnelInstance struct {
@@ -32,6 +33,70 @@ type tunnelInstance struct {
 	url         string
 	token       string
 	isTailscale bool
+}
+
+func isLoopbackHost(rawHost string) bool {
+	host := strings.TrimSpace(rawHost)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func isWorkspaceRawFilePath(p string) bool {
+	if !strings.HasPrefix(p, "/api/bots/") || !strings.HasSuffix(p, "/files/raw") {
+		return false
+	}
+	mid := strings.TrimPrefix(p, "/api/bots/")
+	mid = strings.TrimSuffix(mid, "/files/raw")
+	return mid != "" && !strings.Contains(mid, "/")
+}
+
+func hasCallerAuth(r *http.Request) bool {
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
+		if strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")) != "" {
+			return true
+		}
+	}
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		isWorkspaceRawFilePath(r.URL.Path) &&
+		strings.TrimSpace(r.URL.Query().Get("ticket")) != "" {
+		return true
+	}
+	return false
+}
+
+func newTunnelProxyHandler(dial func(context.Context) (net.Conn, error)) (http.Handler, *http.Transport) {
+	tr := &http.Transport{
+		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+			return dial(dctx)
+		},
+	}
+	rp := &httputil.ReverseProxy{
+		Transport:     tr,
+		FlushInterval: -1,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = "127.0.0.1:3789"
+			pr.Out.Host = "127.0.0.1:3789"
+		},
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, `{"error":"forbidden host"}`, http.StatusForbidden)
+			return
+		}
+		if strings.TrimSpace(r.Header.Get("Origin")) != "" {
+			http.Error(w, `{"error":"cross-origin request rejected"}`, http.StatusForbidden)
+			return
+		}
+		if !hasCallerAuth(r) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		rp.ServeHTTP(w, r)
+	})
+	return handler, tr
 }
 
 func startTunnelJSON(rawLink, explicitToken string) string {
@@ -62,7 +127,10 @@ func startTunnelInternal(rawLink, explicitToken string) (string, string, error) 
 		tok = fragTok
 	}
 
-	stopTunnelInternal()
+	tunnelOpMu.Lock()
+	defer tunnelOpMu.Unlock()
+
+	stopTunnelInternalLocked()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var (
@@ -90,6 +158,20 @@ func startTunnelInternal(rawLink, explicitToken string) (string, string, error) 
 		}
 	}
 
+	return startTunnelServerLocked(ctx, cancel, dial, closeClient, tok, isTailscale)
+}
+
+func startTunnelServerLocked(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	dial func(context.Context) (net.Conn, error),
+	closeClient func() error,
+	tok string,
+	isTailscale bool,
+) (string, string, error) {
+	if closeClient == nil {
+		closeClient = func() error { return nil }
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		cancel()
@@ -98,29 +180,12 @@ func startTunnelInternal(rawLink, explicitToken string) (string, string, error) 
 	}
 
 	localURL := "http://" + ln.Addr().String()
-	tr := &http.Transport{
-		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-			return dial(dctx)
-		},
-	}
-
-	rp := &httputil.ReverseProxy{
-		Transport:     tr,
-		FlushInterval: -1,
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.Out.URL.Scheme = "http"
-			pr.Out.URL.Host = "127.0.0.1:3789"
-			pr.Out.Host = "127.0.0.1:3789"
-			pr.Out.Header.Del("Origin")
-			if tok != "" && pr.Out.Header.Get("Authorization") == "" {
-				pr.Out.Header.Set("Authorization", "Bearer "+tok)
-			}
-		},
-	}
+	handler, tr := newTunnelProxyHandler(dial)
 
 	srv := &http.Server{
-		Handler:           rp,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 
 	done := make(chan struct{})
@@ -144,8 +209,11 @@ func startTunnelInternal(rawLink, explicitToken string) (string, string, error) 
 		}()
 		<-ctx.Done()
 		sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer scancel()
-		_ = srv.Shutdown(sctx)
+		err := srv.Shutdown(sctx)
+		scancel()
+		if err != nil {
+			_ = srv.Close()
+		}
 	}()
 
 	go func() {
@@ -158,6 +226,12 @@ func startTunnelInternal(rawLink, explicitToken string) (string, string, error) 
 }
 
 func stopTunnelInternal() {
+	tunnelOpMu.Lock()
+	defer tunnelOpMu.Unlock()
+	stopTunnelInternalLocked()
+}
+
+func stopTunnelInternalLocked() {
 	tunnelMu.Lock()
 	inst := active
 	active = nil
@@ -173,12 +247,14 @@ func stopTunnelInternal() {
 }
 
 func stopTailscaleTunnelIfActive() {
+	tunnelOpMu.Lock()
+	defer tunnelOpMu.Unlock()
 	tunnelMu.Lock()
 	inst := active
 	isTS := inst != nil && inst.isTailscale
 	tunnelMu.Unlock()
 	if isTS {
-		stopTunnelInternal()
+		stopTunnelInternalLocked()
 	}
 }
 

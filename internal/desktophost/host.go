@@ -281,6 +281,30 @@ func (h *Host) SetLocalNode(enabled *bool, name *string, perms []string) map[str
 	}
 }
 
+// authorizeLocalNode authenticates requests to /api/local-node against the
+// active remote token, failing closed whenever no remote token is configured.
+func (h *Host) authorizeLocalNode(w http.ResponseWriter, r *http.Request) bool {
+	tok := strings.TrimSpace(h.remoteToken())
+	if tok == "" {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return false
+	}
+	var got string
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
+		got = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	if got == "" {
+		if c, err := r.Cookie("bot_hub_token"); err == nil {
+			got = strings.TrimSpace(c.Value)
+		}
+	}
+	if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(tok)) != 1 {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
 // HandleLocalNode serves GET/POST /api/local-node on the remote proxy.
 func (h *Host) HandleLocalNode(w http.ResponseWriter, r *http.Request) {
 	host := r.Host
@@ -297,6 +321,9 @@ func (h *Host) HandleLocalNode(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"cross-origin request rejected"}`, http.StatusForbidden)
 			return
 		}
+	}
+	if !h.authorizeLocalNode(w, r) {
+		return
 	}
 
 	switch r.Method {
@@ -321,18 +348,6 @@ func (h *Host) HandleLocalNode(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case http.MethodPost:
-		if tok := h.remoteToken(); tok != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if got == "" {
-				if c, err := r.Cookie("bot_hub_token"); err == nil {
-					got = c.Value
-				}
-			}
-			if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) != 1 {
-				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-				return
-			}
-		}
 		var req struct {
 			Enabled     *bool    `json:"enabled"`
 			Name        *string  `json:"name"`

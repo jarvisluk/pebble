@@ -15,6 +15,15 @@ on:
         required: false
         default: false
         type: boolean
+      allow_unsigned:
+        description: "Allow ad-hoc/debug signing fallback (draft releases only)"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  AGENT_DESKTOP_VERSION: "1.0.2"
+  AGENT_BROWSER_VERSION: "0.41.0"
 
 permissions:
   contents: read
@@ -115,19 +124,59 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Build Web UI and install bundled desktop tools
+      - name: Build Web UI and install pinned bundled desktop tools
         run: |
+          set -euo pipefail
           cd web && npm ci && npm run build
-          npm install -g agent-desktop agent-browser
+          cd "$GITHUB_WORKSPACE"
+          npm install -g --audit=false --fund=false \
+            "agent-desktop@${AGENT_DESKTOP_VERSION}" \
+            "agent-browser@${AGENT_BROWSER_VERSION}"
+          # Verify exact installed npm package versions and CLI --version output before bundling & signing.
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const { execFileSync } = require("child_process");
+            const root = execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim();
+            const expected = {
+              "agent-desktop": process.env.AGENT_DESKTOP_VERSION,
+              "agent-browser": process.env.AGENT_BROWSER_VERSION,
+            };
+            for (const [pkg, want] of Object.entries(expected)) {
+              const pkgPath = path.join(root, pkg, "package.json");
+              const got = JSON.parse(fs.readFileSync(pkgPath, "utf8")).version;
+              if (got !== want) {
+                console.error(`ERROR: ${pkg} version mismatch: got ${got}, want ${want}`);
+                process.exit(1);
+              }
+              const cliVer = execFileSync(pkg, ["--version"], { encoding: "utf8" }).trim();
+              if (!cliVer.includes(want)) {
+                console.error(`ERROR: ${pkg} --version (${cliVer}) does not contain ${want}`);
+                process.exit(1);
+              }
+              console.log(`Verified ${pkg}@${got} (${cliVer})`);
+            }
+          '
+          for tool in agent-desktop agent-browser; do
+            real="$(python3 -c 'import os,shutil,sys; print(os.path.realpath(shutil.which(sys.argv[1])))' "$tool")"
+            shasum -a 256 "$real"
+          done
 
-      - name: Configure optional Apple Developer ID signing & notarization
+      - name: Configure Apple Developer ID signing & notarization
         env:
           APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          IS_DRAFT_RELEASE: ${{ inputs.draft }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
         run: |
+          set -euo pipefail
+          REQUIRE_SIGNED=1
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "$IS_DRAFT_RELEASE" = "true" ] && [ "$ALLOW_UNSIGNED" = "true" ]; then
+            REQUIRE_SIGNED=0
+          fi
           if [ -n "$APPLE_DEVELOPER_ID_CERT_P12" ] && [ -n "$APPLE_DEVELOPER_ID_CERT_PASSWORD" ]; then
             KC_PATH="$RUNNER_TEMP/pebble-signing.keychain-db"
             KC_PASS="$(openssl rand -hex 16)"
@@ -141,12 +190,18 @@ jobs:
             security list-keychains -d user -s "$KC_PATH" login.keychain
             IDENTITY="$(security find-identity -v -p codesigning "$KC_PATH" | awk '/Developer ID Application:/ {print $2; exit}')"
             rm -f "$P12_PATH"
-            if [ -n "$IDENTITY" ]; then
-              echo "CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-              echo "PEBBLE_TEMP_KEYCHAIN=$KC_PATH" >> "$GITHUB_ENV"
+            if [ -z "$IDENTITY" ]; then
+              echo "ERROR: Developer ID Application identity not found in imported certificate" >&2
+              exit 1
             fi
+            echo "CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+            echo "PEBBLE_TEMP_KEYCHAIN=$KC_PATH" >> "$GITHUB_ENV"
+            echo "REQUIRE_DEV_ID_SIGNING=1" >> "$GITHUB_ENV"
+          elif [ "$REQUIRE_SIGNED" = "1" ]; then
+            echo "ERROR: APPLE_DEVELOPER_ID_CERT_P12 and APPLE_DEVELOPER_ID_CERT_PASSWORD are required for non-draft macOS releases (refusing silent ad-hoc downgrade)" >&2
+            exit 1
           else
-            echo "note: APPLE_DEVELOPER_ID_CERT_P12 not set; using ad-hoc signing fallback"
+            echo "note: draft unsigned build explicitly requested; using ad-hoc signing fallback"
           fi
 
           if [ -n "$APPLE_NOTARY_KEY_BASE64" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER_ID" ]; then
@@ -217,16 +272,29 @@ jobs:
             echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           fi
 
-      - name: Configure optional Android release keystore
+      - name: Configure Android release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          IS_DRAFT_RELEASE: ${{ inputs.draft }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+          set -euo pipefail
+          REQUIRE_SIGNED=1
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "$IS_DRAFT_RELEASE" = "true" ] && [ "$ALLOW_UNSIGNED" = "true" ]; then
+            REQUIRE_SIGNED=0
+          fi
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
             KS_PATH="$RUNNER_TEMP/pebble-release.jks"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
             echo "PEBBLE_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          elif [ "$REQUIRE_SIGNED" = "1" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD are required for non-draft Android releases (refusing silent debug-signing downgrade)" >&2
+            exit 1
           else
-            echo "note: ANDROID_KEYSTORE_BASE64 not set; falling back to debug signing"
+            echo "note: draft unsigned build explicitly requested; falling back to debug signing"
           fi
 
       - name: Build Android Release APK

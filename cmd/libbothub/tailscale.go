@@ -14,6 +14,7 @@ import (
 )
 
 var (
+	tsOpMu sync.Mutex
 	tsMu   sync.Mutex
 	tsNode *tunnel.TailscaleNode
 )
@@ -42,6 +43,9 @@ func tailscaleStartJSON(stateDir, hostname, controlURL, authKey string) string {
 	if hostname == "" {
 		hostname = tunnel.DefaultTailscaleHostname("pebble-mobile")
 	}
+
+	tsOpMu.Lock()
+	defer tsOpMu.Unlock()
 
 	tsMu.Lock()
 	cur := tsNode
@@ -93,6 +97,9 @@ func tailscaleStatusJSON(includePeers bool) string {
 }
 
 func tailscaleLogoutJSON(stateDir string) string {
+	tsOpMu.Lock()
+	defer tsOpMu.Unlock()
+
 	stopTailscaleTunnelIfActive()
 
 	tsMu.Lock()

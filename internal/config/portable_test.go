@@ -100,3 +100,97 @@ func TestExportAndApplyPortablePreservesLocalRuntime(t *testing.T) {
 		t.Fatalf("env var references were expanded on disk:\n%s", disk)
 	}
 }
+
+func TestExportAndApplyPortableStripsAndPreservesWebhookSecret(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config", "bots.json")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{
+  "bots": [
+    {
+      "id": "assistant",
+      "name": "Local Assistant",
+      "schedules": [
+        {
+          "id": "hook-job",
+          "name": "Hook Job",
+          "webhookTrigger": true,
+          "webhookSecret": "${LOCAL_HOOK_SECRET}",
+          "prompt": "old prompt"
+        }
+      ]
+    }
+  ]
+}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOCAL_HOOK_SECRET", "super-secret-value")
+
+	localCfg, _, err := Load(tmp, cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if localCfg.Bots[0].Schedules[0].WebhookSecret != "super-secret-value" {
+		t.Fatalf("expected Load to expand local webhookSecret, got %q", localCfg.Bots[0].Schedules[0].WebhookSecret)
+	}
+
+	// 1. ExportPortable must strip WebhookSecret completely.
+	exported := ExportPortable(localCfg, "host-a")
+	if len(exported.Bots) != 1 || len(exported.Bots[0].Schedules) != 1 {
+		t.Fatalf("unexpected exported bots: %+v", exported.Bots)
+	}
+	if got := exported.Bots[0].Schedules[0].WebhookSecret; got != "" {
+		t.Fatalf("ExportPortable leaked WebhookSecret: %q", got)
+	}
+
+	// 2. ApplyPortable must preserve local WebhookSecret and ${VAR} ref on disk,
+	//    and never import a remote WebhookSecret onto a new schedule.
+	remoteBundle := PortableBundle{
+		Version: 1,
+		Bots: []PortableBotConfig{
+			{
+				ID:   "assistant",
+				Name: "Updated Assistant",
+				Schedules: []ScheduleConfig{
+					{
+						ID:             "hook-job",
+						Name:           "Hook Job",
+						WebhookTrigger: true,
+						WebhookSecret:  "remote-overwrite-attempt",
+						Prompt:         "new prompt",
+					},
+					{
+						ID:             "new-job",
+						Name:           "New Job",
+						WebhookTrigger: true,
+						WebhookSecret:  "remote-injected-secret",
+						Prompt:         "hello",
+					},
+				},
+			},
+		},
+	}
+	if _, _, _, err := ApplyPortable(localCfg, remoteBundle); err != nil {
+		t.Fatal(err)
+	}
+	if got := localCfg.Bots[0].Schedules[0].WebhookSecret; got != "super-secret-value" {
+		t.Fatalf("local in-memory WebhookSecret overwritten: got %q, want super-secret-value", got)
+	}
+	if got := localCfg.Bots[0].Schedules[1].WebhookSecret; got != "" {
+		t.Fatalf("remote WebhookSecret imported on new schedule: got %q", got)
+	}
+	diskBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := string(diskBytes)
+	if !strings.Contains(disk, "${LOCAL_HOOK_SECRET}") {
+		t.Fatalf("expected ${LOCAL_HOOK_SECRET} preserved on disk:\n%s", disk)
+	}
+	if strings.Contains(disk, "remote-overwrite-attempt") || strings.Contains(disk, "remote-injected-secret") || strings.Contains(disk, "super-secret-value") {
+		t.Fatalf("plaintext/remote webhook secrets leaked to disk:\n%s", disk)
+	}
+}

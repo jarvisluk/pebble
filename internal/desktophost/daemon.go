@@ -184,9 +184,13 @@ func (s *controlServer) handler() http.Handler {
 			return
 		}
 		p := s.host.Prefs()
+		prevLink := p.Link
 		p.Mode = strings.TrimSpace(req.Mode)
 		p.Link = strings.TrimSpace(req.Link)
 		p.RemoteToken = strings.TrimSpace(req.RemoteToken)
+		if p.Mode == "remote" && remoteLinkChanged(prevLink, p.Link) {
+			p.AllowNode = false
+		}
 		go s.host.Start(p)
 		WriteJSON(w, map[string]any{"ok": true})
 	})

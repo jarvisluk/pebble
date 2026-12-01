@@ -475,3 +475,179 @@ func TestEnsureGitIgnoreMigratesLegacyBlock(t *testing.T) {
 		t.Fatalf("expected user .gitignore entries preserved:\n%s", s)
 	}
 }
+
+func TestShouldSyncPathCaseInsensitiveAndMCPConfigs(t *testing.T) {
+	t.Parallel()
+	blocked := []string{
+		"workspaces/assistant/OPENCODE.JSON",
+		"workspaces/assistant/OpenCode.Json",
+		"workspaces/assistant/.agents/mcp_config.json",
+		"workspaces/assistant/.AGENTS/MCP_CONFIG.JSON",
+		"workspaces/assistant/.pi/mcp.json",
+		"workspaces/assistant/.PI/MCP.JSON",
+		"workspaces/assistant/.PEBBLE/context.json",
+		"workspaces/assistant/.ENV",
+		"workspaces/assistant/.Env.Local",
+		"workspaces/assistant/.GIT/config",
+		"workspaces/assistant/claude.md",
+		"workspaces/assistant/pebble.md",
+	}
+	for _, p := range blocked {
+		if ShouldSyncPath(p) {
+			t.Fatalf("expected %q to be blocked case-insensitively", p)
+		}
+	}
+}
+
+func TestGitCheckpointBlocksMCPConfigs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	bareDir := t.TempDir()
+	if _, err := runGit(ctx, bareDir, "init", "--bare", "-b", "main"); err != nil {
+		t.Skipf("git bare init failed: %v", err)
+	}
+
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "workspaces", "ops", ".agents"), 0o755)
+	_ = os.MkdirAll(filepath.Join(root, "workspaces", "ops", ".pi"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "workspaces", "ops", "notes.md"), []byte("safe"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "workspaces", "ops", ".agents", "mcp_config.json"), []byte(`{"token":"secret"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(root, "workspaces", "ops", ".pi", "mcp.json"), []byte(`{"token":"secret"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(root, "workspaces", "ops", "opencode.json"), []byte(`{"token":"secret"}`), 0o600)
+
+	cfg := &config.HubConfig{
+		ProjectRoot: root,
+		Sync: &config.SyncConfig{
+			Role: "primary",
+			Git:  &config.SyncGitConfig{Enabled: true, RepoURL: bareDir, Branch: "main"},
+		},
+		Bots: []config.BotConfig{{ID: "ops", Name: "Ops"}},
+	}
+
+	if _, err := CheckpointPush(ctx, cfg, "host-1"); err != nil {
+		t.Fatalf("CheckpointPush failed: %v", err)
+	}
+	lsFiles, err := runGit(ctx, root, "ls-files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"mcp_config.json", ".pi/mcp.json", "opencode.json"} {
+		if strings.Contains(strings.ToLower(lsFiles), forbidden) {
+			t.Fatalf("sensitive config %q leaked into git:\n%s", forbidden, lsFiles)
+		}
+	}
+}
+
+func TestSyncerAndWebDAVRejectSymlinks(t *testing.T) {
+	t.Parallel()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "workspaces", "assistant")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(wsDir, "dirlink")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(wsDir, "filelink.txt")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	// Syncer manifest read/write/apply must reject both dir and leaf symlinks.
+	for _, rel := range []string{
+		"workspaces/assistant/dirlink/secret.txt",
+		"workspaces/assistant/filelink.txt",
+	} {
+		if _, _, err := ReadSyncedFile(root, rel); err == nil {
+			t.Fatalf("ReadSyncedFile(%q) should fail on symlink", rel)
+		}
+		if _, err := WriteSyncedFile(root, rel, "peer", []byte("pwned"), time.Now()); err == nil {
+			t.Fatalf("WriteSyncedFile(%q) should fail on symlink", rel)
+		}
+		if _, _, err := ApplyRemoteFileEntry(root, "local", nil, FileEntry{Path: rel, Deleted: true}, nil); err == nil {
+			t.Fatalf("ApplyRemoteFileEntry delete (%q) should fail on symlink", rel)
+		}
+	}
+
+	// WebDAV read-write handler must reject GET/HEAD/PROPFIND/PUT/MKCOL/DELETE through symlinks.
+	dav := NewWebDAVHandler(filepath.Join(root, "workspaces"), false)
+	cases := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/assistant/dirlink/secret.txt", ""},
+		{http.MethodHead, "/assistant/dirlink/secret.txt", ""},
+		{"PROPFIND", "/assistant/dirlink/", ""},
+		{http.MethodPut, "/assistant/dirlink/secret.txt", "overwrite"},
+		{http.MethodPut, "/assistant/dirlink/newfile.txt", "create"},
+		{"MKCOL", "/assistant/dirlink/newdir", ""},
+		{http.MethodDelete, "/assistant/dirlink/secret.txt", ""},
+		{http.MethodGet, "/assistant/filelink.txt", ""},
+		{http.MethodPut, "/assistant/filelink.txt", "overwrite"},
+		{http.MethodDelete, "/assistant/filelink.txt", ""},
+		{http.MethodGet, "/assistant/OPENCODE.JSON", ""},
+		{http.MethodGet, "/assistant/.AGENTS/MCP_CONFIG.JSON", ""},
+		{http.MethodGet, "/assistant/.PI/MCP.JSON", ""},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		rec := httptest.NewRecorder()
+		dav.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("WebDAV %s %s = %d, want 403", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Outside file must remain completely untouched.
+	got, err := os.ReadFile(outsideFile)
+	if err != nil || string(got) != "top-secret" {
+		t.Fatalf("outside file modified or deleted: content=%q err=%v", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "newfile.txt")); !os.IsNotExist(err) {
+		t.Fatal("outside newfile.txt was created via symlink")
+	}
+}
+
+func TestResolvePeerTokenOriginGuard(t *testing.T) {
+	t.Parallel()
+	svc := New(&config.HubConfig{
+		Sync: &config.SyncConfig{
+			PeerURL:   "https://peer.example.com:8443/prefix",
+			PeerToken: "stored-secret-token",
+		},
+	})
+
+	// 1. Empty peerUrl falls back to configured PeerURL + PeerToken.
+	base, tok, _ := svc.resolvePeer(nil, "", "")
+	if base != "https://peer.example.com:8443/prefix" || tok != "stored-secret-token" {
+		t.Fatalf("empty peerUrl resolved (%q, %q)", base, tok)
+	}
+
+	// 2. Same origin (case-insensitive host) inherits stored PeerToken.
+	base, tok, _ = svc.resolvePeer(nil, "https://PEER.EXAMPLE.COM:8443/", "")
+	if base != "https://PEER.EXAMPLE.COM:8443" || tok != "stored-secret-token" {
+		t.Fatalf("same-origin resolved (%q, %q)", base, tok)
+	}
+
+	// 3. Different host, different port, or scheme downgrade must NOT receive stored PeerToken.
+	for _, foreign := range []string{
+		"https://attacker.example:8443",
+		"https://peer.example.com:9999",
+		"http://peer.example.com:8443",
+	} {
+		_, tok, _ = svc.resolvePeer(nil, foreign, "")
+		if tok != "" {
+			t.Fatalf("foreign peerUrl %q leaked stored PeerToken %q", foreign, tok)
+		}
+		_, tok, _ = svc.resolvePeer(nil, foreign, "explicit-token")
+		if tok != "explicit-token" {
+			t.Fatalf("explicit token not preserved for %q: got %q", foreign, tok)
+		}
+	}
+}

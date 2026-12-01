@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"bot-hub/internal/state"
 )
@@ -283,4 +284,178 @@ func TestManagerApprovalsAndQuestionTitle(t *testing.T) {
 	if qPl.APS.Alert == nil || qPl.APS.Alert.Body != "Confirm branch name" {
 		t.Fatalf("expected alert body from Title, got %+v", qPl.APS.Alert)
 	}
+}
+
+func TestManagerMessageAgentReplyAndRoutineTaskReceipts(t *testing.T) {
+	t.Parallel()
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPushDevice(state.PushDevice{
+		DeviceID:  "iphone-1",
+		Platform:  "ios",
+		Env:       "sandbox",
+		BundleID:  "local.pebble.mobile",
+		PushToken: "push-tok",
+		Enabled:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sender := &mockSender{}
+	mgr := NewManagerWithSender(store, sender)
+	defer mgr.Close()
+
+	// Normal agent_reply after >= 5s run must trigger alert.
+	mgr.mu.Lock()
+	mgr.botNames["alpha"] = "Alpha"
+	mgr.botRuns["alpha"] = &botRunState{
+		BotID:     "alpha",
+		BotName:   "Alpha",
+		StartedAt: time.Now().Add(-10 * time.Second),
+		Busy:      true,
+	}
+	mgr.mu.Unlock()
+
+	mgr.processEvent(rawEvent{
+		Type:  "message",
+		BotID: "alpha",
+		Payload: map[string]any{
+			"botId": "alpha",
+			"role":  "agent_reply",
+			"from":  "bot:alpha",
+			"text":  "Task finished cleanly",
+		},
+	})
+	if len(sender.list()) != 1 {
+		t.Fatalf("expected 1 alert for long agent_reply, got %d", len(sender.list()))
+	}
+
+	// Short routine:, task:, schedule, webhook receipts must trigger alerts even with no long active run.
+	mgr.mu.Lock()
+	delete(mgr.botRuns, "alpha")
+	mgr.mu.Unlock()
+
+	for i, tc := range []struct {
+		role string
+		from string
+		text string
+	}{
+		{"assistant", "routine:Morning Brief", "Daily summary"},
+		{"assistant", "task:Build PR", "Build succeeded"},
+		{"agent_reply", "schedule:nightly", "Nightly report"},
+		{"assistant", "webhook:github", "Webhook handled"},
+	} {
+		before := len(sender.list())
+		mgr.processEvent(rawEvent{
+			Type:  "message",
+			BotID: "alpha",
+			Payload: map[string]any{
+				"botId": "alpha",
+				"role":  tc.role,
+				"from":  tc.from,
+				"text":  tc.text,
+			},
+		})
+		if len(sender.list()) != before+1 {
+			t.Fatalf("case %d (%s/%s): expected alert sent, got %d total", i, tc.role, tc.from, len(sender.list()))
+		}
+	}
+
+	// User role messages must remain ignored.
+	beforeUser := len(sender.list())
+	mgr.processEvent(rawEvent{
+		Type:  "message",
+		BotID: "alpha",
+		Payload: map[string]any{
+			"botId": "alpha",
+			"role":  "user",
+			"from":  "routine:fake",
+			"text":  "should not notify",
+		},
+	})
+	if len(sender.list()) != beforeUser {
+		t.Fatalf("user message should not send push alert")
+	}
+}
+
+type blockingSender struct {
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (b *blockingSender) Mode() string { return "direct" }
+
+func (b *blockingSender) Send(ctx context.Context, _ SendRequest) error {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case b.canceled <- struct{}{}:
+	default:
+	}
+	return ctx.Err()
+}
+
+func TestManagerCloseCancelsInFlightSendAndWaits(t *testing.T) {
+	t.Parallel()
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPushDevice(state.PushDevice{
+		DeviceID:  "iphone-1",
+		Platform:  "ios",
+		Env:       "sandbox",
+		BundleID:  "local.pebble.mobile",
+		PushToken: "push-tok",
+		Enabled:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sender := &blockingSender{
+		started:  make(chan struct{}, 1),
+		canceled: make(chan struct{}, 1),
+	}
+	mgr := NewManagerWithSender(store, sender)
+
+	mgr.EnqueueEvent("message", "alpha", map[string]any{
+		"botId": "alpha",
+		"role":  "assistant",
+		"from":  "routine:daily",
+		"text":  "in-flight test",
+	})
+
+	select {
+	case <-sender.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for worker to start Send")
+	}
+
+	closeStart := time.Now()
+	mgr.Close()
+	if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
+		t.Fatalf("Close() took too long (%v); expected prompt cancel", elapsed)
+	}
+
+	select {
+	case <-sender.canceled:
+	default:
+		t.Fatal("expected in-flight Send context to be canceled before Close() returned")
+	}
+
+	// Closing the SQLite store immediately after Manager.Close() must never race.
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close after mgr.Close: %v", err)
+	}
+
+	// Nil sender manager must also close cleanly without spawning a worker.
+	nilMgr := NewManagerWithSender(nil, nil)
+	nilMgr.Close()
 }

@@ -34,6 +34,8 @@ var managedIgnoreLines = []string{
 	"bin/",
 	"**/.pebble/",
 	"**/opencode.json",
+	"**/.agents/mcp_config.json",
+	"**/.pi/mcp.json",
 	"**/PEBBLE.md",
 	"**/BOT_HUB.md",
 	"**/CLAUDE.md",
@@ -141,6 +143,9 @@ func CheckpointPush(ctx context.Context, cfg *config.HubConfig, hostID string) (
 	}
 
 	if _, err := runGit(ctx, root, "add", "-A"); err != nil {
+		return CheckpointResult{}, err
+	}
+	if err := unstageSensitiveCheckpointPaths(ctx, root); err != nil {
 		return CheckpointResult{}, err
 	}
 	statusOut, err := runGit(ctx, root, "status", "--porcelain")
@@ -334,16 +339,63 @@ func resolveRebaseConflicts(ctx context.Context, root string) error {
 	return errors.New("exceeded max rebase conflict resolution steps")
 }
 
-func safeJoinAllowConfig(root, rel string) (string, error) {
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
+func isSensitiveGitPath(rel string) bool {
+	p := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/"), "./")
+	if p == "" {
+		return false
 	}
-	absTarget := filepath.Join(absRoot, filepath.FromSlash(filepath.Clean(rel)))
-	if absTarget != absRoot && !strings.HasPrefix(absTarget, absRoot+string(filepath.Separator)) {
+	lower := strings.ToLower(p)
+	if lower == "config/bots.json" {
+		return true
+	}
+	parts := strings.Split(lower, "/")
+	for _, seg := range parts {
+		if seg == ".pebble" || seg == ".git" || seg == ".env" || strings.HasPrefix(seg, ".env.") {
+			return true
+		}
+	}
+	base := parts[len(parts)-1]
+	if base == "opencode.json" {
+		return true
+	}
+	if lower == ".agents/mcp_config.json" || strings.HasSuffix(lower, "/.agents/mcp_config.json") ||
+		strings.Contains(lower, "/.agents/mcp_config.json/") ||
+		lower == ".pi/mcp.json" || strings.HasSuffix(lower, "/.pi/mcp.json") ||
+		strings.Contains(lower, "/.pi/mcp.json/") {
+		return true
+	}
+	return false
+}
+
+func unstageSensitiveCheckpointPaths(ctx context.Context, root string) error {
+	out, err := runGitBytes(ctx, root, "diff", "--cached", "--name-only", "-z")
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	var blocked []string
+	for _, raw := range bytes.Split(out, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		rel := string(raw)
+		if isSensitiveGitPath(rel) {
+			blocked = append(blocked, rel)
+		}
+	}
+	if len(blocked) == 0 {
+		return nil
+	}
+	args := append([]string{"rm", "--cached", "--quiet", "--ignore-unmatch", "--"}, blocked...)
+	_, err = runGit(ctx, root, args...)
+	return err
+}
+
+func safeJoinAllowConfig(root, rel string) (string, error) {
+	clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(rel)), "/")
+	if clean == "" || clean == "." || strings.HasPrefix(clean, "..") {
 		return "", fmt.Errorf("path escapes root: %q", rel)
 	}
-	return absTarget, nil
+	return rejectSymlinkComponents(root, clean)
 }
 
 func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {

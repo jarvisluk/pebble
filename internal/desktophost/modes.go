@@ -20,10 +20,57 @@ import (
 	"time"
 )
 
+// canonicalRemoteLink normalizes a remote target link for identity comparison
+// (stripping fragments/tokens, trailing slashes, and normalizing scheme/host case).
+func canonicalRemoteLink(raw string) string {
+	clean, _ := tunnel.ExtractTokenFromLink(raw)
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return ""
+	}
+	lower := strings.ToLower(clean)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if u, err := url.Parse(clean); err == nil && u.Host != "" {
+			return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + strings.TrimRight(u.Path, "/")
+		}
+	}
+	if strings.HasPrefix(lower, "tailscale://") {
+		if addr, err := tunnel.ParseTailscaleLink(clean); err == nil {
+			return "tailscale://" + strings.ToLower(addr)
+		}
+	}
+	if strings.HasPrefix(lower, "tailcat://") {
+		return "tailcat://" + strings.TrimRight(clean[len("tailcat://"):], "/")
+	}
+	return strings.TrimRight(clean, "/")
+}
+
+// remoteLinkChanged reports whether switching to nextLink targets a different
+// remote host than prevLink.
+func remoteLinkChanged(prevLink, nextLink string) bool {
+	return canonicalRemoteLink(prevLink) != canonicalRemoteLink(nextLink)
+}
+
 // Start runs mode p ("local" or "remote") and updates the active URL/token.
 func (h *Host) Start(p Prefs) {
 	h.Halt()
 	h.setStatusState("starting", "")
+
+	var linkChanged bool
+	if p.Mode == "remote" {
+		cleanLink, _ := tunnel.ExtractTokenFromLink(p.Link)
+		h.mu.Lock()
+		linkChanged = remoteLinkChanged(h.prefs.Link, cleanLink)
+		if linkChanged {
+			h.prefs.AllowNode = false
+		}
+		h.mu.Unlock()
+		if linkChanged {
+			p.AllowNode = false
+			h.Save()
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	var (
@@ -49,8 +96,11 @@ func (h *Host) Start(p Prefs) {
 	h.prefs.Mode = p.Mode
 	if p.Mode == "remote" {
 		cleanLink, linkTok := tunnel.ExtractTokenFromLink(p.Link)
-		if cleanLink != h.prefs.Link && linkTok == "" && strings.TrimSpace(p.RemoteToken) == "" {
-			h.prefs.RemoteToken = ""
+		if linkChanged || remoteLinkChanged(h.prefs.Link, cleanLink) {
+			h.prefs.AllowNode = false
+			if linkTok == "" && strings.TrimSpace(p.RemoteToken) == "" {
+				h.prefs.RemoteToken = ""
+			}
 		}
 		h.prefs.Link = cleanLink
 		if tok != "" {
@@ -270,9 +320,13 @@ func (h *Host) startRemote(ctx context.Context, rawLink, overrideToken string, d
 	}
 
 	h.mu.Lock()
+	linkChanged := remoteLinkChanged(h.prefs.Link, link)
 	nodeID, nodeName := h.prefs.NodeID, h.prefs.NodeName
-	allowNode := h.prefs.AllowNode
-	if tok == "" && h.prefs.Link == link {
+	allowNode := h.prefs.AllowNode && !linkChanged
+	if linkChanged {
+		h.prefs.AllowNode = false
+	}
+	if tok == "" && !linkChanged {
 		tok = h.prefs.RemoteToken
 	}
 	perms := append([]string(nil), h.prefs.NodePerms...)
@@ -290,6 +344,9 @@ func (h *Host) startRemote(ctx context.Context, rawLink, overrideToken string, d
 	})
 	h.mu.Lock()
 	h.nodeAgent = agent
+	if linkChanged || tok != "" {
+		h.prefs.RemoteToken = tok
+	}
 	h.mu.Unlock()
 
 	rp := &httputil.ReverseProxy{

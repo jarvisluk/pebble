@@ -36,13 +36,27 @@ jobs:
         run: cd web && npm test
 
       - name: Build and test Go
-        run: make build && make test-fast
+        run: |
+          make build
+          make vet
+          make test-fast
+
+      - name: Run Go race detector on core packages
+        run: |
+          GO_TAGS=$(grep -v '^#' scripts/go-build-tags.txt | grep -v '^$' | paste -sd, -)
+          go test -race -count=1 -tags="$GO_TAGS" \
+            ./internal/hub/... ./internal/channel/... ./internal/harness/... \
+            ./internal/memory/... ./internal/state/... ./internal/syncer/... \
+            ./internal/desktop/... ./internal/desktophost/... ./internal/push/... \
+            ./internal/config/... ./internal/update/... ./cmd/libbothub/...
 
       - name: Verify Wails desktop shell
         run: make verify-wails
 
       - name: Run release and regression script unit tests
-        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
+          python3 -m unittest discover -s scripts/e2e -p 'test_*.py' -v
 
   verify-wails:
     runs-on: macos-15

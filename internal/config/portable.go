@@ -55,7 +55,11 @@ func ExportPortable(cfg *HubConfig, sourceHost string) PortableBundle {
 	}
 	for _, b := range cfg.Bots {
 		scheds := make([]ScheduleConfig, len(b.Schedules))
-		copy(scheds, b.Schedules)
+		for i, sc := range b.Schedules {
+			// Never export plaintext routine webhook secrets in portable bundles.
+			sc.WebhookSecret = ""
+			scheds[i] = sc
+		}
 		out.Bots = append(out.Bots, PortableBotConfig{
 			ID:              b.ID,
 			Name:            b.Name,
@@ -356,8 +360,11 @@ func mergeSchedules(local, remote []ScheduleConfig, deletedIDs []string) []Sched
 			continue
 		}
 		if idx, exists := idxByID[id]; exists {
+			// Strictly preserve local webhook secret / ${ENV_VAR} reference.
+			s.WebhookSecret = out[idx].WebhookSecret
 			out[idx] = s
 		} else {
+			s.WebhookSecret = ""
 			idxByID[id] = len(out)
 			out = append(out, s)
 		}

@@ -39,17 +39,21 @@ func NewWebDAVHandler(workspacesDir string, readOnly bool) http.Handler {
 			http.Error(w, "forbidden path", http.StatusForbidden)
 			return
 		}
-		absTarget := filepath.Join(absRoot, filepath.FromSlash(relTrim))
-		if absTarget != absRoot && !strings.HasPrefix(absTarget, absRoot+string(filepath.Separator)) {
+		absTarget, err := rejectSymlinkComponents(absRoot, relTrim)
+		if err != nil {
 			http.Error(w, "forbidden path", http.StatusForbidden)
 			return
 		}
 
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
-			fi, err := os.Stat(absTarget)
+			fi, err := os.Lstat(absTarget)
 			if err != nil {
 				http.NotFound(w, r)
+				return
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				http.Error(w, "forbidden path", http.StatusForbidden)
 				return
 			}
 			if fi.IsDir() {
@@ -83,7 +87,11 @@ func NewWebDAVHandler(workspacesDir string, readOnly bool) http.Handler {
 				http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 				return
 			}
-			_, existed := os.Stat(absTarget)
+			fi, existed := os.Lstat(absTarget)
+			if existed == nil && fi.Mode()&os.ModeSymlink != 0 {
+				http.Error(w, "forbidden path", http.StatusForbidden)
+				return
+			}
 			if err := atomicWriteFile(absTarget, data, 0o644, time.Time{}); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
@@ -134,9 +142,13 @@ func isWebDAVAllowedRel(rel string) bool {
 }
 
 func servePropfind(w http.ResponseWriter, r *http.Request, absRoot, absTarget, cleanRel string) {
-	fi, err := os.Stat(absTarget)
+	fi, err := os.Lstat(absTarget)
 	if err != nil {
 		http.NotFound(w, r)
+		return
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		http.Error(w, "forbidden path", http.StatusForbidden)
 		return
 	}
 	depth := strings.TrimSpace(r.Header.Get("Depth"))

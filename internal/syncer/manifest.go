@@ -62,33 +62,46 @@ func ShouldSyncPath(relPath string) bool {
 		if seg == "" || seg == "." || seg == ".." {
 			return false
 		}
-		if seg == ".git" || seg == "node_modules" || strings.EqualFold(seg, ".pebble") {
+		lowerSeg := strings.ToLower(seg)
+		if lowerSeg == ".git" || lowerSeg == "node_modules" || lowerSeg == ".pebble" || lowerSeg == ".ds_store" {
 			return false
 		}
-		if seg == ".env" || strings.HasPrefix(seg, ".env.") {
+		if lowerSeg == ".env" || strings.HasPrefix(lowerSeg, ".env.") {
 			return false
 		}
 		// Skip bot-local _shared symlink (workspaces/<bot>/_shared/...),
 		// while allowing real files inside workspaces/_shared/...
-		if i == 2 && seg == "_shared" && parts[1] != "_shared" {
+		if i == 2 && lowerSeg == "_shared" && !strings.EqualFold(parts[1], "_shared") {
 			return false
 		}
 	}
 
+	lowerClean := strings.ToLower(clean)
 	base := parts[len(parts)-1]
-	switch base {
-	case "opencode.json", config.PlatformInstructionsFilename, config.LegacyPlatformInstructionsFilename, "CLAUDE.md":
+	lowerBase := strings.ToLower(base)
+	switch lowerBase {
+	case "opencode.json",
+		strings.ToLower(config.PlatformInstructionsFilename),
+		strings.ToLower(config.LegacyPlatformInstructionsFilename),
+		"claude.md":
 		return false
 	}
-	if strings.HasSuffix(clean, "/.agents/skills/"+config.PebbleSetupSkillName+"/SKILL.md") ||
-		strings.HasSuffix(clean, "/.claude/skills/"+config.PebbleSetupSkillName+"/SKILL.md") {
+	if strings.HasSuffix(lowerClean, "/.agents/mcp_config.json") ||
+		strings.Contains(lowerClean, "/.agents/mcp_config.json/") ||
+		strings.HasSuffix(lowerClean, "/.pi/mcp.json") ||
+		strings.Contains(lowerClean, "/.pi/mcp.json/") {
 		return false
 	}
-	if strings.Contains(base, ".conflict-") {
+	setupSkillLower := strings.ToLower(config.PebbleSetupSkillName)
+	if strings.HasSuffix(lowerClean, "/.agents/skills/"+setupSkillLower+"/skill.md") ||
+		strings.HasSuffix(lowerClean, "/.claude/skills/"+setupSkillLower+"/skill.md") {
+		return false
+	}
+	if strings.Contains(lowerBase, ".conflict-") {
 		return false
 	}
 	for _, ext := range []string{".db", ".db-wal", ".db-shm"} {
-		if strings.HasSuffix(strings.ToLower(base), ext) {
+		if strings.HasSuffix(lowerBase, ext) {
 			return false
 		}
 	}
@@ -122,7 +135,8 @@ func BuildManifest(projectRoot, hostID string, includeMedia bool) (*Manifest, er
 			}
 			rel := filepath.ToSlash(relOS)
 			if d.IsDir() {
-				if rel != r && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == ".DS_Store" || strings.EqualFold(d.Name(), ".pebble")) {
+				lowerName := strings.ToLower(d.Name())
+				if rel != r && (lowerName == ".git" || lowerName == "node_modules" || lowerName == ".ds_store" || lowerName == ".pebble") {
 					return filepath.SkipDir
 				}
 				return nil
@@ -600,20 +614,65 @@ func fileSHA256(absPath string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+var errForbiddenPath = errors.New("forbidden path")
+
+// rejectSymlinkComponents resolves cleanRel beneath root and fails closed if
+// any existing path component beneath root is a symlink or escapes root.
+func rejectSymlinkComponents(root, cleanRel string) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	absTarget := absRoot
+	if cleanRel != "" {
+		absTarget = filepath.Join(absRoot, filepath.FromSlash(cleanRel))
+	}
+	if absTarget != absRoot && !strings.HasPrefix(absTarget, absRoot+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: path escapes root: %q", errForbiddenPath, cleanRel)
+	}
+	if cleanRel == "" {
+		return absRoot, nil
+	}
+
+	resolvedRoot := absRoot
+	if rr, err := filepath.EvalSymlinks(absRoot); err == nil {
+		resolvedRoot = rr
+	}
+
+	cur := absRoot
+	deepestExisting := absRoot
+	for _, seg := range strings.Split(cleanRel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("%w: invalid relative path %q", errForbiddenPath, cleanRel)
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: symlink path rejected: %q", errForbiddenPath, cleanRel)
+		}
+		deepestExisting = cur
+	}
+
+	if resolvedExisting, err := filepath.EvalSymlinks(deepestExisting); err == nil {
+		if resolvedExisting != resolvedRoot && !strings.HasPrefix(resolvedExisting, resolvedRoot+string(filepath.Separator)) {
+			return "", fmt.Errorf("%w: path escapes root: %q", errForbiddenPath, cleanRel)
+		}
+	}
+	return absTarget, nil
+}
+
 func safeJoin(root, relPath string) (string, error) {
 	clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"))
 	if clean == "" || clean == "." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "..") {
 		return "", fmt.Errorf("invalid relative path %q", relPath)
 	}
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
-	}
-	absTarget := filepath.Join(absRoot, filepath.FromSlash(clean))
-	if absTarget != absRoot && !strings.HasPrefix(absTarget, absRoot+string(filepath.Separator)) {
-		return "", fmt.Errorf("path escapes root: %q", relPath)
-	}
-	return absTarget, nil
+	return rejectSymlinkComponents(root, clean)
 }
 
 func atomicWriteFile(absPath string, data []byte, perm os.FileMode, modTime time.Time) error {

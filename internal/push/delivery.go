@@ -259,6 +259,10 @@ func (m *Manager) handleApprovals(payload any) {
 }
 
 func (m *Manager) pushAlert(alert APSAlert, level, collapseID, deepLink, botID, target, kind string) {
+	parentCtx := m.parentContext()
+	if parentCtx.Err() != nil || m.store == nil || m.sender == nil {
+		return
+	}
 	devices, err := m.store.ListPushDevices()
 	if err != nil {
 		return
@@ -275,10 +279,13 @@ func (m *Manager) pushAlert(alert APSAlert, level, collapseID, deepLink, botID, 
 		Kind:     kind,
 	}
 	for _, d := range devices {
+		if parentCtx.Err() != nil {
+			return
+		}
 		if !d.Enabled || d.PushToken == "" {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 		err := m.sender.Send(ctx, SendRequest{
 			Platform:   d.Platform,
 			Env:        d.Env,
@@ -290,7 +297,7 @@ func (m *Manager) pushAlert(alert APSAlert, level, collapseID, deepLink, botID, 
 			Payload:    payload,
 		})
 		cancel()
-		if errors.Is(err, ErrInvalidToken) {
+		if errors.Is(err, ErrInvalidToken) && parentCtx.Err() == nil {
 			_ = m.store.ClearInvalidPushToken(d.DeviceID, "push", "")
 		}
 	}
@@ -312,12 +319,19 @@ func (m *Manager) pushDesktopActivity(activityKey, target, event string, stateVa
 }
 
 func (m *Manager) pushLiveActivity(activityKey string, attrs LiveActivityAttributes, event string, stateVal LiveActivityContentState) {
+	parentCtx := m.parentContext()
+	if parentCtx.Err() != nil || m.store == nil || m.sender == nil {
+		return
+	}
 	devices, err := m.store.ListPushDevices()
 	if err != nil {
 		return
 	}
 	nowUnix := time.Now().Unix()
 	for _, d := range devices {
+		if parentCtx.Err() != nil {
+			return
+		}
 		if !d.Enabled || d.Platform != "ios" {
 			continue
 		}
@@ -349,7 +363,7 @@ func (m *Manager) pushLiveActivity(activityKey string, attrs LiveActivityAttribu
 			aps.DismissalDate = nowUnix + dismissAfterSeconds
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 		err := m.sender.Send(ctx, SendRequest{
 			Platform: d.Platform,
 			Env:      d.Env,
@@ -365,7 +379,7 @@ func (m *Manager) pushLiveActivity(activityKey string, attrs LiveActivityAttribu
 			},
 		})
 		cancel()
-		if errors.Is(err, ErrInvalidToken) {
+		if errors.Is(err, ErrInvalidToken) && parentCtx.Err() == nil {
 			_ = m.store.ClearInvalidPushToken(d.DeviceID, tokenField, activityKey)
 		}
 	}

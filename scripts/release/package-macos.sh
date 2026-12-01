@@ -42,13 +42,14 @@ if [ "$SKIP_WEB" != "1" ]; then
 fi
 
 UNIVERSAL="${UNIVERSAL:-0}"
-make app APP_CONFIG=Release UNIVERSAL="$UNIVERSAL"
-
 if [ "$UNIVERSAL" = "1" ]; then
-  ARCH_LABEL="universal"
-else
-  ARCH_LABEL="$(uname -m)"
+  echo "ERROR: UNIVERSAL=1 is unsupported because the Go sidecar and bundled helper binaries are single-arch; build per-architecture macOS packages instead" >&2
+  exit 1
 fi
+VERIFY_HELPER_VERSIONS="${VERIFY_HELPER_VERSIONS:-1}"
+make app APP_CONFIG=Release UNIVERSAL="$UNIVERSAL" VERIFY_HELPER_VERSIONS="$VERIFY_HELPER_VERSIONS"
+
+ARCH_LABEL="$(uname -m)"
 
 ZIP_PATH="$OUT_DIR/Pebble_${VERSION}_macos_${ARCH_LABEL}.zip"
 DMG_PATH="$OUT_DIR/Pebble_${VERSION}_macos_${ARCH_LABEL}.dmg"
@@ -98,9 +99,15 @@ if [ "$IS_DEV_ID" = "1" ]; then
     rm -f "$ZIP_PATH"
     ditto -c -k --sequesterRsrc --keepParent "$ROOT/bin/Pebble.app" "$ZIP_PATH"
     echo "Notarized and stapled $DMG_PATH and $ZIP_PATH"
+  elif [ "${REQUIRE_NOTARIZATION:-0}" = "1" ]; then
+    echo "ERROR: REQUIRE_NOTARIZATION=1 but APPLE_NOTARY_* credentials were not configured" >&2
+    exit 1
   else
     echo "note: Developer ID signed, but APPLE_NOTARY_* credentials not set; skipped notarization"
   fi
+elif [ "${REQUIRE_DEV_ID_SIGNING:-0}" = "1" ]; then
+  echo "ERROR: REQUIRE_DEV_ID_SIGNING=1 but $ROOT/bin/Pebble.app is not Developer ID signed (${SIGN_AUTH:-ad-hoc})" >&2
+  exit 1
 else
   echo "note: $ROOT/bin/Pebble.app is not Developer ID signed (${SIGN_AUTH:-ad-hoc}); skipped notarization"
 fi

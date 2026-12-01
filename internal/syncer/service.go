@@ -454,14 +454,47 @@ func (s *Syncer) pushDelta(ctx context.Context, cli *http.Client, base, tok, pee
 	return totalMsgs, totalRuns, nil
 }
 
+func normalizeOriginHost(scheme, host string) string {
+	u := &url.URL{Scheme: strings.ToLower(scheme), Host: host}
+	hostname := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port == "" {
+		return hostname
+	}
+	if strings.Contains(hostname, ":") {
+		return "[" + hostname + "]:" + port
+	}
+	return hostname + ":" + port
+}
+
+func samePeerOrigin(rawA, rawB string) bool {
+	a := strings.TrimRight(strings.TrimSpace(rawA), "/")
+	b := strings.TrimRight(strings.TrimSpace(rawB), "/")
+	if a == "" || b == "" {
+		return false
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Scheme == "" || ub.Scheme == "" || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		normalizeOriginHost(ua.Scheme, ua.Host) == normalizeOriginHost(ub.Scheme, ub.Host)
+}
+
 func (s *Syncer) resolvePeer(client *http.Client, peerBaseURL, peerToken string) (string, string, *http.Client) {
-	base := strings.TrimRight(strings.TrimSpace(peerBaseURL), "/")
+	rawBase := strings.TrimRight(strings.TrimSpace(peerBaseURL), "/")
+	base := rawBase
 	tok := strings.TrimSpace(peerToken)
 	if s.cfg != nil && s.cfg.Sync != nil {
+		cfgPeerURL := strings.TrimRight(strings.TrimSpace(s.cfg.Sync.PeerURL), "/")
 		if base == "" {
-			base = s.cfg.Sync.PeerURL
+			base = cfgPeerURL
 		}
-		if tok == "" {
+		if tok == "" && (rawBase == "" || samePeerOrigin(rawBase, cfgPeerURL)) {
 			tok = s.cfg.Sync.PeerToken
 		}
 	}

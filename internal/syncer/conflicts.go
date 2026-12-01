@@ -37,8 +37,8 @@ func ReadConflictDetail(projectRoot string, c state.SyncConflict, includePreview
 		if err != nil {
 			return "", 0, ""
 		}
-		fi, err := os.Stat(abs)
-		if err != nil || !fi.Mode().IsRegular() {
+		fi, err := os.Lstat(abs)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			return "", 0, ""
 		}
 		size = fi.Size()
