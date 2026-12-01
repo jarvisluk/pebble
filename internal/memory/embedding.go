@@ -296,6 +296,31 @@ func DecodeFloat32s(b []byte) []float32 {
 	return out
 }
 
+// vecNorm computes the L2 norm of v.
+func vecNorm(v []float32) float64 {
+	var sum float64
+	for _, x := range v {
+		fx := float64(x)
+		sum += fx * fx
+	}
+	if sum == 0 {
+		return 0
+	}
+	return math.Sqrt(sum)
+}
+
+// cosineSimilarityWithNorms computes cosine similarity using precomputed L2 norms.
+func cosineSimilarityWithNorms(a []float32, normA float64, b []float32, normB float64) float64 {
+	if len(a) == 0 || len(a) != len(b) || normA == 0 || normB == 0 {
+		return 0
+	}
+	var dot float64
+	for i := range a {
+		dot += float64(a[i]) * float64(b[i])
+	}
+	return dot / (normA * normB)
+}
+
 // CosineSimilarity computes cosine similarity between two equal-length float32 vectors.
 func CosineSimilarity(a, b []float32) float64 {
 	if len(a) == 0 || len(a) != len(b) {
@@ -313,6 +338,248 @@ func CosineSimilarity(a, b []float32) float64 {
 		return 0
 	}
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
+}
+
+type cachedDocMeta struct {
+	docID      string
+	docType    string
+	scope      string
+	botID      string
+	kind       string
+	status     string
+	pin        bool
+	createdAt  string
+	updatedAt  string
+	tags       []string
+	chunkStart int
+	chunkEnd   int
+}
+
+type cachedChunkVec struct {
+	chunkID string
+	vec     []float32
+	norm    float64
+}
+
+type vecCacheSnapshot struct {
+	model      string
+	docs       []cachedDocMeta
+	chunks     []cachedChunkVec
+	hasPending bool
+}
+
+type countBucket struct {
+	docType string
+	scope   string
+	botID   string
+	status  string
+	count   int
+}
+
+type metaCacheSnapshot struct {
+	buckets       []countBucket
+	totalChunks   int
+	embeddedTotal int
+	embeddedByMod map[string]int
+}
+
+func (s *Store) invalidateVecCache() {
+	if s == nil {
+		return
+	}
+	s.vecCacheMu.Lock()
+	s.vecCacheGen++
+	s.vecCache = nil
+	s.metaCache = nil
+	s.vecCacheMu.Unlock()
+}
+
+func (s *Store) getOrLoadMetaCache(ctx context.Context) (*metaCacheSnapshot, error) {
+	if s == nil || s.readerDB() == nil {
+		return nil, nil
+	}
+	s.vecCacheMu.RLock()
+	if s.metaCache != nil {
+		snap := s.metaCache
+		s.vecCacheMu.RUnlock()
+		return snap, nil
+	}
+	gen := s.vecCacheGen
+	s.vecCacheMu.RUnlock()
+
+	snap, err := s.loadMetaCacheFromDB(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	s.vecCacheMu.Lock()
+	if s.vecCacheGen == gen {
+		s.metaCache = snap
+	}
+	s.vecCacheMu.Unlock()
+	return snap, nil
+}
+
+func (s *Store) loadMetaCacheFromDB(ctx context.Context) (*metaCacheSnapshot, error) {
+	rdb := s.readerDB()
+	if rdb == nil {
+		return nil, nil
+	}
+	rows, err := rdb.QueryContext(ctx, `
+		SELECT doc_type, scope, bot_id, status, COUNT(*)
+		FROM memory_docs
+		GROUP BY doc_type, scope, bot_id, status
+	`)
+	if err != nil {
+		return nil, err
+	}
+	var buckets []countBucket
+	for rows.Next() {
+		var b countBucket
+		if rows.Scan(&b.docType, &b.scope, &b.botID, &b.status, &b.count) == nil {
+			buckets = append(buckets, b)
+		}
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil, rowsErr
+	}
+
+	totalChunks := fmtDocCountQuery(rdb, ctx, "memory_chunks")
+	embeddedByMod := make(map[string]int)
+	embeddedTotal := 0
+	if embRows, eErr := rdb.QueryContext(ctx, `SELECT model, COUNT(*) FROM memory_embeddings GROUP BY model`); eErr == nil {
+		for embRows.Next() {
+			var mod string
+			var cnt int
+			if embRows.Scan(&mod, &cnt) == nil {
+				embeddedByMod[mod] = cnt
+				embeddedTotal += cnt
+			}
+		}
+		_ = embRows.Close()
+	}
+
+	return &metaCacheSnapshot{
+		buckets:       buckets,
+		totalChunks:   totalChunks,
+		embeddedTotal: embeddedTotal,
+		embeddedByMod: embeddedByMod,
+	}, nil
+}
+
+func (s *Store) getOrLoadVecCache(ctx context.Context, model string) (*vecCacheSnapshot, error) {
+	model = strings.TrimSpace(model)
+	if s == nil || s.readerDB() == nil || model == "" {
+		return nil, nil
+	}
+	s.vecCacheMu.RLock()
+	if s.vecCache != nil && s.vecCache.model == model {
+		snap := s.vecCache
+		s.vecCacheMu.RUnlock()
+		return snap, nil
+	}
+	gen := s.vecCacheGen
+	s.vecCacheMu.RUnlock()
+
+	snap, err := s.loadVecCacheFromDB(ctx, model)
+	if err != nil {
+		return nil, err
+	}
+
+	s.vecCacheMu.Lock()
+	if s.vecCacheGen == gen {
+		s.vecCache = snap
+	}
+	s.vecCacheMu.Unlock()
+	return snap, nil
+}
+
+func (s *Store) loadVecCacheFromDB(ctx context.Context, model string) (*vecCacheSnapshot, error) {
+	rdb := s.readerDB()
+	if rdb == nil {
+		return nil, nil
+	}
+	rows, err := rdb.QueryContext(ctx, `
+		SELECT c.doc_id, d.doc_type, d.scope, d.bot_id, d.kind, d.status, d.pin,
+		       d.created_at, d.updated_at, d.tags_json, e.chunk_id, e.vec
+		FROM memory_embeddings e
+		JOIN memory_chunks c ON c.chunk_id = e.chunk_id
+		JOIN memory_docs d ON d.doc_id = c.doc_id
+		WHERE e.model = ?
+		ORDER BY c.doc_id ASC, c.chunk_index ASC
+	`, model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var (
+		docs   []cachedDocMeta
+		chunks []cachedChunkVec
+	)
+	for rows.Next() {
+		var (
+			docID, docType, scope, botID, kind, status string
+			pinInt                                     int
+			createdAt, updatedAt, tagsJSON             string
+			chunkID                                    string
+			vecBlob                                    []byte
+		)
+		if err := rows.Scan(
+			&docID, &docType, &scope, &botID, &kind, &status, &pinInt,
+			&createdAt, &updatedAt, &tagsJSON, &chunkID, &vecBlob,
+		); err != nil {
+			continue
+		}
+		vec := DecodeFloat32s(vecBlob)
+		if len(vec) == 0 {
+			continue
+		}
+		chunkIdx := len(chunks)
+		chunks = append(chunks, cachedChunkVec{
+			chunkID: chunkID,
+			vec:     vec,
+			norm:    vecNorm(vec),
+		})
+		if len(docs) == 0 || docs[len(docs)-1].docID != docID {
+			var normTags []string
+			if rawTags := decodeTagsJSON(tagsJSON); len(rawTags) > 0 {
+				normTags = make([]string, 0, len(rawTags))
+				for _, t := range rawTags {
+					if nt := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(t), "#")); nt != "" {
+						normTags = append(normTags, nt)
+					}
+				}
+			}
+			docs = append(docs, cachedDocMeta{
+				docID:      docID,
+				docType:    docType,
+				scope:      scope,
+				botID:      botID,
+				kind:       kind,
+				status:     status,
+				pin:        pinInt != 0,
+				createdAt:  createdAt,
+				updatedAt:  updatedAt,
+				tags:       normTags,
+				chunkStart: chunkIdx,
+				chunkEnd:   chunkIdx + 1,
+			})
+		} else {
+			docs[len(docs)-1].chunkEnd = chunkIdx + 1
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &vecCacheSnapshot{
+		model:      model,
+		docs:       docs,
+		chunks:     chunks,
+		hasPending: s.hasPendingEmbeddings(ctx, model),
+	}, nil
 }
 
 type pendingEmbedChunk struct {
@@ -503,15 +770,18 @@ func (s *Store) commitEmbeddingBatch(ctx context.Context, expectedClient *Embedd
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	if written > 0 {
+		s.invalidateVecCache()
+	}
 	return written, nil
 }
 
 func (s *Store) hasPendingEmbeddings(ctx context.Context, model string) bool {
-	if s == nil || s.db == nil || strings.TrimSpace(model) == "" {
+	if s == nil || s.readerDB() == nil || strings.TrimSpace(model) == "" {
 		return false
 	}
 	var one int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readerDB().QueryRowContext(ctx, `
 		SELECT 1
 		FROM memory_chunks c
 		LEFT JOIN memory_embeddings e ON e.chunk_id = c.chunk_id AND e.model = ?
@@ -576,12 +846,12 @@ func (s *Store) semanticStatus(ctx context.Context) *SemanticStatus {
 		ls := s.localLlama.Status(activeLocal)
 		st.Local = &ls
 	}
-	if s.db != nil {
-		st.TotalChunks = fmtDocCountQuery(s.db, ctx, "memory_chunks")
+	if snap, err := s.getOrLoadMetaCache(ctx); err == nil && snap != nil {
+		st.TotalChunks = snap.totalChunks
 		if st.Model != "" {
-			_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_embeddings WHERE model = ?`, st.Model).Scan(&st.EmbeddedChunks)
+			st.EmbeddedChunks = snap.embeddedByMod[st.Model]
 		} else {
-			st.EmbeddedChunks = fmtDocCountQuery(s.db, ctx, "memory_embeddings")
+			st.EmbeddedChunks = snap.embeddedTotal
 		}
 		st.IndexReady = st.EmbeddedChunks > 0
 	}

@@ -141,9 +141,9 @@ func (s *Store) Get(ctx context.Context, opts GetOpts) (*GetResult, error) {
 				s.recordAccess(ctx, []string{fm.ID})
 			}
 		}
-	} else if s.db != nil {
+	} else if rdb := s.readerDB(); rdb != nil {
 		var docID string
-		if s.db.QueryRowContext(ctx, `SELECT doc_id FROM memory_docs WHERE path = ?`, relPath).Scan(&docID) == nil && docID != "" {
+		if rdb.QueryRowContext(ctx, `SELECT doc_id FROM memory_docs WHERE path = ?`, relPath).Scan(&docID) == nil && docID != "" {
 			s.recordAccess(ctx, []string{docID})
 		}
 	}
@@ -161,7 +161,7 @@ func (s *Store) Get(ctx context.Context, opts GetOpts) (*GetResult, error) {
 
 // Status returns overall memory engine metrics, semantic/magpie status, and recent dream records.
 func (s *Store) Status(ctx context.Context) (*StatusSummary, error) {
-	if _, err := s.SyncFromDisk(ctx); err != nil {
+	if err := s.ensureSynced(ctx); err != nil {
 		return nil, err
 	}
 	counts, err := s.queryCounts(ctx, ScopeAll, "", nil)
@@ -170,9 +170,9 @@ func (s *Store) Status(ctx context.Context) (*StatusSummary, error) {
 	}
 	docCount := 0
 	chunkCount := 0
-	if s.db != nil {
-		docCount = fmtDocCountQuery(s.db, ctx, "memory_docs")
-		chunkCount = fmtDocCountQuery(s.db, ctx, "memory_chunks")
+	if rdb := s.readerDB(); rdb != nil {
+		docCount = fmtDocCountQuery(rdb, ctx, "memory_docs")
+		chunkCount = fmtDocCountQuery(rdb, ctx, "memory_chunks")
 	}
 	magpie := s.DetectMagpieMemory(ctx)
 	var magpiePtr *MagpieStatus
@@ -197,22 +197,22 @@ func (s *Store) Status(ctx context.Context) (*StatusSummary, error) {
 
 // IsDismissed reports whether a memory matching (scope, botID, title, text) was previously dismissed.
 func (s *Store) IsDismissed(ctx context.Context, scope, botID, title, text string) bool {
-	if s == nil || s.db == nil {
+	if s == nil || s.readerDB() == nil {
 		return false
 	}
 	fp := Fingerprint(scope, botID, title, text)
 	var exists int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM memory_dismissed WHERE fingerprint = ? LIMIT 1`, fp).Scan(&exists)
+	err := s.readerDB().QueryRowContext(ctx, `SELECT 1 FROM memory_dismissed WHERE fingerprint = ? LIMIT 1`, fp).Scan(&exists)
 	return err == nil
 }
 
 func (s *Store) loadItemByID(ctx context.Context, id string) (absPath, relPath string, fm Frontmatter, body string, err error) {
-	if _, syncErr := s.SyncFromDisk(ctx); syncErr != nil {
+	if syncErr := s.ensureSynced(ctx); syncErr != nil {
 		return "", "", Frontmatter{}, "", syncErr
 	}
-	if s.db != nil {
+	if rdb := s.readerDB(); rdb != nil {
 		var p string
-		if qErr := s.db.QueryRowContext(ctx, `SELECT path FROM memory_docs WHERE doc_id = ? LIMIT 1`, id).Scan(&p); qErr == nil && p != "" {
+		if qErr := rdb.QueryRowContext(ctx, `SELECT path FROM memory_docs WHERE doc_id = ? LIMIT 1`, id).Scan(&p); qErr == nil && p != "" {
 			safeAbs, safeRel, safeErr := s.resolveSafeReadPath(p, "", "")
 			if safeErr != nil {
 				return "", "", Frontmatter{}, "", safeErr
@@ -406,10 +406,10 @@ func (s *Store) resolveSafeReadPath(rawPath, scope, botID string) (absPath, relP
 }
 
 func (s *Store) listRecentDreams(ctx context.Context, limit int) []DreamRecord {
-	if s.db == nil || limit <= 0 {
+	if s.readerDB() == nil || limit <= 0 {
 		return nil
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readerDB().QueryContext(ctx, `
 		SELECT scope, bot_id, path, body, updated_at
 		FROM memory_docs
 		WHERE doc_type = ?

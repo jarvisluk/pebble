@@ -49,7 +49,7 @@ func (s *Store) ListSessions(opts SessionListOptions) ([]SessionSummary, error) 
 			LIMIT ?
 		`
 		args = append(args, limit)
-		rows, err := s.db.Query(sqlStr, args...)
+		rows, err := s.reader().Query(sqlStr, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -97,7 +97,7 @@ func (s *Store) ListSessions(opts SessionListOptions) ([]SessionSummary, error) 
 		ORDER BY s.last_active_at DESC, s.rowid DESC
 		LIMIT ?
 	`
-	rows, err := s.db.Query(sqlStr, qArgs...)
+	rows, err := s.reader().Query(sqlStr, qArgs...)
 	if err != nil && canUseTrigramFTS(query) {
 		// Fallback to LIKE if FTS5 rejects unusual punctuation.
 		matchedMsgCond = `LOWER(m.text) LIKE ? ESCAPE '\'`
@@ -122,7 +122,7 @@ func (s *Store) ListSessions(opts SessionListOptions) ([]SessionSummary, error) 
 			ORDER BY s.last_active_at DESC, s.rowid DESC
 			LIMIT ?
 		`
-		rows, err = s.db.Query(sqlStr, qArgs...)
+		rows, err = s.reader().Query(sqlStr, qArgs...)
 	}
 	if err != nil {
 		return nil, err
@@ -178,7 +178,7 @@ func (s *Store) sessionSnippets(sessionID, query string, max int) ([]SearchSnipp
 	args = append([]any{sessionID}, args...)
 	args = append(args, max)
 
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT m.msg_uid, m.turn, m.role, m.text, m.created_at
 		FROM messages m
 		WHERE m.session_id = ?
@@ -189,7 +189,7 @@ func (s *Store) sessionSnippets(sessionID, query string, max int) ([]SearchSnipp
 	`, args...)
 	if err != nil {
 		like := "%" + escapeLike(strings.ToLower(strings.TrimSpace(query))) + "%"
-		rows, err = s.db.Query(`
+		rows, err = s.reader().Query(`
 			SELECT m.msg_uid, m.turn, m.role, m.text, m.created_at
 			FROM messages m
 			WHERE m.session_id = ?
@@ -234,7 +234,7 @@ func (s *Store) RecallSession(opts RecallOptions) (*RecallResult, error) {
 
 	// Single-message full fetch bypasses truncation so callers can inspect a clipped message cleanly.
 	if msgID := strings.TrimSpace(opts.MessageID); msgID != "" {
-		row := s.db.QueryRow(`SELECT `+messageSelectCols+` FROM messages WHERE msg_uid = ? LIMIT 1`, msgID)
+		row := s.reader().QueryRow(`SELECT `+messageSelectCols+` FROM messages WHERE msg_uid = ? LIMIT 1`, msgID)
 		m, err := scanMessageRow(row)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -280,7 +280,7 @@ func (s *Store) RecallSession(opts RecallOptions) (*RecallResult, error) {
 		}
 		sess, found = s.Get(botID)
 	} else {
-		row := s.db.QueryRow(`SELECT `+sessionSelectCols+` FROM sessions WHERE id = ? LIMIT 1`, sid)
+		row := s.reader().QueryRow(`SELECT `+sessionSelectCols+` FROM sessions WHERE id = ? LIMIT 1`, sid)
 		if r, err := scanSessionRow(row); err == nil {
 			if botID == "" || botID == "*" || r.BotID == botID {
 				sess, found = r, true
@@ -294,7 +294,7 @@ func (s *Store) RecallSession(opts RecallOptions) (*RecallResult, error) {
 				args = append(args, botID)
 			}
 			q += ` ORDER BY rowid DESC LIMIT 1`
-			if r, err := scanSessionRow(s.db.QueryRow(q, args...)); err == nil {
+			if r, err := scanSessionRow(s.reader().QueryRow(q, args...)); err == nil {
 				sess, found = r, true
 			}
 		}
@@ -312,7 +312,7 @@ func (s *Store) RecallSession(opts RecallOptions) (*RecallResult, error) {
 	)
 
 	if q == "" {
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_id = ?`, sess.ID).Scan(&total); err != nil {
+		if err := s.reader().QueryRow(`SELECT COUNT(*) FROM messages WHERE session_id = ?`, sess.ID).Scan(&total); err != nil {
 			return nil, err
 		}
 		var (
@@ -329,7 +329,7 @@ func (s *Store) RecallSession(opts RecallOptions) (*RecallResult, error) {
 				lim = 100
 			}
 			if off < total {
-				rows, err = s.db.Query(`
+				rows, err = s.reader().Query(`
 					SELECT `+messageSelectCols+`
 					FROM messages
 					WHERE session_id = ?
@@ -357,7 +357,7 @@ func (s *Store) RecallSession(opts RecallOptions) (*RecallResult, error) {
 				startOffset = total - tail
 				hasMore = true
 			}
-			rows, err = s.db.Query(`
+			rows, err = s.reader().Query(`
 				SELECT `+messageSelectCols+`
 				FROM (
 					SELECT `+messageSelectCols+`, id AS _row_id
@@ -388,7 +388,7 @@ func (s *Store) RecallSession(opts RecallOptions) (*RecallResult, error) {
 	} else {
 		// Stream session messages while keeping only matched rows and their immediate +/-1
 		// neighbors in memory so very large sessions do not allocate full message arrays.
-		rows, err := s.db.Query(`
+		rows, err := s.reader().Query(`
 			SELECT `+messageSelectCols+`
 			FROM messages
 			WHERE session_id = ?

@@ -57,10 +57,10 @@ func sanitizeSyncHost(v string) string {
 
 // ListSyncFiles returns all tracked sync_files rows ordered by path.
 func (s *Store) ListSyncFiles() ([]SyncFileRecord, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return nil, nil
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT path, sha256, size, mtime_unix, deleted, vc_json, updated_by, updated_at
 		FROM sync_files
 		ORDER BY path ASC
@@ -85,12 +85,12 @@ func (s *Store) ListSyncFiles() ([]SyncFileRecord, error) {
 
 // GetSyncFile returns the sync_files row for relPath if present.
 func (s *Store) GetSyncFile(relPath string) (SyncFileRecord, bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return SyncFileRecord{}, false, nil
 	}
 	var r SyncFileRecord
 	var del int
-	err := s.db.QueryRow(`
+	err := s.reader().QueryRow(`
 		SELECT path, sha256, size, mtime_unix, deleted, vc_json, updated_by, updated_at
 		FROM sync_files WHERE path = ?
 	`, relPath).Scan(&r.Path, &r.SHA256, &r.Size, &r.MTimeUnix, &del, &r.VCJSON, &r.UpdatedBy, &r.UpdatedAt)

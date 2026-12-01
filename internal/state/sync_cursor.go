@@ -85,11 +85,11 @@ type SyncDelta struct {
 
 // GetMeta reads a string value from the SQLite meta table.
 func (s *Store) GetMeta(key string) string {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return ""
 	}
 	var val string
-	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val); err != nil {
+	if err := s.reader().QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val); err != nil {
 		return ""
 	}
 	return val
@@ -109,13 +109,13 @@ func (s *Store) SetMeta(key, value string) error {
 
 // ExportMessagesSince returns up to limit messages with id > afterRowID ordered ascending.
 func (s *Store) ExportMessagesSince(afterRowID int64, limit int) ([]SyncMessageRow, int64, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return nil, afterRowID, nil
 	}
 	if limit <= 0 || limit > 1000 {
 		limit = 500
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT id, msg_uid, session_id, bot_id, turn, role, sender, recipient,
 		       text, media_json, stage_json, tools_json, duration_ms, cost_usd,
 		       input_tokens, output_tokens, client_msg_id, origin_host, created_at
@@ -209,7 +209,7 @@ func (s *Store) ImportMessages(rows []SyncMessageRow) (int, error) {
 // Accepts both composite "started_at|id" cursors and legacy variable-width RFC3339Nano cursors,
 // and safely normalizes any legacy variable-width rows still present in SQLite.
 func (s *Store) ExportRoutineRunsSince(afterCursor string, limit int) ([]RoutineRun, string, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return nil, afterCursor, nil
 	}
 	if limit <= 0 || limit > 1000 {
@@ -218,13 +218,13 @@ func (s *Store) ExportRoutineRunsSince(afterCursor string, limit int) ([]Routine
 	afterTS, afterID, hasID := ParseRoutineRunCursor(afterCursor)
 
 	var legacyMarker int
-	hasLegacyRows := s.db.QueryRow(
+	hasLegacyRows := s.reader().QueryRow(
 		`SELECT 1 FROM routine_runs WHERE LENGTH(started_at) != ? LIMIT 1`,
 		len(FixedWidthUTCFormat),
 	).Scan(&legacyMarker) == nil
 
 	if hasLegacyRows {
-		rows, err := s.db.Query(`SELECT ` + routineRunSelectCols + ` FROM routine_runs`)
+		rows, err := s.reader().Query(`SELECT ` + routineRunSelectCols + ` FROM routine_runs`)
 		if err != nil {
 			return nil, afterCursor, err
 		}
@@ -275,14 +275,14 @@ func (s *Store) ExportRoutineRunsSince(afterCursor string, limit int) ([]Routine
 	)
 	switch {
 	case afterTS == "":
-		rows, err = s.db.Query(`
+		rows, err = s.reader().Query(`
 			SELECT `+routineRunSelectCols+`
 			FROM routine_runs
 			ORDER BY started_at ASC, id ASC
 			LIMIT ?
 		`, limit)
 	case hasID:
-		rows, err = s.db.Query(`
+		rows, err = s.reader().Query(`
 			SELECT `+routineRunSelectCols+`
 			FROM routine_runs
 			WHERE started_at > ? OR (started_at = ? AND id > ?)
@@ -290,7 +290,7 @@ func (s *Store) ExportRoutineRunsSince(afterCursor string, limit int) ([]Routine
 			LIMIT ?
 		`, afterTS, afterTS, afterID, limit)
 	default:
-		rows, err = s.db.Query(`
+		rows, err = s.reader().Query(`
 			SELECT `+routineRunSelectCols+`
 			FROM routine_runs
 			WHERE started_at > ?
@@ -384,26 +384,26 @@ func (s *Store) ImportRoutineRuns(runs []RoutineRun) (int, error) {
 
 // HasRoutineSlotKey reports whether a non-cancelled routine run or task with slotKey already exists.
 func (s *Store) HasRoutineSlotKey(slotKey string) bool {
-	if s == nil || s.db == nil || strings.TrimSpace(slotKey) == "" {
+	if s == nil || s.reader() == nil || strings.TrimSpace(slotKey) == "" {
 		return false
 	}
 	sk := strings.TrimSpace(slotKey)
 	var dummy int
-	if err := s.db.QueryRow(`SELECT 1 FROM routine_runs WHERE slot_key = ? AND status != 'cancelled' LIMIT 1`, sk).Scan(&dummy); err == nil {
+	if err := s.reader().QueryRow(`SELECT 1 FROM routine_runs WHERE slot_key = ? AND status != 'cancelled' LIMIT 1`, sk).Scan(&dummy); err == nil {
 		return true
 	}
-	return s.db.QueryRow(`SELECT 1 FROM bot_tasks WHERE slot_key = ? AND status != 'cancelled' LIMIT 1`, sk).Scan(&dummy) == nil
+	return s.reader().QueryRow(`SELECT 1 FROM bot_tasks WHERE slot_key = ? AND status != 'cancelled' LIMIT 1`, sk).Scan(&dummy) == nil
 }
 
 // RecentMessagesForHandoff returns up to limit recent user/assistant messages for botID in chronological order.
 func (s *Store) RecentMessagesForHandoff(botID string, limit int) ([]SyncMessageRow, error) {
-	if s == nil || s.db == nil || strings.TrimSpace(botID) == "" {
+	if s == nil || s.reader() == nil || strings.TrimSpace(botID) == "" {
 		return nil, nil
 	}
 	if limit <= 0 || limit > 50 {
 		limit = 8
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT id, msg_uid, session_id, bot_id, turn, role, sender, recipient,
 		       text, media_json, tools_json, duration_ms, cost_usd,
 		       input_tokens, output_tokens, client_msg_id, origin_host, created_at

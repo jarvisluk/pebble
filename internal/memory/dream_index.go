@@ -36,7 +36,7 @@ func ParseDreamPlan(raw string) (*DreamPlan, error) {
 // RebuildIndex deterministically rebuilds global or bot MEMORY.md from active items,
 // strictly enforcing line and byte budgets (100 lines / 4KB global, 150 lines / 6KB bot).
 func (s *Store) RebuildIndex(ctx context.Context, scope, botID string) (*IndexDoc, error) {
-	if _, err := s.SyncFromDisk(ctx); err != nil {
+	if err := s.ensureSynced(ctx); err != nil {
 		return nil, err
 	}
 	absPath, relPath, maxLines, maxBytes, err := s.indexPathAndLimit(scope, botID)
@@ -122,7 +122,7 @@ func dreamNewItemStatus(scope string, confidence float64) string {
 }
 
 func (s *Store) listActiveItemsForIndex(ctx context.Context, scope, botID string) ([]Item, error) {
-	if s.db == nil {
+	if s.readerDB() == nil {
 		return nil, nil
 	}
 	where := []string{"doc_type = ?", "scope = ?", "status = ?"}
@@ -131,7 +131,7 @@ func (s *Store) listActiveItemsForIndex(ctx context.Context, scope, botID string
 		where = append(where, "bot_id = ?")
 		args = append(args, botID)
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readerDB().QueryContext(ctx, `
 		SELECT `+docSelectCols+`
 		FROM memory_docs
 		WHERE `+strings.Join(where, " AND ")+`

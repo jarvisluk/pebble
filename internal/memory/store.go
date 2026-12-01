@@ -18,6 +18,7 @@ type Store struct {
 	workspacesDir string
 	stateStore    *state.Store
 	db            *sql.DB
+	readDB        *sql.DB
 
 	cfgMu       sync.RWMutex
 	cfg         Config
@@ -27,6 +28,13 @@ type Store struct {
 	mu            sync.Mutex
 	embedMu       sync.Mutex
 	embedInFlight atomic.Bool
+
+	vecCacheMu  sync.RWMutex
+	vecCache    *vecCacheSnapshot
+	metaCache   *metaCacheSnapshot
+	vecCacheGen uint64
+
+	diskCache atomic.Pointer[diskSyncSnapshot]
 
 	bgMu          sync.Mutex
 	bgCtx         context.Context
@@ -65,9 +73,10 @@ func NewStore(workspacesDir string, st *state.Store, cfg Config) (*Store, error)
 	if err != nil {
 		return nil, err
 	}
-	var db *sql.DB
+	var db, readDB *sql.DB
 	if st != nil {
 		db = st.DB()
+		readDB = st.ReadDB()
 	}
 	var localMgr *LocalLlamaManager
 	if dir := strings.TrimSpace(cfg.LocalEmbedDir); dir != "" {
@@ -82,6 +91,7 @@ func NewStore(workspacesDir string, st *state.Store, cfg Config) (*Store, error)
 		workspacesDir: absWS,
 		stateStore:    st,
 		db:            db,
+		readDB:        readDB,
 		cfg:           cfg,
 		localLlama:    localMgr,
 		magpieCache:   newMagpieDetectCache(30 * time.Second),
@@ -89,6 +99,16 @@ func NewStore(workspacesDir string, st *state.Store, cfg Config) (*Store, error)
 	}
 	s.embedClient = buildStoreEmbedClient(localMgr, cfg.Semantic)
 	return s, nil
+}
+
+func (s *Store) readerDB() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
 }
 
 // LocalLlama returns the managed local llama-server runtime manager (nil if no LocalEmbedDir configured).
@@ -113,6 +133,8 @@ func (s *Store) Close() {
 		cancel()
 	}
 	s.bgWG.Wait()
+	s.invalidateVecCache()
+	s.diskCache.Store(nil)
 	if s.localLlama != nil {
 		s.localLlama.Close()
 	}
@@ -138,6 +160,7 @@ func (s *Store) UpdateConfig(cfg Config) {
 	s.cfg = cfg
 	s.embedClient = nextClient
 	s.cfgMu.Unlock()
+	s.invalidateVecCache()
 
 	if localMgr != nil {
 		activeLocal := ""
@@ -488,6 +511,7 @@ func (s *Store) Forget(ctx context.Context, id string, opts ForgetOpts) (*Forget
 			_ = s.deleteDocFromIndexLocked(ctx, fm.ID)
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM memory_stats WHERE doc_id = ?`, fm.ID)
 		}
+		s.diskCache.Store(nil)
 		s.mu.Unlock()
 		return &ForgetResult{ID: fm.ID, Action: "deleted", Dismissed: opts.Dismiss, Path: relPath}, nil
 	}

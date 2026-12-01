@@ -82,7 +82,7 @@ func (s *Store) RecordSyncConflict(c SyncConflict) (SyncConflict, error) {
 
 // ListSyncConflicts returns unresolved (or all) sync conflicts ordered newest first.
 func (s *Store) ListSyncConflicts(includeResolved bool) ([]SyncConflict, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return nil, nil
 	}
 	q := `
@@ -94,7 +94,7 @@ func (s *Store) ListSyncConflicts(includeResolved bool) ([]SyncConflict, error) 
 		q += ` WHERE status = 'unresolved'`
 	}
 	q += ` ORDER BY created_at DESC`
-	rows, err := s.db.Query(q)
+	rows, err := s.reader().Query(q)
 	if err != nil {
 		return nil, err
 	}
@@ -116,11 +116,11 @@ func (s *Store) ListSyncConflicts(includeResolved bool) ([]SyncConflict, error) 
 
 // GetSyncConflict fetches a single conflict by ID.
 func (s *Store) GetSyncConflict(conflictID string) (SyncConflict, bool, error) {
-	if s == nil || s.db == nil || strings.TrimSpace(conflictID) == "" {
+	if s == nil || s.reader() == nil || strings.TrimSpace(conflictID) == "" {
 		return SyncConflict{}, false, nil
 	}
 	var c SyncConflict
-	err := s.db.QueryRow(`
+	err := s.reader().QueryRow(`
 		SELECT conflict_id, path, local_host, remote_host, winner_sha, conflict_sha,
 		       conflict_path, status, resolution, created_at, resolved_at
 		FROM sync_conflicts
@@ -161,11 +161,11 @@ func (s *Store) ResolveSyncConflict(conflictID, resolution string) (SyncConflict
 
 // FindMessageByClientMsgID looks up an already-recorded message for mid-send failover idempotency.
 func (s *Store) FindMessageByClientMsgID(botID, clientMsgID string) (string, bool) {
-	if s == nil || s.db == nil || strings.TrimSpace(botID) == "" || strings.TrimSpace(clientMsgID) == "" {
+	if s == nil || s.reader() == nil || strings.TrimSpace(botID) == "" || strings.TrimSpace(clientMsgID) == "" {
 		return "", false
 	}
 	var msgUID string
-	err := s.db.QueryRow(`
+	err := s.reader().QueryRow(`
 		SELECT msg_uid FROM messages WHERE bot_id = ? AND client_msg_id = ? LIMIT 1
 	`, strings.TrimSpace(botID), strings.TrimSpace(clientMsgID)).Scan(&msgUID)
 	if err != nil || msgUID == "" {

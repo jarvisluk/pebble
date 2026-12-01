@@ -23,7 +23,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, opts SnapshotOpts) (string, e
 		return "", nil
 	}
 	if s.db != nil {
-		_, _ = s.SyncFromDisk(ctx)
+		_ = s.ensureSynced(ctx)
 	}
 
 	cfg, _ := s.runtimeConfig()
@@ -155,7 +155,7 @@ func (s *Store) renderBotSnapshotSection(ctx context.Context, botID string) stri
 }
 
 func (s *Store) summarizeActiveItemsForSnapshot(ctx context.Context, scope, botID string, omitImportedGlobal bool) string {
-	if s.db == nil {
+	if s.readerDB() == nil {
 		return ""
 	}
 	where := []string{"doc_type = ?", "scope = ?", "status = ?"}
@@ -168,7 +168,7 @@ func (s *Store) summarizeActiveItemsForSnapshot(ctx context.Context, scope, botI
 		where = append(where, "source_author NOT IN (?, ?)")
 		args = append(args, AuthorImport, AuthorMagpieImport)
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readerDB().QueryContext(ctx, `
 		SELECT doc_id, kind, title, pin
 		FROM memory_docs
 		WHERE `+strings.Join(where, " AND ")+`
@@ -197,10 +197,10 @@ func (s *Store) summarizeActiveItemsForSnapshot(ctx context.Context, scope, botI
 }
 
 func (s *Store) filterImportedGlobalLines(ctx context.Context, content string) string {
-	if s.db == nil || strings.TrimSpace(content) == "" {
+	if s.readerDB() == nil || strings.TrimSpace(content) == "" {
 		return content
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readerDB().QueryContext(ctx, `
 		SELECT doc_id, path, title
 		FROM memory_docs
 		WHERE doc_type = ? AND scope = ? AND source_author IN (?, ?)

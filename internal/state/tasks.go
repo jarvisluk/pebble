@@ -229,10 +229,10 @@ func (s *Store) CreateBotTask(t BotTask) (BotTask, error) {
 
 // GetBotTask loads a single BotTask by ID.
 func (s *Store) GetBotTask(taskID string) (BotTask, bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return BotTask{}, false, errors.New("state store unavailable")
 	}
-	row := s.db.QueryRow(`SELECT `+botTaskSelectCols+` FROM bot_tasks WHERE id = ?`, strings.TrimSpace(taskID))
+	row := s.reader().QueryRow(`SELECT `+botTaskSelectCols+` FROM bot_tasks WHERE id = ?`, strings.TrimSpace(taskID))
 	t, err := scanBotTaskRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BotTask{}, false, nil
@@ -305,7 +305,7 @@ func (s *Store) ListBotTasks(botID string, filter TaskListFilter) ([]BotTask, er
 		clause = "WHERE " + strings.Join(where, " AND ")
 	}
 	args = append(args, limit)
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT `+botTaskSelectCols+`
 		FROM bot_tasks
 		`+clause+`
@@ -369,7 +369,7 @@ func (s *Store) ListBotTaskEvents(taskID string, afterSeq int64, limit int) ([]B
 	if limit > 1000 {
 		limit = 1000
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT seq, task_id, bot_id, event_type, payload_json, created_at
 		FROM bot_task_events
 		WHERE task_id = ? AND seq > ?
@@ -493,7 +493,7 @@ func (s *Store) ListPendingTaskReceipts(botID string, limit int) ([]BotTask, err
 	if limit <= 0 {
 		limit = 5
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT `+botTaskSelectCols+`
 		FROM (
 			SELECT `+botTaskSelectCols+`, rowid AS _rid

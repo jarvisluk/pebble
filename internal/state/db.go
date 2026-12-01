@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -415,7 +416,7 @@ func randomIDSuffix(numBytes int) string {
 
 func sqliteDSN(dbPath string) (string, error) {
 	if dbPath == ":memory:" {
-		return "file::memory:?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", nil
+		return "file::memory:?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)", nil
 	}
 	absPath, err := filepath.Abs(dbPath)
 	if err != nil {
@@ -428,9 +429,45 @@ func sqliteDSN(dbPath string) (string, error) {
 	u := url.URL{
 		Scheme:   "file",
 		Path:     slash,
-		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=cache_size(-8000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)",
 	}
 	return u.String(), nil
+}
+
+func sqliteReadOnlyDSN(dbPath string) (string, error) {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", err
+	}
+	slash := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     slash,
+		RawQuery: "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-8000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)",
+	}
+	return u.String(), nil
+}
+
+func openSQLiteReadOnly(dbPath string) (*sql.DB, error) {
+	dsn, err := sqliteReadOnlyDSN(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("build sqlite ro dsn for %s: %w", dbPath, err)
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite ro %s: %w", dbPath, err)
+	}
+	conns := max(4, runtime.NumCPU())
+	db.SetMaxOpenConns(conns)
+	db.SetMaxIdleConns(conns)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite ro %s: %w", dbPath, err)
+	}
+	return db, nil
 }
 
 func openSQLite(dbPath string) (*sql.DB, error) {
@@ -1333,11 +1370,11 @@ func (s *Store) UpsertBotLatestStage(botID string, ref StageRef) error {
 
 // GetBotLatestStage returns the persisted latest stage reference for botID, if any.
 func (s *Store) GetBotLatestStage(botID string) (*StageRef, bool) {
-	if s == nil || s.db == nil || strings.TrimSpace(botID) == "" {
+	if s == nil || s.reader() == nil || strings.TrimSpace(botID) == "" {
 		return nil, false
 	}
 	var raw string
-	if err := s.db.QueryRow(`SELECT stage_json FROM bot_stage_latest WHERE bot_id = ? LIMIT 1`, botID).Scan(&raw); err != nil {
+	if err := s.reader().QueryRow(`SELECT stage_json FROM bot_stage_latest WHERE bot_id = ? LIMIT 1`, botID).Scan(&raw); err != nil {
 		return nil, false
 	}
 	ref := decodeStageJSON(raw)

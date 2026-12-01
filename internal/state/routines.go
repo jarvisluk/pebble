@@ -88,7 +88,7 @@ func (s *Store) ListRoutineRuns(botID, routineID string, limit int) ([]RoutineRu
 		args = append(args, strings.TrimSpace(routineID))
 	}
 	args = append(args, limit)
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT `+routineRunSelectCols+`
 		FROM routine_runs
 		WHERE `+strings.Join(where, " AND ")+`
@@ -112,7 +112,7 @@ func (s *Store) ListRoutineRuns(botID, routineID string, limit int) ([]RoutineRu
 }
 
 func (s *Store) LatestRoutineRun(botID, routineID string) (RoutineRun, bool) {
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT `+routineRunSelectCols+`
 		FROM routine_runs
 		WHERE bot_id = ? AND routine_id = ?
@@ -127,7 +127,7 @@ func (s *Store) LatestRoutineRun(botID, routineID string) (RoutineRun, bool) {
 }
 
 func (s *Store) HasDailyRunOnDate(botID, routineID, localDate string) bool {
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT started_at
 		FROM routine_runs
 		WHERE bot_id = ? AND routine_id = ? AND trigger = 'schedule'
@@ -163,7 +163,7 @@ func (s *Store) ListPendingReceipts(botID string, limit int) ([]RoutineRun, erro
 	if limit <= 0 {
 		limit = 5
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT `+routineRunSelectCols+`
 		FROM (
 			SELECT `+routineRunSelectCols+`, rowid AS _rid

@@ -132,7 +132,11 @@ func (s *Store) upsertParsedDocLocked(ctx context.Context, doc parsedDoc) error 
 	if err := upsertParsedDocTx(ctx, tx, doc, preserved, true); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateVecCache()
+	return nil
 }
 
 func isReservedMemoryDocID(id string) bool {
@@ -251,7 +255,12 @@ func (s *Store) deleteDocFromIndexLocked(ctx context.Context, docID string) erro
 	if err := deleteDocTx(ctx, tx, docID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateVecCache()
+	s.diskCache.Store(nil)
+	return nil
 }
 
 func deleteDocTx(ctx context.Context, tx *sql.Tx, docID string) error {

@@ -107,13 +107,13 @@ func (s *Store) SearchHistory(opts HistorySearchOptions) (*HistorySearchResult, 
 
 		countArgs := append(append([]any(nil), baseArgs...), textArgs...)
 		var total int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages m WHERE `+whereSQL, countArgs...).Scan(&total); err != nil {
+		if err := s.reader().QueryRow(`SELECT COUNT(*) FROM messages m WHERE `+whereSQL, countArgs...).Scan(&total); err != nil {
 			return 0, nil, err
 		}
 
 		selectArgs := append(append([]any(nil), baseArgs...), textArgs...)
 		selectArgs = append(selectArgs, limit+1)
-		rows, err := s.db.Query(`
+		rows, err := s.reader().Query(`
 			SELECT m.msg_uid, m.session_id, m.bot_id, m.turn, m.role, m.sender, m.recipient,
 			       m.text, m.tools_json, m.created_at
 			FROM messages m

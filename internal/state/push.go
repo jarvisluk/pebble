@@ -120,10 +120,10 @@ func (s *Store) UpsertPushDevice(d PushDevice) error {
 }
 
 func (s *Store) GetPushDevice(deviceID string) (PushDevice, bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return PushDevice{}, false, nil
 	}
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT device_id, platform, env, bundle_id, push_token,
 		       live_activity_start_token, activity_tokens_json, enabled, updated_at
 		FROM push_devices
@@ -198,10 +198,10 @@ func (s *Store) DeletePushDevice(deviceID string) error {
 }
 
 func (s *Store) ListPushDevices() ([]PushDevice, error) {
-	if s == nil || s.db == nil {
+	if s == nil || s.reader() == nil {
 		return nil, nil
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT device_id, platform, env, bundle_id, push_token,
 		       live_activity_start_token, activity_tokens_json, enabled, updated_at
 		FROM push_devices
@@ -224,7 +224,9 @@ func (s *Store) ListPushDevices() ([]PushDevice, error) {
 }
 
 // ClearInvalidPushToken clears an expired/invalid token field ("push", "start", or "activity").
-func (s *Store) ClearInvalidPushToken(deviceID, field, activityKey string) error {
+// When expectedToken is provided, the clear performs an atomic compare-and-swap and only clears
+// the stored token if it still matches expectedToken, preventing races with freshly rotated tokens.
+func (s *Store) ClearInvalidPushToken(deviceID, field, activityKey string, expectedToken ...string) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
@@ -232,19 +234,77 @@ func (s *Store) ClearInvalidPushToken(deviceID, field, activityKey string) error
 	if id == "" {
 		return nil
 	}
+	hasExpected := len(expectedToken) > 0
+	expected := ""
+	if hasExpected {
+		expected = strings.TrimSpace(expectedToken[0])
+		if expected == "" {
+			return nil
+		}
+	}
 	now := formatFixedUTC(time.Now())
 	switch field {
 	case "push":
+		if hasExpected {
+			_, err := s.db.Exec(
+				`UPDATE push_devices SET push_token = '', updated_at = ? WHERE device_id = ? AND push_token = ?`,
+				now, id, expected,
+			)
+			return err
+		}
 		_, err := s.db.Exec(`UPDATE push_devices SET push_token = '', updated_at = ? WHERE device_id = ?`, now, id)
 		return err
 	case "start":
+		if hasExpected {
+			_, err := s.db.Exec(
+				`UPDATE push_devices SET live_activity_start_token = '', updated_at = ? WHERE device_id = ? AND live_activity_start_token = ?`,
+				now, id, expected,
+			)
+			return err
+		}
 		_, err := s.db.Exec(`UPDATE push_devices SET live_activity_start_token = '', updated_at = ? WHERE device_id = ?`, now, id)
 		return err
 	case "activity":
-		if strings.TrimSpace(activityKey) == "" {
+		key := strings.TrimSpace(activityKey)
+		if key == "" {
 			return nil
 		}
-		return s.SetPushActivityToken(id, activityKey, "")
+		if !hasExpected {
+			return s.SetPushActivityToken(id, key, "")
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		row := tx.QueryRow(`
+			SELECT device_id, platform, env, bundle_id, push_token,
+			       live_activity_start_token, activity_tokens_json, enabled, updated_at
+			FROM push_devices
+			WHERE device_id = ?
+		`, id)
+		d, err := scanPushDevice(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if cur, ok := d.ActivityTokens[key]; !ok || strings.TrimSpace(cur) != expected {
+			return nil
+		}
+		delete(d.ActivityTokens, key)
+		raw, err := json.Marshal(d.ActivityTokens)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			UPDATE push_devices SET activity_tokens_json = ?, updated_at = ? WHERE device_id = ?
+		`, string(raw), now, id); err != nil {
+			return err
+		}
+		return tx.Commit()
 	default:
 		return nil
 	}

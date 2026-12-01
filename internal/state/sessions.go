@@ -15,7 +15,7 @@ const sessionSelectCols = `
 `
 
 func (s *Store) Get(botID string) (SessionRecord, bool) {
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT `+sessionSelectCols+`
 		FROM sessions
 		WHERE bot_id = ? AND status = 'active'
@@ -33,7 +33,7 @@ func (s *Store) GetSessionByID(sessionID string) (SessionRecord, bool) {
 	if sessionID == "" {
 		return SessionRecord{}, false
 	}
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT `+sessionSelectCols+`
 		FROM sessions
 		WHERE id = ?
@@ -42,7 +42,7 @@ func (s *Store) GetSessionByID(sessionID string) (SessionRecord, bool) {
 	if rec, err := scanSessionRow(row); err == nil {
 		return rec, true
 	}
-	row = s.db.QueryRow(`
+	row = s.reader().QueryRow(`
 		SELECT `+sessionSelectCols+`
 		FROM sessions
 		WHERE runtime_session_id = ?
@@ -123,7 +123,7 @@ func (s *Store) EnsureActiveSession(botID, harness, model string) (SessionRecord
 
 // LatestArchivedSession returns the most recently ended non-active session for botID.
 func (s *Store) LatestArchivedSession(botID string) (SessionRecord, bool) {
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT `+sessionSelectCols+`
 		FROM sessions
 		WHERE bot_id = ? AND status != 'active'
@@ -140,7 +140,7 @@ func (s *Store) LatestArchivedSession(botID string) (SessionRecord, bool) {
 // ArchivedCount returns the number of archived (non-active) sessions for botID.
 func (s *Store) ArchivedCount(botID string) int {
 	var n int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE bot_id = ? AND status != 'active'`, botID).Scan(&n)
+	_ = s.reader().QueryRow(`SELECT COUNT(*) FROM sessions WHERE bot_id = ? AND status != 'active'`, botID).Scan(&n)
 	return n
 }
 

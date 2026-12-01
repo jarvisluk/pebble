@@ -279,7 +279,7 @@ func (s *Store) RecentContextMessagesBefore(botID string, limit int, beforeMsgUI
 	}
 	var beforeRowID int64
 	if beforeMsgUID != "" {
-		_ = s.db.QueryRow(`SELECT id FROM messages WHERE msg_uid = ? LIMIT 1`, beforeMsgUID).Scan(&beforeRowID)
+		_ = s.reader().QueryRow(`SELECT id FROM messages WHERE msg_uid = ? LIMIT 1`, beforeMsgUID).Scan(&beforeRowID)
 	}
 
 	var (
@@ -287,7 +287,7 @@ func (s *Store) RecentContextMessagesBefore(botID string, limit int, beforeMsgUI
 		err  error
 	)
 	if beforeRowID > 0 {
-		rows, err = s.db.Query(`
+		rows, err = s.reader().Query(`
 			SELECT `+messageSelectCols+`
 			FROM (
 				SELECT `+messageSelectCols+`, id AS _row_id
@@ -303,7 +303,7 @@ func (s *Store) RecentContextMessagesBefore(botID string, limit int, beforeMsgUI
 			ORDER BY _row_id ASC
 		`, botID, beforeRowID, limit)
 	} else {
-		rows, err = s.db.Query(`
+		rows, err = s.reader().Query(`
 			SELECT `+messageSelectCols+`
 			FROM (
 				SELECT `+messageSelectCols+`, id AS _row_id
@@ -338,7 +338,7 @@ func (s *Store) ListMessages(botID string, limit int) ([]ChatMessage, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT `+messageSelectCols+`
 		FROM (
 			SELECT `+messageSelectCols+`, id AS _row_id
@@ -397,7 +397,7 @@ func (s *Store) ListCollabMessages(botID, peerID string, limit int) ([]ChatMessa
 		limit = 200
 	}
 	peerTag := "bot:" + peerID
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT `+messageSelectCols+`
 		FROM (
 			SELECT `+messageSelectCols+`, id AS _row_id
