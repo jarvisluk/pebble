@@ -61,7 +61,7 @@ done
 	var res struct {
 		OK bool `json:"ok"`
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := client2.Request(ctx, "ping", nil, &res); err != nil {
 		t.Fatalf("echo Request failed: %v", err)

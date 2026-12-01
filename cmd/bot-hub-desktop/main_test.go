@@ -583,7 +583,12 @@ func TestServeSetupRemoteStartProxyAndTraySync(t *testing.T) {
 		t.Fatalf("unexpected proxy /api/ping response: %d %s", resp.StatusCode, string(bodyBytes))
 	}
 
-	nodeResp, err := http.Get(proxyURL + "api/local-node")
+	nodeReq, err := http.NewRequest(http.MethodGet, proxyURL+"api/local-node", nil)
+	if err != nil {
+		t.Fatalf("new GET proxy /api/local-node request: %v", err)
+	}
+	nodeReq.Header.Set("Authorization", "Bearer tok-from-link")
+	nodeResp, err := http.DefaultClient.Do(nodeReq)
 	if err != nil {
 		t.Fatalf("GET proxy /api/local-node: %v", err)
 	}
