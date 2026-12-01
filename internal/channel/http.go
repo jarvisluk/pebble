@@ -77,6 +77,8 @@ type HTTPServer struct {
 	sseResetMu sync.Mutex
 	sseReset   chan struct{}
 	sseClosed  bool
+	sseConns   map[uint64]*sseDeadlineGuard
+	sseConnSeq uint64
 }
 
 type mediaTicket struct {
@@ -409,11 +411,88 @@ func (s *HTTPServer) Start() error {
 	return err
 }
 
+type sseDeadlineGuard struct {
+	mu      sync.Mutex
+	rc      *http.ResponseController
+	aborted bool
+}
+
+func (g *sseDeadlineGuard) setWriteDeadline(t time.Time) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.aborted {
+		return false
+	}
+	if g.rc != nil {
+		_ = g.rc.SetWriteDeadline(t)
+	}
+	return true
+}
+
+func (g *sseDeadlineGuard) abort() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.aborted {
+		return
+	}
+	g.aborted = true
+	if g.rc != nil {
+		_ = g.rc.SetWriteDeadline(time.Now())
+	}
+}
+
+func (s *HTTPServer) registerSSE(rc *http.ResponseController) (<-chan struct{}, *sseDeadlineGuard, func()) {
+	g := &sseDeadlineGuard{rc: rc}
+	s.sseResetMu.Lock()
+	if s.sseClosed {
+		ch := s.sseReset
+		if ch == nil {
+			closed := make(chan struct{})
+			close(closed)
+			ch = closed
+		}
+		s.sseResetMu.Unlock()
+		g.abort()
+		return ch, g, func() {}
+	}
+	if s.sseReset == nil {
+		s.sseReset = make(chan struct{})
+	}
+	if s.sseConns == nil {
+		s.sseConns = make(map[uint64]*sseDeadlineGuard)
+	}
+	s.sseConnSeq++
+	id := s.sseConnSeq
+	s.sseConns[id] = g
+	ch := s.sseReset
+	s.sseResetMu.Unlock()
+	return ch, g, func() {
+		s.sseResetMu.Lock()
+		delete(s.sseConns, id)
+		s.sseResetMu.Unlock()
+	}
+}
+
 func (s *HTTPServer) closeAllSSE(permanent bool) {
 	s.sseResetMu.Lock()
-	defer s.sseResetMu.Unlock()
 	if s.sseClosed {
+		s.sseResetMu.Unlock()
 		return
+	}
+	guards := make([]*sseDeadlineGuard, 0, len(s.sseConns))
+	for _, g := range s.sseConns {
+		guards = append(guards, g)
+	}
+	if permanent {
+		s.sseConns = nil
+	} else if len(s.sseConns) > 0 {
+		s.sseConns = make(map[uint64]*sseDeadlineGuard)
 	}
 	if s.sseReset != nil {
 		close(s.sseReset)
@@ -423,9 +502,15 @@ func (s *HTTPServer) closeAllSSE(permanent bool) {
 	}
 	if permanent {
 		s.sseClosed = true
-		return
+	} else {
+		s.sseReset = make(chan struct{})
 	}
-	s.sseReset = make(chan struct{})
+	s.sseResetMu.Unlock()
+
+	// Abort any stalled SSE writers immediately so HTTPServer.Shutdown does not wait on sseWriteTimeout.
+	for _, g := range guards {
+		g.abort()
+	}
 }
 
 func (s *HTTPServer) Shutdown(ctx context.Context) error {
@@ -633,17 +718,16 @@ func (s *HTTPServer) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 const sseWriteTimeout = 10 * time.Second
 
-func writeSSEFormatted(w http.ResponseWriter, rc *http.ResponseController, format string, args ...any) error {
-	if rc != nil {
-		_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+func writeSSEFormatted(w http.ResponseWriter, guard *sseDeadlineGuard, format string, args ...any) error {
+	if guard != nil && !guard.setWriteDeadline(time.Now().Add(sseWriteTimeout)) {
+		return context.Canceled
 	}
 	_, err := fmt.Fprintf(w, format, args...)
 	return err
 }
 
 func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
@@ -668,7 +752,9 @@ func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resetCh := s.sseResetChan()
+	rc := http.NewResponseController(w)
+	resetCh, guard, unregisterSSE := s.registerSSE(rc)
+	defer unregisterSSE()
 	select {
 	case <-resetCh:
 		return
@@ -682,45 +768,63 @@ func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	rc := http.NewResponseController(w)
 	subID, ch, missed := s.hub.SubscribeSince(since, replay)
 	defer s.hub.Unsubscribe(subID)
 
 	// Send an initial ping so clients mark connected immediately.
-	if err := writeSSEFormatted(w, rc, "event: ready\ndata: {}\n\n"); err != nil {
+	if err := writeSSEFormatted(w, guard, "event: ready\ndata: {}\n\n"); err != nil {
 		return
 	}
 	for _, evt := range missed {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-resetCh:
+			return
+		default:
+		}
 		raw, err := json.Marshal(evt)
 		if err != nil {
 			continue
 		}
 		if evt.Seq > 0 {
-			if err := writeSSEFormatted(w, rc, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Type, raw); err != nil {
+			if err := writeSSEFormatted(w, guard, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Type, raw); err != nil {
 				return
 			}
 		} else {
-			if err := writeSSEFormatted(w, rc, "event: %s\ndata: %s\n\n", evt.Type, raw); err != nil {
+			if err := writeSSEFormatted(w, guard, "event: %s\ndata: %s\n\n", evt.Type, raw); err != nil {
 				return
 			}
 		}
 	}
-	flusher.Flush()
+	if err := rc.Flush(); err != nil {
+		return
+	}
 
 	keepalive := time.NewTicker(25 * time.Second)
 	defer keepalive.Stop()
 
 	for {
+		// Prioritize shutdown/token-rotation/disconnect before selecting queued events.
+		select {
+		case <-r.Context().Done():
+			return
+		case <-resetCh:
+			return
+		default:
+		}
 		select {
 		case <-r.Context().Done():
 			return
 		case <-resetCh:
 			return
 		case <-keepalive.C:
-			if err := writeSSEFormatted(w, rc, ": ping\n\n"); err != nil {
+			if err := writeSSEFormatted(w, guard, ": ping\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
+			if err := rc.Flush(); err != nil {
+				return
+			}
 		case evt, ok := <-ch:
 			if !ok {
 				return
@@ -730,15 +834,17 @@ func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if evt.Seq > 0 {
-				if err := writeSSEFormatted(w, rc, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Type, raw); err != nil {
+				if err := writeSSEFormatted(w, guard, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Type, raw); err != nil {
 					return
 				}
 			} else {
-				if err := writeSSEFormatted(w, rc, "event: %s\ndata: %s\n\n", evt.Type, raw); err != nil {
+				if err := writeSSEFormatted(w, guard, "event: %s\ndata: %s\n\n", evt.Type, raw); err != nil {
 					return
 				}
 			}
-			flusher.Flush()
+			if err := rc.Flush(); err != nil {
+				return
+			}
 		}
 	}
 }

@@ -1,13 +1,16 @@
 package channel
 
 import (
+	"bot-hub/internal/config"
 	"bot-hub/internal/hub"
 	"bot-hub/internal/memory"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -399,6 +402,45 @@ func (s *HTTPServer) handleMemoryLocalEmbedStatus(w http.ResponseWriter, r *http
 	writeJSON(w, http.StatusOK, s.hub.LocalEmbedStatus())
 }
 
+func validateLocalEmbedMirrorURL(raw string) error {
+	mirror := strings.TrimSpace(raw)
+	if mirror == "" {
+		return nil
+	}
+	if config.ContainsEnvRef(mirror) {
+		return errors.New("mirrorUrl must be a literal https:// URL")
+	}
+	if err := config.ValidateMemoryConfig(&config.MemoryConfig{
+		Embedding: &config.MemoryEmbedConfig{MirrorURL: mirror},
+	}); err != nil {
+		return err
+	}
+	u, err := url.Parse(mirror)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return errors.New("mirrorUrl must use https:// with a valid host")
+	}
+	if u.User != nil {
+		return errors.New("mirrorUrl must not include user credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" || strings.Contains(host, "%") || host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") {
+		return errors.New("mirrorUrl host must not target local or internal addresses")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return errors.New("mirrorUrl must not target private or loopback IP addresses")
+		}
+		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return errors.New("mirrorUrl must not target shared address space")
+		}
+	}
+	return nil
+}
+
 func (s *HTTPServer) handleMemoryLocalEmbedInstall(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ModelID   string `json:"modelId,omitempty"`
@@ -411,11 +453,15 @@ func (s *HTTPServer) handleMemoryLocalEmbedInstall(w http.ResponseWriter, r *htt
 			return
 		}
 	}
+	if err := validateLocalEmbedMirrorURL(body.MirrorURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	activate := true
 	if body.Activate != nil {
 		activate = *body.Activate
 	}
-	st, err := s.hub.StartLocalEmbedInstall(body.ModelID, body.MirrorURL, activate)
+	st, err := s.hub.StartLocalEmbedInstall(body.ModelID, strings.TrimSpace(body.MirrorURL), activate)
 	if err != nil {
 		writeMemoryErr(w, err)
 		return

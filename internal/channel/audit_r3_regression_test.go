@@ -7,16 +7,20 @@ import (
 	"bot-hub/internal/node"
 	"bot-hub/internal/state"
 	"bot-hub/internal/syncer"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -434,4 +438,247 @@ func TestFleetOwnershipHeartbeatAndYieldRecovery(t *testing.T) {
 		t.Fatalf("expected fleet state to recover from RoleHandingBack after yield expiry, still %q", roleAfter)
 	}
 	_ = config.SyncPeerConfig{}
+}
+
+type stalledSSEWriter struct {
+	mu           sync.Mutex
+	header       http.Header
+	writes       int
+	inStallOnce  sync.Once
+	inStallCh    chan struct{}
+	abortOnce    sync.Once
+	abortCh      chan struct{}
+	aborted      bool
+	lastDeadline time.Time
+}
+
+func newStalledSSEWriter() *stalledSSEWriter {
+	return &stalledSSEWriter{
+		header:    make(http.Header),
+		inStallCh: make(chan struct{}),
+		abortCh:   make(chan struct{}),
+	}
+}
+
+func (w *stalledSSEWriter) Header() http.Header  { return w.header }
+func (w *stalledSSEWriter) WriteHeader(int)      {}
+func (w *stalledSSEWriter) Flush()               {}
+func (w *stalledSSEWriter) FlushError() error {
+	w.mu.Lock()
+	aborted := w.aborted
+	w.mu.Unlock()
+	if aborted {
+		return os.ErrDeadlineExceeded
+	}
+	return nil
+}
+
+func (w *stalledSSEWriter) SetWriteDeadline(t time.Time) error {
+	w.mu.Lock()
+	w.lastDeadline = t
+	if !t.IsZero() && !t.After(time.Now().Add(200*time.Millisecond)) {
+		w.aborted = true
+		w.abortOnce.Do(func() { close(w.abortCh) })
+	}
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *stalledSSEWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.writes++
+	n := w.writes
+	aborted := w.aborted
+	w.mu.Unlock()
+	if aborted {
+		return 0, os.ErrDeadlineExceeded
+	}
+	// Let the initial "event: ready" succeed; stall on the first real event write.
+	if n >= 2 {
+		w.inStallOnce.Do(func() { close(w.inStallCh) })
+		<-w.abortCh
+		return 0, os.ErrDeadlineExceeded
+	}
+	return len(p), nil
+}
+
+func TestSSEShutdownAbortsStalledWriter(t *testing.T) {
+	t.Parallel()
+
+	t.Run("deterministic_deadline_abort", func(t *testing.T) {
+		t.Parallel()
+		srv, h := newTestServer(t, `{"http":{"apiToken":"tok"},"bots":[{"id":"ops","name":"Ops"}]}`)
+		sw := newStalledSSEWriter()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+			srv.handleEvents(sw, req)
+		}()
+
+		// Wait until handleEvents has registered and written event: ready, then emit an event to enter stalled Write.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sw.mu.Lock()
+			w := sw.writes
+			sw.mu.Unlock()
+			if w >= 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		h.Desktop().BeginAITask("local", "ops", "Ops", "stall-1", "")
+
+		select {
+		case <-sw.inStallCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SSE writer to stall on event write")
+		}
+
+		// closeAllSSE(true) (called by Shutdown) must expire the write deadline immediately.
+		start := time.Now()
+		srv.closeAllSSE(true)
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("handleEvents did not abort stalled writer promptly after closeAllSSE")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("closeAllSSE abort took too long: %s", elapsed)
+		}
+	})
+
+	t.Run("real_tcp_stalled_shutdown", func(t *testing.T) {
+		t.Parallel()
+		srv, h := newTestServer(t, `{"http":{"apiToken":"tok"},"bots":[{"id":"ops","name":"Ops"}]}`)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		serveErr := make(chan error, 1)
+		go func() {
+			serveErr <- srv.srv.Serve(ln)
+		}()
+
+		rawConn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawConn.Close()
+		if tc, ok := rawConn.(*net.TCPConn); ok {
+			_ = tc.SetReadBuffer(4096)
+		}
+		reqStr := "GET /api/events HTTP/1.1\r\nHost: " + ln.Addr().String() + "\r\nAuthorization: Bearer tok\r\n\r\n"
+		if _, err := rawConn.Write([]byte(reqStr)); err != nil {
+			t.Fatal(err)
+		}
+		// Read until the initial "event: ready" frame so we know the subscriber is active, then stop reading.
+		br := bufio.NewReader(rawConn)
+		_ = rawConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for {
+			line, rerr := br.ReadString('\n')
+			if rerr != nil {
+				t.Fatalf("reading SSE ready line: %v", rerr)
+			}
+			if strings.HasPrefix(line, "event: ready") {
+				break
+			}
+		}
+
+		// Flood large SSE events while the TCP reader is completely stalled so the server write blocks on socket buffer.
+		bigName := strings.Repeat("A", 64*1024)
+		stopFlood := make(chan struct{})
+		floodDone := make(chan struct{})
+		go func() {
+			defer close(floodDone)
+			for i := 0; i < 160; i++ {
+				select {
+				case <-stopFlood:
+					return
+				default:
+				}
+				h.Desktop().BeginAITask("local", "ops", bigName, "flood", "")
+			}
+		}()
+		time.Sleep(120 * time.Millisecond)
+
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer shutCancel()
+		start := time.Now()
+		err = srv.Shutdown(shutCtx)
+		elapsed := time.Since(start)
+		close(stopFlood)
+		<-floodDone
+		if err != nil {
+			t.Fatalf("HTTPServer.Shutdown failed with stalled SSE writer (elapsed=%s): %v", elapsed, err)
+		}
+		if elapsed > 1*time.Second {
+			t.Fatalf("HTTPServer.Shutdown waited too long on stalled SSE writer: %s", elapsed)
+		}
+		if sErr := <-serveErr; sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
+			t.Fatalf("Serve returned unexpected error: %v", sErr)
+		}
+	})
+}
+
+func TestLocalEmbedInstallMirrorURLValidation(t *testing.T) {
+	t.Parallel()
+	srv, _ := newTestServer(t, `{"http":{"apiToken":"tok"},"bots":[{"id":"ops","name":"Ops"}]}`)
+	mux := srv.srv.Handler
+
+	postInstall := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/memory/local-embed/install", bytes.NewBufferString(body))
+		req.Host = "127.0.0.1:3789"
+		req.Header.Set("Origin", "http://127.0.0.1:3789")
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	invalidMirrors := []string{
+		"http://hf-mirror.com",
+		"ftp://hf-mirror.com",
+		"file:///etc/passwd",
+		"https://127.0.0.1/mirror",
+		"https://[::1]/mirror",
+		"https://[::ffff:127.0.0.1]/mirror",
+		"https://169.254.169.254/latest/meta-data",
+		"https://10.0.0.1/mirror",
+		"https://172.16.0.1/mirror",
+		"https://192.168.1.1/mirror",
+		"https://100.64.0.1/mirror",
+		"https://[fc00::1]/mirror",
+		"https://[fe80::1]/mirror",
+		"https://[fe80::1%25en0]/mirror",
+		"https://localhost/mirror",
+		"https://api.localhost/mirror",
+		"https://nas.local/mirror",
+		"https://metadata.google.internal/mirror",
+		"https://user:pass@hf-mirror.com",
+		"${EMBED_MIRROR_URL}",
+	}
+	for _, mirror := range invalidMirrors {
+		payload, _ := json.Marshal(map[string]any{
+			"modelId":   "embeddinggemma-300m",
+			"mirrorUrl": mirror,
+		})
+		rec := postInstall(string(payload))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /api/memory/local-embed/install mirrorUrl=%q -> %d (%s), want 400", mirror, rec.Code, rec.Body.String())
+		}
+	}
+
+	// A valid public https:// mirror URL must pass mirrorUrl validation and proceed to model lookup (which rejects unknown model).
+	validPayload, _ := json.Marshal(map[string]any{
+		"modelId":   "no-such-model",
+		"mirrorUrl": "https://hf-mirror.com",
+	})
+	rec := postInstall(string(validPayload))
+	if strings.Contains(strings.ToLower(rec.Body.String()), "mirrorurl") {
+		t.Fatalf("valid public https mirrorUrl was unexpectedly rejected: %d %s", rec.Code, rec.Body.String())
+	}
 }
