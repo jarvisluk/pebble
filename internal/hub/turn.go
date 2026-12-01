@@ -1087,16 +1087,11 @@ func (h *Hub) executeTurn(ctx context.Context, lane *botLane, bot config.BotConf
 			return res, nil
 		}
 
-		// Only run an asynchronous memory flush for cache_rotate after Turn 0 succeeds
-		// AND only when an explicit low-cost dreamModel is configured (zero hidden
-		// main-model cold-start LLM spend in default configuration).
+		// Run asynchronous memory flush for cache_rotate after Turn 0 succeeds.
+		// triggerSessionFlushAsync uniformly enforces both memory.dream.enabled
+		// and a configured dreamModel so there is zero hidden main-model spend.
 		if rotatedPrevSessionID != "" && rotatedPrevTurns >= 3 {
-			h.lanesMu.RLock()
-			hasDreamModel := h.cfg != nil && h.cfg.Memory.EffectiveDreamModel() != ""
-			h.lanesMu.RUnlock()
-			if hasDreamModel {
-				h.triggerSessionFlushAsync(bot.ID, rotatedPrevSessionID, "cache_rotate")
-			}
+			h.triggerSessionFlushAsync(bot.ID, rotatedPrevSessionID, "cache_rotate")
 		}
 
 		// Backfill actual Turn-1 Step-1 context tokens and honest net saved tokens for a freshly rotated session.

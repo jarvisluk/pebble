@@ -1434,7 +1434,7 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 	defer h.clearTaskHop(bot.ID, task.ID)
 
 	role := strings.TrimSpace(req.MCPRole)
-	isComputerUse := strings.EqualFold(role, "computer_use")
+	isComputerUse := strings.EqualFold(role, "computer_use") || task.Kind == state.TaskKindDesktop
 	// Task workers, desktop computer-use workers, and routines are never allowed to
 	// self-approve tool permission prompts; only the parent bot's main coordinator
 	// lane can approve child tasks when CoordinatorCanApprove is enabled.
@@ -1449,7 +1449,7 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 	defer h.RevokeScopedToken(scopedTok)
 
 	if isRemoteAgentTask(task.Kind, task.DeviceID) {
-		remoteEnv := make(map[string]string, len(req.ExtraEnv)+11)
+		remoteEnv := make(map[string]string, len(req.ExtraEnv)+13)
 		if session, _, _, _ := h.GetBotBrowserInfo(bot.ID); session != "" {
 			remoteEnv["AGENT_BROWSER_SESSION"] = session
 		}
@@ -1465,6 +1465,9 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 		if task.Kind != "" {
 			remoteEnv["PEBBLE_TASK_KIND"] = task.Kind
 		}
+		if task.DeviceID != "" {
+			remoteEnv["PEBBLE_DEVICE_ID"] = task.DeviceID
+		}
 		if task.RippleID != "" {
 			remoteEnv["PEBBLE_RIPPLE_ID"] = task.RippleID
 			if task.Alias != "" {
@@ -1472,6 +1475,13 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 			}
 			if task.Role != "" {
 				remoteEnv["PEBBLE_RIPPLE_ROLE"] = task.Role
+			}
+		}
+		if h.memoryDisableClaudeAutoMemory() {
+			if _, overridden := bot.Env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; !overridden {
+				if _, reqOverridden := req.ExtraEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; !reqOverridden {
+					remoteEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+				}
 			}
 		}
 		if scopedTok != "" {
@@ -1484,7 +1494,13 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 		return h.executeRemoteBotTaskTurn(ctx, task, bot, permMode, hubURL, remoteEnv, prompt, req, isFollowUp)
 	}
 
-	bot.Workspace = h.effectiveTaskExecDir(*task, bot.Workspace)
+	origWorkspace := bot.Workspace
+	bot.Workspace = h.effectiveTaskExecDir(*task, origWorkspace)
+	inBotWorkspace := origWorkspace != "" && evalCleanPath(bot.Workspace) == evalCleanPath(origWorkspace)
+	skipWorkspaceWrites := isComputerUse ||
+		task.Isolation == state.TaskIsolationWorktree ||
+		task.Isolation == state.TaskIsolationTempDir ||
+		!inBotWorkspace
 
 	runner, err := h.registry.Get(bot.Harness)
 	if err != nil {
@@ -1504,21 +1520,20 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 	}()
 
 	// Computer-use workers receive tailored lean rules in their prompt and are
-	// restricted to node_exec/node_file/request_takeover; skip injecting the full
-	// _shared/PEBBLE.md coordinator guide to save input tokens and avoid distraction.
-	platPath := ""
+	// restricted to node_exec/node_file/request_takeover; sub-bot workers and
+	// routines receive concise inline platform instructions instead of the full
+	// _shared/PEBBLE.md coordinator guide.
+	var sysPromptAppend string
 	if !isComputerUse {
-		platPath = h.platformInstructionsPath()
+		sysPromptAppend = subtaskPlatformInstructions(*task)
 	}
 	effectivePrompt := prompt
-	if bot.Harness == "dsh" && platPath != "" {
-		if raw, err := os.ReadFile(platPath); err == nil && len(raw) > 0 {
-			effectivePrompt = strings.TrimSpace(string(raw)) + "\n\n" + prompt
-		}
+	if bot.Harness == "dsh" && sysPromptAppend != "" {
+		effectivePrompt = sysPromptAppend + "\n\n" + prompt
 	}
 
 	skipBotProfile := isComputerUse && strings.TrimSpace(req.ExtraEnv["AGENT_BROWSER_SESSION"]) != ""
-	extraEnv := make(map[string]string, len(req.ExtraEnv)+14)
+	extraEnv := make(map[string]string, len(req.ExtraEnv)+16)
 	for k, v := range h.botBrowserEnv(bot) {
 		if skipBotProfile && k == "AGENT_BROWSER_PROFILE" {
 			continue
@@ -1530,6 +1545,12 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 	for k, v := range req.ExtraEnv {
 		if k != "" && v != "" {
 			extraEnv[k] = v
+		}
+	}
+	if (task.Kind == state.TaskKindWorker || task.Kind == state.TaskKindRoutine) && task.ID != "" {
+		if strings.TrimSpace(bot.Env["AGENT_BROWSER_SESSION"]) == "" &&
+			strings.TrimSpace(req.ExtraEnv["AGENT_BROWSER_SESSION"]) == "" {
+			extraEnv["AGENT_BROWSER_SESSION"] = "task-" + sanitizeTaskPathSegment(task.ID)
 		}
 	}
 	extraEnv["PEBBLE_URL"] = hubURL
@@ -1545,6 +1566,13 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 		}
 		if task.Role != "" {
 			extraEnv["PEBBLE_RIPPLE_ROLE"] = task.Role
+		}
+	}
+	if h.memoryDisableClaudeAutoMemory() {
+		if _, overridden := bot.Env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; !overridden {
+			if _, reqOverridden := req.ExtraEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; !reqOverridden {
+				extraEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+			}
 		}
 	}
 	if cfgPath != "" && !isComputerUse {
@@ -1615,17 +1643,18 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 	// executions never share or evict/SIGKILL the bot's main-lane pooled harness
 	// process while still honoring SessionID persistence across SendToTask calls.
 	res, err := runner.RunTurn(turnCtx, harness.RunOptions{
-		Bot:                      bot,
-		Prompt:                   effectivePrompt,
-		Attachments:              attachments,
-		SessionID:                sessionID,
-		Ephemeral:                ephemeral,
-		NoPool:                   true,
-		PermissionMode:           permMode,
-		PlatformInstructionsPath: platPath,
-		MCPCommand:               mcpCmd,
-		MCPEnv:                   mcpEnv,
-		ExtraEnv:                 extraEnv,
+		Bot:                 bot,
+		Prompt:              effectivePrompt,
+		Attachments:         attachments,
+		SessionID:           sessionID,
+		Ephemeral:           ephemeral,
+		NoPool:              true,
+		SkipWorkspaceWrites: skipWorkspaceWrites,
+		PermissionMode:      permMode,
+		SystemPromptAppend:  sysPromptAppend,
+		MCPCommand:          mcpCmd,
+		MCPEnv:              mcpEnv,
+		ExtraEnv:            extraEnv,
 		OnText: func(chunk string) {
 			if chunk != "" {
 				_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventChunk, map[string]any{
@@ -1803,6 +1832,34 @@ func (h *Hub) deliverTaskResult(task state.BotTask, hop int) {
 				_ = h.store.MarkReceiptsInjected([]string{t.ID})
 			}
 		}(task, summary, hop+1)
+	}
+}
+
+func subtaskPlatformInstructions(task state.BotTask) string {
+	switch {
+	case task.Kind == state.TaskKindRoutine:
+		return strings.Join([]string{
+			"# Pebble Routine Task Guide",
+			"- You are running an isolated background routine (`PEBBLE_TASK_KIND=routine`).",
+			"- Execute the scheduled check concisely and return a factual summary.",
+			"- Call `send_message` only when user notification is genuinely warranted; otherwise end cleanly without calling `send_message`.",
+			"- Use `pebble` CLI or available `pebble` MCP tools (`recall_memory`, `read_memory`, `save_memory`, etc.) when needed.",
+		}, "\n")
+	case task.RippleID != "":
+		return strings.Join([]string{
+			"# Pebble Ripple Member Guide",
+			"- You are an assigned Ripple member (`PEBBLE_RIPPLE_ID` set) operating directly in this workspace/worktree.",
+			"- Reply directly in ordinary text (do NOT call `send_message` to message the user directly).",
+			"- Post status updates, diff summaries, and review verdicts on the shared Ripple board via `ripple_post` / `ripple_read` (or `pebble ripple post` / `pebble ripple read`), mentioning `@coordinator` or teammates (`@alias`), then end your turn cleanly.",
+			"- Use `pebble task diff` / `pebble` CLI or available `pebble` MCP tools when needed.",
+		}, "\n")
+	default:
+		return strings.Join([]string{
+			"# Pebble Sub-bot Worker Guide",
+			"- You are an isolated sub-bot worker (`PEBBLE_TASK_ID` set) executing a scoped task directly in this workspace.",
+			"- Reply directly in ordinary text (do NOT call `send_message` to message the user directly).",
+			"- Stay focused on the assigned task; use `pebble` CLI or available `pebble` MCP tools (`recall_memory`, `read_memory`, `save_memory`, `open_stage`, etc.) when needed.",
+		}, "\n")
 	}
 }
 

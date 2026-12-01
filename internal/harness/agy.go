@@ -337,7 +337,7 @@ func (h *AgyHarness) setACPSupported(bin string, supported bool) {
 // Ephemeral, NoPool, and Probe runs skip mutating shared .agents/mcp_config.json
 // so concurrent main-lane sessions are never clobbered with short-lived tokens or roles.
 func writeAgyWorkspaceFiles(workspace string, opts RunOptions) error {
-	if opts.ProbeMode {
+	if opts.isTextOnly() || opts.SkipWorkspaceWrites || opts.isComputerUseRole() {
 		return nil
 	}
 	agentsDir := filepath.Join(workspace, ".agents")

@@ -312,7 +312,8 @@ func (h *PiHarness) proc(opts RunOptions, sessionID string) (*piProc, func(), er
 
 func (h *PiHarness) startProc(bin string, opts RunOptions, sessionID string, ephemeral bool) (*piProc, error) {
 	bot := opts.Bot
-	if !opts.ProbeMode && !opts.Ephemeral && !opts.NoPool {
+	textOnly := opts.isTextOnly()
+	if !textOnly && !opts.Ephemeral && !opts.NoPool && !opts.SkipWorkspaceWrites {
 		if err := h.writePiMCPConfig(bot.Workspace, opts); err != nil {
 			return nil, err
 		}
@@ -322,6 +323,8 @@ func (h *PiHarness) startProc(bin string, opts RunOptions, sessionID string, eph
 	if opts.ProbeMode {
 		// Isolate probe turns from tools, MCP servers, and ~/.pi/agent/sessions/.
 		args = append(args, "--no-tools", "--no-mcp", "--session-dir", filepath.Join(bot.Workspace, ".pi-sessions"))
+	} else if opts.TextOnly {
+		args = append(args, "--no-tools", "--no-mcp")
 	} else {
 		args = append(args, "--approve")
 	}
@@ -333,9 +336,13 @@ func (h *PiHarness) startProc(bin string, opts RunOptions, sessionID string, eph
 	if bot.Model != "" {
 		args = append(args, "--model", bot.Model)
 	}
-	if !opts.ProbeMode && opts.PlatformInstructionsPath != "" {
-		if info, err := os.Stat(opts.PlatformInstructionsPath); err == nil && !info.IsDir() {
-			args = append(args, "--append-system-prompt", opts.PlatformInstructionsPath)
+	if !textOnly {
+		if appendPrompt := strings.TrimSpace(opts.SystemPromptAppend); appendPrompt != "" {
+			args = append(args, "--append-system-prompt", appendPrompt)
+		} else if opts.PlatformInstructionsPath != "" {
+			if info, err := os.Stat(opts.PlatformInstructionsPath); err == nil && !info.IsDir() {
+				args = append(args, "--append-system-prompt", opts.PlatformInstructionsPath)
+			}
 		}
 	}
 	cmd := exec.Command(bin, args...)
@@ -353,7 +360,7 @@ func (h *PiHarness) startProc(bin string, opts RunOptions, sessionID string, eph
 // hub API token, so it is written with 0600 permissions. Ephemeral/NoPool/Probe
 // runs never overwrite the shared workspace config.
 func (h *PiHarness) writePiMCPConfig(workspace string, opts RunOptions) error {
-	if opts.Ephemeral || opts.NoPool || opts.ProbeMode {
+	if opts.Ephemeral || opts.NoPool || opts.isTextOnly() || opts.SkipWorkspaceWrites {
 		return nil
 	}
 	return upsertMCPConfig(filepath.Join(workspace, ".pi", "mcp.json"), opts)
