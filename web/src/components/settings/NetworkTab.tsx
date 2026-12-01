@@ -7,7 +7,7 @@ import type {
   TailcatStatus,
   TailscaleStatus,
 } from '../../types';
-import { api, CLIENT_PROTOCOL } from '../../lib/api';
+import { api, APIError, CLIENT_PROTOCOL } from '../../lib/api';
 import { normalizePermissionMode } from '../../lib/composerModel';
 import { translate } from '../../lib/i18n';
 import { buildPairingLink, maskedPairingLink, stripLinkFragment } from '../../lib/pairing';
@@ -78,19 +78,42 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
 
   const loadLocalNode = useCallback(async () => {
     try {
-      const res = await fetch('/api/local-node');
-      const st = res.ok ? ((await res.json()) as LocalNodeState) : null;
+      const st = await api<LocalNodeState>('/api/local-node');
       const valid = st && st.available ? st : null;
       setLocalNode(valid);
       if (valid) setLocalNodeName(valid.name || '');
-      if (localNodeTimerRef.current) window.clearTimeout(localNodeTimerRef.current);
+      if (localNodeTimerRef.current) {
+        window.clearTimeout(localNodeTimerRef.current);
+        localNodeTimerRef.current = null;
+      }
       if (valid && valid.enabled && !valid.connected && active) {
         localNodeTimerRef.current = window.setTimeout(() => void loadLocalNode(), 1000);
       }
     } catch {
+      if (localNodeTimerRef.current) {
+        window.clearTimeout(localNodeTimerRef.current);
+        localNodeTimerRef.current = null;
+      }
       setLocalNode(null);
     }
   }, [active]);
+
+  const handleLocalNodeMutationError = useCallback(
+    (err: unknown) => {
+      if (err instanceof APIError) {
+        if (err.status === 401) return;
+        if (err.status === 403 || err.status === 404 || err.status === 405 || err.status === 501) {
+          setLocalNode(null);
+        }
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg && msg !== 'unauthorized') {
+        setRemoteErr(msg);
+        onToast(msg);
+      }
+    },
+    [onToast]
+  );
 
   const applyTailcatState = useCallback(
     (tr: TailcatStatus) => {
@@ -308,14 +331,11 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
                   const apply = async () => {
                     setRemoteErr('');
                     try {
-                      const res = await fetch('/api/local-node', {
+                      const d = await api<LocalNodeState>('/api/local-node', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ enabled: next }),
+                        body: { enabled: next },
                       });
-                      const d = (await res.json()) as LocalNodeState & { error?: string };
-                      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
-                      setLocalNode(d);
+                      setLocalNode(d && d.available ? d : null);
                       onToast(d.enabled ? t('localNodeEnabled') : t('localNodeDisabled'));
                       setTimeout(
                         () =>
@@ -325,7 +345,7 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
                         350
                       );
                     } catch (e) {
-                      setRemoteErr(e instanceof Error ? e.message : String(e));
+                      handleLocalNodeMutationError(e);
                     }
                   };
                   if (!next) {
@@ -364,17 +384,14 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
                 }
                 setRemoteErr('');
                 try {
-                  const res = await fetch('/api/local-node', {
+                  const d = await api<LocalNodeState>('/api/local-node', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name }),
+                    body: { name },
                   });
-                  const d = await res.json();
-                  if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
-                  setLocalNode(d);
+                  setLocalNode(d && d.available ? d : null);
                   onToast(t('nodeNameSaved'));
                 } catch (e) {
-                  setRemoteErr(e instanceof Error ? e.message : String(e));
+                  handleLocalNodeMutationError(e);
                 }
               }}
             >
@@ -402,16 +419,13 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
                       if (e.target.checked) cur.add(perm);
                       else cur.delete(perm);
                       try {
-                        const res = await fetch('/api/local-node', {
+                        const d = await api<LocalNodeState>('/api/local-node', {
                           method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ permissions: [...cur] }),
+                          body: { permissions: [...cur] },
                         });
-                        const d = await res.json();
-                        if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
-                        setLocalNode(d);
+                        setLocalNode(d && d.available ? d : null);
                       } catch (err) {
-                        setRemoteErr(err instanceof Error ? err.message : String(err));
+                        handleLocalNodeMutationError(err);
                       }
                     }}
                   />

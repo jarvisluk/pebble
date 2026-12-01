@@ -1,20 +1,27 @@
 package ai.pebble.android
 
 import ai.pebble.android.data.ApiClient
+import ai.pebble.android.data.CleartextHostPolicyInterceptor
 import ai.pebble.android.data.DesktopTarget
 import ai.pebble.android.data.HubException
 import ai.pebble.android.data.HubJson
 import ai.pebble.android.data.SecureStore
+import ai.pebble.android.data.SharedHttp
 import ai.pebble.android.data.asDisplayString
 import ai.pebble.android.data.asStringList
+import ai.pebble.android.data.isCleartextHostAllowed
+import ai.pebble.android.data.isCleartextUrlAllowed
 import ai.pebble.android.data.sanitizeTempFileName
 import ai.pebble.android.data.validateExternalHttpUrl
 import ai.pebble.android.ui.desktop.GridServerEvent
 import ai.pebble.android.ui.desktop.WS_GRID_FRAME_JPEG
 import ai.pebble.android.ui.desktop.buildGridSubscribePayload
+import ai.pebble.android.ui.desktop.computeH264MaxInputSize
 import ai.pebble.android.ui.desktop.parseGridBinaryFrame
 import ai.pebble.android.ui.desktop.parseGridTextMessage
 import kotlinx.serialization.json.jsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -24,6 +31,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.IOException
+import java.net.UnknownServiceException
 import java.security.KeyStoreException
 import java.security.ProviderException
 import java.security.UnrecoverableKeyException
@@ -236,5 +244,126 @@ class AndroidSecurityAndGridTest {
         assertTrue(SecureStore.isIrrecoverableCorruption(AEADBadTagException("tag mismatch")))
         assertTrue(SecureStore.isIrrecoverableCorruption(BadPaddingException("corrupt block")))
         assertTrue(SecureStore.isIrrecoverableCorruption(IllegalArgumentException("bad base64")))
+    }
+
+    @Test
+    fun cleartextHostPolicyAllowsLanTailscaleLoopbackAndRejectsPublicInternet() {
+        val allowedHosts = listOf(
+            // Loopback
+            "localhost",
+            "dev.localhost",
+            "127.0.0.1",
+            "127.0.1.1",
+            "::1",
+            "[::1]",
+            "10.0.2.2",
+            // RFC1918 private LAN
+            "10.0.0.1",
+            "10.255.255.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.0.1",
+            "192.168.1.42",
+            // Link-local
+            "169.254.0.1",
+            "169.254.169.254",
+            "fe80::1",
+            "febf::1234",
+            "fe80::1%wlan0",
+            // IPv6 ULA (including Tailscale IPv6)
+            "fc00::1",
+            "fd7a:115c:a1e0::1",
+            // Tailscale CGNAT 100.64.0.0/10
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.127.255.254",
+            // IPv4-mapped private IPv6
+            "::ffff:192.168.1.5",
+            "::ffff:100.64.0.2",
+            // mDNS .local and Tailscale MagicDNS .ts.net
+            "macbook.local",
+            "dev.office.local.",
+            "my-mac.tail12345.ts.net",
+            "node.ts.net",
+        )
+        for (host in allowedHosts) {
+            assertTrue("Expected cleartext HTTP allowed for private/local host: $host", isCleartextHostAllowed(host))
+        }
+
+        val rejectedHosts = listOf(
+            "",
+            "   ",
+            // Public IPv4 & CIDR boundaries
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "0.0.0.0",
+            "172.15.255.255",
+            "172.32.0.1",
+            "192.167.1.1",
+            "192.169.1.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "169.253.0.1",
+            "169.255.0.1",
+            // Public IPv6 & boundaries
+            "2001:4860:4860::8888",
+            "2606:4700::1111",
+            "::",
+            "fe00::1",
+            "fec0::1",
+            "fbff::1",
+            "::ffff:8.8.8.8",
+            // Public domains & suffix spoofs
+            "example.com",
+            "hub.example.com",
+            "localhost.evil.com",
+            "evil.local.example.com",
+            "evil.ts.net.attacker.com",
+            "evilts.net",
+            "local",
+            ".local",
+            "ts.net",
+            ".ts.net",
+            "foo..local",
+            "intranet",
+        )
+        for (host in rejectedHosts) {
+            assertFalse("Expected cleartext HTTP rejected for public/invalid host: $host", isCleartextHostAllowed(host))
+        }
+
+        // HTTPS is always permitted for public internet hosts
+        assertTrue(isCleartextUrlAllowed("https://hub.example.com/api/bots".toHttpUrl()))
+        assertTrue(isCleartextUrlAllowed("https://8.8.8.8:8443/api/bots".toHttpUrl()))
+        // Direct LAN & Tailscale HTTP URLs are permitted
+        assertTrue(isCleartextUrlAllowed("http://192.168.1.50:3789/api/bots".toHttpUrl()))
+        assertTrue(isCleartextUrlAllowed("http://100.88.1.2:3789/api/bots".toHttpUrl()))
+        assertTrue(isCleartextUrlAllowed("http://studio.tail1234.ts.net:3789/api/bots".toHttpUrl()))
+        // Public cleartext HTTP URLs are rejected
+        assertFalse(isCleartextUrlAllowed("http://hub.example.com:3789/api/bots".toHttpUrl()))
+        assertFalse(isCleartextUrlAllowed("http://8.8.8.8:3789/api/bots".toHttpUrl()))
+
+        // Every SharedHttp client (REST, long REST, SSE, WS) must enforce the interceptor on both chains
+        for (client in listOf(SharedHttp.apiClient, SharedHttp.longApiClient, SharedHttp.sseClient, SharedHttp.wsClient)) {
+            assertTrue(client.interceptors.contains(CleartextHostPolicyInterceptor))
+            assertTrue(client.networkInterceptors.contains(CleartextHostPolicyInterceptor))
+            val req = Request.Builder().url("http://public.example.com:3789/api/bots").build()
+            try {
+                client.newCall(req).execute().close()
+                fail("Expected UnknownServiceException for public cleartext HTTP")
+            } catch (_: UnknownServiceException) {
+                // expected immediately from CleartextHostPolicyInterceptor
+            }
+        }
+    }
+
+    @Test
+    fun computeH264MaxInputSizeScalesForHighResAndLargeKeyframes() {
+        assertEquals(1024 * 1024, computeH264MaxInputSize(1280, 720, 64 * 1024))
+        assertEquals(1920 * 1080, computeH264MaxInputSize(1920, 1080, 200 * 1024))
+        assertEquals(3840 * 2160, computeH264MaxInputSize(3840, 2160, 500 * 1024))
+        // Large keyframe exceeding w*h scales to 2x packetSize (capped at 16 MiB)
+        assertEquals(4 * 1024 * 1024, computeH264MaxInputSize(1280, 720, 2 * 1024 * 1024))
+        assertEquals(16 * 1024 * 1024, computeH264MaxInputSize(7680, 4320, 12 * 1024 * 1024))
     }
 }

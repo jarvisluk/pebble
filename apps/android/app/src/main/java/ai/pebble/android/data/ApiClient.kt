@@ -15,11 +15,13 @@ import kotlinx.serialization.json.jsonObject
 import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okio.BufferedSource
 import java.io.IOException
 import java.net.ConnectException
@@ -27,6 +29,7 @@ import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.net.UnknownServiceException
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
@@ -129,8 +132,164 @@ fun buildPairingLink(baseLink: String, token: String): String? {
     return "$base#token=${encodeURIComponent(tok)}"
 }
 
+private fun isValidDnsLabel(label: String): Boolean {
+    if (label.isEmpty() || label.length > 63) return false
+    if (label.first() == '-' || label.last() == '-') return false
+    return label.all { ch -> ch in 'a'..'z' || ch in '0'..'9' || ch == '-' }
+}
+
+private fun hasAllowedDomainSuffix(host: String, suffixLabels: List<String>): Boolean {
+    val labels = host.split('.')
+    if (labels.size <= suffixLabels.size) return false
+    val suffixStart = labels.size - suffixLabels.size
+    for (i in suffixLabels.indices) {
+        if (labels[suffixStart + i] != suffixLabels[i]) return false
+    }
+    return labels.all(::isValidDnsLabel)
+}
+
+private fun parseIpv4Octets(host: String): IntArray? {
+    val parts = host.split('.')
+    if (parts.size != 4) return null
+    val out = IntArray(4)
+    for (i in 0..3) {
+        val seg = parts[i]
+        if (seg.isEmpty() || seg.length > 3) return null
+        if (seg.length > 1 && seg[0] == '0') return null
+        if (!seg.all { it in '0'..'9' }) return null
+        val v = seg.toIntOrNull() ?: return null
+        if (v !in 0..255) return null
+        out[i] = v
+    }
+    return out
+}
+
+private fun isAllowedCleartextIpv4(b0: Int, b1: Int): Boolean =
+    b0 == 127 || // loopback 127.0.0.0/8 (includes 127.0.0.1)
+        b0 == 10 || // RFC1918 10.0.0.0/8 (includes emulator host 10.0.2.2)
+        (b0 == 172 && b1 in 16..31) || // RFC1918 172.16.0.0/12
+        (b0 == 192 && b1 == 168) || // RFC1918 192.168.0.0/16
+        (b0 == 169 && b1 == 254) || // link-local 169.254.0.0/16
+        (b0 == 100 && b1 in 64..127) // Tailscale CGNAT 100.64.0.0/10
+
+private fun parseIpv6Bytes(raw: String): ByteArray? {
+    if (!raw.contains(':')) return null
+    val doubleColonIdx = raw.indexOf("::")
+    if (doubleColonIdx >= 0 && raw.indexOf("::", doubleColonIdx + 2) >= 0) return null
+
+    fun parseGroups(segment: String): List<Int>? {
+        if (segment.isEmpty()) return emptyList()
+        val parts = segment.split(':')
+        val groups = ArrayList<Int>(parts.size + 1)
+        for (i in parts.indices) {
+            val part = parts[i]
+            if (part.contains('.')) {
+                if (i != parts.lastIndex) return null
+                val v4 = parseIpv4Octets(part) ?: return null
+                groups.add((v4[0] shl 8) or v4[1])
+                groups.add((v4[2] shl 8) or v4[3])
+            } else {
+                if (part.isEmpty() || part.length > 4) return null
+                val value = part.toIntOrNull(16) ?: return null
+                if (value !in 0..0xFFFF) return null
+                groups.add(value)
+            }
+        }
+        return groups
+    }
+
+    val fullGroups: List<Int> = if (doubleColonIdx >= 0) {
+        val left = parseGroups(raw.substring(0, doubleColonIdx)) ?: return null
+        val right = parseGroups(raw.substring(doubleColonIdx + 2)) ?: return null
+        val missing = 8 - (left.size + right.size)
+        if (missing <= 0) return null
+        ArrayList<Int>(8).apply {
+            addAll(left)
+            repeat(missing) { add(0) }
+            addAll(right)
+        }
+    } else {
+        val all = parseGroups(raw) ?: return null
+        if (all.size != 8) return null
+        all
+    }
+
+    val out = ByteArray(16)
+    for (i in 0..7) {
+        val g = fullGroups[i]
+        out[i * 2] = ((g ushr 8) and 0xFF).toByte()
+        out[i * 2 + 1] = (g and 0xFF).toByte()
+    }
+    return out
+}
+
+internal fun isCleartextHostAllowed(rawHost: String): Boolean {
+    var host = rawHost.trim().lowercase()
+    if (host.isEmpty()) return false
+    if (host.startsWith("[") && host.endsWith("]")) {
+        host = host.substring(1, host.length - 1)
+    }
+    if (host.contains(':') && host.contains('%')) {
+        host = host.substringBefore('%')
+    }
+    if (!host.contains(':') && host.endsWith('.') && !host.endsWith("..")) {
+        host = host.dropLast(1)
+    }
+    if (host.isEmpty()) return false
+
+    if (host == "localhost" || hasAllowedDomainSuffix(host, listOf("localhost"))) return true
+    if (hasAllowedDomainSuffix(host, listOf("local"))) return true
+    if (hasAllowedDomainSuffix(host, listOf("ts", "net"))) return true
+
+    parseIpv4Octets(host)?.let { v4 ->
+        return isAllowedCleartextIpv4(v4[0], v4[1])
+    }
+
+    if (host.contains(':')) {
+        val v6 = parseIpv6Bytes(host) ?: return false
+        val b0 = v6[0].toInt() and 0xFF
+        val b1 = v6[1].toInt() and 0xFF
+        // Loopback ::1
+        val isLoopback = (0..14).all { v6[it] == 0.toByte() } && v6[15] == 1.toByte()
+        if (isLoopback) return true
+        // Link-local fe80::/10
+        if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+        // ULA fc00::/7 (includes Tailscale IPv6 fd7a:115c:a1e0::/48)
+        if ((b0 and 0xFE) == 0xFC) return true
+        // IPv4-mapped IPv6 ::ffff:0:0/96
+        val isV4Mapped = (0..9).all { v6[it] == 0.toByte() } &&
+            v6[10] == 0xFF.toByte() &&
+            v6[11] == 0xFF.toByte()
+        if (isV4Mapped) {
+            return isAllowedCleartextIpv4(v6[12].toInt() and 0xFF, v6[13].toInt() and 0xFF)
+        }
+        return false
+    }
+
+    return false
+}
+
+internal fun isCleartextUrlAllowed(url: HttpUrl): Boolean =
+    url.isHttps || isCleartextHostAllowed(url.host)
+
+internal object CleartextHostPolicyInterceptor : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val req = chain.request()
+        if (!isCleartextUrlAllowed(req.url)) {
+            throw UnknownServiceException(
+                "CLEARTEXT communication to ${req.url.host} not permitted by network security policy",
+            )
+        }
+        return chain.proceed(req)
+    }
+}
+
 object SharedHttp {
-    val apiClient: OkHttpClient = OkHttpClient.Builder()
+    private fun baseBuilder(): OkHttpClient.Builder = OkHttpClient.Builder()
+        .addInterceptor(CleartextHostPolicyInterceptor)
+        .addNetworkInterceptor(CleartextHostPolicyInterceptor)
+
+    val apiClient: OkHttpClient = baseBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(45, TimeUnit.SECONDS)
@@ -140,13 +299,13 @@ object SharedHttp {
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    val sseClient: OkHttpClient = OkHttpClient.Builder()
+    val sseClient: OkHttpClient = baseBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(75, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    val wsClient: OkHttpClient = OkHttpClient.Builder()
+    val wsClient: OkHttpClient = baseBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(15, TimeUnit.SECONDS)

@@ -212,6 +212,7 @@ struct StageDesktopCanvas: View {
                 stageBg
                 HubDesktopStageSurface(
                     controller: streamCtrl,
+                    isActive: isActive,
                     isFramePolling: streamMode == .framePolling,
                     fallbackImage: fallbackImage,
                     boxSize: geo.size,
@@ -298,6 +299,7 @@ struct StageDesktopCanvas: View {
     }
 
     func send(_ body: [String: Any]) {
+        guard isActive else { return }
         if streamCtrl.connected {
             streamCtrl.sendInput(body)
             return

@@ -81,7 +81,27 @@ struct H264DisplayView: UIViewRepresentable {
 final class SampleBufferCanvasNSView: NSView {
     let displayLayer = AVSampleBufferDisplayLayer()
     var mapPoint: ((CGPoint, CGSize) -> CGPoint?)?
-    var onInput: (([String: Any]) -> Void)?
+    var onInput: (([String: Any]) -> Void)? {
+        didSet { syncTrackingArea() }
+    }
+    var isInputActive: Bool = true {
+        didSet {
+            guard oldValue != isInputActive else { return }
+            if !isInputActive, window?.firstResponder === self {
+                window?.makeFirstResponder(nil)
+            }
+            syncTrackingArea()
+        }
+    }
+    override var isHidden: Bool {
+        didSet {
+            guard oldValue != isHidden else { return }
+            if isHidden, window?.firstResponder === self {
+                window?.makeFirstResponder(nil)
+            }
+            syncTrackingArea()
+        }
+    }
     private var trackingAreaRef: NSTrackingArea?
     private var lastMoveSent = Date.distantPast
     var cornerRadius: CGFloat = 0 {
@@ -114,7 +134,7 @@ final class SampleBufferCanvasNSView: NSView {
     }
 
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { isInputActive && !isHidden && onInput != nil }
 
     override func layout() {
         super.layout()
@@ -124,9 +144,12 @@ final class SampleBufferCanvasNSView: NSView {
         CATransaction.commit()
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingAreaRef { removeTrackingArea(trackingAreaRef) }
+    private func syncTrackingArea() {
+        if let trackingAreaRef {
+            removeTrackingArea(trackingAreaRef)
+            self.trackingAreaRef = nil
+        }
+        guard isInputActive, !isHidden, onInput != nil else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.activeInKeyWindow, .mouseMoved, .inVisibleRect],
@@ -137,46 +160,58 @@ final class SampleBufferCanvasNSView: NSView {
         trackingAreaRef = area
     }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        syncTrackingArea()
+    }
+
     private func mapped(_ event: NSEvent) -> CGPoint? {
         let pt = convert(event.locationInWindow, from: nil)
         return mapPoint?(pt, bounds.size)
     }
 
     override func mouseMoved(with event: NSEvent) {
+        guard isInputActive, !isHidden else { return }
         guard Date().timeIntervalSince(lastMoveSent) >= 0.016, let pt = mapped(event) else { return }
         lastMoveSent = Date()
         onInput?(["kind": "move", "x": pt.x, "y": pt.y])
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isInputActive, !isHidden else { return }
         window?.makeFirstResponder(self)
         guard let pt = mapped(event) else { return }
         onInput?(["kind": "down", "x": pt.x, "y": pt.y, "button": "left"])
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard isInputActive, !isHidden else { return }
         guard Date().timeIntervalSince(lastMoveSent) >= 0.016, let pt = mapped(event) else { return }
         lastMoveSent = Date()
         onInput?(["kind": "move", "x": pt.x, "y": pt.y])
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard isInputActive, !isHidden else { return }
         guard let pt = mapped(event) else { return }
         onInput?(["kind": "up", "x": pt.x, "y": pt.y, "button": "left"])
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard isInputActive, !isHidden else { return }
         window?.makeFirstResponder(self)
         guard let pt = mapped(event) else { return }
         onInput?(["kind": "down", "x": pt.x, "y": pt.y, "button": "right"])
     }
 
     override func rightMouseUp(with event: NSEvent) {
+        guard isInputActive, !isHidden else { return }
         guard let pt = mapped(event) else { return }
         onInput?(["kind": "up", "x": pt.x, "y": pt.y, "button": "right"])
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard isInputActive, !isHidden else { return }
         let dy = Int(event.scrollingDeltaY.rounded())
         let dx = Int(event.scrollingDeltaX.rounded())
         guard dy != 0 || dx != 0 else { return }
@@ -184,6 +219,7 @@ final class SampleBufferCanvasNSView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        guard isInputActive, !isHidden else { return }
         let keyName: String? = switch event.keyCode {
         case 36, 76: "Return"
         case 51, 117: "Backspace"
@@ -209,6 +245,7 @@ struct H264DisplayView: NSViewRepresentable {
     let controller: H264StreamController
     var owner: DesktopStreamOwner = .stage
     var cornerRadius: CGFloat = 0
+    var isActive: Bool = true
     var mapPoint: ((CGPoint, CGSize) -> CGPoint?)? = nil
     var onInput: (([String: Any]) -> Void)? = nil
 
@@ -224,6 +261,8 @@ struct H264DisplayView: NSViewRepresentable {
         v.cornerRadius = cornerRadius
         v.mapPoint = mapPoint
         v.onInput = onInput
+        v.isHidden = !isActive
+        v.isInputActive = isActive && (onInput != nil)
         context.coordinator.controller = controller
         context.coordinator.owner = owner
         controller.attach(layer: v.displayLayer, owner: owner)
@@ -234,12 +273,15 @@ struct H264DisplayView: NSViewRepresentable {
         nsView.cornerRadius = cornerRadius
         nsView.mapPoint = mapPoint
         nsView.onInput = onInput
+        nsView.isHidden = !isActive
+        nsView.isInputActive = isActive && (onInput != nil)
         context.coordinator.controller = controller
         context.coordinator.owner = owner
         controller.attach(layer: nsView.displayLayer, owner: owner)
     }
 
     static func dismantleNSView(_ nsView: SampleBufferCanvasNSView, coordinator: Coordinator) {
+        nsView.isInputActive = false
         coordinator.controller?.detach(layer: nsView.displayLayer, owner: coordinator.owner)
     }
 
@@ -1013,6 +1055,7 @@ private func parseAnnexBNALURanges(_ data: Data) -> [Range<Data.Index>] {
 
 struct HubDesktopStageSurface: View {
     let controller: H264StreamController
+    var isActive: Bool = true
     let isFramePolling: Bool
     let fallbackImage: PlatformImage?
     let boxSize: CGSize
@@ -1028,6 +1071,7 @@ struct HubDesktopStageSurface: View {
             #if os(macOS)
             H264DisplayView(
                 controller: controller,
+                isActive: isActive,
                 mapPoint: mapPoint,
                 onInput: onInput
             )

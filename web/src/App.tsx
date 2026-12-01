@@ -1370,6 +1370,7 @@ export default function App() {
         setCollabPeerId={setCollabPeerId}
         setCreateOpen={setCreateOpen}
         onLoginSuccess={async () => {
+          loginOpenRef.current = false;
           setLoginPendingBots(true);
           setLoginOpen(false);
           setUnsupportedCaps(new Set());
@@ -1377,6 +1378,8 @@ export default function App() {
           connectEvents();
           try {
             await loadBots();
+          } catch {
+            // Keep remaining post-login refreshes running even if initial loadBots fails.
           } finally {
             setLoginPendingBots(false);
           }
@@ -1385,6 +1388,7 @@ export default function App() {
           void refreshActiveDesktopTarget();
           void refreshApprovals();
           void refreshQuestions();
+          void refreshUpdateStatus();
           loadSettings()
             .then((s) => maybeAutoOpenUnbox(s))
             .catch(() => {});

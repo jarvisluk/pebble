@@ -20,7 +20,13 @@ import {
   sendToTask,
 } from '../../lib/api';
 import { normalizePermissionMode } from '../../lib/composerModel';
-import { MAX_TASK_CHUNK_CHARS, mergeTaskEventsBySeq } from '../../lib/hubSync';
+import {
+  extractBoundedChunkDelta,
+  extractPersistedTurnChunks,
+  MAX_TASK_CHUNK_CHARS,
+  mergeTaskEventsBySeq,
+  reconcileLiveTailWithPersisted,
+} from '../../lib/hubSync';
 import { translate } from '../../lib/i18n';
 import { renderMarkdownHtml } from '../../lib/markdown';
 import { botColor, contrastText, formatClockTime, formatDurationMs } from '../../lib/theme';
@@ -99,6 +105,10 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   const lastSeqRef = useRef(0);
   const prevGlobalChunkRef = useRef('');
   const diffSeqRef = useRef(0);
+  const initialLoadedRef = useRef(false);
+  const pendingIncrementalRef = useRef(false);
+  const initialRefreshSeqRef = useRef(0);
+  const [initialLoadEpoch, setInitialLoadEpoch] = useState(0);
 
   const active = Boolean(task && isTaskActive(task.status));
   const hasWorktreeInfo = Boolean(
@@ -132,6 +142,9 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   useEffect(() => {
     diffSeqRef.current += 1;
     setDiffLoading(false);
+    initialLoadedRef.current = false;
+    pendingIncrementalRef.current = false;
+    initialRefreshSeqRef.current = taskRefreshSeq;
     if (!taskId) {
       setEvents([]);
       setLiveTail('');
@@ -164,9 +177,18 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
       }),
       fetchTaskEvents(taskId, { limit: 500 }).then((evs) => {
         if (cancelled) return;
-        setEvents(evs);
+        setEvents((prev) => mergeTaskEventsBySeq(prev, evs));
         const maxSeq = evs.reduce((acc, ev) => Math.max(acc, ev.seq), 0);
-        lastSeqRef.current = maxSeq;
+        lastSeqRef.current = Math.max(lastSeqRef.current, maxSeq);
+        const persistedChunks = extractPersistedTurnChunks(evs);
+        if (persistedChunks) {
+          setLiveTail((prev) => reconcileLiveTailWithPersisted(prev, persistedChunks, false));
+        }
+        initialLoadedRef.current = true;
+        if (pendingIncrementalRef.current) {
+          pendingIncrementalRef.current = false;
+          setInitialLoadEpoch((n) => n + 1);
+        }
       }),
     ])
       .then(([fresh]) => {
@@ -179,8 +201,11 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
         }
       })
       .catch((e) => {
-        if (!cancelled && e instanceof Error && e.message !== 'unauthorized') {
-          setErr(e.message);
+        if (!cancelled) {
+          initialLoadedRef.current = true;
+          if (e instanceof Error && e.message !== 'unauthorized') {
+            setErr(e.message);
+          }
         }
       })
       .finally(() => {
@@ -195,31 +220,42 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
 
   useEffect(() => {
     if (!taskId || taskRefreshSeq <= 0) return;
+    if (!initialLoadedRef.current) {
+      if (taskRefreshSeq > initialRefreshSeqRef.current) {
+        pendingIncrementalRef.current = true;
+      }
+      return;
+    }
+    if (taskRefreshSeq <= initialRefreshSeqRef.current) return;
     let cancelled = false;
     fetchTaskEvents(taskId, { afterSeq: lastSeqRef.current, limit: 500 })
       .then((more) => {
         if (cancelled || more.length === 0) return;
         setEvents((prev) => mergeTaskEventsBySeq(prev, more));
         const maxSeq = more.reduce((acc, ev) => Math.max(acc, ev.seq), lastSeqRef.current);
-        lastSeqRef.current = maxSeq;
-        if (
-          more.some(
-            (ev) =>
-              ev.eventType === 'message' ||
-              (ev.eventType === 'status' &&
-                typeof ev.payload === 'object' &&
-                ev.payload !== null &&
-                (ev.payload as Record<string, unknown>).status === 'completed')
-          )
-        ) {
+        lastSeqRef.current = Math.max(lastSeqRef.current, maxSeq);
+        const hasMessageOrCompleted = more.some(
+          (ev) =>
+            ev.eventType === 'message' ||
+            (ev.eventType === 'status' &&
+              typeof ev.payload === 'object' &&
+              ev.payload !== null &&
+              (ev.payload as Record<string, unknown>).status === 'completed')
+        );
+        if (hasMessageOrCompleted) {
           setLiveTail('');
+          return;
+        }
+        const fetchedChunks = extractPersistedTurnChunks(more);
+        if (fetchedChunks) {
+          setLiveTail((prev) => reconcileLiveTailWithPersisted(prev, fetchedChunks, true));
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [taskId, taskRefreshSeq]);
+  }, [taskId, taskRefreshSeq, initialLoadEpoch]);
 
   useEffect(() => {
     if (hasWorktreeInfo && !active) {
@@ -232,16 +268,16 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
     const prevChunk = prevGlobalChunkRef.current;
     if (liveChunk === prevChunk) return;
     prevGlobalChunkRef.current = liveChunk;
-    if (prevChunk && liveChunk.startsWith(prevChunk)) {
-      const delta = liveChunk.slice(prevChunk.length);
+    const { delta, reset } = extractBoundedChunkDelta(prevChunk, liveChunk);
+    if (reset) {
+      setLiveTail(delta);
+    } else if (delta) {
       setLiveTail((prev) => {
         const next = prev + delta;
         return next.length > MAX_TASK_CHUNK_CHARS
           ? next.slice(next.length - MAX_TASK_CHUNK_CHARS)
           : next;
       });
-    } else {
-      setLiveTail(liveChunk);
     }
   }, [taskId, liveChunk]);
 
@@ -252,30 +288,7 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
       } as React.CSSProperties)
     : undefined;
 
-  const persistedTurnChunks = useMemo(() => {
-    let lastAssistantIdx = -1;
-    for (let i = events.length - 1; i >= 0; i--) {
-      const ev = events[i];
-      if (
-        ev.eventType === 'message' &&
-        typeof ev.payload === 'object' &&
-        ev.payload !== null &&
-        (ev.payload as Record<string, unknown>).role === 'assistant'
-      ) {
-        lastAssistantIdx = i;
-        break;
-      }
-    }
-    let text = '';
-    for (let i = lastAssistantIdx + 1; i < events.length; i++) {
-      const ev = events[i];
-      if (ev.eventType === 'chunk' && typeof ev.payload === 'object' && ev.payload !== null) {
-        const c = (ev.payload as Record<string, unknown>).chunk;
-        if (typeof c === 'string') text += c;
-      }
-    }
-    return text;
-  }, [events]);
+  const persistedTurnChunks = useMemo(() => extractPersistedTurnChunks(events), [events]);
 
   const outputText = useMemo(() => {
     if (!task) return '';

@@ -13,6 +13,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
 import androidx.core.view.WindowCompat
 import ai.pebble.android.data.PebbleStore
+import ai.pebble.android.data.SharedHttp
 import ai.pebble.android.data.openExternalHttpUrl
 import ai.pebble.android.i18n.L
 import ai.pebble.android.ui.nav.DeepLinkAction
@@ -21,10 +22,21 @@ import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.nav.RootScaffold
 import ai.pebble.android.ui.nav.dispatchConnectedDeepLink
 import ai.pebble.android.ui.theme.PebbleTheme
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import java.lang.ref.WeakReference
 
-class PebbleApplication : Application() {
+class PebbleApplication : Application(), SingletonImageLoader.Factory {
     val store: PebbleStore by lazy { PebbleStore(this) }
+
+    override fun newImageLoader(context: PlatformContext): ImageLoader =
+        ImageLoader.Builder(context)
+            .components {
+                add(OkHttpNetworkFetcherFactory(callFactory = { SharedHttp.apiClient }))
+            }
+            .build()
 }
 
 class MainActivity : ComponentActivity() {

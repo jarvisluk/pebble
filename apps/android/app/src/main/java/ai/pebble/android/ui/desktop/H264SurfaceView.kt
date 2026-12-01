@@ -646,6 +646,7 @@ internal class H264NativeSurfaceView(
     private var configuredPps: ByteArray? = null
     private var configuredW = 0
     private var configuredH = 0
+    private var configuredMaxInputSize = 0
     @Volatile
     private var needKeyframe = true
     @Volatile
@@ -716,19 +717,26 @@ internal class H264NativeSurfaceView(
         }
     }
 
+    private fun resetDecoderLocked() {
+        runCatching { codec?.stop() }
+        runCatching { codec?.release() }
+        codec = null
+        vps = null
+        sps = null
+        pps = null
+        configuredVps = null
+        configuredSps = null
+        configuredPps = null
+        configuredCodec = ""
+        configuredW = 0
+        configuredH = 0
+        configuredMaxInputSize = 0
+        needKeyframe = true
+    }
+
     fun resetDecoder() {
         synchronized(codecLock) {
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }
-            codec = null
-            vps = null
-            sps = null
-            pps = null
-            configuredVps = null
-            configuredSps = null
-            configuredPps = null
-            configuredCodec = ""
-            needKeyframe = true
+            resetDecoderLocked()
         }
     }
 
@@ -748,17 +756,7 @@ internal class H264NativeSurfaceView(
     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
         hub.detachView(owner, this)
         synchronized(codecLock) {
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }
-            codec = null
-            vps = null
-            sps = null
-            pps = null
-            configuredVps = null
-            configuredSps = null
-            configuredPps = null
-            configuredCodec = ""
-            needKeyframe = true
+            resetDecoderLocked()
             surface?.release()
             surface = null
         }
@@ -806,11 +804,13 @@ internal class H264NativeSurfaceView(
         }
 
         val targetCodec = if (isHevc) "hevc" else "h264"
-        synchronized(codecLock) {
+        var shouldRequestKeyframe = false
+        val produced = synchronized(codecLock) {
+            if (trackFrame && needKeyframe && !isKey) return@synchronized false
             if (pktVps != null) vps = pktVps
             if (pktSps != null) sps = pktSps
             if (pktPps != null) pps = pktPps
-            val surf = surface ?: return false
+            val surf = surface ?: return@synchronized false
             val w = if (videoW > 0) videoW else 1280
             val h = if (videoH > 0) videoH else 720
             val curVps = vps
@@ -820,6 +820,7 @@ internal class H264NativeSurfaceView(
                 configuredCodec != targetCodec ||
                     configuredW != w ||
                     configuredH != h ||
+                    data.size > configuredMaxInputSize ||
                     !curSps.contentEquals(configuredSps) ||
                     !curPps.contentEquals(configuredPps) ||
                     (isHevc && !curVps.contentEquals(configuredVps))
@@ -830,12 +831,15 @@ internal class H264NativeSurfaceView(
                 codec = null
             }
             if (codec == null) {
-                val initSps = curSps ?: return false
-                val initPps = curPps ?: return false
-                val initVps = if (isHevc) (curVps ?: return false) else null
+                val initSps = curSps ?: return@synchronized false
+                val initPps = curPps ?: return@synchronized false
+                val initVps = if (isHevc) (curVps ?: return@synchronized false) else null
+                var createdCodec: MediaCodec? = null
                 try {
                     val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
                     val format = MediaFormat.createVideoFormat(mime, w, h)
+                    val maxInputSize = computeH264MaxInputSize(w, h, data.size)
+                    format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
                     if (isHevc && initVps != null) {
                         val sc = byteArrayOf(0, 0, 0, 1)
                         format.setByteBuffer("csd-0", ByteBuffer.wrap(sc + initVps + sc + initSps + sc + initPps))
@@ -847,50 +851,91 @@ internal class H264NativeSurfaceView(
                         format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
                     val mc = MediaCodec.createDecoderByType(mime)
+                    createdCodec = mc
                     mc.configure(format, surf, null, 0)
                     mc.start()
                     codec = mc
+                    createdCodec = null
                     configuredCodec = targetCodec
                     configuredVps = initVps?.copyOf()
                     configuredSps = initSps.copyOf()
                     configuredPps = initPps.copyOf()
                     configuredW = w
                     configuredH = h
+                    configuredMaxInputSize = maxInputSize
                 } catch (e: Exception) {
+                    runCatching { createdCodec?.release() }
                     mainHandler.post { onStreamError?.invoke("", e.message ?: "codec error") }
-                    return false
+                    return@synchronized false
                 }
             }
 
-            val mc = codec ?: return false
-            var produced = false
+            val mc = codec ?: return@synchronized false
+            var decodedAny = false
             try {
                 val inIdx = mc.dequeueInputBuffer(10_000)
                 if (inIdx >= 0) {
                     val buf = mc.getInputBuffer(inIdx)
-                    buf?.clear()
-                    buf?.put(data)
+                    if (buf == null || data.size > buf.capacity()) {
+                        resetDecoderLocked()
+                        shouldRequestKeyframe = true
+                        return@synchronized false
+                    }
+                    buf.clear()
+                    buf.put(data)
                     ptsUs += 1_000_000L / maxOf(1, streamFps)
                     val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                     mc.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
+                    if (isKey) {
+                        needKeyframe = false
+                    }
                 }
 
                 val info = MediaCodec.BufferInfo()
-                var outIdx = mc.dequeueOutputBuffer(info, 0)
-                while (outIdx >= 0) {
-                    mc.releaseOutputBuffer(outIdx, true)
-                    produced = true
-                    if (trackFrame && needKeyframe) {
-                        needKeyframe = false
+                var timeoutUs = if (isKey || !trackFrame) 10_000L else 0L
+                var drainSteps = 0
+                while (drainSteps < 16) {
+                    drainSteps += 1
+                    val outIdx = mc.dequeueOutputBuffer(info, timeoutUs)
+                    @Suppress("DEPRECATION")
+                    when {
+                        outIdx >= 0 -> {
+                            mc.releaseOutputBuffer(outIdx, true)
+                            decodedAny = true
+                            timeoutUs = 0L
+                        }
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ||
+                            outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
+                            // First keyframe commonly reports INFO_OUTPUT_FORMAT_CHANGED before
+                            // producing a frame; loop past it to drain the rendered buffer.
+                            continue
+                        }
+                        else -> break
                     }
-                    outIdx = mc.dequeueOutputBuffer(info, 0)
                 }
             } catch (_: Exception) {
-                hub.requestKeyframe()
+                resetDecoderLocked()
+                shouldRequestKeyframe = true
+                return@synchronized false
             }
-            return produced
+            decodedAny
         }
+        if (shouldRequestKeyframe) {
+            hub.requestKeyframe()
+        }
+        return produced
     }
+}
+
+internal fun computeH264MaxInputSize(width: Int, height: Int, packetSize: Int): Int {
+    val safeW = maxOf(width, 1).toLong()
+    val safeH = maxOf(height, 1).toLong()
+    val pixelEstimate = safeW * safeH
+    val packetEstimate = maxOf(packetSize, 0).toLong() * 2L
+    val floorBytes = 1024L * 1024L
+    val capBytes = 16L * 1024L * 1024L
+    val requested = maxOf(pixelEstimate, packetEstimate, floorBytes)
+    return minOf(maxOf(requested, packetSize.toLong()), capBytes).toInt()
 }
 
 private fun splitAnnexBNalus(data: ByteArray): List<ByteArray> {

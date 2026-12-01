@@ -101,6 +101,103 @@ func validatedExternalWebURL(_ raw: String?) -> URL? {
     return url
 }
 
+struct ResolvedAPIRequestTarget: Equatable, Sendable {
+    let url: URL
+    let attachAuth: Bool
+}
+
+enum APIRequestTargetError: Error, Equatable, Sendable {
+    case invalidAddress
+    case crossOriginRejected
+}
+
+private func effectiveHTTPPort(scheme: String, port: Int?) -> Int? {
+    if let port {
+        return (1...65535).contains(port) ? port : nil
+    }
+    switch scheme.lowercased() {
+    case "http": return 80
+    case "https": return 443
+    default: return nil
+    }
+}
+
+private func isSameHTTPOrigin(_ a: URLComponents, _ b: URLComponents) -> Bool {
+    guard let sA = a.scheme?.lowercased(), (sA == "http" || sA == "https"),
+          let sB = b.scheme?.lowercased(), sA == sB,
+          let hA = a.host?.lowercased(), !hA.isEmpty,
+          let hB = b.host?.lowercased(), hA == hB,
+          a.user == nil, a.password == nil,
+          b.user == nil, b.password == nil,
+          let pA = effectiveHTTPPort(scheme: sA, port: a.port),
+          let pB = effectiveHTTPPort(scheme: sB, port: b.port),
+          pA == pB else {
+        return false
+    }
+    return true
+}
+
+/// Resolves an API request path against `base` while preventing authority/userinfo
+/// injection (`@attacker.example/x`, `.attacker.example/x`, `//attacker.example/x`)
+/// and enforcing identical scheme/host/effective-port with empty userinfo before
+/// attaching `Authorization: Bearer`.
+func resolveAPIRequestTarget(
+    base: String,
+    path: String,
+    requireSameOrigin: Bool = false
+) -> Result<ResolvedAPIRequestTarget, APIRequestTargetError> {
+    var trimmedBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
+    while trimmedBase.hasSuffix("/") { trimmedBase.removeLast() }
+    guard !trimmedBase.isEmpty,
+          trimmedBase.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+          let baseComps = URLComponents(string: trimmedBase),
+          let baseScheme = baseComps.scheme?.lowercased(),
+          (baseScheme == "http" || baseScheme == "https"),
+          let baseHost = baseComps.host, !baseHost.isEmpty,
+          baseComps.user == nil, baseComps.password == nil else {
+        return .failure(.invalidAddress)
+    }
+
+    let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedPath.isEmpty,
+          trimmedPath.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+        return .failure(.invalidAddress)
+    }
+
+    let lower = trimmedPath.lowercased()
+    if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+        guard let targetComps = URLComponents(string: trimmedPath),
+              let targetScheme = targetComps.scheme?.lowercased(),
+              (targetScheme == "http" || targetScheme == "https"),
+              let targetHost = targetComps.host, !targetHost.isEmpty,
+              let targetURL = targetComps.url else {
+            return .failure(.invalidAddress)
+        }
+        let sameOrigin = isSameHTTPOrigin(baseComps, targetComps)
+        if requireSameOrigin && !sameOrigin {
+            return .failure(.crossOriginRejected)
+        }
+        return .success(ResolvedAPIRequestTarget(url: targetURL, attachAuth: sameOrigin))
+    }
+
+    guard trimmedPath.hasPrefix("/"),
+          !trimmedPath.hasPrefix("//"),
+          !trimmedPath.hasPrefix("/\\"),
+          !trimmedPath.contains("://") else {
+        return .failure(.invalidAddress)
+    }
+
+    let full = trimmedBase + trimmedPath
+    guard let targetComps = URLComponents(string: full),
+          let targetURL = targetComps.url else {
+        return .failure(.invalidAddress)
+    }
+    guard isSameHTTPOrigin(baseComps, targetComps) else {
+        return .failure(.crossOriginRejected)
+    }
+    return .success(ResolvedAPIRequestTarget(url: targetURL, attachAuth: true))
+}
+
 func sanitizeTempFileName(_ raw: String, fallback: String = "file") -> String {
     func cleanSingleComponent(_ input: String) -> String {
         let stripped = input

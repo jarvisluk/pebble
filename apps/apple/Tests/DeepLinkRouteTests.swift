@@ -421,6 +421,82 @@ enum DeepLinkRouteTests {
         expectEqual(sanitizeTempFileName(".gitignore"), ".gitignore", "allow leading-dot regular file")
         expectEqual(sanitizeTempFileName("summary_2026.png"), "summary_2026.png", "preserve normal filename")
 
+        // MARK: - APIClient Same-Origin Guard (R-6) Tests
+
+        let apiBase = "https://hub.example:8443"
+        expectEqual(
+            resolveAPIRequestTarget(base: apiBase, path: "/api/media/m1", requireSameOrigin: true),
+            .success(ResolvedAPIRequestTarget(url: URL(string: "https://hub.example:8443/api/media/m1")!, attachAuth: true)),
+            "same-origin relative path attaches auth"
+        )
+        expectEqual(
+            resolveAPIRequestTarget(base: apiBase, path: "https://hub.example:8443/api/media/m2", requireSameOrigin: true),
+            .success(ResolvedAPIRequestTarget(url: URL(string: "https://hub.example:8443/api/media/m2")!, attachAuth: true)),
+            "same-origin absolute url attaches auth"
+        )
+        expectEqual(
+            resolveAPIRequestTarget(base: "https://hub.example", path: "https://hub.example:443/api/bots", requireSameOrigin: true),
+            .success(ResolvedAPIRequestTarget(url: URL(string: "https://hub.example:443/api/bots")!, attachAuth: true)),
+            "default https port equivalence attaches auth"
+        )
+        expectEqual(
+            resolveAPIRequestTarget(base: "http://[::1]:3789", path: "/api/media/m1", requireSameOrigin: true),
+            .success(ResolvedAPIRequestTarget(url: URL(string: "http://[::1]:3789/api/media/m1")!, attachAuth: true)),
+            "ipv6 loopback relative path attaches auth"
+        )
+        expectEqual(
+            resolveAPIRequestTarget(base: "http://[::1]:3789", path: "http://[::1]:3789/api/media/m2", requireSameOrigin: true),
+            .success(ResolvedAPIRequestTarget(url: URL(string: "http://[::1]:3789/api/media/m2")!, attachAuth: true)),
+            "ipv6 loopback absolute url attaches auth"
+        )
+
+        // Authority/userinfo injection & protocol-relative paths MUST be rejected
+        for badPath in [
+            "@attacker.example/x",
+            ".attacker.example/x",
+            ":9999/x",
+            "//attacker.example/x",
+            "/\\attacker.example/x",
+            "api/no-leading-slash",
+            "file:///etc/passwd",
+            "ftp://hub.example/a",
+            "/api/media/x\nEvil: 1",
+            "",
+        ] {
+            expectEqual(
+                resolveAPIRequestTarget(base: apiBase, path: badPath, requireSameOrigin: true),
+                .failure(.invalidAddress),
+                "reject authority/protocol-relative/invalid path \(badPath)"
+            )
+            expectEqual(
+                resolveAPIRequestTarget(base: apiBase, path: badPath, requireSameOrigin: false),
+                .failure(.invalidAddress),
+                "reject invalid path even without requireSameOrigin \(badPath)"
+            )
+        }
+
+        // Cross-origin & userinfo absolute URLs MUST fail when requireSameOrigin=true and NEVER attach auth
+        for crossURL in [
+            "https://evil.example:8443/api/media/x",
+            "https://hub.example.evil.com:8443/api/media/x",
+            "https://hub.example:9443/api/media/x",
+            "http://hub.example:8443/api/media/x",
+            "https://hub.example:8443@evil.example/api/media/x",
+            "https://user:pass@hub.example:8443/api/media/x",
+        ] {
+            expectEqual(
+                resolveAPIRequestTarget(base: apiBase, path: crossURL, requireSameOrigin: true),
+                .failure(.crossOriginRejected),
+                "reject cross-origin url when requireSameOrigin=true: \(crossURL)"
+            )
+            switch resolveAPIRequestTarget(base: apiBase, path: crossURL, requireSameOrigin: false) {
+            case .success(let resolved):
+                expectEqual(resolved.attachAuth, false, "must never attach auth to cross-origin/userinfo url: \(crossURL)")
+            case .failure:
+                passed += 1
+            }
+        }
+
         if failed > 0 {
             fputs("DeepLinkRouteTests: \(passed) passed, \(failed) failed\n", stderr)
             exit(1)

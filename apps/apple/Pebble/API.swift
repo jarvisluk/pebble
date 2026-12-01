@@ -141,9 +141,20 @@ struct APIClient {
         req.setValue(appVersion, forHTTPHeaderField: "X-Pebble-Version")
     }
 
-    func raw(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45) async throws -> Data {
-        guard let url = URL(string: base + path) else { throw HubError(message: L.t("enterValidAddr")) }
-        var req = URLRequest(url: url)
+    func resolveRequestTarget(_ path: String, requireSameOrigin: Bool = false) throws -> ResolvedAPIRequestTarget {
+        switch resolveAPIRequestTarget(base: base, path: path, requireSameOrigin: requireSameOrigin) {
+        case .success(let target):
+            return target
+        case .failure(.crossOriginRejected):
+            throw HubError(message: "Cross-origin URL rejected", status: 403, code: "cross_origin_rejected")
+        case .failure(.invalidAddress):
+            throw HubError(message: L.t("enterValidAddr"))
+        }
+    }
+
+    func buildRequest(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, requireSameOrigin: Bool = false) throws -> URLRequest {
+        let target = try resolveRequestTarget(path, requireSameOrigin: requireSameOrigin)
+        var req = URLRequest(url: target.url)
         req.httpMethod = method
         req.timeoutInterval = timeout
         Self.attachClientHeaders(&req)
@@ -151,7 +162,14 @@ struct APIClient {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if !token.isEmpty && target.attachAuth {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    func raw(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, requireSameOrigin: Bool = false) async throws -> Data {
+        let req = try buildRequest(path, method: method, body: body, timeout: timeout, requireSameOrigin: requireSameOrigin)
         let (data, resp) = try await hubAPISession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw HubError(message: L.t("invalidTokenErr"), unauthorized: true, status: 401) }
@@ -172,14 +190,16 @@ struct APIClient {
     }
 
     func uploadAttachment(_ path: String, data: Data, filename: String, mimeType: String) async throws -> InboundAttachmentResponse {
-        guard let url = URL(string: base + path) else { throw HubError(message: L.t("enterValidAddr")) }
+        let target = try resolveRequestTarget(path, requireSameOrigin: true)
         let boundary = "Boundary-\(UUID().uuidString)"
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: target.url)
         req.httpMethod = "POST"
         req.timeoutInterval = 60
         Self.attachClientHeaders(&req)
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if !token.isEmpty && target.attachAuth {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
 
         var body = Data()
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
@@ -231,7 +251,8 @@ struct APIClient {
         guard let url = workspaceFileRawURL(botId: botId, path: path, ticket: tk.ticket, download: true) else {
             throw HubError(message: L.t("downloadFailed"))
         }
-        let (tmpURL, resp) = try await hubAPISession.download(from: url)
+        let target = try resolveRequestTarget(url.absoluteString, requireSameOrigin: true)
+        let (tmpURL, resp) = try await hubAPISession.download(from: target.url)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if !(200..<300).contains(code) {
             throw HubError(message: "HTTP \(code)", status: code)

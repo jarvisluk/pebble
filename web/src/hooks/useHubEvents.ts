@@ -19,7 +19,11 @@ import type {
   UpdateStatus,
 } from '../types';
 import { checkAuthStatus } from '../lib/api';
-import { advanceEventSeqCursor, appendBoundedTaskChunk } from '../lib/hubSync';
+import {
+  advanceEventSeqCursor,
+  appendBoundedTaskChunk,
+  nextSseReconnectDelayMs,
+} from '../lib/hubSync';
 import { isAgentReplyShadowedByAssistant, messageTurnKey } from '../lib/messagePreview';
 import { isTaskTerminal, upsertTaskList } from '../lib/tasks';
 
@@ -85,6 +89,8 @@ export function useHubEvents(opts: UseHubEventsOpts) {
   const authProbeInFlightRef = useRef(false);
   const lastAuthProbeAtRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const pendingHiddenReconnectRef = useRef(false);
   const resyncInFlightRef = useRef(false);
   const lastResyncAtRef = useRef(0);
 
@@ -119,82 +125,108 @@ export function useHubEvents(opts: UseHubEventsOpts) {
     }
   }, []);
 
-  const connectEvents = useCallback(() => {
-    clearReconnectTimer();
-    optsRef.current.esRef.current?.close();
-    // Do not append a fixed ?since= cursor to the EventSource URL: the server
-    // prioritizes ?since= over Last-Event-ID, which would pin every browser
-    // reconnect to the initial cursor forever. Native EventSource tracks and
-    // sends Last-Event-ID automatically across reconnects.
-    const es = new EventSource('/api/events');
-    optsRef.current.esRef.current = es;
-    let openedCount = 0;
-    let pendingClosedProbe = false;
-
-    const scheduleReconnectIfClosed = () => {
-      if (optsRef.current.esRef.current !== es || optsRef.current.loginOpenRef.current) return;
-      if (es.readyState !== EventSource.CLOSED) return;
+  const connectEvents = useCallback(
+    (connectOpts?: { resyncOnFirstReady?: boolean; resetBackoff?: boolean }) => {
       clearReconnectTimer();
-      reconnectTimerRef.current = window.setTimeout(() => {
-        reconnectTimerRef.current = null;
-        if (optsRef.current.esRef.current === es && !optsRef.current.loginOpenRef.current) {
-          connectEvents();
-          void triggerResync();
-        }
-      }, AUTH_PROBE_COOLDOWN_MS);
-    };
+      pendingHiddenReconnectRef.current = false;
+      if (connectOpts?.resetBackoff !== false) {
+        reconnectAttemptRef.current = 0;
+      }
+      optsRef.current.esRef.current?.close();
+      // Do not append a fixed ?since= cursor to the EventSource URL: the server
+      // prioritizes ?since= over Last-Event-ID, which would pin every browser
+      // reconnect to the initial cursor forever. Native EventSource tracks and
+      // sends Last-Event-ID automatically across reconnects.
+      const es = new EventSource('/api/events');
+      optsRef.current.esRef.current = es;
+      let openedCount = 0;
+      let resyncOnFirstReady = Boolean(connectOpts?.resyncOnFirstReady);
+      let pendingClosedProbe = false;
 
-    const runAuthProbe = (forceOnClosed: boolean) => {
-      if (optsRef.current.esRef.current !== es) return;
-      if (optsRef.current.loginOpenRef.current) {
-        es.close();
-        optsRef.current.esRef.current = null;
-        return;
-      }
-      if (authProbeInFlightRef.current) {
-        if (forceOnClosed) pendingClosedProbe = true;
-        return;
-      }
-      const now = Date.now();
-      if (!forceOnClosed && now - lastAuthProbeAtRef.current < AUTH_PROBE_COOLDOWN_MS) {
-        return;
-      }
-      authProbeInFlightRef.current = true;
-      lastAuthProbeAtRef.current = now;
-      void checkAuthStatus()
-        .then((status) => {
-          if (optsRef.current.esRef.current !== es) return;
-          if (status === 'unauthorized') {
-            es.close();
-            optsRef.current.esRef.current = null;
-            clearReconnectTimer();
+      const scheduleReconnectIfClosed = () => {
+        if (optsRef.current.esRef.current !== es || optsRef.current.loginOpenRef.current) return;
+        if (es.readyState !== EventSource.CLOSED) return;
+        clearReconnectTimer();
+        if (typeof document !== 'undefined' && document.hidden) {
+          pendingHiddenReconnectRef.current = true;
+          return;
+        }
+        const delayMs = nextSseReconnectDelayMs(reconnectAttemptRef.current);
+        reconnectAttemptRef.current += 1;
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (optsRef.current.esRef.current !== es || optsRef.current.loginOpenRef.current) return;
+          if (typeof document !== 'undefined' && document.hidden) {
+            pendingHiddenReconnectRef.current = true;
             return;
           }
-          if (es.readyState === EventSource.CLOSED) {
-            scheduleReconnectIfClosed();
-          }
-        })
-        .finally(() => {
-          authProbeInFlightRef.current = false;
-          if (pendingClosedProbe && optsRef.current.esRef.current === es) {
-            pendingClosedProbe = false;
-            runAuthProbe(true);
-          }
-        });
-    };
+          connectEvents({ resyncOnFirstReady: true, resetBackoff: false });
+        }, delayMs);
+      };
 
-    es.onerror = () => {
-      if (optsRef.current.esRef.current !== es) return;
-      runAuthProbe(es.readyState === EventSource.CLOSED);
-    };
+      const runAuthProbe = (forceOnClosed: boolean) => {
+        if (optsRef.current.esRef.current !== es) return;
+        if (optsRef.current.loginOpenRef.current) {
+          es.close();
+          optsRef.current.esRef.current = null;
+          clearReconnectTimer();
+          pendingHiddenReconnectRef.current = false;
+          reconnectAttemptRef.current = 0;
+          return;
+        }
+        if (forceOnClosed && typeof document !== 'undefined' && document.hidden) {
+          scheduleReconnectIfClosed();
+          return;
+        }
+        if (authProbeInFlightRef.current) {
+          if (forceOnClosed) pendingClosedProbe = true;
+          return;
+        }
+        const now = Date.now();
+        if (!forceOnClosed && now - lastAuthProbeAtRef.current < AUTH_PROBE_COOLDOWN_MS) {
+          return;
+        }
+        authProbeInFlightRef.current = true;
+        lastAuthProbeAtRef.current = now;
+        void checkAuthStatus()
+          .then((status) => {
+            if (optsRef.current.esRef.current !== es) return;
+            if (status === 'unauthorized') {
+              es.close();
+              optsRef.current.esRef.current = null;
+              clearReconnectTimer();
+              pendingHiddenReconnectRef.current = false;
+              reconnectAttemptRef.current = 0;
+              return;
+            }
+            if (es.readyState === EventSource.CLOSED) {
+              scheduleReconnectIfClosed();
+            }
+          })
+          .finally(() => {
+            authProbeInFlightRef.current = false;
+            if (pendingClosedProbe && optsRef.current.esRef.current === es) {
+              pendingClosedProbe = false;
+              runAuthProbe(true);
+            }
+          });
+      };
 
-    es.addEventListener('ready', () => {
-      if (optsRef.current.esRef.current !== es) return;
-      openedCount += 1;
-      if (openedCount > 1) {
-        void triggerResync();
-      }
-    });
+      es.onerror = () => {
+        if (optsRef.current.esRef.current !== es) return;
+        runAuthProbe(es.readyState === EventSource.CLOSED);
+      };
+
+      es.addEventListener('ready', () => {
+        if (optsRef.current.esRef.current !== es) return;
+        reconnectAttemptRef.current = 0;
+        pendingHiddenReconnectRef.current = false;
+        openedCount += 1;
+        if (openedCount > 1 || resyncOnFirstReady) {
+          resyncOnFirstReady = false;
+          void triggerResync();
+        }
+      });
 
     const on = (type: string, fn: (data: any) => void) => {
       es.addEventListener(type, (e) => {
@@ -504,7 +536,30 @@ export function useHubEvents(opts: UseHubEventsOpts) {
       cur.setTaskToolMap((prev) => ({ ...prev, [p.taskId!]: p.tool || '' }));
       cur.setTaskEventSeqMap((prev) => ({ ...prev, [p.taskId!]: (prev[p.taskId!] || 0) + 1 }));
     });
-  }, [clearReconnectTimer, triggerResync]);
+  },
+  [clearReconnectTimer, triggerResync]
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      if (document.hidden) return;
+      if (!pendingHiddenReconnectRef.current) return;
+      if (optsRef.current.loginOpenRef.current) {
+        pendingHiddenReconnectRef.current = false;
+        return;
+      }
+      const es = optsRef.current.esRef.current;
+      if (!es || es.readyState === EventSource.CLOSED) {
+        pendingHiddenReconnectRef.current = false;
+        connectEvents({ resyncOnFirstReady: true, resetBackoff: false });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [connectEvents]);
 
   const maybeAutoOpenUnbox = useCallback((s: SettingsData | null) => {
     const cur = optsRef.current;
@@ -535,6 +590,7 @@ export function useHubEvents(opts: UseHubEventsOpts) {
       });
     return () => {
       clearReconnectTimer();
+      pendingHiddenReconnectRef.current = false;
       optsRef.current.esRef.current?.close();
     };
   }, [clearReconnectTimer, connectEvents, maybeAutoOpenUnbox]);
