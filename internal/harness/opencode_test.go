@@ -9,10 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -936,6 +936,9 @@ func TestOpenCodeLateInterruptedDoesNotAbortNextTurn(t *testing.T) {
 }
 
 func TestOpenCodeEnsureDoesNotBlockCloseAndEscalatesSIGKILL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell signal test")
+	}
 	t.Parallel()
 	acquireShellSlot(t)
 
@@ -982,7 +985,7 @@ func TestOpenCodeEnsureDoesNotBlockCloseAndEscalatesSIGKILL(t *testing.T) {
 	// Subtest 2: terminateProcessGroup escalates SIGTERM -> SIGKILL when child ignores SIGTERM.
 	t.Run("SIGKILL escalation when child ignores SIGTERM", func(t *testing.T) {
 		cmd := exec.Command("/bin/sh", "-c", `trap '' TERM; sleep 30`)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		configureProcessGroup(cmd)
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}

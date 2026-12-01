@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -332,45 +331,6 @@ func (h *OpenCodeHarness) effectiveInterruptWait() time.Duration {
 	return 500 * time.Millisecond
 }
 
-func terminateProcessGroup(cmd *exec.Cmd, exited <-chan struct{}, grace time.Duration) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	if exited != nil {
-		select {
-		case <-exited:
-			return
-		default:
-		}
-	}
-	pid := cmd.Process.Pid
-	if grace > 0 && exited != nil {
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
-		timer := time.NewTimer(grace)
-		defer timer.Stop()
-		select {
-		case <-exited:
-			return
-		case <-timer.C:
-		}
-		// Re-check before SIGKILL to avoid signaling a reused PID.
-		select {
-		case <-exited:
-			return
-		default:
-		}
-	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	if exited != nil {
-		waitTimer := time.NewTimer(2 * time.Second)
-		defer waitTimer.Stop()
-		select {
-		case <-exited:
-		case <-waitTimer.C:
-		}
-	}
-}
-
 func (h *OpenCodeHarness) ensureChannelsLocked() (closeCh, reloadCh <-chan struct{}, gen uint64) {
 	if h.closeCh == nil {
 		h.closeCh = make(chan struct{})
@@ -436,7 +396,7 @@ func (h *OpenCodeHarness) ensure(ctx context.Context) (*ocServer, error) {
 		cmd = exec.Command(bin, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprint(port))
 		cmd.Env = h.opencodeEnv(map[string]string{"OPENCODE_SERVER_PASSWORD": pw})
 		// Own process group so Close also stops the MCP servers it spawns.
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		configureProcessGroup(cmd)
 		if err := cmd.Start(); err != nil {
 			return nil, fmt.Errorf("start opencode serve: %w", err)
 		}
@@ -619,7 +579,7 @@ func (h *OpenCodeHarness) startIsolatedServer(ctx context.Context, opts RunOptio
 		cmd.Dir = opts.Bot.Workspace
 	}
 	cmd.Env = h.opencodeEnv(extra)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, nil, fmt.Errorf("start isolated opencode serve: %w", err)
