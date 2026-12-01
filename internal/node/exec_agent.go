@@ -353,8 +353,9 @@ func hasDotDotSegment(p string) bool {
 
 func isAllowedAgentExtraEnvKey(k string) bool {
 	switch k {
-	case "PEBBLE_URL", "PEBBLE_BOT_ID", "PEBBLE_HOP", "PEBBLE_TASK_ID",
+	case "PEBBLE_URL", "PEBBLE_BOT_ID", "PEBBLE_HOP", "PEBBLE_TASK_ID", "PEBBLE_TASK_KIND",
 		"PEBBLE_DEVICE_ID", "PEBBLE_API_TOKEN", "PEBBLE_MCP_ROLE", "PEBBLE_MCP_TOOLSET",
+		"PEBBLE_RIPPLE_ID", "PEBBLE_RIPPLE_ALIAS", "PEBBLE_RIPPLE_ROLE",
 		"CLAUDE_CODE_DISABLE_AUTO_MEMORY":
 		return true
 	}
@@ -825,8 +826,18 @@ func (a *Agent) executeAgentTurn(task *remoteAgentTask, runner harness.Harness, 
 	if apiToken != "" {
 		mcpEnv["PEBBLE_API_TOKEN"] = apiToken
 	}
-	if role := strings.TrimSpace(extraEnv["PEBBLE_MCP_ROLE"]); role != "" {
-		mcpEnv["PEBBLE_MCP_ROLE"] = role
+	for _, k := range []string{
+		"PEBBLE_MCP_ROLE",
+		"PEBBLE_MCP_TOOLSET",
+		"PEBBLE_TASK_KIND",
+		"PEBBLE_DEVICE_ID",
+		"PEBBLE_RIPPLE_ID",
+		"PEBBLE_RIPPLE_ALIAS",
+		"PEBBLE_RIPPLE_ROLE",
+	} {
+		if v := strings.TrimSpace(extraEnv[k]); v != "" {
+			mcpEnv[k] = v
+		}
 	}
 
 	botCopy := task.bot
@@ -840,14 +851,15 @@ func (a *Agent) executeAgentTurn(task *remoteAgentTask, runner harness.Harness, 
 	}, false)
 
 	res, err := runner.RunTurn(turnCtx, harness.RunOptions{
-		Bot:            botCopy,
-		Prompt:         prompt,
-		SessionID:      sessionID,
-		PermissionMode: effectiveMode,
-		NoPool:         true,
-		MCPCommand:     mcpCmd,
-		MCPEnv:         mcpEnv,
-		ExtraEnv:       extraEnv,
+		Bot:                 botCopy,
+		Prompt:              prompt,
+		SessionID:           sessionID,
+		PermissionMode:      effectiveMode,
+		NoPool:              true,
+		SkipWorkspaceWrites: true,
+		MCPCommand:          mcpCmd,
+		MCPEnv:              mcpEnv,
+		ExtraEnv:            extraEnv,
 		OnText: func(chunk string) {
 			if chunk == "" || !isCurrentTurn() {
 				return
