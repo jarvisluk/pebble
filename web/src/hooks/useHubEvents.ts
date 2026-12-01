@@ -12,6 +12,8 @@ import type {
   NodeInfo,
   PendingApproval,
   PendingQuestion,
+  Ripple,
+  RipplePost,
   ScreenState,
   SettingsData,
   StageOpenEvent,
@@ -26,7 +28,7 @@ import {
   nextSseReconnectDelayMs,
 } from '../lib/hubSync';
 import { isAgentReplyShadowedByAssistant, messageTurnKey } from '../lib/messagePreview';
-import { isTaskTerminal, upsertTaskList } from '../lib/tasks';
+import { isTaskTerminal, upsertRippleList, upsertTaskList } from '../lib/tasks';
 
 const AUTH_PROBE_COOLDOWN_MS = 3000;
 const RESYNC_COOLDOWN_MS = 1500;
@@ -66,6 +68,8 @@ export interface UseHubEventsOpts {
   setTaskToolMap: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   setTaskChunksMap: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   setTaskEventSeqMap: React.Dispatch<React.SetStateAction<Record<string, number>>>;
+  setRipplesMap: React.Dispatch<React.SetStateAction<Record<string, Ripple[]>>>;
+  setRippleEventSeqMap: React.Dispatch<React.SetStateAction<Record<string, number>>>;
   setNodesFromEvents: React.Dispatch<React.SetStateAction<NodeInfo[] | null>>;
   setLiveScreen: React.Dispatch<React.SetStateAction<ScreenState | null>>;
   setScreenSeq: React.Dispatch<React.SetStateAction<number>>;
@@ -542,6 +546,34 @@ export function useHubEvents(opts: UseHubEventsOpts) {
       const cur = optsRef.current;
       cur.setTaskToolMap((prev) => ({ ...prev, [p.taskId!]: p.tool || '' }));
       cur.setTaskEventSeqMap((prev) => ({ ...prev, [p.taskId!]: (prev[p.taskId!] || 0) + 1 }));
+    });
+
+    on('ripple_created', ({ payload: rp }: { payload?: Ripple }) => {
+      if (!rp?.id || !rp.botId) return;
+      const cur = optsRef.current;
+      cur.setRipplesMap((prev) => ({
+        ...prev,
+        [rp.botId]: upsertRippleList(prev[rp.botId] || [], rp),
+      }));
+      cur.setRippleEventSeqMap((prev) => ({ ...prev, [rp.id]: (prev[rp.id] || 0) + 1 }));
+    });
+
+    on('ripple_updated', ({ payload: rp }: { payload?: Ripple }) => {
+      if (!rp?.id || !rp.botId) return;
+      const cur = optsRef.current;
+      cur.setRipplesMap((prev) => ({
+        ...prev,
+        [rp.botId]: upsertRippleList(prev[rp.botId] || [], rp),
+      }));
+      cur.setRippleEventSeqMap((prev) => ({ ...prev, [rp.id]: (prev[rp.id] || 0) + 1 }));
+    });
+
+    on('ripple_post', ({ payload: post }: { payload?: RipplePost }) => {
+      if (!post?.rippleId) return;
+      optsRef.current.setRippleEventSeqMap((prev) => ({
+        ...prev,
+        [post.rippleId]: (prev[post.rippleId] || 0) + 1,
+      }));
     });
   },
   [clearReconnectTimer, triggerResync]

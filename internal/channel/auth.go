@@ -284,7 +284,7 @@ func isMCPRoute(method, reqPath string) bool {
 			switch rest[0] {
 			case "messages", "commands", "mentions", "files", "sessions", "history", "routines", "routine-runs":
 				return method == http.MethodGet
-			case "tasks":
+			case "tasks", "ripples":
 				return method == http.MethodGet || method == http.MethodPost
 			case "outbound", "message", "stage", "rotate":
 				return method == http.MethodPost
@@ -325,6 +325,33 @@ func isMCPRoute(method, reqPath string) bool {
 			case "events", "diff":
 				return method == http.MethodGet
 			case "send", "cancel":
+				return method == http.MethodPost
+			default:
+				return false
+			}
+		}
+		return false
+	}
+
+	// /api/ripples/{rippleId}...
+	if strings.HasPrefix(p, "/api/ripples/") {
+		parts := strings.Split(strings.TrimPrefix(p, "/api/ripples/"), "/")
+		if len(parts) == 1 && isSingleSegment(parts[0]) {
+			return method == http.MethodGet || method == http.MethodPatch
+		}
+		if len(parts) == 2 && isSingleSegment(parts[0]) {
+			switch parts[1] {
+			case "posts":
+				return method == http.MethodGet || method == http.MethodPost
+			case "members":
+				return method == http.MethodPost
+			default:
+				return false
+			}
+		}
+		if len(parts) == 4 && isSingleSegment(parts[0]) && parts[1] == "members" && isSingleSegment(parts[2]) {
+			switch parts[3] {
+			case "model", "land", "retire":
 				return method == http.MethodPost
 			default:
 				return false
@@ -442,10 +469,13 @@ func scopedTokenAllowsRequest(p authPrincipal, method, reqPath string) bool {
 		}
 	}
 
-	// Task rollback for bot/MCP sessions.
-	if strings.HasPrefix(cp, "/api/tasks/") && method == http.MethodPost {
+	// Task update, rollback, and land for bot/MCP sessions (ownership verified in handlers).
+	if strings.HasPrefix(cp, "/api/tasks/") {
 		parts := strings.Split(strings.TrimPrefix(cp, "/api/tasks/"), "/")
-		if len(parts) == 2 && isSingleSegment(parts[0]) && parts[1] == "rollback" {
+		if len(parts) == 1 && isSingleSegment(parts[0]) && method == http.MethodPatch {
+			return true
+		}
+		if len(parts) == 2 && isSingleSegment(parts[0]) && method == http.MethodPost && (parts[1] == "rollback" || parts[1] == "land") {
 			return true
 		}
 	}

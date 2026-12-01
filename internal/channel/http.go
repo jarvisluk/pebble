@@ -276,11 +276,23 @@ func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
 	mux.HandleFunc("GET /api/bots/{id}/tasks", s.handleListBotTasks)
 	mux.HandleFunc("POST /api/bots/{id}/tasks", s.handleSpawnTask)
 	mux.HandleFunc("GET /api/tasks/{taskId}", s.handleGetTask)
+	mux.HandleFunc("PATCH /api/tasks/{taskId}", s.handleUpdateTask)
 	mux.HandleFunc("GET /api/tasks/{taskId}/events", s.handleListTaskEvents)
 	mux.HandleFunc("POST /api/tasks/{taskId}/send", s.handleSendToTask)
 	mux.HandleFunc("POST /api/tasks/{taskId}/cancel", s.handleCancelTask)
 	mux.HandleFunc("GET /api/tasks/{taskId}/diff", s.handleTaskDiff)
 	mux.HandleFunc("POST /api/tasks/{taskId}/rollback", s.handleTaskRollback)
+	mux.HandleFunc("POST /api/tasks/{taskId}/land", s.handleTaskLand)
+	mux.HandleFunc("GET /api/bots/{id}/ripples", s.handleListBotRipples)
+	mux.HandleFunc("POST /api/bots/{id}/ripples", s.handleCreateRipple)
+	mux.HandleFunc("GET /api/ripples/{rippleId}", s.handleGetRipple)
+	mux.HandleFunc("PATCH /api/ripples/{rippleId}", s.handleUpdateRipple)
+	mux.HandleFunc("POST /api/ripples/{rippleId}/members", s.handleAddRippleMembers)
+	mux.HandleFunc("POST /api/ripples/{rippleId}/members/{alias}/model", s.handleSwitchRippleMemberModel)
+	mux.HandleFunc("POST /api/ripples/{rippleId}/members/{alias}/land", s.handleLandRippleMember)
+	mux.HandleFunc("POST /api/ripples/{rippleId}/members/{alias}/retire", s.handleRetireRippleMember)
+	mux.HandleFunc("GET /api/ripples/{rippleId}/posts", s.handleListRipplePosts)
+	mux.HandleFunc("POST /api/ripples/{rippleId}/posts", s.handlePostRippleBoard)
 	mux.HandleFunc("GET /api/settings", s.handleSettings)
 	mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
 	mux.HandleFunc("PATCH /api/settings", s.handlePutSettings)
@@ -973,11 +985,11 @@ func writeHubErr(w http.ResponseWriter, err error) {
 	}
 	status := http.StatusBadRequest
 	switch {
-	case errors.Is(err, hub.ErrBotNotFound), errors.Is(err, hub.ErrRoutineNotFound), errors.Is(err, state.ErrTaskNotFound):
+	case errors.Is(err, hub.ErrBotNotFound), errors.Is(err, hub.ErrRoutineNotFound), errors.Is(err, state.ErrTaskNotFound), errors.Is(err, state.ErrRippleNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, hub.ErrForbidden):
 		status = http.StatusForbidden
-	case errors.Is(err, scheduler.ErrRoutineAlreadyRunning):
+	case errors.Is(err, scheduler.ErrRoutineAlreadyRunning), errors.Is(err, hub.ErrLandConflict):
 		status = http.StatusConflict
 	}
 	writeJSON(w, status, map[string]any{"error": err.Error()})

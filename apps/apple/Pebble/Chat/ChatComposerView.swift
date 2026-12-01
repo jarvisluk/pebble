@@ -18,6 +18,12 @@ struct ChatComposerView: View {
     var commands: [SlashCommandItem]
     var pendingDrop: (seq: Int, urls: [URL])?
     @Binding var sendErr: String
+    var runtimeOverride: ChatRuntimeOverride? = nil
+    var placeholderOverride: String? = nil
+    var openSettingsTrigger: Int = 0
+    var onCustomSend: ((String, [String]) async throws -> Void)? = nil
+    var onCustomStop: (() async throws -> Void)? = nil
+    var onCustomUpdateRuntime: (([String: Any]) async throws -> Void)? = nil
 
     @State private var input = ""
     @State private var sending = false
@@ -38,6 +44,8 @@ struct ChatComposerView: View {
     }
 
     private var effectiveHarnessId: String {
+        let ovHarness = (runtimeOverride?.harness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ovHarness.isEmpty { return ovHarness }
         let botHarness = (currentBot?.harness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return botHarness.isEmpty
             ? (hub.settings?.defaultHarness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -45,13 +53,20 @@ struct ChatComposerView: View {
     }
 
     private var effectiveRawModel: String {
+        if let ov = runtimeOverride {
+            let explicit = (ov.modelInherited ? "" : (ov.model ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !explicit.isEmpty { return explicit }
+            let inherited = (ov.model ?? currentBot?.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inherited.isEmpty { return inherited }
+            return resolveHarnessDefaultModel(effectiveHarnessId, settings: hub.settings)
+        }
         guard let bot = currentBot else { return "" }
         return resolveEffectiveBotModel(bot, settings: hub.settings)
     }
 
     private var compactModelDisplay: (label: String, thinkingLevel: String?) {
         let fallback = hub.t("defaultModelLabel")
-        guard currentBot != nil else { return (fallback, nil) }
+        guard currentBot != nil || runtimeOverride != nil else { return (fallback, nil) }
         return splitCompactModelDisplay(
             effectiveRawModel,
             catalogModels: hub.models[effectiveHarnessId],
@@ -61,7 +76,9 @@ struct ChatComposerView: View {
     }
 
     private var showStop: Bool {
-        isBusy && input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        isBusy
+            && input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && pendingAttachments.isEmpty
     }
 
     private var slashQuery: String? {
@@ -169,22 +186,35 @@ struct ChatComposerView: View {
             }
 
             if !pendingAttachments.isEmpty {
+                let imageIds = pendingAttachments.filter(\.isImage).map(\.id)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(pendingAttachments) { att in
+                            let imgIdx = att.isImage ? ((imageIds.firstIndex(of: att.id) ?? -1) + 1) : 0
                             ZStack(alignment: .topTrailing) {
                                 Group {
                                     if att.isImage, let img = att.previewImage {
-                                        Image(platform: img)
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(width: 52, height: 52)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                            .overlay {
-                                                if att.uploading {
-                                                    ProgressView().controlSize(.mini)
+                                        ZStack(alignment: .bottomLeading) {
+                                            Image(platform: img)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 52, height: 52)
+                                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                .overlay {
+                                                    if att.uploading {
+                                                        ProgressView().controlSize(.mini)
+                                                    }
                                                 }
+                                            if imgIdx > 0 {
+                                                Text("#\(imgIdx)")
+                                                    .font(.system(size: AppFont.caption, weight: .semibold))
+                                                    .foregroundStyle(Color.white)
+                                                    .padding(.horizontal, 4)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                                    .padding(3)
                                             }
+                                        }
                                     } else {
                                         HStack(spacing: 6) {
                                             Image(systemName: "doc")
@@ -208,6 +238,9 @@ struct ChatComposerView: View {
                                         .stroke(att.error != nil ? p.danger : p.s2, lineWidth: 1)
                                 )
                                 Button {
+                                    if imgIdx > 0 {
+                                        input = removeImageTokenFromDraft(input, removedIndex: imgIdx)
+                                    }
                                     pendingAttachments.removeAll { $0.id == att.id }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
@@ -230,13 +263,20 @@ struct ChatComposerView: View {
         .padding(.top, inDesktopSidebar ? 8 : 6)
         .padding(.bottom, inDesktopSidebar ? 10 : 8)
         .frame(maxWidth: .infinity)
-        .task(id: botId) {
+        .task(id: runtimeOverride?.id ?? botId) {
             pendingAttachments = []
             mentions = []
             acDismissed = false
             showChatSettings = false
         }
+        .onChange(of: openSettingsTrigger) { _, n in
+            if n > 0 {
+                acDismissed = true
+                showChatSettings = true
+            }
+        }
         .onChange(of: hub.pendingChatInsert?.seq, initial: true) { _, seq in
+            guard onCustomSend == nil else { return }
             guard seq != nil, let insert = hub.pendingChatInsert, !insert.text.isEmpty else { return }
             if let targetBot = insert.botId, !targetBot.isEmpty, targetBot != botId { return }
             let needsSpace = !input.isEmpty && !(input.last?.isWhitespace ?? false)
@@ -272,15 +312,11 @@ struct ChatComposerView: View {
 
     @ViewBuilder
     private func composerInputBar(hasContent: Bool, hasUploading: Bool) -> some View {
-        let bot = currentBot
-        let botHarness = (bot?.harness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveHarness = botHarness.isEmpty
-            ? (hub.settings?.defaultHarness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            : botHarness
-        let botPerm = hub.clampPermissionMode(bot?.permissionMode, harnessId: effectiveHarness)
+        let effectiveHarness = effectiveHarnessId
+        let botPerm = hub.clampPermissionMode(runtimeOverride?.permissionMode ?? currentBot?.permissionMode, harnessId: effectiveHarness)
 
         VStack(spacing: 6) {
-            TextField(hub.t("msgBotPh", ["name": name]), text: $input, axis: .vertical)
+            TextField(placeholderOverride ?? hub.t("msgBotPh", ["name": name]), text: $input, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: AppFont.body))
                 .foregroundStyle(p.text)
@@ -389,7 +425,12 @@ struct ChatComposerView: View {
                     _ = try? await hub.loadModels(effectiveHarness)
                 }
                 .popover(isPresented: $showChatSettings, arrowEdge: .bottom) {
-                    ChatSettingsSheet(botId: botId, sendErr: $sendErr)
+                    ChatSettingsSheet(
+                        botId: botId,
+                        sendErr: $sendErr,
+                        runtimeOverride: runtimeOverride,
+                        onCustomSave: onCustomUpdateRuntime
+                    )
                         .environment(\.palette, p)
                         .environment(\.colorScheme, p.dark ? .dark : .light)
                         .environment(\.hubCompact, compact)
@@ -474,7 +515,11 @@ struct ChatComposerView: View {
     private func uploadData(data: Data, filename: String, mimeType: String, isImage: Bool) async {
         let localId = UUID().uuidString
         await MainActor.run {
+            let nextImgIndex = pendingAttachments.filter(\.isImage).count + 1
             pendingAttachments.append(PendingAttachment(id: localId, name: filename, isImage: isImage, imageData: nil, previewImage: nil, uploading: true))
+            if isImage {
+                input = insertImageTokensIntoDraft(input, startIndex: nextImgIndex, count: 1)
+            }
         }
         if isImage {
             Task {
@@ -524,7 +569,13 @@ struct ChatComposerView: View {
         sendErr = ""
         sending = true
         Task {
-            do { try await hub.sendMessage(botId, trimmed, mediaIds: mediaIds) } catch {
+            do {
+                if let onCustomSend {
+                    try await onCustomSend(trimmed, mediaIds)
+                } else {
+                    try await hub.sendMessage(botId, trimmed, mediaIds: mediaIds)
+                }
+            } catch {
                 let msg = errText(error, hub.t("sendFailed"))
                 if !msg.hasSuffix("interrupted") {
                     if restore {
@@ -542,7 +593,13 @@ struct ChatComposerView: View {
 
     private func interrupt() {
         Task {
-            do { _ = try await hub.interruptBot(botId) } catch { sendErr = errText(error, hub.t("stopFailed")) }
+            do {
+                if let onCustomStop {
+                    try await onCustomStop()
+                } else {
+                    _ = try await hub.interruptBot(botId)
+                }
+            } catch { sendErr = errText(error, hub.t("stopFailed")) }
         }
     }
 }

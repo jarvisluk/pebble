@@ -16,7 +16,32 @@ struct BotListView: View {
     @AppStorage("bothub_bot_sort_mode") private var sortModeRaw = BotSortMode.recent.rawValue
     @State private var pinnedIds: [String] = UserDefaults.standard.stringArray(forKey: "bothub_pinned_bots") ?? []
     @State private var manualOrder: [String] = UserDefaults.standard.stringArray(forKey: "bothub_manual_order") ?? []
+    @State private var collapsedTrees: Set<String> = []
     @State private var confirm: ConfirmItem?
+
+    private func activeStageSelection(for botId: String) -> (taskId: String?, rippleId: String?) {
+        guard router.desktop != nil, router.selected == botId,
+              let st = router.botStages[botId],
+              let tab = st.tabs.first(where: { $0.id == st.activeTabId }) else {
+            return (nil, nil)
+        }
+        switch tab.kind {
+        case .task:
+            return (tab.taskId ?? (tab.id.hasPrefix("task:") ? String(tab.id.dropFirst(5)) : tab.id), nil)
+        case .ripple:
+            return (nil, tab.rippleId ?? (tab.id.hasPrefix("ripple:") ? String(tab.id.dropFirst(7)) : tab.id))
+        default:
+            return (nil, nil)
+        }
+    }
+
+    private func toggleTree(_ botId: String) {
+        if collapsedTrees.contains(botId) {
+            collapsedTrees.remove(botId)
+        } else {
+            collapsedTrees.insert(botId)
+        }
+    }
 
     private var sortMode: BotSortMode {
         BotSortMode(rawValue: sortModeRaw) ?? .recent
@@ -201,11 +226,26 @@ struct BotListView: View {
         }
         ForEach(orderedBots, id: \.1.id) { idx, bot in
             let pinned = pinnedIds.contains(bot.id)
-            let active = router.selected == bot.id
-            let row = Button {
-                router.openBot(bot.id)
-            } label: {
-                BotRow(bot: bot, index: idx, pinned: pinned)
+            let tree = visibleSubBotsForSidebar(
+                tasks: hub.tasks[bot.id] ?? [],
+                ripples: hub.ripples[bot.id] ?? []
+            )
+            let expanded = !tree.isEmpty && !collapsedTrees.contains(bot.id)
+            let stageSel = activeStageSelection(for: bot.id)
+            let active = router.selected == bot.id && stageSel.taskId == nil && stageSel.rippleId == nil
+            let row = VStack(alignment: .leading, spacing: 2) {
+                Button {
+                    router.openBot(bot.id)
+                } label: {
+                    BotRow(
+                        bot: bot,
+                        index: idx,
+                        pinned: pinned,
+                        subBotCount: tree.totalSubCount,
+                        hasSubTree: !tree.isEmpty,
+                        treeExpanded: expanded,
+                        onToggleTree: tree.isEmpty ? nil : { toggleTree(bot.id) }
+                    )
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -214,10 +254,15 @@ struct BotListView: View {
                             .fill(active ? Color.primary.opacity(p.dark ? 0.14 : 0.08) : Color.clear)
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("bot.row.\(bot.id)")
+                .contextMenu { botContextMenu(bot, pinned: pinned) }
+
+                if expanded {
+                    subBotTreeView(bot: bot, tree: tree, activeTaskId: stageSel.taskId, activeRippleId: stageSel.rippleId)
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("bot.row.\(bot.id)")
-            .contextMenu { botContextMenu(bot, pinned: pinned) }
 
             if canReorder {
                 row
@@ -266,8 +311,22 @@ struct BotListView: View {
         Section {
             ForEach(orderedBots, id: \.1.id) { idx, bot in
                 let pinned = pinnedIds.contains(bot.id)
+                let tree = visibleSubBotsForSidebar(
+                    tasks: hub.tasks[bot.id] ?? [],
+                    ripples: hub.ripples[bot.id] ?? []
+                )
+                let expanded = !tree.isEmpty && !collapsedTrees.contains(bot.id)
+                let stageSel = activeStageSelection(for: bot.id)
                 NavigationLink(value: bot.id) {
-                    BotRow(bot: bot, index: idx, pinned: pinned)
+                    BotRow(
+                        bot: bot,
+                        index: idx,
+                        pinned: pinned,
+                        subBotCount: tree.totalSubCount,
+                        hasSubTree: !tree.isEmpty,
+                        treeExpanded: expanded,
+                        onToggleTree: tree.isEmpty ? nil : { toggleTree(bot.id) }
+                    )
                 }
                 .tag(bot.id)
                 .accessibilityIdentifier("bot.row.\(bot.id)")
@@ -275,6 +334,14 @@ struct BotListView: View {
                 .listRowBackground(router.selected == bot.id ? p.s1 : p.card)
                 .listRowSeparator(.hidden)
                 .contextMenu { botContextMenu(bot, pinned: pinned) }
+
+                if expanded {
+                    subBotTreeView(bot: bot, tree: tree, activeTaskId: stageSel.taskId, activeRippleId: stageSel.rippleId)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 8, trailing: 10))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .selectionDisabled()
+                }
             }
             .onMove(perform: sortMode == .manual && query.isEmpty ? moveBots : nil)
         }
@@ -376,6 +443,123 @@ struct BotListView: View {
         .padding(.vertical, 2)
     }
 
+    @ViewBuilder
+    private func subBotTreeView(
+        bot: BotStatus,
+        tree: SidebarSubBotTree,
+        activeTaskId: String?,
+        activeRippleId: String?
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Rectangle()
+                .fill(p.s2)
+                .frame(width: 1)
+                .padding(.vertical, 4)
+
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(tree.activeRipples) { rp in
+                    let members = (tree.tasksByRipple[rp.id]?.isEmpty == false)
+                        ? (tree.tasksByRipple[rp.id] ?? [])
+                        : (rp.members ?? [])
+                    let rpSelected = activeRippleId == rp.id
+                    Button {
+                        router.openRipple(botId: bot.id, ripple: rp)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: StageStateOps.symbolName(for: .ripple))
+                                .font(.system(size: AppFont.caption, weight: .semibold))
+                                .foregroundStyle(p.text2)
+                                .frame(width: 24, height: 24)
+                                .background(p.s1, in: Circle())
+                            Text(rp.displayTitle)
+                                .font(.system(size: AppFont.secondary, weight: .semibold))
+                                .foregroundStyle(p.text)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text("\(rp.activeCount ?? 0)/\(members.count)")
+                                .font(.system(size: AppFont.caption, design: .monospaced))
+                                .foregroundStyle(p.mute)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(rpSelected ? Color.primary.opacity(p.dark ? 0.14 : 0.08) : Color.clear)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    ForEach(members) { tk in
+                        subBotTreeRow(bot: bot, task: tk, selected: activeTaskId == tk.id)
+                    }
+                }
+
+                ForEach(tree.standalone) { tk in
+                    subBotTreeRow(bot: bot, task: tk, selected: activeTaskId == tk.id)
+                }
+            }
+        }
+        .padding(.leading, 20)
+    }
+
+    private func subBotTreeRow(bot: BotStatus, task: BotTask, selected: Bool) -> some View {
+        let running = isSubBotRunning(task.status)
+        let vis = taskStatusVisual(task.status, palette: p)
+        let activeTool = running ? (hub.taskTools[task.id] ?? "") : ""
+        let statusLine = !activeTool.isEmpty
+            ? hub.t("taskRunningTool", ["tool": activeTool])
+            : taskStatusText(task.status, hub: hub)
+
+        return Button {
+            router.openTask(botId: bot.id, task: task)
+        } label: {
+            HStack(spacing: 8) {
+                BotAvatar(
+                    id: subBotAvatarSeed(task),
+                    size: 24,
+                    color: parentBotColorHex(bot.id, bots: hub.bots),
+                    busy: running,
+                    subBot: true
+                )
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(subBotLabel(task))
+                            .font(.system(size: AppFont.secondary, weight: .semibold))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
+                        if let role = task.role, !role.isEmpty {
+                            Text(role)
+                                .font(.system(size: AppFont.caption))
+                                .foregroundStyle(p.mute)
+                                .lineLimit(1)
+                        }
+                    }
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(vis.fg)
+                            .frame(width: 6, height: 6)
+                        Text(statusLine)
+                            .font(.system(size: AppFont.caption))
+                            .foregroundStyle(p.mute)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? Color.primary.opacity(p.dark ? 0.14 : 0.08) : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
     private func takeoverCard(_ to: TakeoverRequest) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(hub.t("takeoverBanner", ["bot": to.botName ?? to.botId ?? "Bot", "reason": to.reason ?? ""]), systemImage: "hand.raised.fill")
@@ -399,6 +583,10 @@ struct BotRow: View {
     var bot: BotStatus
     var index: Int
     var pinned = false
+    var subBotCount = 0
+    var hasSubTree = false
+    var treeExpanded = true
+    var onToggleTree: (() -> Void)? = nil
     @State private var selectBounce = 0
 
     var body: some View {
@@ -458,9 +646,26 @@ struct BotRow: View {
                     Spacer(minLength: 4)
                     Text(formatShortTime(lastMsg?.createdAt)).font(.system(size: AppFont.caption)).foregroundStyle(p.mute)
                 }
-                HStack {
+                HStack(spacing: 6) {
                     Text(sub).font(.system(size: AppFont.secondary)).foregroundStyle(subColor).lineLimit(1)
                     Spacer(minLength: 4)
+                    if hasSubTree, let toggle = onToggleTree {
+                        Button {
+                            toggle()
+                        } label: {
+                            HStack(spacing: 3) {
+                                if subBotCount > 0 {
+                                    Text("\(subBotCount)")
+                                        .font(.system(size: AppFont.caption, weight: .semibold, design: .monospaced))
+                                }
+                                Image(systemName: treeExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: AppFont.caption, weight: .semibold))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .accessibilityLabel(hub.t(treeExpanded ? "subBotCollapse" : "subBotExpand"))
+                    }
                     if unread > 0 {
                         Text(unread > 99 ? "99+" : "\(unread)")
                             .font(.system(size: AppFont.caption, weight: .semibold)).foregroundStyle(p.lilacInk)

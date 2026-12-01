@@ -27,7 +27,10 @@ type Client struct {
 	explicitCoordApprove bool
 	hop                  int
 	taskID               string
+	taskKind             string
 	deviceID             string
+	rippleID             string
+	rippleAlias          string
 
 	mu          sync.Mutex
 	cachedToken string
@@ -68,7 +71,10 @@ func newClientResolved(resolved Options, explicitCoordApprove bool) *Client {
 		explicitCoordApprove: explicitCoordApprove,
 		hop:                  hop,
 		taskID:               resolved.TaskID,
+		taskKind:             resolved.TaskKind,
 		deviceID:             resolved.DeviceID,
+		rippleID:             resolved.RippleID,
+		rippleAlias:          resolved.RippleAlias,
 		cachedToken:          resolved.Token,
 	}
 }
@@ -83,9 +89,22 @@ func (c *Client) Policy() Policy {
 	}
 	return p
 }
-func (c *Client) Hop() int         { return c.hop }
-func (c *Client) TaskID() string   { return c.taskID }
-func (c *Client) DeviceID() string { return c.deviceID }
+func (c *Client) Hop() int            { return c.hop }
+func (c *Client) TaskID() string      { return c.taskID }
+func (c *Client) TaskKind() string    { return c.taskKind }
+func (c *Client) DeviceID() string    { return c.deviceID }
+func (c *Client) RippleID() string    { return c.rippleID }
+func (c *Client) RippleAlias() string { return c.rippleAlias }
+
+// IsSubBotSession reports whether this client is executing inside an interactive
+// sub-bot session (worker, Ripple member, or desktop task) rather than a parent
+// main bot or scheduled routine.
+func (c *Client) IsSubBotSession() bool {
+	if c.taskID == "" {
+		return false
+	}
+	return !strings.EqualFold(c.taskKind, "routine")
+}
 
 // Check enforces the client's unified Policy for cap.
 func (c *Client) Check(cap Capability, actionLabel string) error {

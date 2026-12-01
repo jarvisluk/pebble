@@ -101,10 +101,19 @@ internal fun BoxScope.ChatComposer(
     onSubmit: () -> Unit,
     @Suppress("UNUSED_PARAMETER") onError: (String) -> Unit,
     topDock: (@Composable () -> Unit)? = null,
+    placeholderOverride: String? = null,
+    openSettingsTrigger: Int = 0,
+    onCustomUpdateRuntime: (suspend (Map<String, Any?>) -> Unit)? = null,
 ) {
     val p = LocalPalette.current
     var attachMenuOpen by remember(botId) { mutableStateOf(false) }
     var chatSettingsOpen by remember(botId) { mutableStateOf(false) }
+
+    LaunchedEffect(openSettingsTrigger) {
+        if (openSettingsTrigger > 0) {
+            chatSettingsOpen = true
+        }
+    }
 
     val showSlashAC = slashQuery != null && filteredCommands.isNotEmpty()
     val showMentionAC = activeMentionRange != null && mentions.isNotEmpty()
@@ -140,10 +149,11 @@ internal fun BoxScope.ChatComposer(
     if (chatSettingsOpen) {
         ChatSettingsSheet(
             store = store,
-            botId = botId,
+            botId = bot?.id ?: botId,
             bot = bot,
             pal = pal,
             onDismiss = { chatSettingsOpen = false },
+            onCustomSave = onCustomUpdateRuntime,
         )
     }
 
@@ -271,6 +281,7 @@ internal fun BoxScope.ChatComposer(
             }
 
             if (pendingAttachments.isNotEmpty()) {
+                val imageIds = pendingAttachments.filter { it.isImage }.map { it.id }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -278,6 +289,7 @@ internal fun BoxScope.ChatComposer(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     pendingAttachments.forEach { att ->
+                        val imgIdx = if (att.isImage) imageIds.indexOf(att.id) + 1 else 0
                         Box(modifier = Modifier.padding(top = 6.dp, end = 6.dp)) {
                             val borderColor = if (att.error != null) p.danger else p.s2
                             if (att.isImage && att.previewBytes != null) {
@@ -285,15 +297,36 @@ internal fun BoxScope.ChatComposer(
                                     BitmapFactory.decodeByteArray(att.previewBytes, 0, att.previewBytes.size)
                                 }
                                 if (bmp != null) {
-                                    Image(
-                                        bitmap = bmp.asImageBitmap(),
-                                        contentDescription = att.name,
-                                        contentScale = ContentScale.Crop,
+                                    Box(
                                         modifier = Modifier
                                             .size(54.dp)
                                             .clip(RoundedCornerShape(10.dp))
                                             .border(1.dp, borderColor, RoundedCornerShape(10.dp)),
-                                    )
+                                    ) {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = att.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.size(54.dp),
+                                        )
+                                        if (imgIdx > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .padding(3.dp)
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(Color.Black.copy(alpha = 0.64f))
+                                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                                            ) {
+                                                Text(
+                                                    text = "#$imgIdx",
+                                                    color = Color.White,
+                                                    fontSize = PebbleFont.caption,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             } else {
                                 Row(
@@ -354,7 +387,7 @@ internal fun BoxScope.ChatComposer(
                     ) {
                         if (input.isEmpty()) {
                             Text(
-                                text = store.t("msgBotPh", mapOf("name" to botName)),
+                                text = placeholderOverride ?: store.t("msgBotPh", mapOf("name" to botName)),
                                 color = p.mute,
                                 fontSize = PebbleFont.body,
                                 lineHeight = PebbleFont.body * 1.45f,

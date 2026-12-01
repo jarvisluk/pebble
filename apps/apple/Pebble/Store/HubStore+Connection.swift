@@ -113,7 +113,7 @@ extension HubStore {
             let list = data.bots ?? []
             bots = list
             msgs = [:]; last = [:]; unread = [:]; tools = [:]; routines = [:]
-            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]
+            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]; ripples = [:]
             cacheWindowProfiles = []; activeCacheProbes = []; contextStats = nil
             resetModelsCache()
             usingStandby = isStandby
@@ -154,6 +154,13 @@ extension HubStore {
                     let taskList = t.tasks ?? []
                     self.tasks[b.id] = taskList
                     LiveActivityManager.shared.handleTasks(botId: b.id, tasks: taskList)
+                }
+            }
+            Task {
+                guard seq == self.connSeq else { return }
+                if let r: RipplesResp = try? await self.callAPI("/api/bots/\(enc(b.id))/ripples?limit=20"),
+                   seq == self.connSeq {
+                    self.ripples[b.id] = r.ripples ?? []
                 }
             }
         }
@@ -362,7 +369,7 @@ extension HubStore {
             let list = data.bots ?? []
             bots = list
             msgs = [:]; last = [:]; unread = [:]; tools = [:]; routines = [:]
-            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]
+            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]; ripples = [:]
             cacheWindowProfiles = []; activeCacheProbes = []; contextStats = nil
             resetModelsCache()
             connState = .connected
@@ -400,6 +407,7 @@ extension HubStore {
         taskEvents = [:]
         taskTools = [:]
         taskStreamText = [:]
+        ripples = [:]
         takeovers = []
         questions = []
         approvals = []

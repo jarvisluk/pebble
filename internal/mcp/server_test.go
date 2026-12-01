@@ -931,3 +931,80 @@ func TestServeStdioContextCancelWhileIdleAndDuringToolCall(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPSubBotHidesAndRejectsSendMessage(t *testing.T) {
+	var outboundCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/assistant/outbound":
+			outboundCalls.Add(1)
+			_, _ = w.Write([]byte(`{"id":"msg_1","media":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/researcher/message":
+			_, _ = w.Write([]byte(`{"botId":"researcher","sessionId":"ses_r","text":"ok"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	run := func(t *testing.T, taskID, taskKind, toolset string, input string) []string {
+		t.Helper()
+		t.Setenv("PEBBLE_TASK_ID", taskID)
+		t.Setenv("PEBBLE_TASK_KIND", taskKind)
+		var out bytes.Buffer
+		srv := NewServerWithOptions(ServerOptions{HubURL: api.URL, SelfBotID: "assistant", Toolset: toolset})
+		if err := srv.ServeStdio(context.Background(), strings.NewReader(input), &out); err != nil {
+			t.Fatalf("ServeStdio failed: %v", err)
+		}
+		return strings.Split(strings.TrimSpace(out.String()), "\n")
+	}
+
+	req := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_message","arguments":{"text":"hi user"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_bot","arguments":{"botId":"researcher","message":"ping"}}}`,
+		"",
+	}, "\n")
+
+	// 1. Interactive sub-bot (worker) hides send_message in list and rejects calls, while keeping other tools.
+	lines := run(t, "tsk_sub_1", "worker", ToolsetCore, req)
+	listed := parseListedToolNames(t, lines[0])
+	for _, name := range listed {
+		if name == "send_message" {
+			t.Fatalf("expected send_message hidden for interactive sub-bot, got %v", listed)
+		}
+	}
+	if !strings.Contains(lines[1], `"isError":true`) || !strings.Contains(lines[1], "unavailable in sub-bot sessions") {
+		t.Fatalf("expected send_message rejected for sub-bot, got: %s", lines[1])
+	}
+	if outboundCalls.Load() != 0 {
+		t.Fatalf("rejected send_message must not call outbound endpoint")
+	}
+	if strings.Contains(lines[2], `"isError":true`) || !strings.Contains(lines[2], "Reply from bot:researcher") {
+		t.Fatalf("expected non-send_message tool to remain callable for sub-bot, got: %s", lines[2])
+	}
+
+	// 2. Full toolset in interactive sub-bot also hides send_message.
+	fullLines := run(t, "tsk_sub_2", "worker", ToolsetFull, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`+"\n")
+	for _, name := range parseListedToolNames(t, fullLines[0]) {
+		if name == "send_message" {
+			t.Fatalf("expected send_message hidden in full toolset for sub-bot")
+		}
+	}
+
+	// 3. Routine task still exposes and allows send_message.
+	rtLines := run(t, "tsk_rt_1", "routine", ToolsetCore, req)
+	foundSend := false
+	for _, name := range parseListedToolNames(t, rtLines[0]) {
+		if name == "send_message" {
+			foundSend = true
+		}
+	}
+	if !foundSend {
+		t.Fatalf("expected send_message visible for routine task")
+	}
+	if strings.Contains(rtLines[1], `"isError":true`) || outboundCalls.Load() != 1 {
+		t.Fatalf("expected send_message allowed for routine task, got: %s (calls=%d)", rtLines[1], outboundCalls.Load())
+	}
+}

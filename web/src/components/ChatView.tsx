@@ -12,6 +12,7 @@ import type {
   PendingQuestion,
   PermissionMode,
   ResolvedLang,
+  Ripple,
   SettingsData,
   StageRef,
   TakeoverRequest,
@@ -20,6 +21,7 @@ import { uploadBotAttachment } from '../lib/api';
 import { clampPermissionMode, resolveHarnessPermissionModes } from '../lib/composerModel';
 import { DEFAULT_CONTEXT_WINDOW_TOKENS } from '../lib/contextStats';
 import { translate } from '../lib/i18n';
+import { insertImageTokens, removeImageTokenFromDraft } from '../lib/inlineImages';
 import { botColor, contrastText } from '../lib/theme';
 import type { ViewDir, ViewState } from '../lib/useViewTransition';
 
@@ -42,6 +44,7 @@ interface ChatViewProps {
   activeBot: BotStatus | undefined;
   messages: ChatMessage[];
   tasks?: BotTask[];
+  ripples?: Ripple[];
   taskToolMap?: Record<string, string>;
   nodes?: NodeInfo[];
   seenIds: Set<string>;
@@ -83,6 +86,7 @@ interface ChatViewProps {
   onUpdateBotRuntime?: (botId: string, patch: BotRuntimePatch) => Promise<boolean>;
   onOpenDetail: () => void;
   onInspectTask?: (taskId: string) => void;
+  onInspectRipple?: (rippleId: string) => void;
   onOpenCollab?: (peerId: string) => void;
   onOpenCreate: () => void;
   onSelectBot?: (id: string) => void;
@@ -100,6 +104,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   activeBot,
   messages,
   tasks = [],
+  ripples = [],
   taskToolMap = {},
   nodes = [],
   seenIds,
@@ -136,6 +141,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onUpdateBotRuntime,
   onOpenDetail,
   onInspectTask,
+  onInspectRipple,
   onOpenCollab,
   onOpenCreate,
   onSelectBot,
@@ -339,6 +345,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const botId = activeBot?.id;
     if (!botId) return;
     const files = Array.from(fileList);
+    const existingImages = attachments.filter((a) => a.kind === 'image').length;
+    const addedImages = files.filter((f) => f.type.startsWith('image/')).length;
+    if (addedImages > 0) {
+      const pos = inputRef.current?.selectionStart ?? cursorPos;
+      const { nextDraft, nextCursor } = insertImageTokens(draft, pos, existingImages + 1, addedImages);
+      setDraft(nextDraft);
+      setCursorPos(nextCursor);
+      window.requestAnimationFrame(() => {
+        const ta = inputRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    }
     for (const file of files) {
       const localId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const isImg = file.type.startsWith('image/');
@@ -388,9 +409,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const removeAttachment = (id: string) => {
+    const target = attachments.find((a) => a.id === id);
+    if (target?.kind === 'image') {
+      const imgList = attachments.filter((a) => a.kind === 'image');
+      const removedIdx = imgList.findIndex((a) => a.id === id) + 1;
+      if (removedIdx > 0) {
+        setDraft((prev) => removeImageTokenFromDraft(prev, removedIdx));
+      }
+    }
     setAttachments((prev) => {
-      const target = prev.find((a) => a.id === id);
-      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      const found = prev.find((a) => a.id === id);
+      if (found?.previewUrl) URL.revokeObjectURL(found.previewUrl);
       return prev.filter((a) => a.id !== id);
     });
   };
@@ -535,11 +564,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
             topDock={
               !inDesktopSidebar && activeBot && onInspectTask ? (
                 <TaskStrip
+                  bots={bots}
                   tasks={tasks}
+                  ripples={ripples}
                   taskToolMap={taskToolMap}
                   nodes={nodes}
                   lang={lang}
                   onInspectTask={onInspectTask}
+                  onInspectRipple={onInspectRipple}
                 />
               ) : null
             }

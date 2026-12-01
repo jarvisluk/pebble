@@ -35,6 +35,12 @@ extension HubStore {
                 taskStreamText.removeValue(forKey: t.id)
             }
         }
+        if let removedRipples = ripples.removeValue(forKey: id) {
+            for r in removedRipples {
+                ripplePosts.removeValue(forKey: r.id)
+                rippleEventSeq.removeValue(forKey: r.id)
+            }
+        }
     }
 
     func pushIncoming(_ botId: String, _ msg: ChatMessage) {
@@ -248,6 +254,21 @@ extension HubStore {
                 if taskTools[taskId] != tool {
                     taskTools[taskId] = tool
                 }
+            }
+        case "ripple_created", "ripple_updated":
+            if let ripple = decodeAny(p, as: Ripple.self) {
+                upsertRipple(ripple)
+                rippleEventSeq[ripple.id, default: 0] += 1
+            }
+        case "ripple_post":
+            if let post = decodeAny(p, as: RipplePost.self) {
+                var list = ripplePosts[post.rippleId] ?? []
+                if !list.contains(where: { $0.seq == post.seq }) {
+                    list.append(post)
+                    list.sort { $0.seq < $1.seq }
+                    ripplePosts[post.rippleId] = list
+                }
+                rippleEventSeq[post.rippleId, default: 0] += 1
             }
         case "update_status":
             if let st = decodeAny(p, as: UpdateStatus.self) {

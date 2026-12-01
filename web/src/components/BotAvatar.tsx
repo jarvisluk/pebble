@@ -10,6 +10,8 @@ interface BotAvatarProps {
   color?: string;
   className?: string;
   busy?: boolean;
+  subBot?: boolean;
+  parentBotId?: string;
 }
 
 export const BotAvatar: React.FC<BotAvatarProps> = ({
@@ -19,11 +21,14 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
   color: overrideColor,
   className = '',
   busy = false,
+  subBot = false,
+  parentBotId,
 }) => {
   const found = bots.find((b) => b.id === id);
   const rawAvatar = avatar !== undefined ? avatar : found?.avatar;
   const seed = resolvePebbleSeed(id, rawAvatar);
-  const color = botColor(id, bots, overrideColor);
+  const colorTarget = subBot && parentBotId ? parentBotId : id;
+  const color = botColor(colorTarget, bots, overrideColor);
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const fxRef = useRef<SVGGElement>(null);
@@ -34,7 +39,7 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
   const handleRef = useRef<ReturnType<typeof registerPebbleAvatar> | null>(null);
 
   const params = pebbleParams(seed);
-  const initialFrame = pebbleFrame(params, 0, busy);
+  const initialFrame = pebbleFrame(params, 0, busy, undefined, subBot);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -55,6 +60,7 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
       params,
       color,
       busy,
+      subBot,
     });
     handleRef.current = handle;
     return () => {
@@ -65,15 +71,29 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
 
   useEffect(() => {
     if (!handleRef.current) return;
-    handleRef.current.update(params, color, busy);
-  }, [params, color, busy]);
+    handleRef.current.update(params, color, busy, subBot);
+  }, [params, color, busy, subBot]);
+
+  const eyeFill = subBot ? color : 'var(--eye)';
+  const eyeOpacity = subBot ? (busy ? 1 : 0.9) : undefined;
 
   return (
-    <div ref={wrapRef} data-bot-id={id} className={`av ${className}`.trim()}>
+    <div ref={wrapRef} data-bot-id={id} className={`av${subBot ? ' is-subbot' : ''} ${className}`.trim()}>
       <svg viewBox="0 0 100 100" aria-hidden="true">
         <g ref={fxRef}>
           <g ref={bodyRef} transform={`rotate(${initialFrame.bodyRotDeg.toFixed(1)} 50 50)`}>
-            <path ref={pathRef} d={initialFrame.pathD} fill={color} />
+            <path
+              ref={pathRef}
+              d={initialFrame.pathD}
+              fill={color}
+              fillOpacity={subBot ? (busy ? 0.22 : 0.15) : undefined}
+              stroke={subBot ? color : undefined}
+              strokeOpacity={subBot ? (busy ? 1 : 0.88) : undefined}
+              strokeWidth={subBot ? 8 : undefined}
+              strokeLinecap={subBot ? 'round' : undefined}
+              strokeLinejoin={subBot ? 'round' : undefined}
+              strokeDasharray={subBot && !busy ? '17 11' : undefined}
+            />
           </g>
           <rect
             ref={eyeLRef}
@@ -83,7 +103,8 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
             height={initialFrame.eyes[0].height}
             rx={initialFrame.eyes[0].rx}
             transform={`rotate(${initialFrame.eyes[0].lean} ${initialFrame.eyes[0].cx} ${initialFrame.eyes[0].cy})`}
-            fill="var(--eye)"
+            fill={eyeFill}
+            fillOpacity={eyeOpacity}
           />
           <rect
             ref={eyeRRef}
@@ -93,11 +114,12 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
             height={initialFrame.eyes[1].height}
             rx={initialFrame.eyes[1].rx}
             transform={`rotate(${initialFrame.eyes[1].lean} ${initialFrame.eyes[1].cx} ${initialFrame.eyes[1].cy})`}
-            fill="var(--eye)"
+            fill={eyeFill}
+            fillOpacity={eyeOpacity}
           />
         </g>
       </svg>
-      {busy && <span className="busy" />}
+      {busy && !subBot && <span className="busy" />}
     </div>
   );
 };

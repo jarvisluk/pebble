@@ -141,7 +141,7 @@ private suspend fun PebbleStore.connectEndpoint(
         val list = data.bots.orEmpty()
         bots = list
         msgs.clear(); last.clear(); unread.clear(); tools.clear(); routines.clear()
-        tasks.clear(); taskEvents.clear(); taskTools.clear(); taskStreamText.clear()
+        tasks.clear(); taskEvents.clear(); taskTools.clear(); taskStreamText.clear(); ripples.clear()
         resetModelsCache()
         usingStandby = isStandby
         connState = ConnState.CONNECTED
@@ -160,6 +160,12 @@ private suspend fun PebbleStore.connectEndpoint(
                 runCatching { client.call<TasksResp>("/api/bots/${encodeURIComponent(b.id)}/tasks?limit=50") }
                     .getOrNull()?.tasks?.let { t ->
                         if (seq == connSeq) tasks[b.id] = t
+                    }
+            }
+            scope.launch {
+                runCatching { client.call<RipplesResp>("/api/bots/${encodeURIComponent(b.id)}/ripples?limit=20") }
+                    .getOrNull()?.ripples?.let { r ->
+                        if (seq == connSeq) ripples[b.id] = r
                     }
             }
         }

@@ -42,11 +42,13 @@ import androidx.compose.ui.unit.dp
 import ai.pebble.android.data.BotTask
 import ai.pebble.android.data.NodeInfo
 import ai.pebble.android.data.PebbleStore
+import ai.pebble.android.data.Ripple
 import ai.pebble.android.data.errText
 import ai.pebble.android.data.formatDurationMs
 import ai.pebble.android.data.formatShortTime
 import ai.pebble.android.data.plainPreview
 import ai.pebble.android.ui.theme.BotAccent
+import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.CardDivider
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.MonoFont
@@ -71,13 +73,27 @@ internal fun taskDeviceLabel(deviceId: String?, nodes: List<NodeInfo>): String? 
 
 internal fun taskStatusColors(status: String, p: PebblePalette): Pair<Color, Color> = when (status) {
     "running" -> p.sageInk to p.sage
-    "queued" -> p.text2 to p.s1
-    "waiting_approval", "waiting_question" -> p.busy to p.busy.copy(alpha = 0.16f)
+    "queued", "waiting" -> p.text2 to p.s1
+    "waiting_approval", "waiting_question", "paused_quota" -> p.busy to p.busy.copy(alpha = 0.16f)
     "waiting_takeover" -> p.pinkInk to p.pink
     "completed" -> p.sageInk to p.sage
     "failed" -> p.pinkInk to p.pink
     "cancelled" -> p.mute to p.s1
     else -> p.text2 to p.s1
+}
+
+internal fun rippleStatusColors(status: String, p: PebblePalette): Pair<Color, Color> = when (status) {
+    "active" -> p.sageInk to p.sage
+    "paused" -> p.busy to p.busy.copy(alpha = 0.16f)
+    "completed" -> p.sageInk to p.sage
+    "cancelled", "closed" -> p.mute to p.s1
+    else -> p.text2 to p.s1
+}
+
+internal fun rippleStatusText(status: String, store: PebbleStore): String {
+    val key = "rippleStatus_$status"
+    val value = store.t(key)
+    return if (value == key) status else value
 }
 
 internal fun taskStatusText(status: String, store: PebbleStore): String {
@@ -92,7 +108,74 @@ internal fun taskKindText(kind: String, store: PebbleStore): String {
     return if (value == key) kind else value
 }
 
-internal fun stripTasks(allTasks: List<BotTask>): List<BotTask> = allTasks.filter { it.isActive }.take(6)
+internal fun subBotAvatarSeed(task: BotTask): String {
+    val key = task.alias?.trim().orEmpty().ifEmpty { task.id.trim() }
+    return if (task.botId.isEmpty()) key else "${task.botId}:$key"
+}
+
+internal fun parentBotColorHex(botId: String, bots: List<ai.pebble.android.data.BotStatus>): String {
+    val idx = bots.indexOfFirst { it.id == botId }
+    val custom = if (idx >= 0) bots[idx].color else null
+    return ai.pebble.android.ui.theme.botColorHex(botId, idx, custom)
+}
+
+internal fun subBotLabel(task: BotTask): String {
+    val alias = task.alias?.trim().orEmpty()
+    return if (alias.isNotEmpty()) "@$alias" else task.displayTitle
+}
+
+internal fun isSubBotRunning(status: String): Boolean =
+    status == "running" || status == "queued"
+
+internal data class SidebarSubBotTree(
+    val activeRipples: List<Ripple>,
+    val tasksByRipple: Map<String, List<BotTask>>,
+    val standalone: List<BotTask>,
+) {
+    val isEmpty: Boolean get() = activeRipples.isEmpty() && standalone.isEmpty()
+    val totalSubCount: Int
+        get() = standalone.size + activeRipples.sumOf { rp ->
+            tasksByRipple[rp.id]?.size ?: rp.members?.size ?: 0
+        }
+}
+
+internal fun visibleSubBotsForSidebar(
+    tasks: List<BotTask>,
+    ripples: List<Ripple>,
+): SidebarSubBotTree {
+    val activeRipples = ripples.filter { it.isActive }
+    val activeRippleIds = activeRipples.map { it.id }.toHashSet()
+    val byRipple = mutableMapOf<String, MutableList<BotTask>>()
+    val standalone = mutableListOf<BotTask>()
+
+    fun rank(status: String): Int = when (status) {
+        "running", "queued" -> 0
+        "waiting_approval", "waiting_question", "waiting_takeover" -> 1
+        "paused_quota" -> 2
+        "waiting" -> 3
+        else -> 4
+    }
+
+    fun sortList(list: List<BotTask>): List<BotTask> =
+        list.sortedWith(compareBy<BotTask> { rank(it.status) }.thenByDescending { it.createdAt.orEmpty() })
+
+    for (tk in tasks) {
+        val rid = tk.rippleId
+        if (!rid.isNullOrEmpty() && rid in activeRippleIds) {
+            byRipple.getOrPut(rid) { mutableListOf() }.add(tk)
+        } else if (tk.isActive) {
+            standalone.add(tk)
+        }
+    }
+    return SidebarSubBotTree(
+        activeRipples = activeRipples,
+        tasksByRipple = byRipple.mapValues { (_, v) -> sortList(v) },
+        standalone = sortList(standalone),
+    )
+}
+
+internal fun stripTasks(allTasks: List<BotTask>, activeRippleIds: Set<String> = emptySet()): List<BotTask> =
+    allTasks.filter { it.isActive && it.rippleId !in activeRippleIds }.take(6)
 
 @Composable
 fun BotChatTaskStrip(
@@ -100,16 +183,75 @@ fun BotChatTaskStrip(
     botId: String,
     pal: BotAccent,
     onSelectTask: (BotTask) -> Unit,
+    onSelectRipple: (Ripple) -> Unit = {},
 ) {
     val p = LocalPalette.current
-    val items = stripTasks(store.tasks[botId].orEmpty())
-    if (items.isEmpty()) return
+    val activeRipples = store.ripples[botId].orEmpty().filter { it.isActive }
+    val activeRippleIds = activeRipples.map { it.id }.toHashSet()
+    val items = stripTasks(store.tasks[botId].orEmpty(), activeRippleIds)
+    if (activeRipples.isEmpty() && items.isEmpty()) return
 
     LazyRow(
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        items(activeRipples, key = { "ripple_${it.id}" }) { r ->
+            val (fg, bg) = rippleStatusColors(r.status, p)
+            val members = store.tasks[botId].orEmpty().filter { it.rippleId == r.id }
+            val total = maxOf(members.size, r.members?.size ?: 0)
+            val running = members.count { it.status == "running" }
+
+            Surface(
+                color = p.card,
+                shape = CircleShape,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .border(0.75.dp, pal.accent.copy(alpha = 0.45f), CircleShape)
+                    .clickable { onSelectRipple(r) },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(PebbleIcons.Hub),
+                        contentDescription = null,
+                        tint = pal.accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = r.displayTitle,
+                        color = p.text,
+                        fontSize = PebbleFont.caption,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 160.dp),
+                    )
+                    if (total > 0) {
+                        Text(
+                            text = if (running > 0) "$running/$total" else "$total",
+                            color = p.text2,
+                            fontFamily = MonoFont,
+                            fontSize = PebbleFont.caption,
+                            maxLines = 1,
+                        )
+                    }
+                    Surface(color = bg, shape = CircleShape) {
+                        Text(
+                            text = rippleStatusText(r.status, store),
+                            color = fg,
+                            fontSize = PebbleFont.caption,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
         items(items, key = { it.id }) { task ->
             val (fg, bg) = taskStatusColors(task.status, p)
             val deviceLabel = taskDeviceLabel(task.deviceId, store.nodes)
@@ -130,14 +272,15 @@ fun BotChatTaskStrip(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(if (task.isActive) fg else p.mute),
+                    BotAvatar(
+                        id = subBotAvatarSeed(task),
+                        size = 18.dp,
+                        color = parentBotColorHex(task.botId.ifEmpty { botId }, store.bots),
+                        busy = isSubBotRunning(task.status),
+                        subBot = true,
                     )
                     Text(
-                        text = task.displayTitle,
+                        text = subBotLabel(task),
                         color = p.text,
                         fontSize = PebbleFont.caption,
                         fontWeight = FontWeight.SemiBold,

@@ -18,16 +18,48 @@ struct MessageBubble: View {
         let radius: CGFloat = inSidebar ? 16 : 20
         switch msg.role {
         case "user":
+            let allMedia = msg.media ?? []
+            let userImages = allMedia.filter(\.isImage)
+            let userFiles = allMedia.filter { !$0.isImage }
+            let trimmedBody = msg.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            let showBubble = !trimmedBody.isEmpty || !userFiles.isEmpty
+            let linkIdx = max(0, hub.bots.firstIndex { $0.id == botId } ?? 0)
+            let linkBot = hub.bots.first { $0.id == botId }
+            let linkColor = p.botCollab(botId, linkIdx, custom: linkBot?.color).ink
             HStack {
                 Spacer(minLength: inSidebar ? 28 : 48)
                 VStack(alignment: .trailing, spacing: 6) {
-                    if !msg.body.isEmpty {
-                        Text(msg.body).font(.system(size: AppFont.body)).textSelection(.enabled)
+                    if !userImages.isEmpty {
+                        UserImageThumbStrip(
+                            images: userImages,
+                            alignment: .trailing,
+                            onPreviewMedia: onPreviewMedia
+                        )
                     }
-                    mediaGrid
+                    if showBubble {
+                        VStack(alignment: .trailing, spacing: 6) {
+                            if !trimmedBody.isEmpty {
+                                if !userImages.isEmpty {
+                                    UserMessageInlineText(
+                                        text: msg.body,
+                                        images: userImages,
+                                        linkColor: linkColor,
+                                        onPreviewMedia: onPreviewMedia
+                                    )
+                                } else {
+                                    Text(msg.body)
+                                        .font(.system(size: AppFont.body))
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            if !userFiles.isEmpty {
+                                MessageMediaGrid(media: userFiles, hideImages: true, onPreviewMedia: onPreviewMedia)
+                            }
+                        }
+                        .padding(.horizontal, hPad).padding(.vertical, vPad)
+                        .background((inSidebar && p.dark) ? p.s2 : soft, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                    }
                 }
-                .padding(.horizontal, hPad).padding(.vertical, vPad)
-                .background((inSidebar && p.dark) ? p.s2 : soft, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
             }
         case "assistant":
             let clock = formatClockTime(msg.createdAt)
@@ -240,13 +272,195 @@ struct AgentReplyBubble: View {
     }
 }
 
+private let inlineImageTokenRegex: NSRegularExpression = {
+    let pattern = "\\[(?:Image|\\u56fe\\u7247)\\s*#(\\d+)\\]"
+    return try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+}()
+
+func insertImageTokensIntoDraft(_ draft: String, startIndex: Int, count: Int) -> String {
+    guard count > 0 else { return draft }
+    let tokens = (0..<count).map { "[Image #\(startIndex + $0)]" }.joined(separator: " ")
+    let needLead = !draft.isEmpty && !(draft.last?.isWhitespace ?? false)
+    return draft + (needLead ? " " : "") + tokens + " "
+}
+
+func removeImageTokenFromDraft(_ draft: String, removedIndex: Int) -> String {
+    guard !draft.isEmpty, removedIndex > 0 else { return draft }
+    let ns = draft as NSString
+    let matches = inlineImageTokenRegex.matches(in: draft, range: NSRange(location: 0, length: ns.length))
+    guard !matches.isEmpty else { return draft }
+    var out = ""
+    var cursor = 0
+    for m in matches {
+        if m.range.location > cursor {
+            out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+        }
+        let numStr = ns.substring(with: m.range(at: 1))
+        if let num = Int(numStr) {
+            if num == removedIndex {
+                // remove token
+            } else if num > removedIndex {
+                out += "[Image #\(num - 1)]"
+            } else {
+                out += ns.substring(with: m.range)
+            }
+        } else {
+            out += ns.substring(with: m.range)
+        }
+        cursor = m.range.location + m.range.length
+    }
+    if cursor < ns.length {
+        out += ns.substring(from: cursor)
+    }
+    while out.contains("  ") {
+        out = out.replacingOccurrences(of: "  ", with: " ")
+    }
+    return out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : out
+}
+
+struct UserImageThumbStrip: View {
+    @Environment(HubStore.self) private var hub
+    @Environment(\.palette) private var p
+
+    var images: [MessageMedia]
+    var alignment: HorizontalAlignment = .trailing
+    var onPreviewMedia: ((MessageMedia) -> Void)? = nil
+
+    var body: some View {
+        if !images.isEmpty {
+            HStack(spacing: 0) {
+                if alignment == .trailing {
+                    Spacer(minLength: 0)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(images.enumerated()), id: \.element.id) { idx, img in
+                            let label = hub.t("inlineImageRef", ["n": idx + 1])
+                            Button {
+                                onPreviewMedia?(img)
+                            } label: {
+                                ZStack(alignment: .bottomLeading) {
+                                    AuthMediaImage(path: img.url, placeholderHeight: 72)
+                                        .frame(width: 72, height: 72)
+                                        .clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(p.s2, lineWidth: 1)
+                                        )
+                                    Text("#\(idx + 1)")
+                                        .font(.system(size: AppFont.caption, weight: .semibold))
+                                        .foregroundStyle(Color.white)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .padding(4)
+                                }
+                            }
+                            .buttonStyle(PressStyle())
+                            .accessibilityLabel(label)
+                        }
+                    }
+                }
+                .fixedSize(horizontal: images.count <= 3, vertical: true)
+                if alignment == .leading {
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+}
+
+struct UserMessageInlineText: View {
+    @Environment(HubStore.self) private var hub
+    @Environment(\.palette) private var p
+
+    var text: String
+    var images: [MessageMedia]
+    var linkColor: Color
+    var onPreviewMedia: ((MessageMedia) -> Void)? = nil
+
+    private var attributedContent: AttributedString {
+        let ns = text as NSString
+        let matches = inlineImageTokenRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        var result = AttributedString()
+        var referenced: Set<Int> = []
+        var cursor = 0
+
+        func appendPlain(_ s: String) {
+            guard !s.isEmpty else { return }
+            var seg = AttributedString(s)
+            seg.foregroundColor = p.text
+            result += seg
+        }
+
+        func appendLink(_ index: Int) {
+            var seg = AttributedString(hub.t("inlineImageRef", ["n": index]))
+            seg.link = URL(string: "pebble-img://\(index)")
+            seg.foregroundColor = linkColor
+            seg.underlineStyle = .single
+            seg.font = .system(size: AppFont.body, weight: .medium)
+            result += seg
+        }
+
+        for m in matches {
+            let numStr = ns.substring(with: m.range(at: 1))
+            guard let idx = Int(numStr), idx >= 1, idx <= images.count else { continue }
+            if m.range.location > cursor {
+                appendPlain(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
+            }
+            appendLink(idx)
+            referenced.insert(idx)
+            cursor = m.range.location + m.range.length
+        }
+
+        if cursor < ns.length {
+            appendPlain(ns.substring(from: cursor))
+        }
+
+        if !images.isEmpty {
+            let unreferenced = (1...images.count).filter { !referenced.contains($0) }
+            if !unreferenced.isEmpty && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !text.hasSuffix(" ") && !text.hasSuffix("\n") {
+                    appendPlain(" ")
+                }
+                for (pos, idx) in unreferenced.enumerated() {
+                    if pos > 0 { appendPlain(" ") }
+                    appendLink(idx)
+                }
+            }
+        }
+
+        return result
+    }
+
+    var body: some View {
+        Text(attributedContent)
+            .font(.system(size: AppFont.body))
+            .textSelection(.enabled)
+            .tint(linkColor)
+            .environment(\.openURL, OpenURLAction { url in
+                if url.scheme == "pebble-img",
+                   let host = url.host,
+                   let idx = Int(host),
+                   idx >= 1,
+                   idx <= images.count {
+                    onPreviewMedia?(images[idx - 1])
+                    return .handled
+                }
+                return .systemAction
+            })
+    }
+}
+
 struct MessageMediaGrid: View {
     var media: [MessageMedia]?
+    var hideImages: Bool = false
     var onPreviewMedia: ((MessageMedia) -> Void)? = nil
 
     var body: some View {
         let all = media ?? []
-        let imageItems = all.filter(\.isImage)
+        let imageItems = hideImages ? [] : all.filter(\.isImage)
         let fileItems = all.filter { !$0.isImage }
         if !imageItems.isEmpty {
             let cols = imageItems.count == 1
@@ -404,6 +618,7 @@ struct AuthMediaImage: View {
     @Environment(HubStore.self) private var hub
     @Environment(\.palette) private var p
     var path: String
+    var placeholderHeight: CGFloat = 120
     @State private var image: PlatformImage?
 
     var body: some View {
@@ -415,7 +630,7 @@ struct AuthMediaImage: View {
             } else {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(p.s1)
-                    .frame(height: 120)
+                    .frame(height: placeholderHeight)
                     .overlay { ProgressView() }
             }
         }

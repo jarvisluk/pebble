@@ -121,6 +121,15 @@ func FullToolNames() []string {
 		"task_read",
 		"task_send",
 		"task_cancel",
+		"ripple_start",
+		"ripple_status",
+		"ripple_add",
+		"ripple_post",
+		"ripple_read",
+		"ripple_model",
+		"ripple_land",
+		"ripple_retire",
+		"ripple_close",
 	}
 }
 
@@ -639,13 +648,13 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "open_stage",
-			"description": "Submit a side-tab item to the user's Single-Bot Stage UI and post a clickable jump card in chat. By default autoOpen is false (the user clicks the jump card or topbar Stage button to jump to fullscreen; set autoOpen=true only when explicitly asked to jump immediately). Use kind='file' (or 'files' with path) to submit a file preview tab, kind='files' without path for the workspace browser, kind='task' with taskId for a child task detail tab, or kind='desktop' for Remote Desktop.",
+			"description": "Submit a side-tab item to the user's Single-Bot Stage UI and post a clickable jump card in chat. By default autoOpen is false (the user clicks the jump card or topbar Stage button to jump to fullscreen; set autoOpen=true only when explicitly asked to jump immediately). Use kind='file' (or 'files' with path) to submit a file preview tab, kind='files' without path for the workspace browser, kind='task' with taskId for a child task detail tab, kind='ripple' with rippleId for a Ripple board tab, or kind='desktop' for Remote Desktop.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"kind": map[string]any{
 						"type":        "string",
-						"enum":        []string{"file", "files", "desktop", "task", "browser", "artifact", "mcp-app"},
+						"enum":        []string{"file", "files", "desktop", "task", "ripple", "browser", "artifact", "mcp-app"},
 						"description": "Stage tab kind to submit.",
 					},
 					"path": map[string]any{
@@ -655,6 +664,10 @@ func toolDefinitions() []map[string]any {
 					"taskId": map[string]any{
 						"type":        "string",
 						"description": "Child BotTask ID (for kind='task').",
+					},
+					"rippleId": map[string]any{
+						"type":        "string",
+						"description": "Ripple ID (for kind='ripple').",
 					},
 					"title": map[string]any{
 						"type":        "string",
@@ -865,6 +878,143 @@ func toolDefinitions() []map[string]any {
 				"required": []string{"approvalId", "decision"},
 			},
 		},
+		{
+			"name":        "ripple_start",
+			"description": "Proactively start a new Ripple collaborative orchestration group for this bot and open its shared board Stage tab.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"botId":           map[string]any{"type": "string", "description": "Optional bot ID (defaults to current bot)."},
+					"title":           map[string]any{"type": "string", "description": "Short descriptive title for the Ripple."},
+					"goal":            map[string]any{"type": "string", "description": "Overall goal and acceptance criteria."},
+					"maxTurns":        map[string]any{"type": "integer", "description": "Optional total turn budget across members (default 80)."},
+					"stallTimeoutSec": map[string]any{"type": "integer", "description": "Optional stall watchdog threshold in seconds (default 60)."},
+					"openStage":       map[string]any{"type": "boolean", "description": "Submit Ripple Stage jump card to chat (default true)."},
+				},
+				"required": []string{"goal"},
+			},
+		},
+		{
+			"name":        "ripple_post",
+			"description": "Post a public update, question, review, or decision onto the active Ripple's shared message board. Mention teammates with @alias (or @coordinator) to wake sleeping members.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rippleId": map[string]any{"type": "string", "description": "Ripple ID (defaults to PEBBLE_RIPPLE_ID)."},
+					"body":     map[string]any{"type": "string", "description": "Markdown post body; include @alias or @coordinator mentions to wake recipients."},
+					"kind":     map[string]any{"type": "string", "enum": []string{"brief", "update", "question", "review", "decision"}, "description": "Optional post kind."},
+					"mentions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit list of @aliases to wake."},
+				},
+				"required": []string{"body"},
+			},
+		},
+		{
+			"name":        "ripple_read",
+			"description": "Read the Ripple overview, members, and shared board posts.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rippleId": map[string]any{"type": "string", "description": "Ripple ID (defaults to PEBBLE_RIPPLE_ID)."},
+					"afterSeq": map[string]any{"type": "integer", "description": "Return posts with seq > afterSeq."},
+					"limit":    map[string]any{"type": "integer", "description": "Maximum number of posts to return (default 200)."},
+					"member":   map[string]any{"type": "string", "description": "Optional alias filter."},
+				},
+			},
+		},
+		{
+			"name":        "ripple_status",
+			"description": "Get one Ripple by rippleId or list Ripples for a bot.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rippleId": map[string]any{"type": "string"},
+					"botId":    map[string]any{"type": "string"},
+					"status":   map[string]any{"type": "string"},
+					"limit":    map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			"name":        "ripple_add",
+			"description": "Add a named worker, verifier, or numbered shard group to a Ripple and post their public brief on the board.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rippleId":       map[string]any{"type": "string"},
+					"alias":          map[string]any{"type": "string"},
+					"role":           map[string]any{"type": "string", "enum": []string{"worker", "verifier", "reviewer"}},
+					"brief":          map[string]any{"type": "string"},
+					"count":          map[string]any{"type": "integer"},
+					"tasks":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"harness":        map[string]any{"type": "string"},
+					"model":          map[string]any{"type": "string"},
+					"isolation":      map[string]any{"type": "string", "enum": []string{"current", "worktree", "temp_dir"}},
+					"includeDirty":   map[string]any{"type": "boolean"},
+					"workdir":        map[string]any{"type": "string"},
+					"deviceId":       map[string]any{"type": "string"},
+					"workspaceId":    map[string]any{"type": "string"},
+					"permissionMode": map[string]any{"type": "string", "enum": []string{"auto", "ask", "plan"}},
+					"forkFrom":       map[string]any{"type": "string"},
+					"timeoutSec":     map[string]any{"type": "integer"},
+				},
+				"required": []string{"alias", "brief"},
+			},
+		},
+		{
+			"name":        "ripple_model",
+			"description": "Switch a waiting or quota-paused Ripple member to a different model or harness while preserving context.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rippleId": map[string]any{"type": "string"},
+					"alias":    map[string]any{"type": "string"},
+					"harness":  map[string]any{"type": "string"},
+					"model":    map[string]any{"type": "string"},
+					"reason":   map[string]any{"type": "string"},
+					"resume":   map[string]any{"type": "boolean"},
+				},
+				"required": []string{"alias"},
+			},
+		},
+		{
+			"name":        "ripple_land",
+			"description": "Apply a Ripple member's isolated worktree changes into the main workspace with dry-run conflict safety.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rippleId":       map[string]any{"type": "string"},
+					"alias":          map[string]any{"type": "string"},
+					"removeWorktree": map[string]any{"type": "boolean"},
+				},
+				"required": []string{"alias"},
+			},
+		},
+		{
+			"name":        "ripple_retire",
+			"description": "Permanently retire a Ripple member and clean up its worktree (blocks if unlanded edits exist unless force=true).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rippleId": map[string]any{"type": "string"},
+					"alias":    map[string]any{"type": "string"},
+					"force":    map[string]any{"type": "boolean"},
+				},
+				"required": []string{"alias"},
+			},
+		},
+		{
+			"name":        "ripple_close",
+			"description": "Close (complete or cancel) a Ripple and retire its idle members.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rippleId":         map[string]any{"type": "string"},
+					"status":           map[string]any{"type": "string", "enum": []string{"completed", "cancelled", "paused", "active"}},
+					"summary":          map[string]any{"type": "string"},
+					"cleanupWorktrees": map[string]any{"type": "boolean"},
+				},
+			},
+		},
 	}
 	return append(defs, memoryToolDefinitions()...)
 }
@@ -881,6 +1031,9 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	}
 	switch name {
 	case "send_message":
+		if s.client.IsSubBotSession() {
+			return "send_message is unavailable in sub-bot sessions; reply directly in ordinary text or post updates via ripple_post", true
+		}
 		var args struct {
 			Text   string            `json:"text"`
 			Images []json.RawMessage `json:"images"`
@@ -1123,6 +1276,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Kind     string `json:"kind"`
 			Path     string `json:"path"`
 			TaskID   string `json:"taskId"`
+			RippleID string `json:"rippleId"`
 			Title    string `json:"title"`
 			Subtitle string `json:"subtitle"`
 			URL      string `json:"url"`
@@ -1136,6 +1290,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			Kind:     args.Kind,
 			Path:     args.Path,
 			TaskID:   args.TaskID,
+			RippleID: args.RippleID,
 			Title:    args.Title,
 			Subtitle: args.Subtitle,
 			URL:      args.URL,
@@ -1294,6 +1449,228 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		return pebbleapi.PrettyJSON(body), false
 
+	case "ripple_start":
+		var args struct {
+			BotID           string `json:"botId"`
+			Title           string `json:"title"`
+			Goal            string `json:"goal"`
+			MaxTurns        int    `json:"maxTurns"`
+			StallTimeoutSec int    `json:"stallTimeoutSec"`
+			OpenStage       *bool  `json:"openStage"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(args.Goal) == "" {
+			return "goal is required", true
+		}
+		body, err := s.client.CreateRipple(ctx, pebbleapi.RippleCreateRequest{
+			BotID:           args.BotID,
+			Title:           args.Title,
+			Goal:            args.Goal,
+			MaxTurns:        args.MaxTurns,
+			StallTimeoutSec: args.StallTimeoutSec,
+			OpenStage:       args.OpenStage,
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return pebbleapi.PrettyJSON(body), false
+
+	case "ripple_post":
+		var args struct {
+			RippleID string   `json:"rippleId"`
+			Body     string   `json:"body"`
+			Kind     string   `json:"kind"`
+			Mentions []string `json:"mentions"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "body is required", true
+		}
+		body, err := s.client.PostRippleBoard(ctx, pebbleapi.RipplePostRequest{
+			RippleID: args.RippleID,
+			Body:     args.Body,
+			Kind:     args.Kind,
+			Mentions: args.Mentions,
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return pebbleapi.PrettyJSON(body), false
+
+	case "ripple_read":
+		var args struct {
+			RippleID string `json:"rippleId"`
+			AfterSeq int64  `json:"afterSeq"`
+			Limit    int    `json:"limit"`
+			Member   string `json:"member"`
+		}
+		if len(rawArgs) > 0 && string(rawArgs) != "null" {
+			_ = json.Unmarshal(rawArgs, &args)
+		}
+		body, err := s.client.ReadRipple(ctx, pebbleapi.RippleReadRequest{
+			RippleID: args.RippleID,
+			AfterSeq: args.AfterSeq,
+			Limit:    args.Limit,
+			Member:   args.Member,
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return pebbleapi.PrettyJSON(body), false
+
+	case "ripple_status":
+		var args struct {
+			RippleID string `json:"rippleId"`
+			BotID    string `json:"botId"`
+			Status   string `json:"status"`
+			Limit    int    `json:"limit"`
+		}
+		if len(rawArgs) > 0 && string(rawArgs) != "null" {
+			_ = json.Unmarshal(rawArgs, &args)
+		}
+		if rid := s.client.ResolveRippleID(args.RippleID); rid != "" && strings.TrimSpace(args.BotID) == "" && strings.TrimSpace(args.Status) == "" {
+			body, err := s.client.GetRipple(ctx, rid)
+			if err != nil {
+				return err.Error(), true
+			}
+			return pebbleapi.PrettyJSON(body), false
+		}
+		body, err := s.client.ListRipples(ctx, pebbleapi.RippleListRequest{
+			BotID:  args.BotID,
+			Status: args.Status,
+			Limit:  args.Limit,
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return pebbleapi.PrettyJSON(body), false
+
+	case "ripple_add":
+		var args struct {
+			RippleID       string   `json:"rippleId"`
+			Alias          string   `json:"alias"`
+			Role           string   `json:"role"`
+			Brief          string   `json:"brief"`
+			Count          int      `json:"count"`
+			Tasks          []string `json:"tasks"`
+			Harness        string   `json:"harness"`
+			Model          string   `json:"model"`
+			Isolation      string   `json:"isolation"`
+			IncludeDirty   *bool    `json:"includeDirty"`
+			Workdir        string   `json:"workdir"`
+			DeviceID       string   `json:"deviceId"`
+			WorkspaceID    string   `json:"workspaceId"`
+			PermissionMode string   `json:"permissionMode"`
+			ForkFrom       string   `json:"forkFrom"`
+			TimeoutSec     int      `json:"timeoutSec"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "alias and brief are required", true
+		}
+		body, err := s.client.AddRippleMembers(ctx, pebbleapi.RippleAddMembersRequest{
+			RippleID:       args.RippleID,
+			Alias:          args.Alias,
+			Role:           args.Role,
+			Brief:          args.Brief,
+			Count:          args.Count,
+			Tasks:          args.Tasks,
+			Harness:        args.Harness,
+			Model:          args.Model,
+			Isolation:      args.Isolation,
+			IncludeDirty:   args.IncludeDirty,
+			Workdir:        args.Workdir,
+			DeviceID:       args.DeviceID,
+			WorkspaceID:    args.WorkspaceID,
+			PermissionMode: args.PermissionMode,
+			ForkFrom:       args.ForkFrom,
+			TimeoutSec:     args.TimeoutSec,
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return pebbleapi.PrettyJSON(body), false
+
+	case "ripple_model":
+		var args struct {
+			RippleID string `json:"rippleId"`
+			Alias    string `json:"alias"`
+			Harness  string `json:"harness"`
+			Model    string `json:"model"`
+			Reason   string `json:"reason"`
+			Resume   *bool  `json:"resume"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "alias is required", true
+		}
+		body, err := s.client.SwitchRippleMemberModel(ctx, pebbleapi.RippleModelSwitchRequest{
+			RippleID: args.RippleID,
+			Alias:    args.Alias,
+			Harness:  args.Harness,
+			Model:    args.Model,
+			Reason:   args.Reason,
+			Resume:   args.Resume,
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return pebbleapi.PrettyJSON(body), false
+
+	case "ripple_land":
+		var args struct {
+			RippleID       string `json:"rippleId"`
+			Alias          string `json:"alias"`
+			RemoveWorktree bool   `json:"removeWorktree"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "alias is required", true
+		}
+		body, err := s.client.LandRippleMember(ctx, args.RippleID, args.Alias, args.RemoveWorktree)
+		if err != nil {
+			return err.Error(), true
+		}
+		return pebbleapi.PrettyJSON(body), false
+
+	case "ripple_retire":
+		var args struct {
+			RippleID string `json:"rippleId"`
+			Alias    string `json:"alias"`
+			Force    bool   `json:"force"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "alias is required", true
+		}
+		body, err := s.client.RetireRippleMember(ctx, args.RippleID, args.Alias, args.Force)
+		if err != nil {
+			return err.Error(), true
+		}
+		return pebbleapi.PrettyJSON(body), false
+
+	case "ripple_close":
+		var args struct {
+			RippleID         string `json:"rippleId"`
+			Status           string `json:"status"`
+			Summary          string `json:"summary"`
+			CleanupWorktrees bool   `json:"cleanupWorktrees"`
+		}
+		if len(rawArgs) > 0 && string(rawArgs) != "null" {
+			_ = json.Unmarshal(rawArgs, &args)
+		}
+		st := strings.TrimSpace(args.Status)
+		if st == "" {
+			st = "completed"
+		}
+		body, err := s.client.UpdateRipple(ctx, pebbleapi.RippleUpdateRequest{
+			RippleID:         args.RippleID,
+			Status:           &st,
+			Summary:          args.Summary,
+			CleanupWorktrees: args.CleanupWorktrees,
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return pebbleapi.PrettyJSON(body), false
+
 	default:
 		return fmt.Sprintf("unknown tool %q", name), true
 	}
@@ -1328,10 +1705,15 @@ func (s *Server) visibleTools(ctx context.Context) []map[string]any {
 		return out
 	}
 
+	isSubBot := s.client.IsSubBotSession()
+
 	if s.toolset == ToolsetFull {
 		names := FullToolNames()
 		out := make([]map[string]any, 0, len(names)+1)
 		for _, n := range names {
+			if isSubBot && n == "send_message" {
+				continue
+			}
 			if def, ok := byName[n]; ok {
 				out = append(out, def)
 			}
@@ -1345,10 +1727,20 @@ func (s *Server) visibleTools(ctx context.Context) []map[string]any {
 	}
 
 	names := CoreToolNames()
-	out := make([]map[string]any, 0, len(names))
+	out := make([]map[string]any, 0, len(names)+2)
 	for _, n := range names {
+		if isSubBot && n == "send_message" {
+			continue
+		}
 		if def, ok := byName[n]; ok {
 			out = append(out, def)
+		}
+	}
+	if s.client.RippleID() != "" {
+		for _, n := range []string{"ripple_post", "ripple_read"} {
+			if def, ok := byName[n]; ok {
+				out = append(out, def)
+			}
 		}
 	}
 	return out

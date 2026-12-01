@@ -58,6 +58,8 @@ interface ChatComposerProps {
   onUpdateBotRuntime?: (botId: string, patch: BotRuntimePatch) => Promise<boolean>;
   onApplySlashCommand: (cmd: SlashCommandItem) => void;
   onApplyMention: (item: MentionCandidate) => void;
+  placeholder?: string;
+  openSettingsTrigger?: number;
   topDock?: React.ReactNode;
 }
 
@@ -101,6 +103,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   onUpdateBotRuntime,
   onApplySlashCommand,
   onApplyMention,
+  placeholder,
+  openSettingsTrigger,
   topDock,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
@@ -111,6 +115,13 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   useEffect(() => {
     setSettingsOpen(false);
   }, [activeBot?.id]);
+
+  useEffect(() => {
+    if (openSettingsTrigger && openSettingsTrigger > 0) {
+      onSetAcDismissed(true);
+      setSettingsOpen(true);
+    }
+  }, [openSettingsTrigger, onSetAcDismissed]);
 
   useEffect(() => {
     if (acOpen) setSettingsOpen(false);
@@ -160,34 +171,43 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       {topDock}
       {attachments.length > 0 && (
         <div className="composer-attachments">
-          {attachments.map((att) => (
-            <div
-              key={att.id}
-              className={`att-chip${att.kind === 'image' ? ' is-img' : ''}${att.error ? ' is-err' : ''}`}
-              title={att.error || att.name}
-            >
-              {att.kind === 'image' && (att.previewUrl || att.media?.url) ? (
-                <img src={att.previewUrl || att.media?.url} alt={att.name} className="att-thumb" />
-              ) : (
-                <span className="att-file-body">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
-                    <path d="M14 3v5h5" />
-                  </svg>
-                  <span className="att-name">{att.name}</span>
-                </span>
-              )}
-              {att.uploading && <span className="att-status">{t('uploading')}</span>}
-              <button
-                type="button"
-                className="att-rm"
-                aria-label={t('removeAttachment')}
-                onClick={() => onRemoveAttachment(att.id)}
-              >
-                ×
-              </button>
-            </div>
-          ))}
+          {(() => {
+            let imgCounter = 0;
+            return attachments.map((att) => {
+              const imgIdx = att.kind === 'image' ? ++imgCounter : 0;
+              return (
+                <div
+                  key={att.id}
+                  className={`att-chip${att.kind === 'image' ? ' is-img' : ''}${att.error ? ' is-err' : ''}`}
+                  title={att.error || att.name}
+                >
+                  {att.kind === 'image' && (att.previewUrl || att.media?.url) ? (
+                    <>
+                      <img src={att.previewUrl || att.media?.url} alt={att.name} className="att-thumb" />
+                      <span className="att-img-idx">#{imgIdx}</span>
+                    </>
+                  ) : (
+                    <span className="att-file-body">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+                        <path d="M14 3v5h5" />
+                      </svg>
+                      <span className="att-name">{att.name}</span>
+                    </span>
+                  )}
+                  {att.uploading && <span className="att-status">{t('uploading')}</span>}
+                  <button
+                    type="button"
+                    className="att-rm"
+                    aria-label={t('removeAttachment')}
+                    onClick={() => onRemoveAttachment(att.id)}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            });
+          })()}
         </div>
       )}
       <div
@@ -222,9 +242,9 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         <textarea
           ref={inputRef}
           id={inDesktopSidebar ? `${uid}-input` : 'input'}
-          data-testid="chat.composer.input"
+          data-testid={inDesktopSidebar ? undefined : 'chat.composer.input'}
           rows={1}
-          placeholder={activeBot ? t('msgBotPh', { name: activeBot.name }) : t('msgPh')}
+          placeholder={placeholder ?? (activeBot ? t('msgBotPh', { name: activeBot.name }) : t('msgPh'))}
           value={draft}
           onChange={(e) => {
             onSetAcDismissed(false);
@@ -360,7 +380,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
             <button
               id={inDesktopSidebar ? `${uid}-send` : 'sendBtn'}
-              data-testid="chat.composer.send"
+              data-testid={inDesktopSidebar ? undefined : 'chat.composer.send'}
               type="button"
               className={`send${stopMode ? ' stop' : ''}`}
               disabled={!canSend}

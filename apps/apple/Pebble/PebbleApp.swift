@@ -664,6 +664,16 @@ final class Router {
         openStage(botId: botId, tab: tab, replaceNew: replaceNew)
     }
 
+    func openRipple(botId: String, ripple: Ripple, replaceNew: Bool = false) {
+        let tab = StageStateOps.rippleTab(ripple: ripple)
+        openStage(botId: botId, tab: tab, replaceNew: replaceNew)
+    }
+
+    func openRipple(botId: String, rippleId: String, title: String? = nil, replaceNew: Bool = false) {
+        let tab = StageStateOps.rippleTab(rippleId: rippleId, title: title, botId: botId, defaultTitle: L.t("stageRippleTab"))
+        openStage(botId: botId, tab: tab, replaceNew: replaceNew)
+    }
+
     func handleStageOpen(_ ev: StageOpenEvent) {
         let targetBot = (ev.botId ?? selected ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetBot.isEmpty else { return }

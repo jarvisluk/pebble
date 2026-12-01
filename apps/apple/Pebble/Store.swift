@@ -99,6 +99,9 @@ final class HubStore {
     var taskEvents: [String: [BotTaskEvent]] = [:]
     var taskTools: [String: String] = [:]
     var taskStreamText: [String: String] = [:]
+    var ripples: [String: [Ripple]] = [:]
+    var ripplePosts: [String: [RipplePost]] = [:]
+    var rippleEventSeq: [String: Int] = [:]
     var pendingStageOpen: StageOpenEvent?
     var pendingChatInsert: PendingChatInsert?
 
@@ -110,6 +113,7 @@ final class HubStore {
     @ObservationIgnored var modelLoadTasks: [String: (UUID, Task<[String], Error>)] = [:]
     @ObservationIgnored var messageLoadSeq: [String: Int] = [:]
     @ObservationIgnored var taskLoadSeq: [String: Int] = [:]
+    @ObservationIgnored var rippleLoadSeq: [String: Int] = [:]
     @ObservationIgnored let mediaCache = NSCache<NSString, NSData>()
 
     func supports(_ cap: String) -> Bool {

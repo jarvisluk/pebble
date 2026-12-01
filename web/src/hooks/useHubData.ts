@@ -9,11 +9,12 @@ import type {
   NodeInfo,
   PendingApproval,
   PendingQuestion,
+  Ripple,
   ServerInfo,
   SettingsData,
   TakeoverRequest,
 } from '../types';
-import { api, fetchBotTasks, fetchNodes } from '../lib/api';
+import { api, fetchBotRipples, fetchBotTasks, fetchNodes } from '../lib/api';
 import { mergeFetchedMessages } from '../lib/hubSync';
 import { isAgentReplyShadowedByAssistant, pickLastPreviewMessage } from '../lib/messagePreview';
 import type { BotStageState } from '../lib/stageTabs';
@@ -40,6 +41,7 @@ export interface UseHubDataOpts {
   setTaskToolMap?: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   setTaskEventSeqMap?: React.Dispatch<React.SetStateAction<Record<string, number>>>;
   setBotStages?: React.Dispatch<React.SetStateAction<Record<string, BotStageState>>>;
+  setRipplesMap: React.Dispatch<React.SetStateAction<Record<string, Ripple[]>>>;
   setNodes: React.Dispatch<React.SetStateAction<NodeInfo[]>>;
   setActiveBotId: React.Dispatch<React.SetStateAction<string | null>>;
   setMsgsMap: React.Dispatch<React.SetStateAction<Record<string, ChatMessage[]>>>;
@@ -81,6 +83,7 @@ export function useHubData(opts: UseHubDataOpts) {
     setTaskToolMap,
     setTaskEventSeqMap,
     setBotStages,
+    setRipplesMap,
     setNodes,
     setActiveBotId,
     setMsgsMap,
@@ -102,6 +105,7 @@ export function useHubData(opts: UseHubDataOpts) {
   const msgLoadSeqRef = useRef<Record<string, number>>({});
   const previewLoadSeqRef = useRef<Record<string, number>>({});
   const taskLoadSeqRef = useRef<Record<string, number>>({});
+  const rippleLoadSeqRef = useRef<Record<string, number>>({});
   const msgUpdateSeqRef = useRef(0);
   const msgUpdatedVerRef = useRef<Map<string, number>>(new Map());
 
@@ -210,6 +214,17 @@ export function useHubData(opts: UseHubDataOpts) {
     } catch {}
   }, []);
 
+  const loadBotRipples = useCallback(async (id: string) => {
+    if (!id) return;
+    const seq = (rippleLoadSeqRef.current[id] || 0) + 1;
+    rippleLoadSeqRef.current[id] = seq;
+    try {
+      const list = await fetchBotRipples(id, { limit: 30 });
+      if (rippleLoadSeqRef.current[id] !== seq) return;
+      setRipplesMap((prev) => ({ ...prev, [id]: list }));
+    } catch {}
+  }, []);
+
   const refreshNodes = useCallback(async () => {
     try {
       const list = await fetchNodes();
@@ -240,7 +255,11 @@ export function useHubData(opts: UseHubDataOpts) {
       setActiveBotId(nextActive);
     }
     if (nextActive) {
-      await Promise.all([loadMessages(nextActive, true), loadBotTasks(nextActive)]);
+      await Promise.all([
+        loadMessages(nextActive, true),
+        loadBotTasks(nextActive),
+        loadBotRipples(nextActive),
+      ]);
     }
     await Promise.all(
       list
@@ -251,49 +270,55 @@ export function useHubData(opts: UseHubDataOpts) {
           const activeMsgSeqAtStart = msgLoadSeqRef.current[b.id] || 0;
           const preFetchLastId = lastMapRef?.current[b.id]?.id || '';
           const fetchStartUpdateSeq = msgUpdateSeqRef.current;
-          try {
-            const d = await api<{ messages?: ChatMessage[] }>(
-              `/api/bots/${encodeURIComponent(b.id)}/messages?limit=10`
-            );
-            if (
-              previewLoadSeqRef.current[b.id] !== previewSeq ||
-              (msgLoadSeqRef.current[b.id] || 0) !== activeMsgSeqAtStart
-            ) {
-              return;
-            }
-            const items = d.messages || [];
-            items.forEach((item) => {
-              if (item.id) seenIdsRef.current.add(item.id);
-            });
-            const m = pickLastPreviewMessage(items);
-            setLastMap((prev) => {
-              const cur = prev[b.id];
-              if (!m) {
-                if (!cur) return prev;
-                if (cur.id && cur.id !== preFetchLastId) return prev;
-                const copy = { ...prev };
-                delete copy[b.id];
-                return copy;
-              }
-              if (cur?.id && cur.id !== preFetchLastId && !items.some((item) => item.id === cur.id)) {
-                return prev;
-              }
-              if (
-                cur?.id &&
-                cur.id === m.id &&
-                (msgUpdatedVerRef.current.get(cur.id) ?? 0) > fetchStartUpdateSeq
-              ) {
-                return prev;
-              }
-              if (isAgentReplyShadowedByAssistant(m, { currentLast: cur })) {
-                return prev;
-              }
-              return { ...prev, [b.id]: m };
-            });
-          } catch {}
+          await Promise.all([
+            (async () => {
+              try {
+                const d = await api<{ messages?: ChatMessage[] }>(
+                  `/api/bots/${encodeURIComponent(b.id)}/messages?limit=10`
+                );
+                if (
+                  previewLoadSeqRef.current[b.id] !== previewSeq ||
+                  (msgLoadSeqRef.current[b.id] || 0) !== activeMsgSeqAtStart
+                ) {
+                  return;
+                }
+                const items = d.messages || [];
+                items.forEach((item) => {
+                  if (item.id) seenIdsRef.current.add(item.id);
+                });
+                const m = pickLastPreviewMessage(items);
+                setLastMap((prev) => {
+                  const cur = prev[b.id];
+                  if (!m) {
+                    if (!cur) return prev;
+                    if (cur.id && cur.id !== preFetchLastId) return prev;
+                    const copy = { ...prev };
+                    delete copy[b.id];
+                    return copy;
+                  }
+                  if (cur?.id && cur.id !== preFetchLastId && !items.some((item) => item.id === cur.id)) {
+                    return prev;
+                  }
+                  if (
+                    cur?.id &&
+                    cur.id === m.id &&
+                    (msgUpdatedVerRef.current.get(cur.id) ?? 0) > fetchStartUpdateSeq
+                  ) {
+                    return prev;
+                  }
+                  if (isAgentReplyShadowedByAssistant(m, { currentLast: cur })) {
+                    return prev;
+                  }
+                  return { ...prev, [b.id]: m };
+                });
+              } catch {}
+            })(),
+            loadBotTasks(b.id),
+            loadBotRipples(b.id),
+          ]);
         })
     );
-  }, [loadMessages]);
+  }, [loadBotRipples, loadBotTasks, loadMessages]);
 
   const loadSettings = useCallback(async (fresh = false) => {
     const s = await api<SettingsData>(fresh ? '/api/settings?fresh=1' : '/api/settings');
@@ -471,6 +496,12 @@ export function useHubData(opts: UseHubDataOpts) {
         delete copy[id];
         return copy;
       });
+      setRipplesMap((prev) => {
+        if (!(id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
       setBotStages?.((prev) => {
         if (!(id in prev)) return prev;
         const copy = { ...prev };
@@ -521,6 +552,7 @@ export function useHubData(opts: UseHubDataOpts) {
     loadMessages,
     markMessageUpdated,
     loadBotTasks,
+    loadBotRipples,
     loadBots,
     loadSettings,
     loadModels,

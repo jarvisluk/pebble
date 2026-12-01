@@ -160,6 +160,10 @@ type Hub struct {
 	remoteTasks      map[string]*remoteTaskBridge
 	rollingBackTasks map[string]chan struct{}
 
+	rippleMu            sync.Mutex
+	rippleStallNotified map[string]int64
+	ripplePendingBrief  map[string]string // taskId -> handoff brief for next turn after harness switch
+
 	push *push.Manager
 
 	closeMu sync.Mutex
@@ -273,10 +277,12 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		eventRingCap:       2048,
 		taskBaseCtx:        taskBaseCtx,
 		taskBaseCancel:     taskBaseCancel,
-		taskRuns:           make(map[string]*activeTaskRun),
-		taskWaiters:        make(map[string][]chan struct{}),
-		remoteTasks:        make(map[string]*remoteTaskBridge),
-		rollingBackTasks:   make(map[string]chan struct{}),
+		taskRuns:            make(map[string]*activeTaskRun),
+		taskWaiters:         make(map[string][]chan struct{}),
+		remoteTasks:         make(map[string]*remoteTaskBridge),
+		rollingBackTasks:    make(map[string]chan struct{}),
+		rippleStallNotified: make(map[string]int64),
+		ripplePendingBrief:  make(map[string]string),
 		hops:               make(map[string]int),
 		taskHops:           make(map[string]int),
 		botTaskHops:        make(map[string]map[string]int),
@@ -343,6 +349,7 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		h.startLaneLocked(cfg.Bots[i])
 		h.syncBotWorkspaceTokenLocked(&cfg.Bots[i])
 	}
+	h.startRippleWatchdog()
 	return h
 }
 

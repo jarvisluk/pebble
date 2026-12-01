@@ -1,6 +1,7 @@
 package ai.pebble.android.ui.desktop
 
 import ai.pebble.android.data.BotTask
+import ai.pebble.android.data.Ripple
 import ai.pebble.android.data.StageKind
 import ai.pebble.android.data.StageOpenEvent
 import ai.pebble.android.data.StageRef
@@ -30,6 +31,7 @@ object StageStateOps {
         StageKind.DESKTOP -> PebbleIcons.DesktopWindows
         StageKind.DESKTOP_GRID -> PebbleIcons.Devices
         StageKind.TASK -> PebbleIcons.List
+        StageKind.RIPPLE -> PebbleIcons.Hub
         StageKind.BROWSER -> PebbleIcons.Public
         StageKind.ARTIFACT -> PebbleIcons.Code
         StageKind.MCP_APP -> PebbleIcons.Extension
@@ -118,6 +120,30 @@ object StageStateOps {
         )
     }
 
+    fun rippleTab(ripple: Ripple): StageTab = StageTab(
+        id = "ripple:${ripple.id}",
+        kind = StageKind.RIPPLE,
+        rawKind = StageKind.RIPPLE.raw,
+        title = ripple.displayTitle,
+        subtitle = ripple.status,
+        botId = ripple.botId,
+        rippleId = ripple.id,
+        closable = true,
+    )
+
+    fun rippleTab(rippleId: String, title: String?, botId: String?, defaultTitle: String): StageTab {
+        val cleanTitle = title?.trim().orEmpty()
+        return StageTab(
+            id = "ripple:$rippleId",
+            kind = StageKind.RIPPLE,
+            rawKind = StageKind.RIPPLE.raw,
+            title = cleanTitle.ifEmpty { defaultTitle },
+            botId = botId,
+            rippleId = rippleId,
+            closable = true,
+        )
+    }
+
     fun tabFromRef(
         ref: StageRef,
         botId: String? = null,
@@ -185,6 +211,22 @@ object StageStateOps {
                     closable = ref.closable ?: true,
                 )
             }
+            StageKind.RIPPLE -> {
+                val rawId = ref.id?.trim().orEmpty()
+                val rid = ref.rippleId?.trim().orEmpty().ifEmpty {
+                    if (rawId.startsWith("ripple:")) rawId.removePrefix("ripple:") else rawId
+                }
+                StageTab(
+                    id = rawId.ifEmpty { "ripple:$rid" },
+                    kind = StageKind.RIPPLE,
+                    rawKind = ref.kind,
+                    title = rawTitle.ifEmpty { rid.ifEmpty { "Ripple" } },
+                    subtitle = rawSub.ifEmpty { null },
+                    botId = botId,
+                    rippleId = rid.ifEmpty { null },
+                    closable = ref.closable ?: true,
+                )
+            }
             StageKind.BROWSER, StageKind.ARTIFACT, StageKind.MCP_APP -> {
                 val fallbackSub = ref.url ?: ref.resourceUri
                 StageTab(
@@ -220,6 +262,7 @@ object StageStateOps {
             resourceUri = ev.resourceUri,
             target = ev.target,
             taskId = ev.taskId,
+            rippleId = ev.rippleId,
             closable = ev.closable,
             createdAt = ev.createdAt,
         )

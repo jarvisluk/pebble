@@ -418,3 +418,132 @@ func TestHTTPTaskDiffAndRollback(t *testing.T) {
 		t.Fatalf("POST rollback failed: %d %s", rbRec.Code, rbRec.Body.String())
 	}
 }
+
+func TestHTTPTaskUpdateAndSendWithMedia(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		seenHarness string
+		seenModel   string
+		seenPerm    string
+		seenAtts    []harness.Attachment
+		turnCount   int
+	)
+	reg := harness.NewRegistry()
+	reg.Register(&taskHTTPHarness{
+		fn: func(_ context.Context, opts harness.RunOptions) (*harness.TurnResult, error) {
+			turnCount++
+			seenHarness = opts.Bot.Harness
+			seenModel = opts.Bot.Model
+			seenPerm = opts.Bot.PermissionMode
+			seenAtts = append([]harness.Attachment(nil), opts.Attachments...)
+			return &harness.TurnResult{BotID: opts.Bot.ID, SessionID: "ses_task_1", Text: "ack"}, nil
+		},
+	})
+	cfg := &config.HubConfig{
+		ProjectRoot: tmp,
+		SharedDir:   filepath.Join(tmp, "_shared"),
+		StateFile:   filepath.Join(tmp, "sessions.json"),
+		Bots:        []config.BotConfig{{ID: "ops", Name: "Ops", Workspace: ws, Harness: "opencode", Model: "model-a"}},
+	}
+	h := hub.New(cfg, store, nil, reg)
+	defer h.Close()
+
+	srv := NewHTTPServer(h, config.HTTPConfig{Host: "127.0.0.1"})
+	defer srv.Shutdown(t.Context())
+	mux := srv.srv.Handler
+
+	doJSON := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Host = "127.0.0.1:3789"
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	spawnRec := doJSON(http.MethodPost, "/api/bots/ops/tasks", `{"prompt":"initial","delivery":"silent"}`)
+	if spawnRec.Code != http.StatusCreated {
+		t.Fatalf("spawn failed: %d %s", spawnRec.Code, spawnRec.Body.String())
+	}
+	var tk state.BotTask
+	if err := json.Unmarshal(spawnRec.Body.Bytes(), &tk); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.WaitTask(context.Background(), tk.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update task model & permission mode via PATCH /api/tasks/{taskId}.
+	patchRec := doJSON(http.MethodPatch, "/api/tasks/"+tk.ID, `{"model":"model-b","permissionMode":"plan"}`)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH task failed: %d %s", patchRec.Code, patchRec.Body.String())
+	}
+	var updated state.BotTask
+	if err := json.Unmarshal(patchRec.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Model != "model-b" || updated.PermissionMode != "plan" {
+		t.Fatalf("expected model-b / plan, got %+v", updated)
+	}
+
+	// Upload an attachment via /api/bots/ops/attachments.
+	var uploadBody bytes.Buffer
+	boundary := "pebbletestboundary"
+	uploadBody.WriteString("--" + boundary + "\r\n")
+	uploadBody.WriteString(`Content-Disposition: form-data; name="file"; filename="spec.txt"` + "\r\n")
+	uploadBody.WriteString("Content-Type: text/plain\r\n\r\n")
+	uploadBody.WriteString("attachment payload\n")
+	uploadBody.WriteString("\r\n--" + boundary + "--\r\n")
+	upReq := httptest.NewRequest(http.MethodPost, "/api/bots/ops/attachments", &uploadBody)
+	upReq.Host = "127.0.0.1:3789"
+	upReq.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
+	upRec := httptest.NewRecorder()
+	mux.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusOK && upRec.Code != http.StatusCreated {
+		t.Fatalf("upload attachment failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+	var uploaded struct {
+		Media struct {
+			ID string `json:"id"`
+		} `json:"media"`
+	}
+	if err := json.Unmarshal(upRec.Body.Bytes(), &uploaded); err != nil || uploaded.Media.ID == "" {
+		t.Fatalf("bad upload response: %s", upRec.Body.String())
+	}
+
+	// Send attachment-only follow-up to the sub-bot.
+	sendRec := doJSON(http.MethodPost, "/api/tasks/"+tk.ID+"/send", `{"message":"","mediaIds":["`+uploaded.Media.ID+`"]}`)
+	if sendRec.Code != http.StatusOK {
+		t.Fatalf("POST send with media failed: %d %s", sendRec.Code, sendRec.Body.String())
+	}
+	if _, err := h.WaitTask(context.Background(), tk.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if turnCount != 2 {
+		t.Fatalf("expected 2 turns, got %d", turnCount)
+	}
+	if seenHarness != "opencode" || seenModel != "model-b" || seenPerm != "plan" {
+		t.Fatalf("expected patched runtime opencode/model-b/plan, got %s/%s/%s", seenHarness, seenModel, seenPerm)
+	}
+	if len(seenAtts) != 1 || seenAtts[0].Name != "spec.txt" {
+		t.Fatalf("expected spec.txt attachment passed to harness, got %+v", seenAtts)
+	}
+
+	// Verify TaskEventMessage recorded the media metadata.
+	evRec := doJSON(http.MethodGet, "/api/tasks/"+tk.ID+"/events", "")
+	if evRec.Code != http.StatusOK || !strings.Contains(evRec.Body.String(), `"spec.txt"`) {
+		t.Fatalf("expected media metadata in task events, got %d %s", evRec.Code, evRec.Body.String())
+	}
+}

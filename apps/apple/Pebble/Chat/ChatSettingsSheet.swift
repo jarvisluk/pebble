@@ -1,5 +1,13 @@
 import SwiftUI
 
+struct ChatRuntimeOverride: Equatable {
+    var id: String
+    var harness: String?
+    var model: String?
+    var modelInherited: Bool
+    var permissionMode: String?
+}
+
 struct ChatSettingsSheet: View {
     @Environment(HubStore.self) private var hub
     @Environment(\.palette) private var p
@@ -8,8 +16,10 @@ struct ChatSettingsSheet: View {
 
     var botId: String
     @Binding var sendErr: String
+    var runtimeOverride: ChatRuntimeOverride? = nil
+    var onCustomSave: (([String: Any]) async throws -> Void)? = nil
 
-    @State private var initializedForBotId = ""
+    @State private var initializedForId = ""
     @State private var origHarness = ""
     @State private var origModel = ""
     @State private var origPermMode = "auto"
@@ -108,7 +118,7 @@ struct ChatSettingsSheet: View {
         .onAppear {
             seedDraftIfNeeded()
         }
-        .task(id: botId) {
+        .task(id: runtimeOverride?.id ?? botId) {
             await initializeAsync()
         }
     }
@@ -477,19 +487,25 @@ struct ChatSettingsSheet: View {
     }
 
     private func seedDraftIfNeeded() {
-        guard initializedForBotId != botId else { return }
-        initializedForBotId = botId
+        let key = runtimeOverride?.id ?? botId
+        guard initializedForId != key else { return }
+        initializedForId = key
         applyInitialSnapshot()
     }
 
     private func applyInitialSnapshot() {
         let current = bot
-        let rawHarness = (current?.harness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawHarness = (runtimeOverride?.harness ?? current?.harness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackHarness = (hub.settings?.defaultHarness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedHarness = rawHarness.isEmpty ? fallbackHarness : rawHarness
-        let explicitModel = (current?.modelInherited == true ? "" : (current?.model ?? ""))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedPerm = hub.clampPermissionMode(current?.permissionMode, harnessId: resolvedHarness)
+        let explicitModel: String = {
+            if let ov = runtimeOverride {
+                return (ov.modelInherited ? "" : (ov.model ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return (current?.modelInherited == true ? "" : (current?.model ?? ""))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+        let resolvedPerm = hub.clampPermissionMode(runtimeOverride?.permissionMode ?? current?.permissionMode, harnessId: resolvedHarness)
 
         origHarness = resolvedHarness
         origModel = explicitModel
@@ -565,7 +581,11 @@ struct ChatSettingsSheet: View {
         err = ""
         saving = true
         do {
-            try await hub.updateBot(botId, body)
+            if let onCustomSave {
+                try await onCustomSave(body)
+            } else {
+                try await hub.updateBot(botId, body)
+            }
             sendErr = ""
             saving = false
             dismiss()

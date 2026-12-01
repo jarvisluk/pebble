@@ -1,7 +1,8 @@
 import React, { useMemo } from 'react';
-import type { BotTask, NodeInfo, ResolvedLang, StageKind } from '../../types';
+import type { BotTask, NodeInfo, ResolvedLang, Ripple, StageKind } from '../../types';
 import { translate } from '../../lib/i18n';
 import {
+  isRippleActive,
   isTaskActive,
   resolveRemoteDeviceName,
   taskDisplayTitle,
@@ -13,12 +14,14 @@ import { StageIcon } from './StageIcon';
 interface StageNewTabPaneProps {
   canUseFiles: boolean;
   tasks: BotTask[];
+  ripples?: Ripple[];
   nodes: NodeInfo[];
   lang: ResolvedLang;
   onOpenFiles: () => void;
   onOpenAllScreens: () => void;
   onOpenDesktop: (target?: string, label?: string) => void;
   onOpenTask: (task: BotTask) => void;
+  onOpenRipple?: (ripple: Ripple) => void;
 }
 
 interface LauncherItem {
@@ -32,12 +35,14 @@ interface LauncherItem {
 export const StageNewTabPane: React.FC<StageNewTabPaneProps> = ({
   canUseFiles,
   tasks,
+  ripples = [],
   nodes,
   lang,
   onOpenFiles,
   onOpenAllScreens,
   onOpenDesktop,
   onOpenTask,
+  onOpenRipple,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
 
@@ -134,6 +139,49 @@ export const StageNewTabPane: React.FC<StageNewTabPaneProps> = ({
                   </span>
                 </button>
               ))}
+            </div>
+          </div>
+        )}
+
+        {ripples.length > 0 && onOpenRipple && (
+          <div className="stage-new-tasks">
+            <div className="stage-new-sec">
+              <span>{t('stageRipplesSection')}</span>
+              <span className="stage-new-sec-cnt">{ripples.length}</span>
+            </div>
+            <div className="stage-launcher-list">
+              {ripples.slice(0, 6).map((rp) => {
+                const live = isRippleActive(rp.status);
+                const statusKey = `rippleStatus_${rp.status}`;
+                const statusLbl =
+                  translate(lang, statusKey) === statusKey ? rp.status : t(statusKey);
+                return (
+                  <button
+                    key={rp.id}
+                    type="button"
+                    className="stage-launcher-row stage-launcher-task"
+                    onClick={() => onOpenRipple(rp)}
+                  >
+                    <span className="stage-launcher-ico">
+                      <StageIcon kind="ripple" />
+                    </span>
+                    <span className="stage-launcher-main">
+                      <span className="stage-launcher-title">{rp.title || rp.id}</span>
+                      <span className="stage-launcher-desc">
+                        {t('rippleStripSummary', {
+                          active: rp.activeCount || 0,
+                          waiting: rp.waitingCount || 0,
+                          posts: rp.postCount || 0,
+                        })}
+                      </span>
+                    </span>
+                    <span className={`task-pill ${live ? 'ok' : 'busy'}`}>
+                      {live && <span className="task-dot pulse" />}
+                      <span>{statusLbl}</span>
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}

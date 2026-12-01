@@ -25,6 +25,7 @@ export interface UseHubActionsOpts {
   confirmLeaveSettingsThen: (proceed: () => void, isTabSwitch?: boolean) => void;
   loadMessages: (id: string, initial?: boolean) => Promise<void>;
   loadBotTasks: (id: string) => Promise<void>;
+  loadBotRipples: (id: string) => Promise<void>;
   loadBots: () => Promise<void>;
   refreshApprovals: () => Promise<void>;
   refreshQuestions: () => Promise<void>;
@@ -55,6 +56,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
     confirmLeaveSettingsThen,
     loadMessages,
     loadBotTasks,
+    loadBotRipples,
     loadBots,
     refreshApprovals,
     refreshQuestions,
@@ -82,7 +84,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
       } catch {}
       closeAllOverlays();
       if (viewRef.current === 'settings') setView('chat');
-      await Promise.all([loadMessages(id, true), loadBotTasks(id)]);
+      await Promise.all([loadMessages(id, true), loadBotTasks(id), loadBotRipples(id)]);
       if (!deskOpenRef.current && activeBotIdRef.current === id && matchMedia('(min-width: 821px)').matches) {
         inputRef.current?.focus();
       }

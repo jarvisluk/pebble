@@ -256,6 +256,13 @@ CREATE TABLE IF NOT EXISTS bot_tasks (
   worktree_branch    TEXT NOT NULL DEFAULT '',
   worktree_path      TEXT NOT NULL DEFAULT '',
   checkpoint_ref     TEXT NOT NULL DEFAULT '',
+  base_ref           TEXT NOT NULL DEFAULT '',
+  ripple_id          TEXT NOT NULL DEFAULT '',
+  alias              TEXT NOT NULL DEFAULT '',
+  role               TEXT NOT NULL DEFAULT '',
+  group_name         TEXT NOT NULL DEFAULT '',
+  last_read_seq      INTEGER NOT NULL DEFAULT 0,
+  forked_from        TEXT NOT NULL DEFAULT '',
   delivery           TEXT NOT NULL DEFAULT 'receipt',
   depends_on_json    TEXT NOT NULL DEFAULT '[]',
   parent_task_id     TEXT NOT NULL DEFAULT '',
@@ -291,6 +298,40 @@ CREATE TABLE IF NOT EXISTS bot_task_events (
   created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bot_task_events_task_seq ON bot_task_events(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS ripples (
+  id                   TEXT PRIMARY KEY,
+  bot_id               TEXT NOT NULL,
+  title                TEXT NOT NULL DEFAULT '',
+  goal                 TEXT NOT NULL DEFAULT '',
+  status               TEXT NOT NULL DEFAULT 'active',
+  coordinator_read_seq INTEGER NOT NULL DEFAULT 0,
+  max_turns            INTEGER NOT NULL DEFAULT 80,
+  total_turns          INTEGER NOT NULL DEFAULT 0,
+  total_cost_usd       REAL NOT NULL DEFAULT 0,
+  stall_timeout_sec    INTEGER NOT NULL DEFAULT 60,
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL,
+  finished_at          TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ripples_bot_created ON ripples(bot_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ripples_status      ON ripples(status);
+
+CREATE TABLE IF NOT EXISTS ripple_posts (
+  seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+  ripple_id        TEXT NOT NULL,
+  bot_id           TEXT NOT NULL,
+  author_kind      TEXT NOT NULL DEFAULT 'worker',
+  author_id        TEXT NOT NULL DEFAULT '',
+  author_alias     TEXT NOT NULL DEFAULT '',
+  mentions_json    TEXT NOT NULL DEFAULT '[]',
+  kind             TEXT NOT NULL DEFAULT 'update',
+  body             TEXT NOT NULL DEFAULT '',
+  attachments_json TEXT NOT NULL DEFAULT '{}',
+  hop              INTEGER NOT NULL DEFAULT 0,
+  created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ripple_posts_ripple_seq ON ripple_posts(ripple_id, seq);
 
 CREATE TABLE IF NOT EXISTS bot_stage_latest (
   bot_id     TEXT PRIMARY KEY,
@@ -730,22 +771,33 @@ func ensureBotTasksWorktreeColumns(db *sql.DB) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	cols := []string{
-		"workspace_id",
-		"isolation",
-		"worktree_branch",
-		"worktree_path",
-		"checkpoint_ref",
+	cols := []struct {
+		name string
+		def  string
+	}{
+		{"workspace_id", "TEXT NOT NULL DEFAULT ''"},
+		{"isolation", "TEXT NOT NULL DEFAULT ''"},
+		{"worktree_branch", "TEXT NOT NULL DEFAULT ''"},
+		{"worktree_path", "TEXT NOT NULL DEFAULT ''"},
+		{"checkpoint_ref", "TEXT NOT NULL DEFAULT ''"},
+		{"base_ref", "TEXT NOT NULL DEFAULT ''"},
+		{"ripple_id", "TEXT NOT NULL DEFAULT ''"},
+		{"alias", "TEXT NOT NULL DEFAULT ''"},
+		{"role", "TEXT NOT NULL DEFAULT ''"},
+		{"group_name", "TEXT NOT NULL DEFAULT ''"},
+		{"last_read_seq", "INTEGER NOT NULL DEFAULT 0"},
+		{"forked_from", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, col := range cols {
-		if existing[col] {
+		if existing[col.name] {
 			continue
 		}
-		if _, err := db.Exec(`ALTER TABLE bot_tasks ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+		if _, err := db.Exec(`ALTER TABLE bot_tasks ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
 			return err
 		}
 	}
-	return nil
+	_, err = db.Exec(`CREATE INDEX IF NOT EXISTS idx_bot_tasks_ripple ON bot_tasks(ripple_id, created_at ASC)`)
+	return err
 }
 
 func ensureRoutineRunsSlotKeyColumn(db *sql.DB) error {

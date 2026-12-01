@@ -156,6 +156,7 @@ fun DesktopScreen(
         router.clearUnreadLatestStage(bid)
         try {
             store.fetchBotTasks(bid)
+            store.fetchBotRipples(bid)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -693,6 +694,12 @@ fun DesktopScreen(
                                             StageStateOps.taskTab(task),
                                         )
                                     },
+                                    onOpenRipple = { ripple ->
+                                        router.replaceNewOrOpenStageTab(
+                                            stageBotKey,
+                                            StageStateOps.rippleTab(ripple),
+                                        )
+                                    },
                                 )
                                 StageKind.DESKTOP_GRID -> StageDesktopGridView(
                                     store = store,
@@ -803,6 +810,18 @@ fun DesktopScreen(
                                     onOpenDesktop = { dest ->
                                         target = dest
                                         router.openDesktop(dest)
+                                    },
+                                    onOpenRipple = { rid ->
+                                        router.openRippleById(resolvedBotId.orEmpty(), rid)
+                                    },
+                                )
+                                StageKind.RIPPLE -> StageRippleView(
+                                    store = store,
+                                    botId = resolvedBotId.orEmpty(),
+                                    rippleId = activeTab?.rippleId.orEmpty().ifEmpty { activeTab?.id?.removePrefix("ripple:").orEmpty() },
+                                    inWideStage = isWide,
+                                    onOpenTask = { task ->
+                                        router.openTask(botId = resolvedBotId.orEmpty(), task = task, replaceNew = false)
                                     },
                                 )
                                 StageKind.BROWSER, StageKind.ARTIFACT, StageKind.MCP_APP -> {
