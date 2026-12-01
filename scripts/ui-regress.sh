@@ -12,25 +12,32 @@ Usage:
   scripts/ui-regress.sh --out <dir> (--url <url> | --auto-sandbox) [options]
 
 Options:
-  --url <url>                Target isolated sandbox URL (must not use port 3789)
-  --token <tok>              Optional API token (sent via /api/login on Web, deep link/env on native)
-  --out <dir>                Output directory for captured PNG screenshots
-  --targets <csv>            Comma-separated targets: web,macos,ios,ipad,android,wails
-                             (default: web,macos,ios,ipad,android)
-  --routes <csv>             Comma-separated routes (default: bot/assistant,settings/general)
-  --themes <csv>             Comma-separated themes (default: dark,light)
-  --lang <lang>              UI language (default: zh-CN)
-  --gallery <md-path>        Output Markdown gallery path (default: <out>/ui_regression_gallery.md)
-  --macos-app <path>         Path to macOS Pebble.app bundle (default: bin/Pebble.app)
-  --wails-app <path>         Path to isolated Wails Pebble-wails.app bundle (for wails target)
-  --ios-udid <udid>          Explicit iPhone simulator UDID (default: auto-detect booted)
-  --ipad-udid <udid>         Explicit iPad simulator UDID (default: auto-detect booted)
-  --android-serial <serial>  Explicit adb device serial (default: auto-detect online device)
-  --auto-sandbox             Automatically start/stop scripts/regression-sandbox.sh
-  --preset <name>            Sandbox preset when --auto-sandbox is set (default: full)
-  --bin <path>               pebble binary path when --auto-sandbox is set
-  --web-dir <dir>            PEBBLE_WEB_DIST_DIR override when --auto-sandbox is set
-  --settle-ms <ms>           UI settle wait after each route navigation (default: 900)
+  --url <url>                  Target isolated sandbox URL (must not use port 3789)
+  --token <tok>                Optional API token (sent via /api/login on Web, deep link/env on native)
+  --out <dir>                  Output directory for captured PNG screenshots
+  --targets <csv>              Comma-separated targets: web,macos,ios,ipad,android,wails
+                               (default: web,macos,ios,ipad,android)
+  --routes <csv>               Comma-separated routes (default: bot/assistant,settings/general)
+  --themes <csv>               Comma-separated themes (default: dark,light)
+  --lang <lang>                UI language (default: zh-CN)
+  --gallery <md-path>          Output Markdown gallery path (default: <out>/ui_regression_gallery.md)
+  --macos-app <path>           Path to macOS Pebble.app bundle (default: bin/Pebble.app)
+  --wails-app <path>           Path to isolated Wails Pebble-wails.app bundle (for wails target)
+  --ios-udid <udid>            Explicit iPhone simulator UDID (default: auto-detect booted)
+  --ipad-udid <udid>           Explicit iPad simulator UDID (default: auto-detect booted)
+  --android-serial <serial>    Explicit adb device serial (default: auto-detect online device)
+  --ios-agent-device <bin>     Optional agent-device binary for iOS (env: PEBBLE_IOS_AGENT_DEVICE)
+  --ipad-agent-device <bin>    Optional agent-device binary for iPadOS (env: PEBBLE_IPAD_AGENT_DEVICE)
+  --android-agent-device <bin> Optional agent-device binary for Android (env: PEBBLE_ANDROID_AGENT_DEVICE)
+  --auto-sandbox               Automatically start/stop scripts/regression-sandbox.sh
+  --preset <name>              Sandbox preset when --auto-sandbox is set (default: full)
+  --fixture <json>             Optional JSON fixture overlay forwarded to regression-sandbox.sh
+  --seed-script <script>       Optional post-start seed script forwarded to regression-sandbox.sh
+  --after-route <script>       Optional hook script run after each route settles (before screenshot)
+  --build                      Incrementally build/install only requested targets before running
+  --bin <path>                 pebble binary path when --auto-sandbox is set
+  --web-dir <dir>              PEBBLE_WEB_DIST_DIR override when --auto-sandbox is set
+  --settle-ms <ms>             UI settle wait after each route navigation (default: 900)
 EOF
 }
 
@@ -55,6 +62,21 @@ find_cli() {
   return 1
 }
 
+resolve_driver_bin() {
+  local raw="$1"
+  [ -z "$raw" ] && return 1
+  if [[ "$raw" == */* ]]; then
+    local abs
+    abs="$(resolve_abs_path "$raw")"
+    if [ -x "$abs" ]; then
+      echo "$abs"
+      return 0
+    fi
+    return 1
+  fi
+  find_cli "$raw"
+}
+
 find_adb() {
   local found=""
   found="$(command -v adb 2>/dev/null || true)"
@@ -70,6 +92,40 @@ find_adb() {
   if [ -x "$HOME/Library/Android/sdk/platform-tools/adb" ]; then
     echo "$HOME/Library/Android/sdk/platform-tools/adb"
     return 0
+  fi
+  return 1
+}
+
+detect_ios_bundle_id() {
+  local xcconfig=""
+  for xcconfig in \
+    "$REPO_ROOT/apps/apple/Config/Signing.local.xcconfig" \
+    "$REPO_ROOT/apps/apple/Config/Signing.xcconfig"; do
+    if [ -f "$xcconfig" ]; then
+      local found
+      found="$(awk -F'=' '/^[[:space:]]*APP_BUNDLE_ID[[:space:]]*=/{sub(/\/\/.*/,"",$2); gsub(/[[:space:]]*/,"",$2); if ($2 != "") {print $2; exit}}' "$xcconfig" 2>/dev/null || true)"
+      if [ -n "$found" ]; then
+        echo "$found"
+        return 0
+      fi
+    fi
+  done
+  echo "local.pebble.mobile"
+}
+
+find_android_fast_apk() {
+  local dir="$REPO_ROOT/apps/android/app/build/outputs/apk/fastRelease"
+  if [ -f "$dir/app-fastRelease.apk" ]; then
+    echo "$dir/app-fastRelease.apk"
+    return 0
+  fi
+  if [ -d "$dir" ]; then
+    local found
+    found="$(ls -t "$dir"/*.apk 2>/dev/null | head -n 1 || true)"
+    if [ -n "$found" ] && [ -f "$found" ]; then
+      echo "$found"
+      return 0
+    fi
   fi
   return 1
 }
@@ -141,6 +197,202 @@ with Path(cap_file).open("a", encoding="utf-8") as f:
 PY
 }
 
+run_after_route_hook() {
+  local target="$1"
+  local route="$2"
+  local theme="$3"
+  local browser_session="${4:-}"
+  local device_bin="${5:-}"
+  [ -z "$AFTER_ROUTE_SCRIPT" ] && return 0
+
+  local -a cmd
+  if [ -x "$AFTER_ROUTE_SCRIPT" ]; then
+    cmd=("$AFTER_ROUTE_SCRIPT")
+  elif [[ "$AFTER_ROUTE_SCRIPT" == *.py ]]; then
+    cmd=(python3 "$AFTER_ROUTE_SCRIPT")
+  else
+    cmd=(bash "$AFTER_ROUTE_SCRIPT")
+  fi
+
+  if ! PEBBLE_REGRESS_TARGET="$target" \
+    PEBBLE_REGRESS_ROUTE="$route" \
+    PEBBLE_REGRESS_THEME="$theme" \
+    PEBBLE_REGRESS_URL="$URL" \
+    PEBBLE_REGRESS_TOKEN="$TOKEN" \
+    PEBBLE_REGRESS_BROWSER_SESSION="$browser_session" \
+    PEBBLE_REGRESS_DEVICE_BIN="$device_bin" \
+    "${cmd[@]}" >/dev/null; then
+    echo "WARN: --after-route hook failed for target=$target route=$route theme=$theme" >&2
+  fi
+}
+
+# --- Mobile Driver Helpers (agent-device or simctl / adb fallback) ---
+
+mobile_open_app() {
+  local platform="$1"
+  local driver_bin="${2:-}"
+  local explicit_id="${3:-}"
+  [ -z "$driver_bin" ] && return 0
+
+  local app_id="ai.pebble.android"
+  if [ "$platform" = "ios" ] || [ "$platform" = "ipad" ]; then
+    app_id="$(detect_ios_bundle_id)"
+  fi
+  local -a extra_args=()
+  if [ -n "$explicit_id" ]; then
+    if [ "$platform" = "android" ]; then
+      extra_args=(--serial "$explicit_id")
+    else
+      extra_args=(--udid "$explicit_id")
+    fi
+  fi
+  "$driver_bin" open "$app_id" ${extra_args[@]+"${extra_args[@]}"} >/dev/null 2>&1 || true
+}
+
+mobile_open_url() {
+  local platform="$1"      # ios | ipad | android
+  local url="$2"
+  local driver_bin="${3:-}"
+  local device_id="${4:-}" # explicit UDID/serial (for agent-device) or active simctl UDID / adb serial
+  local adb_bin="${5:-}"
+
+  if [ -n "$driver_bin" ]; then
+    local app_id="ai.pebble.android"
+    if [ "$platform" = "ios" ] || [ "$platform" = "ipad" ]; then
+      app_id="$(detect_ios_bundle_id)"
+    fi
+    local -a extra_args=()
+    if [ -n "$device_id" ]; then
+      if [ "$platform" = "android" ]; then
+        extra_args=(--serial "$device_id")
+      else
+        extra_args=(--udid "$device_id")
+      fi
+    fi
+    if "$driver_bin" open "$app_id" "$url" ${extra_args[@]+"${extra_args[@]}"} >/dev/null 2>&1; then
+      return 0
+    fi
+    "$driver_bin" open "$url" ${extra_args[@]+"${extra_args[@]}"} >/dev/null 2>&1
+    return $?
+  fi
+
+  if [ "$platform" = "ios" ] || [ "$platform" = "ipad" ]; then
+    xcrun simctl openurl "$device_id" "$url" >/dev/null 2>&1
+    return $?
+  fi
+
+  if [ "$platform" = "android" ]; then
+    "$adb_bin" -s "$device_id" shell am start -a android.intent.action.VIEW -d "'${url}'" ai.pebble.android/.MainActivity >/dev/null 2>&1
+    return $?
+  fi
+
+  return 1
+}
+
+mobile_set_appearance() {
+  local platform="$1"
+  local driver_bin="${2:-}"
+  local theme="${3:-}"
+  local explicit_id="${4:-}"
+  if [ -z "$driver_bin" ]; then
+    return 0
+  fi
+  if [ "$theme" != "dark" ] && [ "$theme" != "light" ]; then
+    return 0
+  fi
+  local -a extra_args=()
+  if [ -n "$explicit_id" ]; then
+    if [ "$platform" = "android" ]; then
+      extra_args=(--serial "$explicit_id")
+    else
+      extra_args=(--udid "$explicit_id")
+    fi
+  fi
+  "$driver_bin" settings appearance "$theme" ${extra_args[@]+"${extra_args[@]}"} >/dev/null 2>&1 || true
+}
+
+mobile_screenshot() {
+  local platform="$1"      # ios | ipad | android
+  local png_path="$2"
+  local driver_bin="${3:-}"
+  local device_id="${4:-}"
+  local adb_bin="${5:-}"
+
+  if [ -n "$driver_bin" ]; then
+    local -a extra_args=()
+    if [ -n "$device_id" ]; then
+      if [ "$platform" = "android" ]; then
+        extra_args=(--serial "$device_id")
+      else
+        extra_args=(--udid "$device_id")
+      fi
+    fi
+    "$driver_bin" screenshot "$png_path" ${extra_args[@]+"${extra_args[@]}"} >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  if [ "$platform" = "ios" ] || [ "$platform" = "ipad" ]; then
+    xcrun simctl io "$device_id" screenshot "$png_path" >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  if [ "$platform" = "android" ]; then
+    "$adb_bin" -s "$device_id" exec-out screencap -p > "$png_path" 2>/dev/null || true
+    return 0
+  fi
+}
+
+# --- Smart Web Settle & macOS File Command Channel ---
+
+web_wait_settle() {
+  local browser_bin="$1"
+  local session_id="$2"
+  local paint_ms=200
+  if [ "$SETTLE_MS_EXPLICIT" -eq 1 ]; then
+    paint_ms="$SETTLE_MS"
+  fi
+  local settle_js
+  settle_js="$(python3 -c 'import sys; paint_ms=max(50, int(sys.argv[1])); print(f"(async()=>{{const deadline=Date.now()+4000;const isVis=el=>{{if(!el||!el.getClientRects||el.getClientRects().length===0)return false;const s=getComputedStyle(el);return s.display!==\"none\"&&s.visibility!==\"hidden\";}};await new Promise(r=>setTimeout(r,120));while(Date.now()<deadline){{const ready=document.readyState===\"complete\";const imgsDone=Array.from(document.querySelectorAll(\"img\")).every(i=>!isVis(i)||i.complete);const noSpinner=!Array.from(document.querySelectorAll(\".loading\")).some(isVis);if(ready&&imgsDone&&noSpinner)break;await new Promise(r=>setTimeout(r,80));}}await new Promise(r=>setTimeout(r,{paint_ms}));return true;}})()")' "$paint_ms")"
+  if ! "$browser_bin" --session "$session_id" eval "$settle_js" >/dev/null 2>&1; then
+    "$browser_bin" --session "$session_id" wait "$SETTLE_MS" >/dev/null 2>&1 || true
+  fi
+}
+
+macos_send_cmd() {
+  local cmd_file="$1"
+  local ack_file="$2"
+  local seq="$3"
+  local url="$4"
+  local timeout_sec="${5:-5.0}"
+  python3 - "$cmd_file" "$ack_file" "$seq" "$url" "$timeout_sec" <<'PY'
+import json, os, sys, time
+from pathlib import Path
+
+cmd_path = Path(sys.argv[1])
+ack_path = Path(sys.argv[2])
+seq = int(sys.argv[3])
+url = sys.argv[4]
+timeout_sec = float(sys.argv[5])
+
+tmp_path = cmd_path.with_name(f"{cmd_path.name}.tmp.{os.getpid()}")
+payload = json.dumps({"seq": seq, "url": url}, ensure_ascii=False)
+tmp_path.write_text(payload + "\n", encoding="utf-8")
+os.replace(tmp_path, cmd_path)
+
+deadline = time.monotonic() + timeout_sec
+while time.monotonic() < deadline:
+    try:
+        if ack_path.exists():
+            data = json.loads(ack_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and int(data.get("seq", -1)) >= seq:
+                sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(0.05)
+sys.exit(1)
+PY
+}
+
 # --- Target Runners (each runs in its own isolated subshell in parallel) ---
 
 run_target_web() {
@@ -186,15 +438,16 @@ run_target_web() {
     "$browser_bin" --session "$session_id" set viewport "$vp_w" "$vp_h" >/dev/null 2>&1 || true
 
     local theme route
-    for theme in "${THEME_ARR[@]}"; do
+    for theme in ${THEME_ARR[@]+"${THEME_ARR[@]}"}; do
       "$browser_bin" --session "$session_id" set media "$theme" >/dev/null 2>&1 || true
-      for route in "${ROUTE_ARR[@]}"; do
+      for route in ${ROUTE_ARR[@]+"${ROUTE_ARR[@]}"}; do
         local hash_frag
         hash_frag="$(python3 "$SEED_PY" route-url --platform web --base-url "$URL" --route "$route" --theme "$theme" --lang "$LANG_CODE" --hash-only)"
         local nav_js
         nav_js="$(python3 -c 'import json,sys; print(f"window.location.hash = {json.dumps(sys.argv[1])};")' "$hash_frag")"
         "$browser_bin" --session "$session_id" eval "$nav_js" >/dev/null 2>&1 || true
-        "$browser_bin" --session "$session_id" wait "$SETTLE_MS" >/dev/null 2>&1 || true
+        web_wait_settle "$browser_bin" "$session_id"
+        run_after_route_hook "web" "$route" "$theme" "$session_id" ""
 
         local slug
         slug="$(sanitize_slug "$route")"
@@ -271,6 +524,11 @@ run_target_macos() {
   local first_route_url
   first_route_url="$(python3 "$SEED_PY" route-url --platform macos --base-url "$URL" --route "$first_route" --theme "$first_theme" --lang "$LANG_CODE")"
 
+  local cmd_file="$RUN_META_DIR/macos_cmd.json"
+  local ack_file="$RUN_META_DIR/macos_ack.json"
+  printf '{"seq":0,"url":""}\n' > "$cmd_file"
+  printf '{"seq":0,"ok":true,"url":""}\n' > "$ack_file"
+
   local spawned_pid=""
   cleanup_macos() {
     if [ -n "$spawned_pid" ] && kill -0 "$spawned_pid" 2>/dev/null; then
@@ -287,13 +545,16 @@ run_target_macos() {
   }
   trap cleanup_macos EXIT
 
-  # Launch in background without stealing focus (-g -n -F) with isolated regression env vars.
+  # Launch in background without stealing focus (-g -n -F) with isolated file command channel.
+  # NEVER invoke `open -g -a` for route changes so the user's live Pebble.app stays 100% untouched.
   local -a open_args=(
     -g -n -F "$app_abs"
     --env "PEBBLE_REGRESSION_URL=$URL"
     --env "PEBBLE_REGRESSION_THEME=$first_theme"
     --env "PEBBLE_REGRESSION_LANG=$LANG_CODE"
     --env "PEBBLE_REGRESSION_ROUTE=$first_route_url"
+    --env "PEBBLE_REGRESSION_CMD_FILE=$cmd_file"
+    --env "PEBBLE_REGRESSION_ACK_FILE=$ack_file"
   )
   if [ -n "$TOKEN" ]; then
     open_args+=(--env "PEBBLE_REGRESSION_TOKEN=$TOKEN")
@@ -331,13 +592,16 @@ run_target_macos() {
 
   local any_ok=0
   local any_fail=0
+  local cmd_seq=0
   local theme route
-  for theme in "${THEME_ARR[@]}"; do
-    for route in "${ROUTE_ARR[@]}"; do
+  for theme in ${THEME_ARR[@]+"${THEME_ARR[@]}"}; do
+    for route in ${ROUTE_ARR[@]+"${ROUTE_ARR[@]}"}; do
+      cmd_seq=$((cmd_seq + 1))
       local deeplink
       deeplink="$(python3 "$SEED_PY" route-url --platform macos --base-url "$URL" --route "$route" --theme "$theme" --lang "$LANG_CODE")"
-      open -g -a "$app_abs" "$deeplink" >/dev/null 2>&1 || true
+      macos_send_cmd "$cmd_file" "$ack_file" "$cmd_seq" "$deeplink" 5.0 || true
       sleep_ms "$SETTLE_MS"
+      run_after_route_hook "macos" "$route" "$theme" "" ""
 
       local slug
       slug="$(sanitize_slug "$route")"
@@ -445,6 +709,7 @@ run_target_wails() {
   fi
 
   sleep_ms "$SETTLE_MS"
+  run_after_route_hook "wails" "desktop-setup" "system" "" ""
   local png_path="$OUT_DIR/wails_desktop_setup.png"
   "$desktop_bin" screenshot --window-id "$win_id" "$png_path" >/dev/null 2>&1 || true
   append_capture_record "$captures_jsonl" "desktop-setup" "system" "$LANG_CODE" "Wails window" "$png_path"
@@ -462,49 +727,76 @@ run_target_wails() {
 }
 
 run_target_sim() {
-  local target="$1"       # ios | ipad
-  local sim_kind="$2"     # iphone | ipad
+  local target="$1"        # ios | ipad
+  local sim_kind="$2"      # iphone | ipad
   local explicit_udid="$3"
-  local result_json="$4"
+  local raw_driver="$4"
+  local result_json="$5"
   local captures_jsonl="$RUN_META_DIR/captures_${target}.jsonl"
 
-  if ! command -v xcrun >/dev/null 2>&1; then
-    write_target_result "$result_json" "$target" "skipped" "xcrun not available" "none" "$captures_jsonl"
-    return 0
-  fi
+  local driver_bin=""
+  local device_id=""
+  local viewport_label="${sim_kind} simulator"
+  local cleanup_msg=""
 
-  local udid="$explicit_udid"
-  if [ -z "$udid" ]; then
-    udid="$(python3 "$SEED_PY" detect-sim --kind "$sim_kind" 2>/dev/null || true)"
-  fi
-  if [ -z "$udid" ]; then
-    write_target_result "$result_json" "$target" "skipped" "no booted ${sim_kind} simulator detected (boot simulator or pass --${target}-udid)" "none" "$captures_jsonl"
-    return 0
+  if [ -n "$raw_driver" ]; then
+    if ! driver_bin="$(resolve_driver_bin "$raw_driver")"; then
+      write_target_result "$result_json" "$target" "skipped" "${target} agent-device binary not found or not executable: $raw_driver" "none" "$captures_jsonl"
+      return 0
+    fi
+    device_id="$explicit_udid"
+    viewport_label="${sim_kind} (agent-device)"
+    cleanup_msg="agent-device driver (${target}) left clean"
+  else
+    if ! command -v xcrun >/dev/null 2>&1; then
+      write_target_result "$result_json" "$target" "skipped" "xcrun not available" "none" "$captures_jsonl"
+      return 0
+    fi
+    device_id="$explicit_udid"
+    if [ -z "$device_id" ]; then
+      device_id="$(python3 "$SEED_PY" detect-sim --kind "$sim_kind" 2>/dev/null || true)"
+    fi
+    if [ -z "$device_id" ]; then
+      write_target_result "$result_json" "$target" "skipped" "no booted ${sim_kind} simulator detected (boot simulator or pass --${target}-udid)" "none" "$captures_jsonl"
+      return 0
+    fi
+    cleanup_msg="simulator $device_id left clean (no daemon spawned)"
   fi
 
   local connect_url
-  connect_url="$(python3 "$SEED_PY" connect-url --base-url "$URL" --token "$TOKEN")"
-  if ! xcrun simctl openurl "$udid" "$connect_url" >/dev/null 2>&1; then
-    write_target_result "$result_json" "$target" "skipped" "xcrun simctl openurl failed on simulator $udid (is Pebble installed?)" "none" "$captures_jsonl"
-    return 0
+  connect_url="$(python3 "$SEED_PY" connect-url --base-url "$URL" --token "$TOKEN" --ephemeral)"
+
+  if [ -n "$driver_bin" ]; then
+    mobile_open_app "$target" "$driver_bin" "$device_id"
+    if ! mobile_open_url "$target" "$connect_url" "$driver_bin" "$device_id"; then
+      write_target_result "$result_json" "$target" "skipped" "agent-device open failed on ${target} ($driver_bin)" "none" "$captures_jsonl"
+      return 0
+    fi
+  else
+    if ! mobile_open_url "$target" "$connect_url" "" "$device_id"; then
+      write_target_result "$result_json" "$target" "skipped" "xcrun simctl openurl failed on simulator $device_id (is Pebble installed?)" "none" "$captures_jsonl"
+      return 0
+    fi
   fi
   sleep_ms "$((SETTLE_MS + 600))"
 
   local any_ok=0
   local any_fail=0
   local theme route
-  for theme in "${THEME_ARR[@]}"; do
-    for route in "${ROUTE_ARR[@]}"; do
+  for theme in ${THEME_ARR[@]+"${THEME_ARR[@]}"}; do
+    mobile_set_appearance "$target" "$driver_bin" "$theme" "$device_id"
+    for route in ${ROUTE_ARR[@]+"${ROUTE_ARR[@]}"}; do
       local deeplink
       deeplink="$(python3 "$SEED_PY" route-url --platform "$target" --base-url "$URL" --route "$route" --theme "$theme" --lang "$LANG_CODE")"
-      xcrun simctl openurl "$udid" "$deeplink" >/dev/null 2>&1 || true
+      mobile_open_url "$target" "$deeplink" "$driver_bin" "$device_id" || true
       sleep_ms "$SETTLE_MS"
+      run_after_route_hook "$target" "$route" "$theme" "" "$driver_bin"
 
       local slug
       slug="$(sanitize_slug "$route")"
       local png_path="$OUT_DIR/${target}_${slug}_${theme}.png"
-      xcrun simctl io "$udid" screenshot "$png_path" >/dev/null 2>&1 || true
-      append_capture_record "$captures_jsonl" "$route" "$theme" "$LANG_CODE" "${sim_kind} simulator" "$png_path"
+      mobile_screenshot "$target" "$png_path" "$driver_bin" "$device_id"
+      append_capture_record "$captures_jsonl" "$route" "$theme" "$LANG_CODE" "$viewport_label" "$png_path"
       if python3 "$SEED_PY" check-png "$png_path" >/dev/null 2>&1; then
         any_ok=1
       else
@@ -517,35 +809,52 @@ run_target_sim() {
   local reason=""
   if [ "$any_ok" -eq 0 ]; then
     status="skipped"
-    reason="${target} simulator capture produced no valid PNG files"
+    reason="${target} capture produced no valid PNG files"
   elif [ "$any_fail" -eq 1 ]; then
     status="partial"
     reason="Some ${target} screenshots failed sanity check"
   fi
-  write_target_result "$result_json" "$target" "$status" "$reason" "simulator $udid left clean (no daemon spawned)" "$captures_jsonl"
+  write_target_result "$result_json" "$target" "$status" "$reason" "$cleanup_msg" "$captures_jsonl"
 }
 
 run_target_android() {
   local result_json="$1"
   local captures_jsonl="$RUN_META_DIR/captures_android.jsonl"
+
+  local driver_bin=""
   local adb_bin=""
-  if ! adb_bin="$(find_adb)"; then
-    write_target_result "$result_json" "android" "skipped" "adb not found in PATH or ANDROID_HOME" "none" "$captures_jsonl"
-    return 0
-  fi
-
   local serial="$ANDROID_SERIAL"
-  if [ -z "$serial" ]; then
-    serial="$("$adb_bin" devices 2>/dev/null | tr -d '\r' | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
-  fi
-  if [ -z "$serial" ]; then
-    write_target_result "$result_json" "android" "skipped" "no online Android device/emulator detected via adb devices" "none" "$captures_jsonl"
-    return 0
-  fi
+  local driver_serial="$ANDROID_SERIAL"
+  local viewport_label=""
 
-  if ! "$adb_bin" -s "$serial" shell pm list packages ai.pebble.android 2>/dev/null | tr -d '\r' | grep -qx "package:ai.pebble.android"; then
-    write_target_result "$result_json" "android" "skipped" "package ai.pebble.android not installed on $serial (build with make android-fast)" "none" "$captures_jsonl"
-    return 0
+  if [ -n "$ANDROID_AGENT_DEVICE" ]; then
+    if ! driver_bin="$(resolve_driver_bin "$ANDROID_AGENT_DEVICE")"; then
+      write_target_result "$result_json" "android" "skipped" "android agent-device binary not found or not executable: $ANDROID_AGENT_DEVICE" "none" "$captures_jsonl"
+      return 0
+    fi
+    viewport_label="Android (agent-device)"
+    # Best-effort adb lookup for optional loopback adb reverse on local devices.
+    adb_bin="$(find_adb 2>/dev/null || true)"
+    if [ -n "$adb_bin" ] && [ -z "$serial" ]; then
+      serial="$("$adb_bin" devices 2>/dev/null | tr -d '\r' | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
+    fi
+  else
+    if ! adb_bin="$(find_adb)"; then
+      write_target_result "$result_json" "android" "skipped" "adb not found in PATH or ANDROID_HOME" "none" "$captures_jsonl"
+      return 0
+    fi
+    if [ -z "$serial" ]; then
+      serial="$("$adb_bin" devices 2>/dev/null | tr -d '\r' | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
+    fi
+    if [ -z "$serial" ]; then
+      write_target_result "$result_json" "android" "skipped" "no online Android device/emulator detected via adb devices" "none" "$captures_jsonl"
+      return 0
+    fi
+    if ! "$adb_bin" -s "$serial" shell pm list packages ai.pebble.android 2>/dev/null | tr -d '\r' | grep -qx "package:ai.pebble.android"; then
+      write_target_result "$result_json" "android" "skipped" "package ai.pebble.android not installed on $serial (build with make android-fast)" "none" "$captures_jsonl"
+      return 0
+    fi
+    viewport_label="Android ($serial)"
   fi
 
   # Forward loopback sandbox port to device via adb reverse and always restore on exit.
@@ -553,38 +862,45 @@ run_target_android() {
   reverse_port="$(python3 -c 'import urllib.parse,sys; u=urllib.parse.urlparse(sys.argv[1]); print(u.port if (u.hostname in ("127.0.0.1","localhost","::1") and u.port) else "")' "$URL")"
   local reverse_added=0
   cleanup_android() {
-    if [ "$reverse_added" -eq 1 ] && [ -n "$reverse_port" ]; then
+    if [ "$reverse_added" -eq 1 ] && [ -n "$reverse_port" ] && [ -n "$adb_bin" ] && [ -n "$serial" ]; then
       "$adb_bin" -s "$serial" reverse --remove "tcp:${reverse_port}" >/dev/null 2>&1 || true
     fi
   }
   trap cleanup_android EXIT
 
-  if [ -n "$reverse_port" ]; then
+  if [ -n "$reverse_port" ] && [ -n "$adb_bin" ] && [ -n "$serial" ]; then
     if "$adb_bin" -s "$serial" reverse "tcp:${reverse_port}" "tcp:${reverse_port}" >/dev/null 2>&1; then
       reverse_added=1
     fi
   fi
 
   local connect_url
-  connect_url="$(python3 "$SEED_PY" connect-url --base-url "$URL" --token "$TOKEN")"
-  "$adb_bin" -s "$serial" shell am start -a android.intent.action.VIEW -d "'${connect_url}'" ai.pebble.android/.MainActivity >/dev/null 2>&1 || true
+  connect_url="$(python3 "$SEED_PY" connect-url --base-url "$URL" --token "$TOKEN" --ephemeral)"
+  local open_device_id="$serial"
+  if [ -n "$driver_bin" ]; then
+    open_device_id="$driver_serial"
+    mobile_open_app "android" "$driver_bin" "$open_device_id"
+  fi
+  mobile_open_url "android" "$connect_url" "$driver_bin" "$open_device_id" "$adb_bin" || true
   sleep_ms "$((SETTLE_MS + 600))"
 
   local any_ok=0
   local any_fail=0
   local theme route
-  for theme in "${THEME_ARR[@]}"; do
-    for route in "${ROUTE_ARR[@]}"; do
+  for theme in ${THEME_ARR[@]+"${THEME_ARR[@]}"}; do
+    mobile_set_appearance "android" "$driver_bin" "$theme" "$open_device_id"
+    for route in ${ROUTE_ARR[@]+"${ROUTE_ARR[@]}"}; do
       local deeplink
       deeplink="$(python3 "$SEED_PY" route-url --platform android --base-url "$URL" --route "$route" --theme "$theme" --lang "$LANG_CODE")"
-      "$adb_bin" -s "$serial" shell am start -a android.intent.action.VIEW -d "'${deeplink}'" ai.pebble.android/.MainActivity >/dev/null 2>&1 || true
+      mobile_open_url "android" "$deeplink" "$driver_bin" "$open_device_id" "$adb_bin" || true
       sleep_ms "$SETTLE_MS"
+      run_after_route_hook "android" "$route" "$theme" "" "$driver_bin"
 
       local slug
       slug="$(sanitize_slug "$route")"
       local png_path="$OUT_DIR/android_${slug}_${theme}.png"
-      "$adb_bin" -s "$serial" exec-out screencap -p > "$png_path" 2>/dev/null || true
-      append_capture_record "$captures_jsonl" "$route" "$theme" "$LANG_CODE" "Android ($serial)" "$png_path"
+      mobile_screenshot "android" "$png_path" "$driver_bin" "$open_device_id" "$adb_bin"
+      append_capture_record "$captures_jsonl" "$route" "$theme" "$LANG_CODE" "$viewport_label" "$png_path"
       if python3 "$SEED_PY" check-png "$png_path" >/dev/null 2>&1; then
         any_ok=1
       else
@@ -604,11 +920,98 @@ run_target_android() {
     status="partial"
     reason="Some Android screenshots failed sanity check"
   fi
-  local cleanup_msg="device $serial"
-  if [ "$reverse_added" -eq 1 ]; then
-    cleanup_msg="removed adb reverse tcp:${reverse_port} on $serial"
+  local cleanup_msg=""
+  if [ -n "$driver_bin" ]; then
+    cleanup_msg="agent-device driver (android)"
+    if [ "$reverse_added" -eq 1 ]; then
+      cleanup_msg="${cleanup_msg}; removed adb reverse tcp:${reverse_port} on $serial"
+    fi
+  else
+    cleanup_msg="device $serial"
+    if [ "$reverse_added" -eq 1 ]; then
+      cleanup_msg="removed adb reverse tcp:${reverse_port} on $serial"
+    fi
   fi
   write_target_result "$result_json" "android" "$status" "$reason" "$cleanup_msg" "$captures_jsonl"
+}
+
+build_requested_targets() {
+  local want_web=0
+  local want_macos=0
+  local want_ios=0
+  local want_ipad=0
+  local want_android=0
+
+  local t
+  for t in ${NORM_TARGETS[@]+"${NORM_TARGETS[@]}"}; do
+    case "$t" in
+      web) want_web=1 ;;
+      macos) want_macos=1 ;;
+      ios) want_ios=1 ;;
+      ipad) want_ipad=1 ;;
+      android) want_android=1 ;;
+    esac
+  done
+
+  if [ "$want_web" -eq 1 ]; then
+    echo "[build] building web (make web)..." >&2
+    make -C "$REPO_ROOT" web >&2
+    if [ -z "$SANDBOX_WEB_DIR" ]; then
+      SANDBOX_WEB_DIR="$REPO_ROOT/internal/web/dist"
+    fi
+  fi
+
+  if [ "$want_macos" -eq 1 ] && [ "$(uname -s)" = "Darwin" ]; then
+    echo "[build] building macOS app (make app-ui)..." >&2
+    local default_mac_abs cur_mac_abs
+    default_mac_abs="$(resolve_abs_path "$REPO_ROOT/bin/Pebble.app")"
+    cur_mac_abs="$(resolve_abs_path "$MACOS_APP")"
+    if [ "$cur_mac_abs" = "$default_mac_abs" ]; then
+      make -C "$REPO_ROOT" app-ui >&2
+    else
+      make -C "$REPO_ROOT" app-ui APP="$MACOS_APP" >&2
+    fi
+  fi
+
+  if { [ "$want_ios" -eq 1 ] || [ "$want_ipad" -eq 1 ]; } && [ "$(uname -s)" = "Darwin" ]; then
+    echo "[build] building iOS simulator app (make ios-sim)..." >&2
+    make -C "$REPO_ROOT" ios-sim >&2
+    local sim_app="$REPO_ROOT/build/apple-ios-sim/Build/Products/Debug-iphonesimulator/Pebble.app"
+    if [ -d "$sim_app" ] && command -v xcrun >/dev/null 2>&1; then
+      local installed_udids=""
+      if [ "$want_ios" -eq 1 ]; then
+        local ios_u="${IOS_UDID:-$(python3 "$SEED_PY" detect-sim --kind iphone 2>/dev/null || true)}"
+        if [ -n "$ios_u" ]; then
+          echo "[build] installing $sim_app onto iPhone simulator $ios_u..." >&2
+          xcrun simctl install "$ios_u" "$sim_app" >&2
+          installed_udids="|$ios_u|"
+        fi
+      fi
+      if [ "$want_ipad" -eq 1 ]; then
+        local ipad_u="${IPAD_UDID:-$(python3 "$SEED_PY" detect-sim --kind ipad 2>/dev/null || true)}"
+        if [ -n "$ipad_u" ] && [[ "$installed_udids" != *"|$ipad_u|"* ]]; then
+          echo "[build] installing $sim_app onto iPad simulator $ipad_u..." >&2
+          xcrun simctl install "$ipad_u" "$sim_app" >&2
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$want_android" -eq 1 ]; then
+    echo "[build] building Android fastRelease APK (make android-fast)..." >&2
+    make -C "$REPO_ROOT" android-fast >&2
+    local apk="" adb_bin="" serial=""
+    if apk="$(find_android_fast_apk)" && adb_bin="$(find_adb)"; then
+      serial="$ANDROID_SERIAL"
+      if [ -z "$serial" ]; then
+        serial="$("$adb_bin" devices 2>/dev/null | tr -d '\r' | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
+      fi
+      if [ -n "$serial" ]; then
+        echo "[build] installing $apk onto Android device $serial..." >&2
+        "$adb_bin" -s "$serial" install -r "$apk" >&2
+      fi
+    fi
+  fi
 }
 
 # --- Argument Parsing & Orchestration ---
@@ -626,11 +1029,19 @@ WAILS_APP=""
 IOS_UDID=""
 IPAD_UDID=""
 ANDROID_SERIAL=""
+IOS_AGENT_DEVICE="${PEBBLE_IOS_AGENT_DEVICE:-}"
+IPAD_AGENT_DEVICE="${PEBBLE_IPAD_AGENT_DEVICE:-}"
+ANDROID_AGENT_DEVICE="${PEBBLE_ANDROID_AGENT_DEVICE:-}"
 AUTO_SANDBOX=0
 SANDBOX_PRESET="full"
+FIXTURE_PATH=""
+SEED_SCRIPT=""
+AFTER_ROUTE_SCRIPT=""
+DO_BUILD=0
 SANDBOX_BIN=""
 SANDBOX_WEB_DIR=""
 SETTLE_MS=900
+SETTLE_MS_EXPLICIT=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -660,15 +1071,28 @@ while [ "$#" -gt 0 ]; do
     --ipad-udid) shift; IPAD_UDID="${1:-}" ;;
     --android-serial=*) ANDROID_SERIAL="${1#*=}" ;;
     --android-serial) shift; ANDROID_SERIAL="${1:-}" ;;
+    --ios-agent-device=*) IOS_AGENT_DEVICE="${1#*=}" ;;
+    --ios-agent-device) shift; IOS_AGENT_DEVICE="${1:-}" ;;
+    --ipad-agent-device=*) IPAD_AGENT_DEVICE="${1#*=}" ;;
+    --ipad-agent-device) shift; IPAD_AGENT_DEVICE="${1:-}" ;;
+    --android-agent-device=*) ANDROID_AGENT_DEVICE="${1#*=}" ;;
+    --android-agent-device) shift; ANDROID_AGENT_DEVICE="${1:-}" ;;
     --auto-sandbox) AUTO_SANDBOX=1 ;;
     --preset=*) SANDBOX_PRESET="${1#*=}" ;;
     --preset) shift; SANDBOX_PRESET="${1:-}" ;;
+    --fixture=*) FIXTURE_PATH="${1#*=}" ;;
+    --fixture) shift; FIXTURE_PATH="${1:-}" ;;
+    --seed-script=*) SEED_SCRIPT="${1#*=}" ;;
+    --seed-script) shift; SEED_SCRIPT="${1:-}" ;;
+    --after-route=*) AFTER_ROUTE_SCRIPT="${1#*=}" ;;
+    --after-route) shift; AFTER_ROUTE_SCRIPT="${1:-}" ;;
+    --build) DO_BUILD=1 ;;
     --bin=*) SANDBOX_BIN="${1#*=}" ;;
     --bin) shift; SANDBOX_BIN="${1:-}" ;;
     --web-dir=*) SANDBOX_WEB_DIR="${1#*=}" ;;
     --web-dir) shift; SANDBOX_WEB_DIR="${1:-}" ;;
-    --settle-ms=*) SETTLE_MS="${1#*=}" ;;
-    --settle-ms) shift; SETTLE_MS="${1:-}" ;;
+    --settle-ms=*) SETTLE_MS="${1#*=}"; SETTLE_MS_EXPLICIT=1 ;;
+    --settle-ms) shift; SETTLE_MS="${1:-}"; SETTLE_MS_EXPLICIT=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown option: $1" >&2; usage; exit 2 ;;
   esac
@@ -686,6 +1110,50 @@ if [ "$AUTO_SANDBOX" -eq 0 ] && [ -z "$URL" ]; then
   exit 2
 fi
 
+if [ -n "$FIXTURE_PATH" ]; then
+  FIXTURE_PATH="$(resolve_abs_path "$FIXTURE_PATH")"
+  if [ ! -f "$FIXTURE_PATH" ]; then
+    echo "ERROR: --fixture file not found: $FIXTURE_PATH" >&2
+    exit 2
+  fi
+fi
+if [ -n "$SEED_SCRIPT" ]; then
+  SEED_SCRIPT="$(resolve_abs_path "$SEED_SCRIPT")"
+  if [ ! -f "$SEED_SCRIPT" ]; then
+    echo "ERROR: --seed-script file not found: $SEED_SCRIPT" >&2
+    exit 2
+  fi
+fi
+if [ -n "$AFTER_ROUTE_SCRIPT" ]; then
+  AFTER_ROUTE_SCRIPT="$(resolve_abs_path "$AFTER_ROUTE_SCRIPT")"
+  if [ ! -f "$AFTER_ROUTE_SCRIPT" ]; then
+    echo "ERROR: --after-route script not found: $AFTER_ROUTE_SCRIPT" >&2
+    exit 2
+  fi
+fi
+
+IFS=',' read -r -a TARGET_ARR <<< "$TARGETS_CSV"
+IFS=',' read -r -a _RAW_ROUTES <<< "$ROUTES_CSV"
+IFS=',' read -r -a _RAW_THEMES <<< "$THEMES_CSV"
+
+NORM_TARGETS=()
+for _raw_t in ${TARGET_ARR[@]+"${TARGET_ARR[@]}"}; do
+  _nt="$(printf '%s' "$_raw_t" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  [ -n "$_nt" ] && NORM_TARGETS+=("$_nt")
+done
+
+ROUTE_ARR=()
+for _r in ${_RAW_ROUTES[@]+"${_RAW_ROUTES[@]}"}; do
+  _r="$(printf '%s' "$_r" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  [ -n "$_r" ] && ROUTE_ARR+=("$_r")
+done
+
+THEME_ARR=()
+for _t in ${_RAW_THEMES[@]+"${_RAW_THEMES[@]}"}; do
+  _t="$(printf '%s' "$_t" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  [ -n "$_t" ] && THEME_ARR+=("$_t")
+done
+
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(resolve_abs_path "$OUT_DIR")"
 if [ -z "$GALLERY_PATH" ]; then
@@ -694,7 +1162,11 @@ else
   GALLERY_PATH="$(resolve_abs_path "$GALLERY_PATH")"
 fi
 
-RUN_META_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pebble-ui-regress-meta-XXXXXX")"
+if [ -d "/tmp" ] && [ -w "/tmp" ]; then
+  RUN_META_DIR="$(mktemp -d "/tmp/pebble-ui-regress-meta-XXXXXX")"
+else
+  RUN_META_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pebble-ui-regress-meta-XXXXXX")"
+fi
 AUTO_SANDBOX_DIR=""
 SANDBOX_STOPPED=0
 
@@ -707,6 +1179,10 @@ cleanup_orchestrator() {
 }
 trap cleanup_orchestrator EXIT
 
+if [ "$DO_BUILD" -eq 1 ]; then
+  build_requested_targets
+fi
+
 if [ "$AUTO_SANDBOX" -eq 1 ]; then
   sb_args=(start --preset="$SANDBOX_PRESET" --json)
   if [ -n "$SANDBOX_BIN" ]; then
@@ -717,6 +1193,12 @@ if [ "$AUTO_SANDBOX" -eq 1 ]; then
   fi
   if [ -n "$TOKEN" ]; then
     sb_args+=(--token="$TOKEN")
+  fi
+  if [ -n "$FIXTURE_PATH" ]; then
+    sb_args+=(--fixture="$FIXTURE_PATH")
+  fi
+  if [ -n "$SEED_SCRIPT" ]; then
+    sb_args+=(--seed-script="$SEED_SCRIPT")
   fi
   sb_json="$("$SANDBOX_SH" "${sb_args[@]}")"
   {
@@ -733,27 +1215,9 @@ if [ "$URL_PORT" = "3789" ]; then
   exit 1
 fi
 
-IFS=',' read -r -a TARGET_ARR <<< "$TARGETS_CSV"
-IFS=',' read -r -a _RAW_ROUTES <<< "$ROUTES_CSV"
-IFS=',' read -r -a _RAW_THEMES <<< "$THEMES_CSV"
-
-ROUTE_ARR=()
-for _r in ${_RAW_ROUTES[@]+"${_RAW_ROUTES[@]}"}; do
-  _r="$(printf '%s' "$_r" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-  [ -n "$_r" ] && ROUTE_ARR+=("$_r")
-done
-
-THEME_ARR=()
-for _t in ${_RAW_THEMES[@]+"${_RAW_THEMES[@]}"}; do
-  _t="$(printf '%s' "$_t" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-  [ -n "$_t" ] && THEME_ARR+=("$_t")
-done
-
 PIDS=()
 RESULT_FILES=()
-for raw_target in "${TARGET_ARR[@]}"; do
-  target="$(printf '%s' "$raw_target" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-  [ -z "$target" ] && continue
+for target in ${NORM_TARGETS[@]+"${NORM_TARGETS[@]}"}; do
   res_file="$RUN_META_DIR/result_${target}.json"
   RESULT_FILES+=("$res_file")
   case "$target" in
@@ -766,11 +1230,11 @@ for raw_target in "${TARGET_ARR[@]}"; do
       PIDS+=("$!")
       ;;
     ios)
-      run_target_sim "ios" "iphone" "$IOS_UDID" "$res_file" &
+      run_target_sim "ios" "iphone" "$IOS_UDID" "$IOS_AGENT_DEVICE" "$res_file" &
       PIDS+=("$!")
       ;;
     ipad)
-      run_target_sim "ipad" "ipad" "$IPAD_UDID" "$res_file" &
+      run_target_sim "ipad" "ipad" "$IPAD_UDID" "$IPAD_AGENT_DEVICE" "$res_file" &
       PIDS+=("$!")
       ;;
     android)
@@ -800,30 +1264,95 @@ if [ -n "$AUTO_SANDBOX_DIR" ]; then
   CLEANUP_SUMMARY="已自动终止隔离测试服务（端口 ${URL_PORT} 已释放）并清理临时目录"
 fi
 
+GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+
 COMBINED_META="$RUN_META_DIR/run_meta.json"
+PEBBLE_PROV_REPO="$REPO_ROOT" \
+PEBBLE_PROV_COMMIT="$GIT_COMMIT" \
+PEBBLE_PROV_WEB_DIR="$SANDBOX_WEB_DIR" \
+PEBBLE_PROV_MACOS_APP="$MACOS_APP" \
+PEBBLE_PROV_WAILS_APP="$WAILS_APP" \
 python3 - "$COMBINED_META" "$URL" "$ROUTES_CSV" "$THEMES_CSV" "$LANG_CODE" "$CLEANUP_SUMMARY" ${RESULT_FILES[@]+"${RESULT_FILES[@]}"} <<'PY'
-import json, sys
+import json, os, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 out_file, url, routes_csv, themes_csv, lang, base_cleanup, *res_files = sys.argv[1:]
+repo_root = Path(os.environ.get("PEBBLE_PROV_REPO", "."))
+git_commit = os.environ.get("PEBBLE_PROV_COMMIT", "unknown") or "unknown"
+web_dir_env = os.environ.get("PEBBLE_PROV_WEB_DIR", "").strip()
+macos_app_env = os.environ.get("PEBBLE_PROV_MACOS_APP", "").strip()
+wails_app_env = os.environ.get("PEBBLE_PROV_WAILS_APP", "").strip()
+
+
+def fmt_mtime(path: Path) -> str:
+    return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def detect_artifact_mtime(target: str) -> str:
+    candidates: list[Path] = []
+    if target == "web":
+        wdir = Path(web_dir_env) if web_dir_env else (repo_root / "internal" / "web" / "dist")
+        candidates = [wdir / "index.html", wdir]
+    elif target == "macos" and macos_app_env:
+        app = Path(macos_app_env)
+        candidates = [app / "Contents" / "MacOS" / "Pebble", app]
+    elif target in ("ios", "ipad"):
+        sim_app = repo_root / "build" / "apple-ios-sim" / "Build" / "Products" / "Debug-iphonesimulator" / "Pebble.app"
+        candidates = [sim_app / "Pebble", sim_app]
+    elif target == "android":
+        for variant in ("fastRelease", "release"):
+            apk_dir = repo_root / "apps" / "android" / "app" / "build" / "outputs" / "apk" / variant
+            if apk_dir.is_dir():
+                apks = sorted(apk_dir.glob("*.apk"), key=lambda p: p.stat().st_mtime, reverse=True)
+                if apks:
+                    candidates.append(apks[0])
+                    break
+    elif target == "wails" and wails_app_env:
+        app = Path(wails_app_env)
+        candidates = [app / "Contents" / "MacOS" / "bot-hub-desktop", app]
+
+    for c in candidates:
+        if c.exists():
+            try:
+                return fmt_mtime(c)
+            except OSError:
+                continue
+    return ""
+
+
 targets = []
 cleanup_parts = [base_cleanup]
+artifact_mtimes: dict[str, str] = {}
+
 for rf in res_files:
     p = Path(rf)
     if not p.exists():
         continue
     d = json.loads(p.read_text(encoding="utf-8"))
+    tname = str(d.get("target", "")).lower()
+    mtime = detect_artifact_mtime(tname)
+    if mtime:
+        artifact_mtimes[tname] = mtime
+        d["artifactMtime"] = mtime
     targets.append(d)
     c = str(d.get("cleanup", "")).strip()
     if c and c != "none":
         cleanup_parts.append(f"{d.get('target')}: {c}")
+
+if artifact_mtimes:
+    mtime_summary = ", ".join(f"{k}={v}" for k, v in artifact_mtimes.items())
+    cleanup_parts.append(f"构建来源：commit {git_commit}（{mtime_summary}）")
+else:
+    cleanup_parts.append(f"构建来源：commit {git_commit}")
 
 payload = {
     "url": url,
     "routes": [r.strip() for r in routes_csv.split(",") if r.strip()],
     "themes": [t.strip() for t in themes_csv.split(",") if t.strip()],
     "lang": lang,
+    "gitCommit": git_commit,
+    "artifactMtimes": artifact_mtimes,
     "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "cleanupStatus": "；".join(cleanup_parts),
     "targets": targets,

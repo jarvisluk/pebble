@@ -11,7 +11,7 @@
 - **先单端定稿、再并行扫全端**：多端 UI 迭代时，先在单一最快端（如 Web + `PEBBLE_WEB_DIST_DIR`，或 macOS `make app-ui`）把布局与样式一次调稳，再用 [`scripts/ui-regress.sh`](../../scripts/ui-regress.sh) 对所有受影响端一次性并行截屏与收口，避免每修一个小像素就重跑全端编译与截屏。
 - **按改动范围裁剪**：单页、单组件或局部交互改动，只需截取该页面及对应的关键状态（如展开/收起、弹窗、浅/深色或受影响的宽/窄屏边界），**不要顺手截取未改动页面**。
 - **何时扩大范围**：仅当改动影响全局主题 Token、通用字号体系、顶层导航壳层或公共表单/列表原语，或用户明确要求全量回归时，才按受影响面扩展到代表性页面或完整清单。
-- **隔离运行前提**：优先使用 [`scripts/regression-sandbox.sh`](../../scripts/regression-sandbox.sh)（预设 `chat | settings | stage | full`）在临时目录以 `127.0.0.1` 随机空闲端口拉起隔离服务（严禁占用 `3789`），自动写入代表性 Bot、Markdown 表格/代码块、错误胶囊、折叠 `agent_reply`、上下文轮转统计、记忆条目与工作区文件，确保被核对区域有真实内容。
+- **隔离运行前提**：优先使用 [`scripts/regression-sandbox.sh`](../../scripts/regression-sandbox.sh)（预设 `chat | settings | stage | full`，并支持 `--fixture <json>` 与 `--seed-script <script>` 扩展夹具）在临时目录以 `127.0.0.1` 随机空闲端口拉起隔离服务（严禁占用 `3789`），自动写入代表性 Bot、内联图片消息、Sub-bot 任务（`tsk_regress_parser`）、Ripple 协作板（`rpl_regress_1`）、Markdown 表格/代码块、错误胶囊、折叠 `agent_reply`、上下文轮转统计、记忆条目与工作区文件，确保被核对区域有真实内容。
 
 ## 2. 按改动匹配的页面核对参考
 
@@ -40,21 +40,27 @@
   --themes dark,light --lang zh-CN
 ```
 
+常用扩展选项：
+- `--build`：运行前仅对本次 `--targets` 指定的端执行增量构建与安装（`web` 自动执行 `make web` 并默认设 `--web-dir=internal/web/dist`；`macos` 执行 `make app-ui`；`ios`/`ipad` 执行 `make ios-sim` 并向已启动模拟器 `simctl install`；`android` 执行 `make android-fast` 并向在线设备 `adb install -r`），同时在 `run_meta.json` 与报告元数据中记录当前 git commit 及产物 mtime。
+- `--fixture <json>` / `--seed-script <script>`：启用 `--auto-sandbox` 时透传给 `scripts/regression-sandbox.sh start`，用于声明式追加测试数据或在沙盒就绪后运行自定义初始化脚本。
+- `--after-route <script>`：每条路由导航稳定后、截屏前调用的钩子脚本，通过环境变量传入 `PEBBLE_REGRESS_TARGET`、`PEBBLE_REGRESS_ROUTE`、`PEBBLE_REGRESS_THEME`、`PEBBLE_REGRESS_URL`、`PEBBLE_REGRESS_TOKEN`、`PEBBLE_REGRESS_BROWSER_SESSION`（Web）、`PEBBLE_REGRESS_DEVICE_BIN`（使用 `agent-device` 时）。
+- `--ios-agent-device <bin>` / `--ipad-agent-device <bin>` / `--android-agent-device <bin>`（对应环境变量 `PEBBLE_IOS_AGENT_DEVICE` / `PEBBLE_IPAD_AGENT_DEVICE` / `PEBBLE_ANDROID_AGENT_DEVICE`）：可选移动端设备驱动（兼容 T3 Code `agent-device`）；省略时自动回退至 `xcrun simctl` 与 `adb`。
+
 各端共享统一回归路由词表（均支持可选 `theme=dark|light|system` 与 `lang=zh-CN|en|system` 参数）：
 
 - **原生端 Deep Link（macOS / iOS / iPadOS / Android）**：
-  - `pebble://connect?link=<url>[&token=<tok>]`
-  - `pebble://bot/<botId>[?panel=chat|detail|info|files|stage&theme=...&lang=...]`
+  - `pebble://connect?link=<url>[&token=<tok>][&ephemeral=1]`（回归 runner 默认附带 `ephemeral=1`，仅在内存中切换连接，**不覆盖**本地持久化的真实 Hub 配对与凭证）
+  - `pebble://bot/<botId>[?panel=chat|detail|info|files|stage&kind=task|ripple|file|files|desktop|new&taskId=<id>&rippleId=<id>&path=<relpath>&scroll=top|bottom&theme=...&lang=...]`（`panel=stage` 支持直达指定子标签，且 `taskId` / `rippleId` / `path` 存在时自动推断对应 `kind`）
   - `pebble://settings[/<tab>][?theme=...&lang=...]`（`tab`：`general|models|context|memory|desktop|remote`）
   - `pebble://close-settings`、`pebble://create-bot`、`pebble://desktop[?target=local&bot=<botId>]`、`pebble://appearance?theme=...&lang=...`
 - **Web 端 Hash 路由**：
-  - `#/<route>[?theme=dark|light&lang=zh-CN|en]`（如 `#/bot/assistant?panel=detail&theme=dark`、`#/settings/context?theme=light`、`#/create-bot`、`#/chat`）。
+  - `#/<route>[?theme=dark|light&lang=zh-CN|en]`，支持与原生端一致的 Stage 子标签与滚动参数（如 `#/bot/assistant?panel=stage&kind=task&taskId=tsk_regress_parser`、`#/bot/assistant?panel=stage&kind=ripple&rippleId=rpl_regress_1`、`#/bot/assistant?panel=stage&kind=file&path=README.md&scroll=top`、`#/settings/context?theme=light`、`#/create-bot`、`#/chat`）。
   - **安全约束**：Web 鉴权一律走 `POST /api/login` 设置 Cookie，**严禁将 token 放入 URL 或 Hash**。
 
 ### Web 端（仅 `web/` UI 改动）
 
-- 日常快速迭代可执行 `make web`（产出 `internal/web/dist`），启动隔离服务时设 `PEBBLE_WEB_DIST_DIR=internal/web/dist`（或 `--web-dir=internal/web/dist`）直接读盘提供静态资源，免重编 Go；最终交付前仍执行 `make web && make build` 将产物编入二进制。
-- 使用无头浏览器 `agent-browser` 配合独立 `AGENT_BROWSER_SESSION`，通过 `POST /api/login` 登录并切换 `#/<route>` 覆盖改动涉及页面的浅色/深色模式，以及受影响的桌面宽屏（`1440×900`）与窄屏（`390×844` / `≤820`）。
+- 日常快速迭代可执行 `make web`（产出 `internal/web/dist`），启动隔离服务时设 `PEBBLE_WEB_DIST_DIR=internal/web/dist`（或 `--web-dir=internal/web/dist` / `--build`）直接读盘提供静态资源，免重编 Go；最终交付前仍执行 `make web && make build` 将产物编入二进制。
+- 使用无头浏览器 `agent-browser` 配合独立 `AGENT_BROWSER_SESSION`，通过 `POST /api/login` 登录并切换 `#/<route>`（内置异步稳定等待：检测 `document.readyState === 'complete'`、可见 `<img>` 加载完成且无 `.loading` 占位后再截屏），覆盖改动涉及页面的浅色/深色模式，以及受影响的桌面宽屏（`1440×900`）与窄屏（`390×844` / `≤820`）。
 
 ### Wails 桌面壳回归（`cmd/bot-hub-desktop/` 及桌面壳交互改动）
 
@@ -69,21 +75,21 @@
 ### macOS 原生端（`apps/apple` UI 改动）
 
 - 本地 UI 迭代优先用 `make app-ui` 增量更新 `bin/Pebble.app`（首次或完整验证用 `make app-fast` / `make app`）。
-- 以后台不抢焦点、不抢鼠标的方式启动隔离回归实例：`open -g -n -F bin/Pebble.app` 并传入隔离环境变量 `PEBBLE_REGRESSION_URL`（仅允许 loopback）、`PEBBLE_REGRESSION_TOKEN`、`PEBBLE_REGRESSION_THEME`、`PEBBLE_REGRESSION_LANG`、`PEBBLE_REGRESSION_ROUTE`（跳过 `host-daemon` / 引导页且不污染 `UserDefaults`）。
-- 使用 `open -g -a bin/Pebble.app "pebble://..."` 直达目标页面与主题，使用 `agent-desktop list-windows` 与 `agent-desktop screenshot --window-id <id> <path>` 保存窗口截图（交互操作按需用 `agent-desktop snapshot -i --compact` + `click @ref`）。
+- 以后台不抢焦点、不抢鼠标的方式启动隔离回归实例：`open -g -n -F bin/Pebble.app` 并传入隔离环境变量 `PEBBLE_REGRESSION_URL`（仅允许 loopback）、`PEBBLE_REGRESSION_TOKEN`、`PEBBLE_REGRESSION_THEME`、`PEBBLE_REGRESSION_LANG`、`PEBBLE_REGRESSION_ROUTE`、`PEBBLE_REGRESSION_CMD_FILE`、`PEBBLE_REGRESSION_ACK_FILE`（跳过 `host-daemon` / 引导页且不污染 `UserDefaults`）。
+- 路由切换通过向 `PEBBLE_REGRESSION_CMD_FILE` 原子写入 `{"seq": N, "url": "pebble://..."}` 并等待 `PEBBLE_REGRESSION_ACK_FILE` 确认 `"seq": N` 完成（**严禁使用 `open -g -a` 投递路由**，避免触发或干扰宿主机常驻 `Pebble.app`）；使用 `agent-desktop list-windows` 与 `agent-desktop screenshot --window-id <id> <path>` 保存窗口截图（交互操作按需用 `agent-desktop snapshot -i --compact` + `click @ref`）。
 - 改动涉及顶栏或窗口壳层时，目视核对标题栏与红绿灯内嵌区表现；收尾仅终止本次拉起的回归实例 PID，不误伤宿主机常驻 `Pebble.app`。
 
 ### iPhone & iPad 模拟器（`apps/apple` UI 改动）
 
-- 使用 `make ios-sim` 增量编译模拟器包，配合 `xcrun simctl list devices booted`、`xcrun simctl install`、`xcrun simctl launch` 安装并启动最新 `Pebble.app`。
-- 通过 `xcrun simctl openurl <udid> "pebble://..."` 连接沙盒并直达目标改动页面/主题，使用 `xcrun simctl io <udid> screenshot <path>` 截屏。
+- 使用 `make ios-sim` 增量编译模拟器包，配合 `xcrun simctl list devices booted`、`xcrun simctl install`、`xcrun simctl launch` 安装并启动最新 `Pebble.app`（或在 `ui-regress.sh` 中加 `--build` 自动完成）。
+- 通过 `pebble://connect?...&ephemeral=1` 临时连接沙盒（不覆盖真实配对）并直达目标改动页面/主题；默认经 `xcrun simctl openurl` 与 `xcrun simctl io <udid> screenshot` 驱动，也可通过 `--ios-agent-device` / `--ipad-agent-device` 切换至 `agent-device` 驱动。
 - 若连有 `xcrun devicectl list devices` 可见的 iOS 真机，同步通过 `xcrun devicectl device install app` 覆盖验证。
 - 涉及侧栏、表单、弹窗或顶栏改动时，执行 **macOS vs iPadOS 改动页同主题并排核对**（核对选中气泡圆角、左右边距对齐、顶栏/弹窗壳层一致）。
 
 ### Android 蓝叠与真机（`apps/android` UI 改动）
 
 - 本地视觉/功能回归优先使用 **`make android-fast`**（`fastRelease` 变体：与正式 `release` 相同的 `ai.pebble.android` 包名与签名，可直接 `adb install -r` 覆盖安装，关闭 R8 与资源压缩、默认单 ABI `arm64-v8a`）；**仍严禁安装 `.debug` 变体或复用过期时间戳的旧 APK**。合入 `main` 分支与对外发包仍必须执行全量 `make android-native`（`:app:assembleRelease`）。
-- 本机 Android SDK 路径为 `/opt/homebrew/share/android-commandlinetools`（`ANDROID_HOME`），通过 `adb devices`、`adb install -r`、`adb reverse tcp:<port> tcp:<port>`（收尾务必 `adb reverse --remove`）、`adb shell am start -a android.intent.action.VIEW -d "pebble://..." ai.pebble.android/.MainActivity` 与 `adb exec-out screencap -p` 驱动蓝叠与已连调试真机。
+- 本机 Android SDK 路径为 `/opt/homebrew/share/android-commandlinetools`（`ANDROID_HOME`），通过 `adb devices`、`adb install -r`、`adb reverse tcp:<port> tcp:<port>`（收尾务必 `adb reverse --remove`）、`pebble://connect?...&ephemeral=1`（仅内存连接不覆写真实配对）、`adb shell am start -a android.intent.action.VIEW -d "pebble://..." ai.pebble.android/.MainActivity` 与 `adb exec-out screencap -p` 驱动蓝叠与已连调试真机；也可通过 `--android-agent-device` 切换至 `agent-device` 驱动。
 - 按改动影响范围覆盖**蓝叠手机竖屏浮窗（`364×640 dp`）**与/或**蓝叠平板宽屏（`1280×676 dp`）**的对应浅色/深色模式，并检查系统状态栏、导航栏与安全区表现。
 
 ## 4. 截图画廊报告格式与强制自审流程
