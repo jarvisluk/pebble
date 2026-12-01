@@ -196,6 +196,9 @@ func readRPCFrame(br *bufio.Reader, maxBytes int) ([]byte, error) {
 }
 
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	maxBytes := s.maxFrameBytes
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxRPCFrameBytes
@@ -203,8 +206,38 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 	br := bufio.NewReaderSize(r, 64*1024)
 	enc := json.NewEncoder(w)
 
+	type frameResult struct {
+		raw []byte
+		err error
+	}
+	frameCh := make(chan frameResult)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			raw, err := readRPCFrame(br, maxBytes)
+			select {
+			case frameCh <- frameResult{raw: raw, err: err}:
+			case <-done:
+				return
+			}
+			if err != nil && !errors.Is(err, errRPCFrameTooLarge) {
+				return
+			}
+		}
+	}()
+
 	for {
-		rawLine, err := readRPCFrame(br, maxBytes)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var res frameResult
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case res = <-frameCh:
+		}
+		rawLine, err := res.raw, res.err
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -246,6 +279,9 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 		}
 
 		resp := s.handle(ctx, req)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err := enc.Encode(resp); err != nil {
 			return err
 		}

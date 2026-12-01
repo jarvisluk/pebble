@@ -525,6 +525,15 @@ run_target_sim() {
   write_target_result "$result_json" "$target" "$status" "$reason" "simulator $udid left clean (no daemon spawned)" "$captures_jsonl"
 }
 
+adb_start_view_intent() {
+  local adb_bin="$1"
+  local serial="$2"
+  local intent_url="$3"
+  local remote_cmd
+  remote_cmd="$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in ["am", "start", "-a", "android.intent.action.VIEW", "-d", sys.argv[1], "ai.pebble.android/.MainActivity"]))' "$intent_url")"
+  "$adb_bin" -s "$serial" shell "$remote_cmd" >/dev/null 2>&1 || true
+}
+
 run_target_android() {
   local result_json="$1"
   local captures_jsonl="$RUN_META_DIR/captures_android.jsonl"
@@ -567,7 +576,7 @@ run_target_android() {
 
   local connect_url
   connect_url="$(python3 "$SEED_PY" connect-url --base-url "$URL" --token "$TOKEN")"
-  "$adb_bin" -s "$serial" shell am start -a android.intent.action.VIEW -d "'${connect_url}'" ai.pebble.android/.MainActivity >/dev/null 2>&1 || true
+  adb_start_view_intent "$adb_bin" "$serial" "$connect_url"
   sleep_ms "$((SETTLE_MS + 600))"
 
   local any_ok=0
@@ -577,7 +586,7 @@ run_target_android() {
     for route in "${ROUTE_ARR[@]}"; do
       local deeplink
       deeplink="$(python3 "$SEED_PY" route-url --platform android --base-url "$URL" --route "$route" --theme "$theme" --lang "$LANG_CODE")"
-      "$adb_bin" -s "$serial" shell am start -a android.intent.action.VIEW -d "'${deeplink}'" ai.pebble.android/.MainActivity >/dev/null 2>&1 || true
+      adb_start_view_intent "$adb_bin" "$serial" "$deeplink"
       sleep_ms "$SETTLE_MS"
 
       local slug

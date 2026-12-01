@@ -1,9 +1,12 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"bot-hub/internal/protocol"
 )
@@ -836,4 +840,94 @@ func TestMCPLiveCoordinatorApproveToggleWithoutRestart(t *testing.T) {
 	if !strings.Contains(callOffAgain, `"isError":true`) || approveCalls.Load() != 1 {
 		t.Fatalf("expected task_approve blocked again after Hub disables coordinatorCanApprove, got %s (calls=%d)", callOffAgain, approveCalls.Load())
 	}
+}
+
+func TestServeStdioContextCancelWhileIdleAndDuringToolCall(t *testing.T) {
+	t.Run("idle_blocking_reader", func(t *testing.T) {
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		t.Cleanup(func() {
+			_ = inW.Close()
+			_ = inR.Close()
+			_ = outW.Close()
+			_ = outR.Close()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		srv := NewServer("http://127.0.0.1:1", "assistant")
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.ServeStdio(ctx, inR, outW)
+		}()
+
+		if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"); err != nil {
+			t.Fatalf("write ping: %v", err)
+		}
+		line, err := bufio.NewReader(outR).ReadString('\n')
+		if err != nil || !strings.Contains(line, `"id":1`) {
+			t.Fatalf("ping response = %q err=%v", line, err)
+		}
+
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ServeStdio err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeStdio blocked on idle reader after context cancel")
+		}
+	})
+
+	t.Run("during_tool_call", func(t *testing.T) {
+		inR, inW := io.Pipe()
+		t.Cleanup(func() {
+			_ = inW.Close()
+			_ = inR.Close()
+		})
+
+		started := make(chan struct{})
+		toolCanceled := make(chan error, 1)
+		srv := NewServer("http://127.0.0.1:1", "assistant")
+		srv.toolHandler = func(ctx context.Context, name string, _ json.RawMessage) (string, bool) {
+			close(started)
+			<-ctx.Done()
+			toolCanceled <- ctx.Err()
+			return "canceled", true
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var out bytes.Buffer
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.ServeStdio(ctx, inR, &out)
+		}()
+
+		if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow_tool","arguments":{}}}`+"\n"); err != nil {
+			t.Fatalf("write tool call: %v", err)
+		}
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("tool handler did not start")
+		}
+
+		cancel()
+		select {
+		case terr := <-toolCanceled:
+			if !errors.Is(terr, context.Canceled) {
+				t.Fatalf("tool ctx err = %v, want context.Canceled", terr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("tool handler did not receive cancellation")
+		}
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ServeStdio err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeStdio did not return after tool call cancel")
+		}
+	})
 }

@@ -48,6 +48,29 @@ is_pid_alive() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
+is_sandbox_pid() {
+  local pid="$1"
+  local sandbox_dir="$2"
+  local recorded_dir="${3:-}"
+  [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  is_pid_alive "$pid" || return 1
+  local cmdline=""
+  cmdline="$(ps -ww -p "$pid" -o command= 2>/dev/null || ps -ww -p "$pid" -o args= 2>/dev/null || true)"
+  [ -n "$cmdline" ] || return 1
+  python3 - "$cmdline" "$sandbox_dir" "$recorded_dir" <<'PY'
+import os, sys
+cmdline, sdir, rec_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+real_sdir = os.path.realpath(sdir)
+candidates = {os.path.abspath(sdir), real_sdir}
+if rec_dir and os.path.realpath(rec_dir) == real_sdir:
+    candidates.add(os.path.abspath(rec_dir))
+for d in candidates:
+    if os.path.join(d, "config", "bots.json") in cmdline:
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
 wait_pid_exit() {
   local pid="$1"
   local max_tenths="${2:-50}"
@@ -198,8 +221,14 @@ cmd_start() {
       echo "--- sandbox.log ---" >&2
       tail -n 40 "$log_file" >&2 || true
     fi
-    kill -TERM "$pid" 2>/dev/null || true
-    wait_pid_exit "$pid" 30 || kill -KILL "$pid" 2>/dev/null || true
+    if is_sandbox_pid "$pid" "$sandbox_dir"; then
+      kill -TERM "$pid" 2>/dev/null || true
+      wait_pid_exit "$pid" 30 || {
+        if is_sandbox_pid "$pid" "$sandbox_dir"; then
+          kill -KILL "$pid" 2>/dev/null || true
+        fi
+      }
+    fi
     if [ "$created_dir" -eq 1 ]; then
       rm -rf "$sandbox_dir"
     fi
@@ -207,8 +236,7 @@ cmd_start() {
   fi
 
   python3 - "$meta_file" "$url" "$port" "$token" "$sandbox_dir" "$pid" "$preset" "$bin_path" "$web_dir" <<'PY'
-import json, sys
-from pathlib import Path
+import json, os, sys
 meta_path, url, port, token, sdir, pid, preset, bin_path, web_dir = sys.argv[1:]
 payload = {
     "url": url,
@@ -221,7 +249,20 @@ payload = {
     "bin": bin_path,
     "webDir": web_dir,
 }
-Path(meta_path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+tmp_path = f"{meta_path}.tmp.{os.getpid()}"
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.chmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp_path, meta_path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
 PY
 
   if [ "$out_json" -eq 1 ]; then
@@ -267,14 +308,16 @@ cmd_stop() {
 
   local pid=""
   local port=""
+  local meta_dir=""
   if [ -f "$sandbox_dir/sandbox.pid" ]; then
     pid="$(tr -d '[:space:]' < "$sandbox_dir/sandbox.pid" || true)"
   fi
   if [ -f "$sandbox_dir/sandbox.json" ]; then
-    local meta_pid="" meta_port=""
+    local meta_pid="" meta_port="" meta_sdir=""
     {
       IFS= read -r meta_pid || true
       IFS= read -r meta_port || true
+      IFS= read -r meta_sdir || true
     } < <(python3 - "$sandbox_dir/sandbox.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -282,22 +325,29 @@ try:
     d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     print(d.get("pid", ""))
     print(d.get("port", ""))
+    print(d.get("dir", ""))
 except Exception:
+    print("")
     print("")
     print("")
 PY
     )
     if [ -z "$pid" ]; then pid="$meta_pid"; fi
     port="$meta_port"
+    meta_dir="$meta_sdir"
   fi
 
   if [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]]; then
-    if is_pid_alive "$pid"; then
+    if is_sandbox_pid "$pid" "$sandbox_dir" "$meta_dir"; then
       kill -TERM "$pid" 2>/dev/null || true
       if ! wait_pid_exit "$pid" 50; then
-        kill -KILL "$pid" 2>/dev/null || true
-        wait_pid_exit "$pid" 20 || true
+        if is_sandbox_pid "$pid" "$sandbox_dir" "$meta_dir"; then
+          kill -KILL "$pid" 2>/dev/null || true
+          wait_pid_exit "$pid" 20 || true
+        fi
       fi
+    elif is_pid_alive "$pid"; then
+      echo "WARN: refusing to kill pid $pid (command does not match sandbox $sandbox_dir)" >&2
     fi
   fi
 
@@ -314,12 +364,14 @@ cmd_status() {
     echo "ERROR: sandbox.json not found in '${raw_dir}'" >&2
     exit 1
   fi
+  local sandbox_dir
+  sandbox_dir="$(resolve_abs_path "$raw_dir")"
   local pid=""
-  if [ -f "$raw_dir/sandbox.pid" ]; then
-    pid="$(tr -d '[:space:]' < "$raw_dir/sandbox.pid" || true)"
+  if [ -f "$sandbox_dir/sandbox.pid" ]; then
+    pid="$(tr -d '[:space:]' < "$sandbox_dir/sandbox.pid" || true)"
   fi
-  if is_pid_alive "$pid"; then
-    cat "$raw_dir/sandbox.json"
+  if is_sandbox_pid "$pid" "$sandbox_dir"; then
+    cat "$sandbox_dir/sandbox.json"
     exit 0
   fi
   echo "ERROR: sandbox pid '${pid}' is not running" >&2

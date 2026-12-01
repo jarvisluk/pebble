@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -116,6 +118,53 @@ class RemoteRegressionTests(unittest.TestCase):
                 expected_harness="opencode",
                 expected_model="m1",
             )
+
+    def test_build_remote_swap_script_quoting_and_rollback(self) -> None:
+        hostile_app = '/Applications/Pebble "Test" \'v1\' $(touch /tmp/nope).app'
+        staging = '/Applications/.Pebble "Test" \'v1\' $(touch /tmp/nope).app.staging'
+        backup = '/Applications/.Pebble "Test" \'v1\' $(touch /tmp/nope).app.prev'
+
+        script = rr.build_remote_swap_script(hostile_app, staging, backup)
+        # Must parse cleanly under bash -n even with spaces, quotes, and command substitution syntax.
+        syntax = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
+        # Must pass path to osascript via argv rather than raw string interpolation.
+        self.assertIn("osascript -e 'on run argv' -e 'tell application (item 1 of argv) to quit' -e 'end run' -- \"$APP_PATH\"", script)
+
+        # Verify rollback restores backup when mv "$STAGING" "$APP_PATH" fails.
+        with tempfile.TemporaryDirectory(prefix="pebble-swap-rollback-") as td:
+            root = Path(td)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            for name in ("codesign", "osascript", "pgrep", "pkill", "open"):
+                stub = fake_bin / name
+                if name == "pgrep":
+                    stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+                else:
+                    stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                os.chmod(stub, 0o755)
+
+            app_dir = root / 'Pebble "Test" App.app'
+            app_dir.mkdir()
+            (app_dir / "marker.txt").write_text("original-app", encoding="utf-8")
+            missing_staging = root / ".Pebble.missing.staging"
+            backup_dir = root / ".Pebble.prev"
+
+            rollback_script = rr.build_remote_swap_script(str(app_dir), str(missing_staging), str(backup_dir))
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                ["bash", "-s"],
+                input=rollback_script,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertTrue(app_dir.is_dir(), "original app must be restored after staging mv failure")
+            self.assertEqual((app_dir / "marker.txt").read_text(encoding="utf-8"), "original-app")
+            self.assertFalse(backup_dir.exists(), "backup must be moved back into app_dir")
 
 
 if __name__ == "__main__":

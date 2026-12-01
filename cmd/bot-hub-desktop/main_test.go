@@ -13,14 +13,18 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
+	"bot-hub/internal/cli"
 	"bot-hub/internal/desktophost"
+	"bot-hub/internal/update"
 	webassets "bot-hub/internal/web"
 )
 
@@ -866,4 +870,99 @@ func TestTrayIconAssets(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewDesktopWiresServeWithRestart(t *testing.T) {
+	dir := t.TempDir()
+	d := newDesktop(dir)
+	t.Cleanup(func() {
+		d.host.Halt()
+		d.host.CloseTailscale()
+	})
+
+	if d.serveWithRestart == nil {
+		t.Fatal("newDesktop must wire serveWithRestart")
+	}
+	if reflect.ValueOf(d.serveWithRestart).Pointer() != reflect.ValueOf(cli.ServeWithRestart).Pointer() {
+		t.Fatal("newDesktop must default serveWithRestart to cli.ServeWithRestart")
+	}
+
+	quitCalled := make(chan struct{}, 1)
+	var execCalls atomic.Int32
+	var gotDir string
+	var gotOnRestart bool
+
+	d.quitApp = func() {
+		select {
+		case quitCalled <- struct{}{}:
+		default:
+		}
+	}
+	d.serveWithRestart = func(_ context.Context, root string, onRestart func(update.RestartRequest)) error {
+		gotDir = root
+		gotOnRestart = onRestart != nil
+		if onRestart != nil {
+			onRestart(update.RestartRequest{
+				Kind:       update.InstallKindMacOSApp,
+				NewVersion: "9.9.9",
+				Exec: func() error {
+					execCalls.Add(1)
+					return nil
+				},
+			})
+		}
+		return nil
+	}
+
+	if err := d.serveLocal(context.Background(), dir); err != nil {
+		t.Fatalf("serveLocal returned error: %v", err)
+	}
+	if gotDir != dir || !gotOnRestart {
+		t.Fatalf("serveWithRestart got dir=%q onRestart=%v, want dir=%q onRestart=true", gotDir, gotOnRestart, dir)
+	}
+	select {
+	case <-quitCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("requestUpdateRestart did not trigger app quit")
+	}
+
+	if execCalls.Load() != 0 {
+		t.Fatalf("restart Exec ran prematurely before app shutdown: %d", execCalls.Load())
+	}
+	if err := d.execPendingRestart(); err != nil {
+		t.Fatalf("execPendingRestart failed: %v", err)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("restart Exec count = %d, want 1", execCalls.Load())
+	}
+	// Second call must be a no-op once consumed.
+	if err := d.execPendingRestart(); err != nil {
+		t.Fatalf("second execPendingRestart failed: %v", err)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("restart Exec count after second call = %d, want 1", execCalls.Load())
+	}
+}
+
+func TestSyncTrayFromSnapshotConcurrent(t *testing.T) {
+	d := newTestDesktop(t)
+	attachTestTrayMenu(d)
+
+	snaps := []desktophost.Snapshot{
+		{Mode: "remote", AllowNode: true, CanFailover: true, CanFailback: false},
+		{Mode: "local", AllowNode: false, CanFailover: false, CanFailback: true},
+		{Mode: "", AllowNode: false, CanFailover: false, CanFailback: false},
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				d.syncTrayFromSnapshot(snaps[(id+i)%len(snaps)])
+			}
+		}(g)
+	}
+	wg.Wait()
 }
