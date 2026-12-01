@@ -11,7 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
+
+type embCacheKey struct {
+	chunkID string
+	sha256  string
+}
 
 const docSelectCols = `doc_id, path, scope, bot_id, doc_type, kind, title, body, why, tags_json, status, pin, confidence, valid_from, valid_until, superseded_by, source_session, source_author, created_at, updated_at`
 
@@ -101,18 +107,19 @@ func parseDiskDoc(meta diskFileMeta, raw, sum string) parsedDoc {
 }
 
 func (s *Store) upsertParsedDocLocked(ctx context.Context, doc parsedDoc) error {
-	preserved := map[string]savedEmbedding{}
+	preserved := map[embCacheKey]savedEmbedding{}
 	if rows, err := s.db.QueryContext(ctx, `
-		SELECT e.chunk_id, e.model, e.dim, e.vec, e.updated_at, c.sha256
+		SELECT e.chunk_id, c.sha256, e.model, e.dim, e.vec, e.updated_at
 		FROM memory_embeddings e
 		JOIN memory_chunks c ON c.chunk_id = e.chunk_id
 		WHERE c.doc_id = ?
 	`, doc.docID); err == nil {
 		for rows.Next() {
-			var cid string
+			var key embCacheKey
 			var se savedEmbedding
-			if rows.Scan(&cid, &se.model, &se.dim, &se.vec, &se.updatedAt, &se.chunkSHA) == nil {
-				preserved[cid] = se
+			if rows.Scan(&key.chunkID, &key.sha256, &se.model, &se.dim, &se.vec, &se.updatedAt) == nil {
+				se.chunkSHA = key.sha256
+				preserved[key] = se
 			}
 		}
 		_ = rows.Close()
@@ -124,10 +131,19 @@ func (s *Store) upsertParsedDocLocked(ctx context.Context, doc parsedDoc) error 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var oldDocID string
-	if tx.QueryRowContext(ctx, `SELECT doc_id FROM memory_docs WHERE path = ? AND doc_id != ?`, doc.relPath, doc.docID).Scan(&oldDocID) == nil && oldDocID != "" {
-		if err := deleteDocTx(ctx, tx, oldDocID); err != nil {
-			return err
+	if err := upsertParsedDocTx(ctx, tx, doc, preserved, true); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upsertParsedDocTx(ctx context.Context, tx *sql.Tx, doc parsedDoc, preserved map[embCacheKey]savedEmbedding, replaceExisting bool) error {
+	if replaceExisting {
+		var oldDocID string
+		if tx.QueryRowContext(ctx, `SELECT doc_id FROM memory_docs WHERE path = ? AND doc_id != ?`, doc.relPath, doc.docID).Scan(&oldDocID) == nil && oldDocID != "" {
+			if err := deleteDocTx(ctx, tx, oldDocID); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -167,13 +183,15 @@ func (s *Store) upsertParsedDocLocked(ctx context.Context, doc parsedDoc) error 
 		return err
 	}
 
-	for _, delSQL := range []string{
-		`DELETE FROM memory_fts_uni WHERE doc_id = ?`,
-		`DELETE FROM memory_fts_tri WHERE doc_id = ?`,
-		`DELETE FROM memory_chunks WHERE doc_id = ?`,
-	} {
-		if _, err := tx.ExecContext(ctx, delSQL, doc.docID); err != nil {
-			return err
+	if replaceExisting {
+		for _, delSQL := range []string{
+			`DELETE FROM memory_fts_uni WHERE doc_id = ?`,
+			`DELETE FROM memory_fts_tri WHERE doc_id = ?`,
+			`DELETE FROM memory_chunks WHERE doc_id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, delSQL, doc.docID); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -200,14 +218,16 @@ func (s *Store) upsertParsedDocLocked(ctx context.Context, doc parsedDoc) error 
 			ch.chunkID, doc.docID, doc.title, tagsText, ftsText); err != nil {
 			return err
 		}
-		if prevEmb, ok := preserved[ch.chunkID]; ok && prevEmb.chunkSHA == ch.sha256 {
-			_, _ = tx.ExecContext(ctx, `
+		if prevEmb, ok := preserved[embCacheKey{chunkID: ch.chunkID, sha256: ch.sha256}]; ok {
+			if _, err := tx.ExecContext(ctx, `
 				INSERT OR REPLACE INTO memory_embeddings(chunk_id, model, dim, vec, updated_at)
 				VALUES (?, ?, ?, ?, ?)
-			`, ch.chunkID, prevEmb.model, prevEmb.dim, prevEmb.vec, prevEmb.updatedAt)
+			`, ch.chunkID, prevEmb.model, prevEmb.dim, prevEmb.vec, prevEmb.updatedAt); err != nil {
+				return err
+			}
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) deleteDocFromIndexLocked(ctx context.Context, docID string) error {
@@ -246,6 +266,38 @@ func frontmatterBodyStartLine(raw string) int {
 		return 1
 	}
 	return 1 + strings.Count(norm[:4+endIdx+5], "\n")
+}
+
+func splitLongLine(line string, maxRunes int) []string {
+	runes := []rune(line)
+	if len(runes) <= maxRunes || maxRunes <= 0 {
+		return []string{line}
+	}
+	var out []string
+	minSplit := maxRunes - maxRunes/5
+	if minSplit < 1 {
+		minSplit = 1
+	}
+	for len(runes) > maxRunes {
+		cut := maxRunes
+		for i := maxRunes; i >= minSplit; i-- {
+			if unicode.IsSpace(runes[i-1]) {
+				cut = i
+				break
+			}
+		}
+		if part := strings.TrimSpace(string(runes[:cut])); part != "" {
+			out = append(out, part)
+		}
+		runes = runes[cut:]
+		for len(runes) > 0 && unicode.IsSpace(runes[0]) {
+			runes = runes[1:]
+		}
+	}
+	if rest := strings.TrimSpace(string(runes)); rest != "" {
+		out = append(out, rest)
+	}
+	return out
 }
 
 func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
@@ -292,18 +344,38 @@ func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
 	for i, line := range lines {
 		lineNo := startLineOffset + i
 		trimmedLine := strings.TrimSpace(line)
+		lineRunes := len([]rune(line))
 		isHeading := strings.HasPrefix(trimmedLine, "#") && len(trimmedLine) > 1 && (trimmedLine[1] == ' ' || trimmedLine[1] == '#')
 		if isHeading {
 			if len(buf) > 0 {
 				flush(lineNo - 1)
 			}
-			curHeading = strings.TrimSpace(strings.TrimLeft(trimmedLine, "# "))
+			curHeading = truncateEmbedInput(strings.TrimSpace(strings.TrimLeft(trimmedLine, "# ")), 200)
+			if lineRunes > maxChunkRunes {
+				for _, part := range splitLongLine(line, maxChunkRunes) {
+					curStart = lineNo
+					buf = append(buf, part)
+					flush(lineNo)
+				}
+				continue
+			}
 			curStart = lineNo
 			buf = append(buf, line)
-			curRunes += len([]rune(line))
+			curRunes += lineRunes
 			continue
 		}
-		lineRunes := len([]rune(line))
+		if lineRunes > maxChunkRunes {
+			if len(buf) > 0 {
+				flush(lineNo - 1)
+			}
+			for _, part := range splitLongLine(line, maxChunkRunes) {
+				curStart = lineNo
+				buf = append(buf, part)
+				flush(lineNo)
+			}
+			curStart = lineNo + 1
+			continue
+		}
 		if len(buf) > 0 && curRunes+lineRunes+1 > maxChunkRunes && trimmedLine == "" {
 			flush(lineNo - 1)
 			curStart = lineNo + 1

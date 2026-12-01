@@ -211,7 +211,9 @@ func (s *Store) retrieveCandidates(ctx context.Context, opts SearchOpts, query s
 		if err != nil {
 			vecErr = err.Error()
 		} else if len(qVec) > 0 {
-			_, _ = s.SyncEmbeddings(ctx)
+			if !s.embedInFlight.Load() && s.hasPendingEmbeddings(ctx, embedClient.Model()) {
+				s.triggerEmbedBackfill()
+			}
 			vecActive = s.runVectorScan(ctx, embedClient.Model(), qVec, filterClause, baseArgs, opts.Tags, cands)
 		}
 	}

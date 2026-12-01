@@ -208,8 +208,12 @@ func (s *Store) loadItemByID(ctx context.Context, id string) (absPath, relPath s
 	if s.db != nil {
 		var p string
 		if qErr := s.db.QueryRowContext(ctx, `SELECT path FROM memory_docs WHERE doc_id = ? LIMIT 1`, id).Scan(&p); qErr == nil && p != "" {
-			relPath = p
-			absPath = filepath.Join(s.workspacesDir, filepath.FromSlash(p))
+			safeAbs, safeRel, safeErr := s.resolveSafeReadPath(p, "", "")
+			if safeErr != nil {
+				return "", "", Frontmatter{}, "", safeErr
+			}
+			relPath = safeRel
+			absPath = safeAbs
 		}
 	}
 	if absPath == "" {
@@ -272,14 +276,39 @@ func (s *Store) resolveSafeReadPath(rawPath, scope, botID string) (absPath, relP
 	}
 
 	allowed := cleaned == "_shared/USER.md"
+	owner := ""
 	if !allowed {
 		parts := strings.Split(cleaned, "/")
 		if len(parts) >= 3 && parts[1] == "memory" && parts[0] != "" && parts[0] != "." && parts[0] != ".." {
-			allowed = true
+			if parts[0] == "_shared" || validateBotID(parts[0]) == nil {
+				allowed = true
+				owner = parts[0]
+			}
 		}
 	}
 	if !allowed {
 		return "", "", ErrPathOutsideJail
+	}
+
+	if rawScope := strings.TrimSpace(scope); rawScope != "" {
+		normScope, scopeErr := NormalizeScope(rawScope, botID)
+		if scopeErr != nil {
+			return "", "", scopeErr
+		}
+		switch normScope {
+		case ScopeGlobal:
+			if cleaned != "_shared/USER.md" && !strings.HasPrefix(cleaned, "_shared/memory/") {
+				return "", "", ErrPathOutsideJail
+			}
+		case ScopeBot:
+			if vErr := validateBotID(botID); vErr != nil {
+				return "", "", ErrPathOutsideJail
+			}
+			wantPrefix := strings.TrimSpace(botID) + "/memory/"
+			if !strings.HasPrefix(cleaned, wantPrefix) {
+				return "", "", ErrPathOutsideJail
+			}
+		}
 	}
 
 	candidate := filepath.Join(s.workspacesDir, filepath.FromSlash(cleaned))
@@ -287,12 +316,80 @@ func (s *Store) resolveSafeReadPath(rawPath, scope, botID string) (absPath, relP
 	if err != nil || !isWithinDir(s.workspacesDir, absCandidate) {
 		return "", "", ErrPathOutsideJail
 	}
-	if resolved, err := filepath.EvalSymlinks(absCandidate); err == nil {
-		rootResolved, rErr := filepath.EvalSymlinks(s.workspacesDir)
-		if rErr != nil {
-			rootResolved = s.workspacesDir
+
+	rootResolved, rErr := filepath.EvalSymlinks(s.workspacesDir)
+	if rErr != nil {
+		if !os.IsNotExist(rErr) {
+			return "", "", ErrPathOutsideJail
 		}
-		if !isWithinDir(rootResolved, resolved) {
+		rootResolved = s.workspacesDir
+	}
+	rootResolved = filepath.Clean(rootResolved)
+
+	if cleaned == "_shared/USER.md" {
+		expectedShared := filepath.Join(rootResolved, "_shared")
+		expectedTarget := filepath.Join(expectedShared, "USER.md")
+		if resolved, err := filepath.EvalSymlinks(absCandidate); err == nil {
+			resolved = filepath.Clean(resolved)
+			if resolved != expectedTarget {
+				return "", "", ErrPathOutsideJail
+			}
+			return resolved, cleaned, nil
+		} else if !os.IsNotExist(err) {
+			return "", "", ErrPathOutsideJail
+		}
+		if fi, lerr := os.Lstat(absCandidate); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return "", "", ErrPathOutsideJail
+		}
+		if sharedRes, sErr := filepath.EvalSymlinks(filepath.Join(s.workspacesDir, "_shared")); sErr == nil {
+			if filepath.Clean(sharedRes) != expectedShared {
+				return "", "", ErrPathOutsideJail
+			}
+		} else if !os.IsNotExist(sErr) {
+			return "", "", ErrPathOutsideJail
+		}
+		return absCandidate, cleaned, nil
+	}
+
+	expectedOwnerDir := filepath.Join(rootResolved, owner)
+	expectedJailDir := filepath.Join(expectedOwnerDir, "memory")
+	if resolved, err := filepath.EvalSymlinks(absCandidate); err == nil {
+		resolved = filepath.Clean(resolved)
+		if strings.EqualFold(filepath.Base(resolved), "AGENTS.md") {
+			return "", "", ErrProtectedFile
+		}
+		if !isWithinDir(expectedJailDir, resolved) || resolved == expectedJailDir {
+			return "", "", ErrPathOutsideJail
+		}
+		return resolved, cleaned, nil
+	} else if !os.IsNotExist(err) {
+		return "", "", ErrPathOutsideJail
+	}
+	if fi, lerr := os.Lstat(absCandidate); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", "", ErrPathOutsideJail
+	}
+	if ownerRes, oErr := filepath.EvalSymlinks(filepath.Join(s.workspacesDir, owner)); oErr == nil {
+		if filepath.Clean(ownerRes) != expectedOwnerDir {
+			return "", "", ErrPathOutsideJail
+		}
+	} else if !os.IsNotExist(oErr) {
+		return "", "", ErrPathOutsideJail
+	}
+	memDirPath := filepath.Join(s.workspacesDir, owner, "memory")
+	if memRes, mErr := filepath.EvalSymlinks(memDirPath); mErr == nil {
+		if filepath.Clean(memRes) != expectedJailDir {
+			return "", "", ErrPathOutsideJail
+		}
+	} else if !os.IsNotExist(mErr) {
+		return "", "", ErrPathOutsideJail
+	}
+	for anc := filepath.Dir(absCandidate); isWithinDir(memDirPath, anc) && filepath.Clean(anc) != filepath.Clean(memDirPath); anc = filepath.Dir(anc) {
+		if ancRes, aErr := filepath.EvalSymlinks(anc); aErr == nil {
+			if !isWithinDir(expectedJailDir, filepath.Clean(ancRes)) {
+				return "", "", ErrPathOutsideJail
+			}
+			break
+		} else if !os.IsNotExist(aErr) {
 			return "", "", ErrPathOutsideJail
 		}
 	}

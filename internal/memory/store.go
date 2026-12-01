@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,7 +24,17 @@ type Store struct {
 	embedClient *EmbeddingClient
 	localLlama  *LocalLlamaManager
 
-	mu          sync.Mutex
+	mu            sync.Mutex
+	embedMu       sync.Mutex
+	embedInFlight atomic.Bool
+
+	bgMu          sync.Mutex
+	bgCtx         context.Context
+	bgCancel      context.CancelFunc
+	bgWG          sync.WaitGroup
+	bgEmbedActive bool
+	closed        bool
+
 	magpieCache *magpieDetectCache
 	clock       func() time.Time
 }
@@ -88,11 +99,20 @@ func (s *Store) LocalLlama() *LocalLlamaManager {
 	return s.localLlama
 }
 
-// Close releases background resources owned by the memory store (such as managed llama-server).
+// Close releases background resources owned by the memory store (such as background
+// embedding sync goroutines and managed llama-server).
 func (s *Store) Close() {
 	if s == nil {
 		return
 	}
+	s.bgMu.Lock()
+	s.closed = true
+	cancel := s.bgCancel
+	s.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.bgWG.Wait()
 	if s.localLlama != nil {
 		s.localLlama.Close()
 	}

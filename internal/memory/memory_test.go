@@ -3,11 +3,16 @@ package memory
 import (
 	"bot-hub/internal/state"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -30,6 +35,7 @@ func newTestStore(t *testing.T, cfg Config) (*Store, *state.Store, string) {
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
+	t.Cleanup(func() { ms.Close() })
 	return ms, st, wsDir
 }
 
@@ -387,4 +393,330 @@ func TestConcurrentUpdateConfigAndReads(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestNormalizeScopePreservesExplicitGlobal(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		scope string
+		botID string
+		want  string
+	}{
+		{ScopeGlobal, "bot1", ScopeGlobal},
+		{ScopeGlobal, "", ScopeGlobal},
+		{"  GLOBAL ", "bot1", ScopeGlobal},
+		{"", "bot1", ScopeBot},
+		{"", "", ScopeGlobal},
+		{"", "*", ScopeGlobal},
+		{ScopeBot, "bot1", ScopeBot},
+		{"project", "bot1", ScopeBot},
+		{ScopeAll, "bot1", ScopeAll},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeScope(tc.scope, tc.botID)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeScope(%q, %q) = (%q, %v), want (%q, nil)", tc.scope, tc.botID, got, err, tc.want)
+		}
+	}
+
+	// End-to-end: reading MEMORY.md with Scope="global" and non-empty BotID reads _shared/memory/MEMORY.md.
+	ms, _, _ := newTestStore(t, Config{})
+	ctx := context.Background()
+	if _, err := ms.WriteIndex(ctx, ScopeGlobal, "", "# Global Index\n- Shared entry\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ms.WriteIndex(ctx, ScopeBot, "bot1", "# Bot1 Index\n- Bot entry\n"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ms.Get(ctx, GetOpts{Path: "MEMORY.md", Scope: ScopeGlobal, BotID: "bot1"})
+	if err != nil {
+		t.Fatalf("Get global MEMORY.md with botId failed: %v", err)
+	}
+	if got.Path != "_shared/memory/MEMORY.md" || !strings.Contains(got.Content, "Shared entry") {
+		t.Fatalf("expected _shared/memory/MEMORY.md, got path=%q content=%q", got.Path, got.Content)
+	}
+}
+
+func TestResolveSafeReadPathSymlinkAndScopeIsolation(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test requires unix symlink permissions")
+	}
+
+	ms, _, wsDir := newTestStore(t, Config{})
+	ctx := context.Background()
+
+	// Create workspace files for botA, botB, and _shared.
+	mustWrite := func(rel, content string) string {
+		t.Helper()
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return full
+	}
+
+	opencodePath := mustWrite("botA/opencode.json", `{"token":"secret-opencode"}`)
+	pebbleCtxPath := mustWrite("botA/.pebble/context.json", `{"apiToken":"secret-pebble"}`)
+	envPath := mustWrite("botA/.env", `API_KEY=secret-env`)
+	agentsPath := mustWrite("botA/AGENTS.md", `system instructions`)
+	siblingSecret := mustWrite("botB/memory/items/secret.md", "botB private memory")
+	realItem := mustWrite("botA/memory/items/real.md", "allowed botA memory")
+	sharedUser := mustWrite("_shared/USER.md", "# Shared User\n")
+	mustWrite("_shared/memory/MEMORY.md", "# Shared Memory\n")
+	mustWrite("botA/memory/MEMORY.md", "# BotA Memory\n")
+	mustWrite("botB/memory/MEMORY.md", "# BotB Memory\n")
+
+	mustLink := func(rel, target string) {
+		t.Helper()
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, full); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Escape symlinks inside botA/memory/items/ pointing outside botA/memory/.
+	mustLink("botA/memory/items/leak-opencode.md", opencodePath)
+	mustLink("botA/memory/items/leak-pebble.md", pebbleCtxPath)
+	mustLink("botA/memory/items/leak-env.md", envPath)
+	mustLink("botA/memory/items/leak-sibling.md", siblingSecret)
+	mustLink("botA/memory/items/leak-agents.md", agentsPath)
+	mustLink("botA/memory/items/leak-shared.md", sharedUser)
+	mustLink("botA/memory/items/dangling.md", filepath.Join(wsDir, "botA", "missing.env"))
+	mustLink("botA/memory/sub-escape", filepath.Join(wsDir, "botA", ".pebble"))
+	// Legitimate in-jail symlink inside botA/memory/.
+	mustLink("botA/memory/items/alias.md", realItem)
+
+	escapePaths := []string{
+		"botA/memory/items/leak-opencode.md",
+		"botA/memory/items/leak-pebble.md",
+		"botA/memory/items/leak-env.md",
+		"botA/memory/items/leak-sibling.md",
+		"botA/memory/items/leak-shared.md",
+		"botA/memory/items/dangling.md",
+		"botA/memory/sub-escape/context.json",
+		"botA/memory/sub-escape/nonexistent.json",
+	}
+	for _, p := range escapePaths {
+		if _, err := ms.Get(ctx, GetOpts{Path: p}); !errors.Is(err, ErrPathOutsideJail) {
+			t.Fatalf("expected ErrPathOutsideJail for symlink escape %q, got %v", p, err)
+		}
+	}
+	if _, err := ms.Get(ctx, GetOpts{Path: "botA/memory/items/leak-agents.md"}); !errors.Is(err, ErrProtectedFile) {
+		t.Fatalf("expected ErrProtectedFile for AGENTS.md symlink, got %v", err)
+	}
+
+	// In-jail symlink inside botA/memory/ still works.
+	gotAlias, err := ms.Get(ctx, GetOpts{Path: "botA/memory/items/alias.md", Scope: ScopeBot, BotID: "botA"})
+	if err != nil || !strings.Contains(gotAlias.Content, "allowed botA memory") {
+		t.Fatalf("expected in-jail symlink to succeed, got %+v err=%v", gotAlias, err)
+	}
+
+	// Explicit scope boundaries: bot-scoped read cannot read sibling bot or _shared; global-scoped read cannot read bot.
+	if _, err := ms.Get(ctx, GetOpts{Path: "botB/memory/MEMORY.md", Scope: ScopeBot, BotID: "botA"}); !errors.Is(err, ErrPathOutsideJail) {
+		t.Fatalf("expected ErrPathOutsideJail for cross-bot explicit bot scope, got %v", err)
+	}
+	if _, err := ms.Get(ctx, GetOpts{Path: "_shared/USER.md", Scope: ScopeBot, BotID: "botA"}); !errors.Is(err, ErrPathOutsideJail) {
+		t.Fatalf("expected ErrPathOutsideJail for _shared/USER.md under explicit bot scope, got %v", err)
+	}
+	if _, err := ms.Get(ctx, GetOpts{Path: "botA/memory/MEMORY.md", Scope: ScopeGlobal, BotID: "botA"}); !errors.Is(err, ErrPathOutsideJail) {
+		t.Fatalf("expected ErrPathOutsideJail for bot memory under explicit global scope, got %v", err)
+	}
+	if gotUser, err := ms.Get(ctx, GetOpts{Path: "_shared/USER.md", Scope: ScopeGlobal, BotID: "botA"}); err != nil || !strings.Contains(gotUser.Content, "Shared User") {
+		t.Fatalf("expected _shared/USER.md allowed under global scope, got %+v err=%v", gotUser, err)
+	}
+
+	// Replacing _shared/USER.md with a symlink to a secret file must be rejected.
+	if err := os.Remove(sharedUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(envPath, sharedUser); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ms.Get(ctx, GetOpts{Path: "_shared/USER.md"}); !errors.Is(err, ErrPathOutsideJail) {
+		t.Fatalf("expected ErrPathOutsideJail for symlinked _shared/USER.md, got %v", err)
+	}
+
+	// SyncFromDisk must never index out-of-jail symlinks into memory_docs.
+	if _, err := ms.SyncFromDisk(ctx); err != nil {
+		t.Fatalf("SyncFromDisk failed: %v", err)
+	}
+	res, err := ms.Search(ctx, SearchOpts{Scope: ScopeAll, Query: "secret-pebble"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Items) != 0 {
+		t.Fatalf("out-of-jail symlink leaked into SQLite index: %+v", res.Items)
+	}
+}
+
+func TestConflictFilesIgnoredAndDeletionDoesNotWipeValidDoc(t *testing.T) {
+	t.Parallel()
+	ms, st, wsDir := newTestStore(t, Config{})
+	ctx := context.Background()
+
+	saved, err := ms.Save(ctx, SaveReq{
+		Scope: ScopeBot, BotID: "ops", Kind: KindRule,
+		Title: "Canary Deploy Rule", Text: "Always deploy canary first.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	realAbs := filepath.Join(wsDir, filepath.FromSlash(saved.Path))
+	rawReal, err := os.ReadFile(realAbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Drop a syncer-style .conflict-<host>.md copy with the exact same frontmatter doc_id.
+	ext := filepath.Ext(realAbs)
+	stem := strings.TrimSuffix(realAbs, ext)
+	conflictAbs := stem + ".conflict-macbook" + ext
+	conflictRel := strings.TrimSuffix(saved.Path, ".md") + ".conflict-macbook.md"
+	conflictBody := strings.Replace(string(rawReal), "Always deploy canary first.", "STALE CONFLICT COPY", 1)
+	if err := os.WriteFile(conflictAbs, []byte(conflictBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// classifyMemoryFile must reject .conflict- files directly.
+	if info, err := os.Stat(conflictAbs); err != nil {
+		t.Fatal(err)
+	} else if _, ok := ms.classifyMemoryFile(conflictAbs, info); ok {
+		t.Fatalf("expected classifyMemoryFile to ignore %s", conflictAbs)
+	}
+
+	// Repeated SyncFromDisk must never oscillate to the conflict file.
+	for i := 0; i < 3; i++ {
+		if _, err := ms.SyncFromDisk(ctx); err != nil {
+			t.Fatalf("SyncFromDisk #%d failed: %v", i, err)
+		}
+		var dbPath string
+		if err := st.DB().QueryRow(`SELECT path FROM memory_docs WHERE doc_id = ?`, saved.Item.ID).Scan(&dbPath); err != nil {
+			t.Fatalf("query doc path: %v", err)
+		}
+		if dbPath != saved.Path {
+			t.Fatalf("index path drifted to %q on sync #%d, want %q", dbPath, i, saved.Path)
+		}
+	}
+
+	// Simulate legacy DB state where the conflict path had already been recorded for this doc_id.
+	if _, err := st.DB().Exec(`UPDATE memory_docs SET path = ? WHERE doc_id = ?`, conflictRel, saved.Item.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Remove the conflict copy and run SyncFromDisk: valid doc must be re-indexed and NOT wiped.
+	if err := os.Remove(conflictAbs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ms.SyncFromDisk(ctx); err != nil {
+		t.Fatalf("SyncFromDisk after conflict removal failed: %v", err)
+	}
+
+	var repairedPath string
+	if err := st.DB().QueryRow(`SELECT path FROM memory_docs WHERE doc_id = ?`, saved.Item.ID).Scan(&repairedPath); err != nil {
+		t.Fatalf("valid doc was wiped when conflict path was removed: %v", err)
+	}
+	if repairedPath != saved.Path {
+		t.Fatalf("expected repaired path %q, got %q", saved.Path, repairedPath)
+	}
+	searchRes, err := ms.Search(ctx, SearchOpts{Scope: ScopeBot, BotID: "ops", Query: "canary"})
+	if err != nil || len(searchRes.Items) == 0 || searchRes.Items[0].ID != saved.Item.ID {
+		t.Fatalf("expected valid doc still searchable in FTS5 after conflict cleanup, got %+v err=%v", searchRes, err)
+	}
+}
+
+func TestReindexTransactionalPreservesEmbeddingsAndRollsBackOnError(t *testing.T) {
+	t.Parallel()
+	var embedCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		embedCalls.Add(1)
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		type emb struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		out := make([]emb, len(req.Input))
+		for i := range req.Input {
+			out[i] = emb{Index: i, Embedding: []float32{0.5, 0.5, 0.25}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": out})
+	}))
+	defer srv.Close()
+
+	ms, st, wsDir := newTestStore(t, Config{
+		Semantic: EmbeddingConfig{
+			Enabled: true,
+			BaseURL: srv.URL,
+			Model:   "mock-reindex-v1",
+		},
+	})
+	ctx := context.Background()
+
+	saved, err := ms.Save(ctx, SaveReq{
+		Scope: ScopeBot, BotID: "dev", Kind: KindFact,
+		Title: "Atomic Reindex Item", Text: "Transactional rebuild must keep index and embeddings intact.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ms.SyncEmbeddings(ctx); err != nil || n != 1 {
+		t.Fatalf("initial SyncEmbeddings = (%d, %v), want (1, nil)", n, err)
+	}
+	callsAfterInitial := embedCalls.Load()
+
+	// 1. Cancelled context must abort Reindex without wiping existing docs or embeddings.
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ms.Reindex(cancelledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cancelled Reindex, got %v", err)
+	}
+	if docs := fmtDocCountQuery(st.DB(), ctx, "memory_docs"); docs != 1 {
+		t.Fatalf("cancelled Reindex wiped memory_docs: got %d want 1", docs)
+	}
+	if embs := fmtDocCountQuery(st.DB(), ctx, "memory_embeddings"); embs != 1 {
+		t.Fatalf("cancelled Reindex wiped memory_embeddings: got %d want 1", embs)
+	}
+
+	// 2. Unreadable file during Reindex must leave existing index & embeddings untouched (Unix non-root).
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		absPath := filepath.Join(wsDir, filepath.FromSlash(saved.Path))
+		if err := os.Chmod(absPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		_, readFailErr := ms.Reindex(ctx)
+		_ = os.Chmod(absPath, 0o644)
+		if readFailErr == nil {
+			t.Fatal("expected Reindex to fail on unreadable file")
+		}
+		if docs := fmtDocCountQuery(st.DB(), ctx, "memory_docs"); docs != 1 {
+			t.Fatalf("failed Reindex wiped memory_docs: got %d want 1", docs)
+		}
+		if embs := fmtDocCountQuery(st.DB(), ctx, "memory_embeddings"); embs != 1 {
+			t.Fatalf("failed Reindex wiped memory_embeddings: got %d want 1", embs)
+		}
+	}
+
+	// 3. Successful Reindex rebuilds atomically and preserves (chunk_id, sha256) -> vec without re-embedding.
+	stats, err := ms.Reindex(ctx)
+	if err != nil || stats.Indexed != 1 {
+		t.Fatalf("Reindex failed: stats=%+v err=%v", stats, err)
+	}
+	if embs := fmtDocCountQuery(st.DB(), ctx, "memory_embeddings"); embs != 1 {
+		t.Fatalf("expected Reindex to preserve 1 embedding, got %d", embs)
+	}
+	if gotCalls := embedCalls.Load(); gotCalls != callsAfterInitial {
+		t.Fatalf("expected Reindex to reuse cached embeddings without calling Embed again: got %d calls, want %d", gotCalls, callsAfterInitial)
+	}
 }
