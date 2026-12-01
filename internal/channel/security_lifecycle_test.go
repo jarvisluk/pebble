@@ -367,12 +367,41 @@ func TestScopedTokensServerSideEnforcement(t *testing.T) {
 		"/api/bots/secret/messages",
 		"/api/bots/secret/files",
 		"/api/bots/secret/files/content?path=diary.txt",
+		"/api/bots/secret/mentions",
+		"/api/bots/secret/commands",
+		"/api/bots/secret/routines",
+		"/api/bots/secret/routine-runs",
+		"/api/approvals?botId=secret",
+		"/api/questions?botId=secret",
 		"/api/memory?scope=bot&botId=secret&callerBotId=secret",
 	} {
 		if rec := doReq(http.MethodGet, p, alphaTok, ""); rec.Code != http.StatusForbidden {
 			t.Fatalf("bot scoped token GET %s = %d %s, want 403", p, rec.Code, rec.Body.String())
 		}
 	}
+
+	// Seed a pending approval and a pending question on private bot "secret" to verify
+	// unfiltered GET /api/approvals and GET /api/questions filter out private peer items.
+	secretTask, err := h.SpawnTask(context.Background(), hub.TaskSpawnRequest{
+		BotID:          "secret",
+		Prompt:         "need-approval",
+		PermissionMode: config.PermissionModeAsk,
+		Delivery:       state.TaskDeliverySilent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.CancelTask(secretTask.ID)
+
+	secretBot, _ := h.GetBot("secret")
+	qCtx, qCancel := context.WithCancel(context.Background())
+	defer qCancel()
+	go func() {
+		_, _ = h.AskQuestion(qCtx, secretBot, harness.QuestionRequest{
+			Title:  "Private Question",
+			Fields: []harness.QuestionField{{Key: "secret", Title: "Secret prompt?", Type: "text"}},
+		})
+	}()
 
 	// Spawn a task waiting on approval for alpha.
 	task, err := h.SpawnTask(context.Background(), hub.TaskSpawnRequest{
@@ -386,33 +415,63 @@ func TestScopedTokensServerSideEnforcement(t *testing.T) {
 	var aprID string
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if items := h.ListApprovals("alpha"); len(items) == 1 {
-			aprID = items[0].ID
+		alphaAprs := h.ListApprovals("alpha")
+		secretAprs := h.ListApprovals("secret")
+		secretQs := h.ListQuestions("secret")
+		if len(alphaAprs) == 1 && len(secretAprs) == 1 && len(secretQs) == 1 {
+			aprID = alphaAprs[0].ID
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	if aprID == "" {
-		t.Fatal("expected pending approval")
+		t.Fatal("expected pending approvals and question for alpha and secret")
+	}
+
+	// Unfiltered GET /api/approvals and GET /api/questions with alphaTok must hide secret's items.
+	if rec := doReq(http.MethodGet, "/api/approvals", alphaTok, ""); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/approvals with alphaTok = %d %s, want 200", rec.Code, rec.Body.String())
+	} else if strings.Contains(rec.Body.String(), `"botId":"secret"`) || !strings.Contains(rec.Body.String(), `"botId":"alpha"`) {
+		t.Fatalf("GET /api/approvals leaked secret or dropped alpha: %s", rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/api/questions", alphaTok, ""); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/questions with alphaTok = %d %s, want 200", rec.Code, rec.Body.String())
+	} else if strings.Contains(rec.Body.String(), `"botId":"secret"`) {
+		t.Fatalf("GET /api/questions leaked secret question: %s", rec.Body.String())
+	}
+	// secret's own scoped token and master token can still read secret's own endpoints.
+	secretTok := h.GetOrIssueBotToken("secret")
+	for _, p := range []string{"/api/bots/secret/mentions", "/api/bots/secret/routines", "/api/bots/secret/routine-runs", "/api/approvals?botId=secret", "/api/questions?botId=secret"} {
+		if rec := doReq(http.MethodGet, p, secretTok, ""); rec.Code != http.StatusOK {
+			t.Fatalf("secret self scoped token GET %s = %d %s, want 200", p, rec.Code, rec.Body.String())
+		}
 	}
 
 	// With CoordinatorCanApprove=false, bot scoped token MUST be rejected (403) even omitting callerBotId!
 	if rec := doReq(http.MethodPost, "/api/approvals/"+aprID+"/reply", alphaTok, `{"decision":"allow_once"}`); rec.Code != http.StatusForbidden {
 		t.Fatalf("bot scoped token approval bypass (omitting callerBotId) = %d %s, want 403", rec.Code, rec.Body.String())
 	}
-	// Enable CoordinatorCanApprove dynamically -> same bot token can now approve its child task.
+	// Enable CoordinatorCanApprove dynamically -> same bot token can now approve its child task,
+	// and the returned items list must also exclude secret's pending approval.
 	allowTrue := true
 	if _, err := h.UpdateBot("alpha", hub.BotUpdate{CoordinatorCanApprove: &allowTrue}); err != nil {
 		t.Fatal(err)
 	}
 	if rec := doReq(http.MethodPost, "/api/approvals/"+aprID+"/reply", alphaTok, `{"decision":"allow_once"}`); rec.Code != http.StatusOK {
 		t.Fatalf("bot scoped token approval after enabling CoordinatorCanApprove = %d %s, want 200", rec.Code, rec.Body.String())
+	} else if strings.Contains(rec.Body.String(), `"botId":"secret"`) {
+		t.Fatalf("POST /api/approvals/reply leaked secret pending approval: %s", rec.Body.String())
 	}
 	_, _ = h.WaitTask(context.Background(), task.ID)
+	qCancel()
+	_, _ = h.CancelTask(secretTask.ID)
 
 	// Master token retains full admin/UI access to privateSessions bot.
 	if rec := doReq(http.MethodGet, "/api/bots/secret/sessions", "master-tok", ""); rec.Code != http.StatusOK {
 		t.Fatalf("master token GET /api/bots/secret/sessions = %d, want 200", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/api/bots/secret/mentions", "master-tok", ""); rec.Code != http.StatusOK {
+		t.Fatalf("master token GET /api/bots/secret/mentions = %d, want 200", rec.Code)
 	}
 
 	// Revoked scoped token must be rejected with 401 even on a no-auth loopback server.

@@ -296,6 +296,10 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleBotCommands(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot commands are private"})
+		return
+	}
 	cmds, err := s.hub.ListBotCommands(r.Context(), botID)
 	if err != nil {
 		status := http.StatusInternalServerError
@@ -313,6 +317,10 @@ func (s *HTTPServer) handleBotCommands(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleBotMentions(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot workspace mentions are private"})
+		return
+	}
 	q := r.URL.Query().Get("q")
 	limit := 30
 	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {

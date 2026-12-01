@@ -75,6 +75,10 @@ func (s *HTTPServer) routineStatusMap(botID string) map[string]scheduler.Routine
 
 func (s *HTTPServer) handleListRoutines(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot routines are private"})
+		return
+	}
 	list, err := s.hub.ListRoutines(botID)
 	if err != nil {
 		writeHubErr(w, err)
@@ -200,6 +204,10 @@ func (s *HTTPServer) handleRunRoutine(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleListRoutineRuns(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot routine runs are private"})
+		return
+	}
 	q := r.URL.Query()
 	limit := 20
 	if raw := q.Get("limit"); raw != "" {
