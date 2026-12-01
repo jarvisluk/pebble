@@ -1020,6 +1020,7 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	dispatchSeq := task.DispatchSeq
 	taskCtx, cancel := context.WithCancel(baseCtx)
 	run.mu.Lock()
 	if run.cancelled {
@@ -1034,7 +1035,7 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 			run.invokeOnFinished(latest)
 			return
 		}
-		h.finalizeTaskCancelled(&task, run, req)
+		h.finalizeTaskCancelled(&task, run, req, dispatchSeq)
 		return
 	}
 	oldCancel := run.cancel
@@ -1056,18 +1057,14 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 					run.invokeOnFinished(latest)
 					return
 				}
-				h.finalizeTaskCancelled(&task, run, req)
+				h.finalizeTaskCancelled(&task, run, req, dispatchSeq)
 				return
 			}
 			errMsg := err.Error()
 			if len(dropped) > 0 {
 				errMsg = fmt.Sprintf("%s (%d queued follow-up message(s) aborted)", errMsg, len(dropped))
-				_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventError, map[string]any{
-					"error":            errMsg,
-					"droppedFollowUps": len(dropped),
-				})
 			}
-			h.finalizeTaskFailed(&task, errMsg, run, req, run.hop)
+			h.finalizeTaskFailed(&task, errMsg, run, req, run.hop, dispatchSeq, len(dropped))
 			return
 		}
 	}
@@ -1080,6 +1077,12 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		// so CancelTask's terminal status can never be resurrected back to running.
 		h.tasksMu.Lock()
 		latest, hasLatest, _ := h.store.GetBotTask(task.ID)
+		if hasLatest && latest.DispatchSeq != dispatchSeq {
+			h.tasksMu.Unlock()
+			log.Printf("[tasks] fenced out before turn task=%s dispatchSeq=%d currentSeq=%d", task.ID, dispatchSeq, latest.DispatchSeq)
+			_ = run.markFinishing()
+			return
+		}
 		alreadyCancelled := (hasLatest && latest.Status == state.TaskStatusCancelled)
 		if run.isCancelled() || taskCtx.Err() != nil || alreadyCancelled {
 			h.tasksMu.Unlock()
@@ -1089,17 +1092,32 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 				run.invokeOnFinished(latest)
 				return
 			}
-			h.finalizeTaskCancelled(&task, run, req)
+			h.finalizeTaskCancelled(&task, run, req, dispatchSeq)
 			return
 		}
+
+		nextSeq, bumpErr := h.store.BumpBotTaskDispatchSeq(task.ID)
+		if bumpErr != nil {
+			h.tasksMu.Unlock()
+			log.Printf("[tasks] failed to bump dispatch_seq task=%s: %v", task.ID, bumpErr)
+			_ = run.markFinishing()
+			return
+		}
+		dispatchSeq = nextSeq
+		task.DispatchSeq = dispatchSeq
 
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		task.Status = state.TaskStatusRunning
 		if task.StartedAt == "" {
 			task.StartedAt = now
 		}
-		_ = h.store.UpdateBotTask(task)
+		updated, uErr := h.store.UpdateBotTaskFenced(task, dispatchSeq)
 		h.tasksMu.Unlock()
+		if uErr != nil || !updated {
+			log.Printf("[tasks] fenced out before running task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
+			_ = run.markFinishing()
+			return
+		}
 
 		_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventStatus, map[string]any{
 			"status": state.TaskStatusRunning,
@@ -1118,7 +1136,7 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 				effectiveTurnPrompt = handoff + "\n\n" + prompt
 			}
 		}
-		res, err := h.executeBotTaskTurn(taskCtx, &task, effectiveTurnPrompt, turnAttachments, req, run.hop, turnFollowUp)
+		res, err := h.executeBotTaskTurn(taskCtx, &task, effectiveTurnPrompt, turnAttachments, req, run.hop, turnFollowUp, dispatchSeq)
 		elapsedMs := time.Since(started).Milliseconds()
 
 		var turnCost float64
@@ -1144,24 +1162,34 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		} else if err != nil {
 			task.DurationMs += elapsedMs
 		}
-		if task.RippleID != "" && h.store != nil {
-			_ = h.store.IncrementRippleStats(task.RippleID, 1, turnCost)
-		}
 
 		h.tasksMu.Lock()
 		latestAfter, hasLatestAfter, _ := h.store.GetBotTask(task.ID)
+		if hasLatestAfter && latestAfter.DispatchSeq != dispatchSeq {
+			h.tasksMu.Unlock()
+			log.Printf("[tasks] fenced out after turn task=%s dispatchSeq=%d currentSeq=%d", task.ID, dispatchSeq, latestAfter.DispatchSeq)
+			_ = run.markFinishing()
+			return
+		}
 		dbCancelled := hasLatestAfter && latestAfter.Status == state.TaskStatusCancelled
 		if run.isCancelled() || errors.Is(taskCtx.Err(), context.Canceled) || dbCancelled {
-			task.Status = state.TaskStatusCancelled
-			if dbCancelled && latestAfter.FinishedAt != "" {
-				task.FinishedAt = latestAfter.FinishedAt
-			} else if task.FinishedAt == "" {
-				task.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-			}
-			_ = h.store.UpdateBotTask(task)
-			h.tasksMu.Unlock()
-			_ = run.markFinishing()
 			if dbCancelled {
+				task.Status = state.TaskStatusCancelled
+				if latestAfter.FinishedAt != "" {
+					task.FinishedAt = latestAfter.FinishedAt
+				} else if task.FinishedAt == "" {
+					task.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+				}
+				updated, uErr := h.store.UpdateBotTaskFenced(task, dispatchSeq)
+				h.tasksMu.Unlock()
+				_ = run.markFinishing()
+				if uErr != nil || !updated {
+					log.Printf("[tasks] fenced out persisting cancelled task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
+					return
+				}
+				if task.RippleID != "" && h.store != nil {
+					_ = h.store.IncrementRippleStats(task.RippleID, 1, turnCost)
+				}
 				h.removeRemoteBridge(task.ID)
 				if task.RippleID != "" {
 					h.broadcastRippleUpdated(task.RippleID)
@@ -1169,27 +1197,31 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 				run.invokeOnFinished(task)
 				return
 			}
-			h.finalizeTaskCancelled(&task, run, req)
+			h.tasksMu.Unlock()
+			_ = run.markFinishing()
+			if task.RippleID != "" && h.store != nil {
+				_ = h.store.IncrementRippleStats(task.RippleID, 1, turnCost)
+			}
+			h.finalizeTaskCancelled(&task, run, req, dispatchSeq)
 			return
 		}
 		h.tasksMu.Unlock()
+
+		if task.RippleID != "" && h.store != nil {
+			_ = h.store.IncrementRippleStats(task.RippleID, 1, turnCost)
+		}
 
 		if err != nil {
 			dropped := run.markFinishing()
 			errMsg := err.Error()
 			if len(dropped) > 0 {
 				errMsg = fmt.Sprintf("%s (%d queued follow-up message(s) aborted)", errMsg, len(dropped))
-				_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventError, map[string]any{
-					"error":            errMsg,
-					"droppedFollowUps": len(dropped),
-				})
 			}
 			if task.RippleID != "" && isRippleQuotaError(err) {
-				h.pauseRippleTaskForQuota(&task, errMsg)
+				h.finalizeTaskPausedQuota(&task, errMsg, dispatchSeq, len(dropped))
 				return
 			}
-			h.finalizeTaskFailed(&task, errMsg, run, req, run.hop)
-			if task.RippleID != "" {
+			if h.finalizeTaskFailed(&task, errMsg, run, req, run.hop, dispatchSeq, len(dropped)) && task.RippleID != "" {
 				h.notifyRippleWorkerFailed(task, errMsg)
 			}
 			return
@@ -1228,10 +1260,22 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 					task.Model = cur.Model
 					task.PermissionMode = cur.PermissionMode
 					task.BaseRef = cur.BaseRef
-					_ = h.store.UpdateBotTask(task)
+					updated, uErr := h.store.UpdateBotTaskFenced(task, dispatchSeq)
+					if uErr != nil || !updated {
+						h.tasksMu.Unlock()
+						log.Printf("[tasks] fenced out between follow-up turns task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
+						_ = run.markFinishing()
+						return
+					}
 				}
 			} else {
-				_ = h.store.UpdateBotTask(task)
+				updated, uErr := h.store.UpdateBotTaskFenced(task, dispatchSeq)
+				if uErr != nil || !updated {
+					h.tasksMu.Unlock()
+					log.Printf("[tasks] fenced out between follow-up turns task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
+					_ = run.markFinishing()
+					return
+				}
 			}
 			h.tasksMu.Unlock()
 			continue
@@ -1250,8 +1294,12 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 		} else if task.FinishedAt == "" {
 			task.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 		}
-		_ = h.store.UpdateBotTask(task)
+		updated, uErr := h.store.UpdateBotTaskFenced(task, dispatchSeq)
 		h.tasksMu.Unlock()
+		if uErr != nil || !updated {
+			log.Printf("[tasks] fenced out persisting cancelled task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
+			return
+		}
 		h.removeRemoteBridge(task.ID)
 		if task.RippleID != "" {
 			h.broadcastRippleUpdated(task.RippleID)
@@ -1266,8 +1314,12 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 	if task.RippleID != "" && h.shouldRippleMemberWait(task.RippleID) {
 		task.Status = state.TaskStatusWaiting
 		task.Error = ""
-		_ = h.store.UpdateBotTask(task)
+		updated, uErr := h.store.UpdateBotTaskFenced(task, dispatchSeq)
 		h.tasksMu.Unlock()
+		if uErr != nil || !updated {
+			log.Printf("[tasks] fenced out persisting waiting task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
+			return
+		}
 		if isRemoteAgentTask(task.Kind, task.DeviceID) {
 			h.markRemoteBridgeIdle(task.ID)
 		}
@@ -1286,8 +1338,12 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 	task.Status = state.TaskStatusCompleted
 	task.Error = ""
 	task.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	_ = h.store.UpdateBotTask(task)
+	updated, uErr := h.store.UpdateBotTaskFenced(task, dispatchSeq)
 	h.tasksMu.Unlock()
+	if uErr != nil || !updated {
+		log.Printf("[tasks] fenced out persisting completed task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
+		return
+	}
 
 	if isRemoteAgentTask(task.Kind, task.DeviceID) {
 		if task.Kind != state.TaskKindWorker {
@@ -1314,15 +1370,19 @@ func (h *Hub) runBotTask(run *activeTaskRun, task state.BotTask, initialPrompt s
 	run.invokeOnFinished(task)
 }
 
-func (h *Hub) finalizeTaskCancelled(task *state.BotTask, run *activeTaskRun, req TaskSpawnRequest) {
-	h.removeRemoteBridge(task.ID)
+func (h *Hub) finalizeTaskCancelled(task *state.BotTask, run *activeTaskRun, req TaskSpawnRequest, dispatchSeq int64) {
 	h.tasksMu.Lock()
 	task.Status = state.TaskStatusCancelled
 	if task.FinishedAt == "" {
 		task.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	_ = h.store.UpdateBotTask(*task)
+	updated, uErr := h.store.UpdateBotTaskFenced(*task, dispatchSeq)
 	h.tasksMu.Unlock()
+	if uErr != nil || !updated {
+		log.Printf("[tasks] fenced out persisting cancelled task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
+		return
+	}
+	h.removeRemoteBridge(task.ID)
 	_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventStatus, map[string]any{
 		"status": state.TaskStatusCancelled,
 	})
@@ -1346,23 +1406,86 @@ func (h *Hub) finalizeTaskCancelled(task *state.BotTask, run *activeTaskRun, req
 	}
 }
 
-func (h *Hub) finalizeTaskFailed(task *state.BotTask, errMsg string, run *activeTaskRun, req TaskSpawnRequest, hop int) {
-	h.removeRemoteBridge(task.ID)
+func (h *Hub) finalizeTaskPausedQuota(task *state.BotTask, errMsg string, dispatchSeq int64, droppedFollowUps int) {
 	h.tasksMu.Lock()
-	if cur, ok, _ := h.store.GetBotTask(task.ID); ok && cur.Status == state.TaskStatusCancelled {
-		h.tasksMu.Unlock()
-		if run != nil {
-			run.invokeOnFinished(cur)
-		} else if req.OnFinished != nil {
-			req.OnFinished(cur)
+	if cur, ok, _ := h.store.GetBotTask(task.ID); ok {
+		if cur.DispatchSeq != dispatchSeq {
+			h.tasksMu.Unlock()
+			log.Printf("[tasks] fenced out persisting paused_quota task=%s dispatchSeq=%d currentSeq=%d", task.ID, dispatchSeq, cur.DispatchSeq)
+			return
 		}
+		if cur.Status == state.TaskStatusCancelled {
+			h.tasksMu.Unlock()
+			return
+		}
+	}
+	task.Status = state.TaskStatusPausedQuota
+	task.Error = errMsg
+	updated, uErr := h.store.UpdateBotTaskFenced(*task, dispatchSeq)
+	h.tasksMu.Unlock()
+	if uErr != nil || !updated {
+		log.Printf("[tasks] fenced out persisting paused_quota task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
 		return
+	}
+	if droppedFollowUps > 0 {
+		_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventError, map[string]any{
+			"error":            errMsg,
+			"droppedFollowUps": droppedFollowUps,
+		})
+	}
+	_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventError, map[string]any{
+		"error": errMsg,
+		"code":  "quota_paused",
+	})
+	_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventStatus, map[string]any{
+		"status": state.TaskStatusPausedQuota,
+	})
+	h.broadcast(Event{Type: "task_updated", BotID: task.BotID, Payload: *task})
+	_, _ = h.PostRippleBoard(context.Background(), task.RippleID, RipplePostRequest{
+		AuthorKind:  state.RippleAuthorSystem,
+		AuthorID:    "system",
+		AuthorAlias: "system",
+		Kind:        state.RipplePostKindSystem,
+		Mentions:    []string{"coordinator"},
+		Body:        fmt.Sprintf("@coordinator Member @%s paused due to model quota/rate limit (`%s/%s`): %s\nSwitch its model or harness (`pebble ripple model --id %s --alias %s --model <model>`) to resume.", task.Alias, task.Harness, task.Model, firstLineSummary(errMsg, 180), task.RippleID, task.Alias),
+	})
+}
+
+func (h *Hub) finalizeTaskFailed(task *state.BotTask, errMsg string, run *activeTaskRun, req TaskSpawnRequest, hop int, dispatchSeq int64, droppedFollowUps int) bool {
+	h.tasksMu.Lock()
+	if cur, ok, _ := h.store.GetBotTask(task.ID); ok {
+		if cur.DispatchSeq != dispatchSeq {
+			h.tasksMu.Unlock()
+			log.Printf("[tasks] fenced out persisting failed task=%s dispatchSeq=%d currentSeq=%d", task.ID, dispatchSeq, cur.DispatchSeq)
+			return false
+		}
+		if cur.Status == state.TaskStatusCancelled {
+			h.tasksMu.Unlock()
+			h.removeRemoteBridge(task.ID)
+			if run != nil {
+				run.invokeOnFinished(cur)
+			} else if req.OnFinished != nil {
+				req.OnFinished(cur)
+			}
+			return false
+		}
 	}
 	task.Status = state.TaskStatusFailed
 	task.Error = errMsg
 	task.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	_ = h.store.UpdateBotTask(*task)
+	updated, uErr := h.store.UpdateBotTaskFenced(*task, dispatchSeq)
 	h.tasksMu.Unlock()
+	if uErr != nil || !updated {
+		log.Printf("[tasks] fenced out persisting failed task=%s dispatchSeq=%d err=%v", task.ID, dispatchSeq, uErr)
+		return false
+	}
+	h.removeRemoteBridge(task.ID)
+	if droppedFollowUps > 0 {
+		_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventError, map[string]any{
+			"error":            errMsg,
+			"droppedFollowUps": droppedFollowUps,
+		})
+	}
 	_, _ = h.store.AppendBotTaskEvent(task.ID, task.BotID, state.TaskEventError, map[string]any{
 		"error": errMsg,
 	})
@@ -1386,9 +1509,10 @@ func (h *Hub) finalizeTaskFailed(task *state.BotTask, errMsg string, run *active
 	} else if req.OnFinished != nil {
 		req.OnFinished(*task)
 	}
+	return true
 }
 
-func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, prompt string, attachments []harness.Attachment, req TaskSpawnRequest, hop int, isFollowUp bool) (*harness.TurnResult, error) {
+func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, prompt string, attachments []harness.Attachment, req TaskSpawnRequest, hop int, isFollowUp bool, dispatchSeq int64) (*harness.TurnResult, error) {
 	h.lanesMu.RLock()
 	lane, ok := h.lanes[task.BotID]
 	var bot config.BotConfig
@@ -1478,7 +1602,7 @@ func (h *Hub) executeBotTaskTurn(ctx context.Context, task *state.BotTask, promp
 			remoteEnv["PEBBLE_MCP_ROLE"] = role
 		}
 		delete(remoteEnv, "PEBBLE_COORDINATOR_CAN_APPROVE")
-		return h.executeRemoteBotTaskTurn(ctx, task, bot, permMode, hubURL, remoteEnv, prompt, req, isFollowUp)
+		return h.executeRemoteBotTaskTurn(ctx, task, bot, permMode, hubURL, remoteEnv, prompt, req, isFollowUp, dispatchSeq)
 	}
 
 	bot.Workspace = h.effectiveTaskExecDir(*task, bot.Workspace)

@@ -263,6 +263,7 @@ CREATE TABLE IF NOT EXISTS bot_tasks (
   group_name         TEXT NOT NULL DEFAULT '',
   last_read_seq      INTEGER NOT NULL DEFAULT 0,
   forked_from        TEXT NOT NULL DEFAULT '',
+  dispatch_seq       INTEGER NOT NULL DEFAULT 0,
   delivery           TEXT NOT NULL DEFAULT 'receipt',
   depends_on_json    TEXT NOT NULL DEFAULT '[]',
   parent_task_id     TEXT NOT NULL DEFAULT '',
@@ -799,6 +800,7 @@ func ensureBotTasksWorktreeColumns(db *sql.DB) error {
 		{"group_name", "TEXT NOT NULL DEFAULT ''"},
 		{"last_read_seq", "INTEGER NOT NULL DEFAULT 0"},
 		{"forked_from", "TEXT NOT NULL DEFAULT ''"},
+		{"dispatch_seq", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, col := range cols {
 		if existing[col.name] {
