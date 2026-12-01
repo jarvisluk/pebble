@@ -505,4 +505,61 @@ VALUES ('tsk_legacy_1', 'dev', 'legacy prompt', 'completed', '2026-11-25T10:00:0
 	if err != nil || !ok || got2.DispatchSeq != 1 {
 		t.Fatalf("expected persisted DispatchSeq=1 after reopen, got %+v ok=%v err=%v", got2, ok, err)
 	}
+	if got2.ReplyToBotID != "" || got2.ReplyDelivery != "" {
+		t.Fatalf("expected empty default reply columns on legacy row, got %+v", got2)
+	}
+}
+
+func TestBotTaskReplyColumnsClaimAndMessageEventHelpers(t *testing.T) {
+	t.Parallel()
+	st, err := NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	tk, err := st.CreateBotTask(BotTask{
+		BotID:         "worker",
+		Prompt:        "check logs",
+		Delivery:      TaskDeliverySilent,
+		ReplyToBotID:  "sender",
+		ReplyDelivery: TaskReplyDeliveryWake,
+	})
+	if err != nil {
+		t.Fatalf("CreateBotTask: %v", err)
+	}
+	got, ok, err := st.GetBotTask(tk.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetBotTask: ok=%v err=%v", ok, err)
+	}
+	if got.ReplyToBotID != "sender" || got.ReplyDelivery != TaskReplyDeliveryWake {
+		t.Fatalf("unexpected reply columns: %+v", got)
+	}
+
+	// ClaimTaskReplyDelivery succeeds once and rejects duplicate claims.
+	claimed, err := st.ClaimTaskReplyDelivery(tk.ID)
+	if err != nil || !claimed {
+		t.Fatalf("first ClaimTaskReplyDelivery: claimed=%v err=%v", claimed, err)
+	}
+	claimedAgain, err := st.ClaimTaskReplyDelivery(tk.ID)
+	if err != nil || claimedAgain {
+		t.Fatalf("duplicate ClaimTaskReplyDelivery must return false: claimed=%v err=%v", claimedAgain, err)
+	}
+
+	// Message event seq helpers filter strictly to event_type='message'.
+	if seq, err := st.LatestBotTaskMessageEventSeq(tk.ID); err != nil || seq != 0 {
+		t.Fatalf("expected 0 before message events, got %d err=%v", seq, err)
+	}
+	_, _ = st.AppendBotTaskEvent(tk.ID, "worker", TaskEventStatus, map[string]any{"status": TaskStatusRunning})
+	m1, _ := st.AppendBotTaskEvent(tk.ID, "worker", TaskEventMessage, map[string]any{"role": "assistant", "text": "hello"})
+	_, _ = st.AppendBotTaskEvent(tk.ID, "worker", TaskEventToolUse, map[string]any{"tool": "bash"})
+	m2, _ := st.AppendBotTaskEvent(tk.ID, "worker", TaskEventMessage, map[string]any{"role": "user", "text": "next"})
+
+	if latestSeq, err := st.LatestBotTaskMessageEventSeq(tk.ID); err != nil || latestSeq != m2.Seq {
+		t.Fatalf("expected latest message seq=%d, got %d err=%v", m2.Seq, latestSeq, err)
+	}
+	delta, err := st.ListBotTaskMessageEventsAfter(tk.ID, m1.Seq, 10)
+	if err != nil || len(delta) != 1 || delta[0].Seq != m2.Seq {
+		t.Fatalf("ListBotTaskMessageEventsAfter: got %+v err=%v", delta, err)
+	}
 }

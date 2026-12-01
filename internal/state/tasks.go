@@ -37,6 +37,9 @@ const (
 	TaskDeliveryReceipt = "receipt"
 	TaskDeliverySilent  = "silent"
 
+	TaskReplyDeliveryRecord = "record"
+	TaskReplyDeliveryWake   = "wake"
+
 	TaskEventStatus   = "status"
 	TaskEventChunk    = "chunk"
 	TaskEventToolUse  = "tool_use"
@@ -77,6 +80,8 @@ type BotTask struct {
 	ForkedFrom       string   `json:"forkedFrom,omitempty"`
 	DispatchSeq      int64    `json:"dispatchSeq,omitempty"`
 	Delivery         string   `json:"delivery"`
+	ReplyToBotID     string   `json:"replyToBotId,omitempty"`
+	ReplyDelivery    string   `json:"replyDelivery,omitempty"`
 	DependsOn        []string `json:"dependsOn,omitempty"`
 	ParentTaskID     string   `json:"parentTaskId,omitempty"`
 	RoutineID        string   `json:"routineId,omitempty"`
@@ -119,7 +124,7 @@ const botTaskSelectCols = `
   id, bot_id, kind, title, prompt, status, device_id, harness, model, permission_mode,
   workdir, workspace_id, isolation, worktree_branch, worktree_path, checkpoint_ref,
   base_ref, ripple_id, alias, role, group_name, last_read_seq, forked_from, dispatch_seq,
-  delivery, depends_on_json, parent_task_id, routine_id, routine_name, trigger,
+  delivery, reply_to_bot_id, reply_delivery, depends_on_json, parent_task_id, routine_id, routine_name, trigger,
   slot_key, runtime_session_id, output, error, tools_json, duration_ms, cost_usd,
   input_tokens, output_tokens, created_at, started_at, finished_at, injected_at
 `
@@ -131,7 +136,7 @@ const botTaskUpdateSetSQL = `
 	permission_mode = ?, workdir = ?, workspace_id = ?, isolation = ?,
 	worktree_branch = ?, worktree_path = ?, checkpoint_ref = ?, base_ref = ?,
 	ripple_id = ?, alias = ?, role = ?, group_name = ?, last_read_seq = ?, forked_from = ?,
-	delivery = ?, runtime_session_id = ?,
+	delivery = ?, reply_to_bot_id = ?, reply_delivery = ?, runtime_session_id = ?,
 	output = ?, error = ?, tools_json = ?, duration_ms = ?, cost_usd = ?,
 	input_tokens = ?, output_tokens = ?, started_at = ?, finished_at = ?, injected_at = ?
 `
@@ -142,7 +147,7 @@ func botTaskUpdateArgs(t BotTask) []any {
 		t.PermissionMode, t.Workdir, t.WorkspaceID, t.Isolation,
 		t.WorktreeBranch, t.WorktreePath, t.CheckpointRef, t.BaseRef,
 		t.RippleID, t.Alias, t.Role, t.GroupName, t.LastReadSeq, t.ForkedFrom,
-		t.Delivery, t.RuntimeSessionID,
+		t.Delivery, t.ReplyToBotID, t.ReplyDelivery, t.RuntimeSessionID,
 		t.Output, t.Error, encodeStringSliceJSON(t.Tools), t.DurationMs, t.CostUSD,
 		t.InputTokens, t.OutputTokens, t.StartedAt, t.FinishedAt, t.InjectedAt,
 	}
@@ -208,6 +213,8 @@ func scanBotTaskRow(scanner interface{ Scan(...any) error }) (BotTask, error) {
 		&t.ForkedFrom,
 		&t.DispatchSeq,
 		&t.Delivery,
+		&t.ReplyToBotID,
+		&t.ReplyDelivery,
 		&depsJSON,
 		&t.ParentTaskID,
 		&t.RoutineID,
@@ -264,12 +271,12 @@ func (s *Store) CreateBotTask(t BotTask) (BotTask, error) {
 
 	_, err := s.db.Exec(`
 		INSERT INTO bot_tasks(`+botTaskSelectCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		t.ID, t.BotID, t.Kind, t.Title, t.Prompt, t.Status, t.DeviceID, t.Harness, t.Model, t.PermissionMode,
 		t.Workdir, t.WorkspaceID, t.Isolation, t.WorktreeBranch, t.WorktreePath, t.CheckpointRef,
 		t.BaseRef, t.RippleID, t.Alias, t.Role, t.GroupName, t.LastReadSeq, t.ForkedFrom, t.DispatchSeq,
-		t.Delivery, encodeStringSliceJSON(t.DependsOn), t.ParentTaskID, t.RoutineID, t.RoutineName, t.Trigger,
+		t.Delivery, t.ReplyToBotID, t.ReplyDelivery, encodeStringSliceJSON(t.DependsOn), t.ParentTaskID, t.RoutineID, t.RoutineName, t.Trigger,
 		t.SlotKey, t.RuntimeSessionID, t.Output, t.Error, encodeStringSliceJSON(t.Tools), t.DurationMs, t.CostUSD,
 		t.InputTokens, t.OutputTokens, t.CreatedAt, t.StartedAt, t.FinishedAt, t.InjectedAt,
 	)
@@ -500,6 +507,102 @@ func (s *Store) ListBotTaskEvents(taskID string, afterSeq int64, limit int) ([]B
 		out = append(out, ev)
 	}
 	return out, rows.Err()
+}
+
+// LatestBotTaskMessageEventSeq returns the highest bot_task_events.seq recorded
+// for taskID with event_type='message', or 0 if none exist yet.
+func (s *Store) LatestBotTaskMessageEventSeq(taskID string) (int64, error) {
+	if s == nil || s.reader() == nil {
+		return 0, nil
+	}
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return 0, nil
+	}
+	var seq int64
+	if err := s.reader().QueryRow(`
+		SELECT COALESCE(MAX(seq), 0)
+		FROM bot_task_events
+		WHERE task_id = ? AND event_type = ?
+	`, id, TaskEventMessage).Scan(&seq); err != nil {
+		return 0, err
+	}
+	return seq, nil
+}
+
+// ListBotTaskMessageEventsAfter returns task message events with seq > afterSeq
+// in ascending order.
+func (s *Store) ListBotTaskMessageEventsAfter(taskID string, afterSeq int64, limit int) ([]BotTaskEvent, error) {
+	if s == nil || s.reader() == nil {
+		return []BotTaskEvent{}, nil
+	}
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return []BotTaskEvent{}, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	rows, err := s.reader().Query(`
+		SELECT seq, task_id, bot_id, event_type, payload_json, created_at
+		FROM bot_task_events
+		WHERE task_id = ? AND event_type = ? AND seq > ?
+		ORDER BY seq ASC
+		LIMIT ?
+	`, id, TaskEventMessage, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []BotTaskEvent{}
+	for rows.Next() {
+		var ev BotTaskEvent
+		var payloadJSON string
+		if err := rows.Scan(&ev.Seq, &ev.TaskID, &ev.BotID, &ev.EventType, &payloadJSON, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		if payloadJSON != "" && payloadJSON != "{}" && payloadJSON != "null" {
+			var decoded any
+			if json.Unmarshal([]byte(payloadJSON), &decoded) == nil {
+				ev.Payload = decoded
+			} else {
+				ev.Payload = payloadJSON
+			}
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+// ClaimTaskReplyDelivery atomically stamps injected_at on taskID when it is still
+// empty and reply_to_bot_id is set, returning true to the single caller that wins
+// delivery so retries never duplicate bot_in replies or wake turns.
+func (s *Store) ClaimTaskReplyDelivery(taskID string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, errors.New("state store unavailable")
+	}
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return false, nil
+	}
+	now := formatFixedUTC(time.Now())
+	res, err := s.db.Exec(`
+		UPDATE bot_tasks
+		SET injected_at = ?
+		WHERE id = ? AND injected_at = '' AND reply_to_bot_id != ''
+	`, now, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // SettleInterruptedTasks transitions any non-terminal tasks left over from a prior

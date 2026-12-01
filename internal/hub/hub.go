@@ -281,7 +281,6 @@ type Hub struct {
 
 	rippleMu            sync.Mutex
 	rippleStallNotified map[string]int64
-	ripplePendingBrief  map[string]string // taskId -> handoff brief for next turn after harness switch
 
 	push *push.Manager
 
@@ -402,7 +401,6 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		remoteTasks:         make(map[string]*remoteTaskBridge),
 		rollingBackTasks:    make(map[string]chan struct{}),
 		rippleStallNotified: make(map[string]int64),
-		ripplePendingBrief:  make(map[string]string),
 		hops:               make(map[string]int),
 		taskHops:           make(map[string]int),
 		botTaskHops:        make(map[string]map[string]int),
@@ -435,6 +433,7 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 	}
 	if store != nil {
 		_, _ = store.SettleInterruptedTasks("interrupted by hub restart")
+		_, _ = store.RecoverInFlightDeliveries()
 	}
 	h.nodes = node.NewRegistry(func() {
 		h.reconcileActiveDesktopTarget()

@@ -265,6 +265,8 @@ CREATE TABLE IF NOT EXISTS bot_tasks (
   forked_from        TEXT NOT NULL DEFAULT '',
   dispatch_seq       INTEGER NOT NULL DEFAULT 0,
   delivery           TEXT NOT NULL DEFAULT 'receipt',
+  reply_to_bot_id    TEXT NOT NULL DEFAULT '',
+  reply_delivery     TEXT NOT NULL DEFAULT '',
   depends_on_json    TEXT NOT NULL DEFAULT '[]',
   parent_task_id     TEXT NOT NULL DEFAULT '',
   routine_id         TEXT NOT NULL DEFAULT '',
@@ -428,6 +430,20 @@ CREATE TABLE IF NOT EXISTS harness_bindings (
   updated_at          TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (owner_kind, owner_id, harness)
 );
+
+CREATE TABLE IF NOT EXISTS agent_deliveries (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_kind  TEXT NOT NULL, -- 'bot' | 'task'
+  target_id    TEXT NOT NULL,
+  source       TEXT NOT NULL DEFAULT '', -- 'ripple:<id>' | 'followup' | 'bot_reply:<id>'
+  board_seq    INTEGER NOT NULL DEFAULT 0,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  status       TEXT NOT NULL DEFAULT 'pending', -- 'pending' | 'in_flight' | 'acked' | 'dead'
+  dispatch_seq INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_agent_deliveries_target_status ON agent_deliveries(target_kind, target_id, status, id);
 `
 
 // DB exposes the underlying SQLite database handle for derived index packages.
@@ -801,6 +817,8 @@ func ensureBotTasksWorktreeColumns(db *sql.DB) error {
 		{"last_read_seq", "INTEGER NOT NULL DEFAULT 0"},
 		{"forked_from", "TEXT NOT NULL DEFAULT ''"},
 		{"dispatch_seq", "INTEGER NOT NULL DEFAULT 0"},
+		{"reply_to_bot_id", "TEXT NOT NULL DEFAULT ''"},
+		{"reply_delivery", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, col := range cols {
 		if existing[col.name] {
