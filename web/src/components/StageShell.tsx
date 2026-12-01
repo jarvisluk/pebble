@@ -106,7 +106,7 @@ interface StageShellProps {
   onLoadModels?: (harness: string, force?: boolean) => Promise<string[]>;
   handleUpdateBotRuntime?: (botId: string, patch: BotRuntimePatch) => Promise<boolean>;
   handleResolveTakeover: (to: TakeoverRequest) => Promise<void>;
-  handleSendMessage: (text: string, mediaIds?: string[]) => Promise<void>;
+  handleSendMessage: (text: string, mediaIds?: string[]) => Promise<boolean | void>;
   handleInterrupt: () => Promise<void>;
   onInspectTask: (taskId: string) => void;
   onOpenPermissions: () => void;
@@ -363,6 +363,7 @@ export const StageShell: React.FC<StageShellProps> = ({
                   takeovers={takeovers}
                   lang={lang}
                   onTakeoversChange={setTakeovers}
+                  onToast={showToast}
                   onOpenScreen={(target, label) => {
                     setDeskTarget(target);
                     onOpenStageTab(createDesktopTab(t, target, label), false);

@@ -20,6 +20,7 @@ import {
   sendToTask,
 } from '../../lib/api';
 import { normalizePermissionMode } from '../../lib/composerModel';
+import { MAX_TASK_CHUNK_CHARS, mergeTaskEventsBySeq } from '../../lib/hubSync';
 import { translate } from '../../lib/i18n';
 import { renderMarkdownHtml } from '../../lib/markdown';
 import { botColor, contrastText, formatClockTime, formatDurationMs } from '../../lib/theme';
@@ -96,7 +97,7 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const lastSeqRef = useRef(0);
-  const prevGlobalChunkLenRef = useRef(0);
+  const prevGlobalChunkRef = useRef('');
   const diffSeqRef = useRef(0);
 
   const active = Boolean(task && isTaskActive(task.status));
@@ -140,13 +141,13 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
       setPatchOpen(false);
       setErr('');
       lastSeqRef.current = 0;
-      prevGlobalChunkLenRef.current = 0;
+      prevGlobalChunkRef.current = '';
       return;
     }
 
     let cancelled = false;
     lastSeqRef.current = 0;
-    prevGlobalChunkLenRef.current = liveChunk.length;
+    prevGlobalChunkRef.current = liveChunk;
     setEvents([]);
     setFollowUp('');
     setLiveTail('');
@@ -198,14 +199,7 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
     fetchTaskEvents(taskId, { afterSeq: lastSeqRef.current, limit: 500 })
       .then((more) => {
         if (cancelled || more.length === 0) return;
-        setEvents((prev) => {
-          const existing = new Set(prev.map((x) => x.seq));
-          const merged = [...prev];
-          for (const ev of more) {
-            if (!existing.has(ev.seq)) merged.push(ev);
-          }
-          return merged;
-        });
+        setEvents((prev) => mergeTaskEventsBySeq(prev, more));
         const maxSeq = more.reduce((acc, ev) => Math.max(acc, ev.seq), lastSeqRef.current);
         lastSeqRef.current = maxSeq;
         if (
@@ -235,12 +229,18 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
 
   useEffect(() => {
     if (!taskId) return;
-    if (liveChunk.length > prevGlobalChunkLenRef.current) {
-      const delta = liveChunk.slice(prevGlobalChunkLenRef.current);
-      prevGlobalChunkLenRef.current = liveChunk.length;
-      setLiveTail((prev) => prev + delta);
-    } else if (liveChunk.length < prevGlobalChunkLenRef.current) {
-      prevGlobalChunkLenRef.current = liveChunk.length;
+    const prevChunk = prevGlobalChunkRef.current;
+    if (liveChunk === prevChunk) return;
+    prevGlobalChunkRef.current = liveChunk;
+    if (prevChunk && liveChunk.startsWith(prevChunk)) {
+      const delta = liveChunk.slice(prevChunk.length);
+      setLiveTail((prev) => {
+        const next = prev + delta;
+        return next.length > MAX_TASK_CHUNK_CHARS
+          ? next.slice(next.length - MAX_TASK_CHUNK_CHARS)
+          : next;
+      });
+    } else {
       setLiveTail(liveChunk);
     }
   }, [taskId, liveChunk]);
@@ -366,7 +366,7 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
       setFollowUp('');
       const more = await fetchTaskEvents(task.id, { afterSeq: lastSeqRef.current, limit: 200 });
       if (more.length > 0) {
-        setEvents((prev) => [...prev, ...more]);
+        setEvents((prev) => mergeTaskEventsBySeq(prev, more));
         lastSeqRef.current = more.reduce((acc, ev) => Math.max(acc, ev.seq), lastSeqRef.current);
       }
     } catch (e2) {

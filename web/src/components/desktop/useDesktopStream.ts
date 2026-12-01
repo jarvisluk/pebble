@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import type React from 'react';
 import type {
   ActiveDesktopTarget,
@@ -11,6 +11,11 @@ import type {
 } from '../../types';
 import { api, APIError, isUnsupportedCapabilityError } from '../../lib/api';
 import { connectWsH264Stream, isLocalTarget, type DesktopMode } from './wsH264Client';
+
+export interface DesktopStreamSession {
+  session: string;
+  target: string;
+}
 
 export interface UseDesktopStreamOpts {
   open: boolean;
@@ -31,7 +36,7 @@ export interface UseDesktopStreamOpts {
   decoderRef: React.MutableRefObject<VideoDecoder | null>;
   dcRef: React.MutableRefObject<RTCDataChannel | null>;
   pcRef: React.MutableRefObject<RTCPeerConnection | null>;
-  sessionRef: React.MutableRefObject<string>;
+  sessionRef: React.MutableRefObject<DesktopStreamSession | null>;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   frameRef: React.MutableRefObject<DesktopFrame | null>;
@@ -103,8 +108,15 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
     t,
   } = opts;
 
+  const webrtcFallbackTimerRef = useRef<number | null>(null);
+  const suspendedByHiddenRef = useRef(false);
+
   const stopStreams = useCallback(() => {
     streamGenRef.current += 1;
+    if (webrtcFallbackTimerRef.current) {
+      window.clearTimeout(webrtcFallbackTimerRef.current);
+      webrtcFallbackTimerRef.current = null;
+    }
     if (statsTimerRef.current) {
       window.clearInterval(statsTimerRef.current);
       statsTimerRef.current = null;
@@ -152,11 +164,11 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
       pcRef.current = null;
     }
     if (sessionRef.current) {
-      const sid = sessionRef.current;
-      sessionRef.current = '';
+      const { session: sid, target: sessTarget } = sessionRef.current;
+      sessionRef.current = null;
       api('/api/desktop/stream/close', {
         method: 'POST',
-        body: { target: targetRef.current, session: sid },
+        body: { target: sessTarget, session: sid },
       }).catch(() => {});
     }
     if (videoRef.current) {
@@ -351,6 +363,12 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
   const startStream = useCallback(async () => {
     stopStreams();
     if (!openRef.current) return;
+    if (document.hidden) {
+      suspendedByHiddenRef.current = true;
+      setFps(0);
+      return;
+    }
+    suspendedByHiddenRef.current = false;
     const gen = ++streamGenRef.current;
     setMode('connecting');
     setCenterText(t('deskConnecting'));
@@ -420,10 +438,14 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
       dcRef.current = dc;
 
       const timer = window.setTimeout(() => {
-        if (pcRef.current === pc && modeRef.current !== 'webrtc') {
+        if (webrtcFallbackTimerRef.current === timer) {
+          webrtcFallbackTimerRef.current = null;
+        }
+        if (pcRef.current === pc && modeRef.current !== 'webrtc' && !document.hidden) {
           startWsH264Stream();
         }
       }, 2500);
+      webrtcFallbackTimerRef.current = timer;
 
       pc.ontrack = (e) => {
         const rx = e.receiver as RTCRtpReceiver & { playoutDelayHint?: number };
@@ -438,10 +460,12 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
         if (pcRef.current !== pc) return;
         if (pc.connectionState === 'connected') {
           window.clearTimeout(timer);
+          if (webrtcFallbackTimerRef.current === timer) webrtcFallbackTimerRef.current = null;
           setMode('webrtc');
           setShowCenterMsg(false);
         } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
           window.clearTimeout(timer);
+          if (webrtcFallbackTimerRef.current === timer) webrtcFallbackTimerRef.current = null;
           startWsH264Stream();
         }
       };
@@ -468,14 +492,16 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
       if (!openRef.current || gen !== streamGenRef.current || pcRef.current !== pc) return;
       if (!/^a=candidate:/m.test(offerSdp)) {
         window.clearTimeout(timer);
+        if (webrtcFallbackTimerRef.current === timer) webrtcFallbackTimerRef.current = null;
         void startWsH264Stream();
         return;
       }
 
+      const offerTarget = targetRef.current;
       const ans = await api<{ session?: string; sdp: string }>('/api/desktop/stream/offer', {
         method: 'POST',
         body: {
-          target: targetRef.current,
+          target: offerTarget,
           scope: selectedWindowIdRef.current,
           sdp: offerSdp,
           fps: 60,
@@ -487,19 +513,19 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
         if (ans.session) {
           api('/api/desktop/stream/close', {
             method: 'POST',
-            body: { target: targetRef.current, session: ans.session },
+            body: { target: offerTarget, session: ans.session },
           }).catch(() => {});
         }
         return;
       }
-      sessionRef.current = ans.session || '';
+      sessionRef.current = ans.session ? { session: ans.session, target: offerTarget } : null;
       await pc.setRemoteDescription({ type: 'answer', sdp: ans.sdp });
 
       let lastFrames = 0;
       let lastPackets = 0;
       let lastLost = 0;
       statsTimerRef.current = window.setInterval(async () => {
-        if (pcRef.current !== pc) return;
+        if (pcRef.current !== pc || document.hidden) return;
         const stats = await pc.getStats();
         let curRtt = 0;
         let curLossPct = 0;
@@ -549,21 +575,49 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
 
   useEffect(() => {
     if (!open) {
+      suspendedByHiddenRef.current = false;
       stopStreams();
       setMode('idle');
       return;
     }
     let cancelled = false;
     void refreshTargets().then(() => {
-      if (!cancelled && openRef.current) {
-        void startStream();
+      if (cancelled || !openRef.current) return;
+      if (document.hidden) {
+        suspendedByHiddenRef.current = true;
+        return;
       }
+      void startStream();
     });
     return () => {
       cancelled = true;
       stopStreams();
     };
   }, [open, target]);
+
+  useEffect(() => {
+    if (!open) {
+      suspendedByHiddenRef.current = false;
+      return;
+    }
+    const onVisibility = () => {
+      if (!openRef.current) return;
+      if (document.hidden) {
+        if (modeRef.current !== 'sleeping') {
+          suspendedByHiddenRef.current = true;
+          stopStreams();
+          setFps(0);
+        }
+      } else if (suspendedByHiddenRef.current) {
+        suspendedByHiddenRef.current = false;
+        if (modeRef.current !== 'sleeping') {
+          void startStream();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [open, startStream, stopStreams]);
 
   return {
     stopStreams,

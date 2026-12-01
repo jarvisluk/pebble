@@ -37,6 +37,7 @@ interface SettingsViewProps {
   canApplyUpdate: boolean;
   models: Record<string, string[]>;
   nodesFromEvents: NodeInfo[] | null;
+  clusterRefreshSeq?: number;
   cacheProbeEvent: CacheProbeEvent | null;
   localEmbedEvent: LocalEmbedStatusEvent | null;
   lang: ResolvedLang;
@@ -78,6 +79,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   canApplyUpdate,
   models,
   nodesFromEvents,
+  clusterRefreshSeq = 0,
   cacheProbeEvent,
   localEmbedEvent,
   lang,
@@ -356,6 +358,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {tab === 'remote' && (
             <NetworkTab
               active={activePane}
+              clusterRefreshSeq={clusterRefreshSeq}
               nodesFromEvents={nodesFromEvents}
               lang={lang}
               onToast={onToast}

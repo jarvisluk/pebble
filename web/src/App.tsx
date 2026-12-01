@@ -158,6 +158,7 @@ export default function App() {
   const [panelDetail, setPanelDetail] = useState<BotDetail | null>(null);
   const [collabPeerId, setCollabPeerId] = useState<string | null>(null);
   const [routineRefreshSeq, setRoutineRefreshSeq] = useState(0);
+  const [clusterRefreshSeq, setClusterRefreshSeq] = useState(0);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [unboxOpen, setUnboxOpen] = useState(false);
@@ -178,6 +179,7 @@ export default function App() {
   const activeBotIdRef = useRef(activeBotId);
   const msgsMapRef = useRef(msgsMap);
   const lastMapRef = useRef(lastMap);
+  const tasksMapRef = useRef(tasksMap);
   const viewRef = useRef(view);
   const deskOpenRef = useRef(deskOpen);
   const deskTargetRef = useRef(deskTarget);
@@ -199,6 +201,7 @@ export default function App() {
   activeBotIdRef.current = activeBotId;
   msgsMapRef.current = msgsMap;
   lastMapRef.current = lastMap;
+  tasksMapRef.current = tasksMap;
   viewRef.current = view;
   deskOpenRef.current = deskOpen;
   deskTargetRef.current = deskTarget;
@@ -337,16 +340,39 @@ export default function App() {
       localStorage.removeItem('bothub.accent');
     } catch {}
     setUnauthorizedHandler(() => {
+      esRef.current?.close();
+      esRef.current = null;
       setUnsupportedCaps(new Set());
       setCompatDismissedProto(0);
       setLoginOpen(true);
     });
+    const onDocCopyClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const copyBtn = target?.closest<HTMLElement>('[data-copy]');
+      if (!copyBtn) return;
+      const code =
+        copyBtn.closest('.code')?.querySelector('code')?.textContent || copyBtn.dataset.copy || '';
+      if (!navigator.clipboard?.writeText) return;
+      void navigator.clipboard
+        .writeText(code)
+        .then(() => {
+          copyBtn.textContent = translate(langRef.current, 'copied');
+          window.setTimeout(() => {
+            copyBtn.textContent = translate(langRef.current, 'copy');
+          }, 1200);
+        })
+        .catch(() => {
+          showToast(translate(langRef.current, 'copyFailed'));
+        });
+    };
+    document.addEventListener('click', onDocCopyClick);
     const uninstallDrag = installMacWindowDragBridge();
     return () => {
+      document.removeEventListener('click', onDocCopyClick);
       setUnauthorizedHandler(null);
       uninstallDrag();
     };
-  }, []);
+  }, [showToast]);
 
   const confirmLeaveSettingsThen = useCallback(
     (proceed: () => void, isTabSwitch = false) => {
@@ -411,6 +437,9 @@ export default function App() {
   } = useHubData({
     t,
     showToast,
+    botsRef,
+    msgsMapRef,
+    tasksMapRef,
     activeBotIdRef,
     activeBotDesktopTargetRef,
     activeDeskTargetRef,
@@ -422,6 +451,10 @@ export default function App() {
     modelsInFlightRef,
     setBots,
     setTasksMap,
+    setTaskChunksMap,
+    setTaskToolMap,
+    setTaskEventSeqMap,
+    setBotStages,
     setNodes,
     setActiveBotId,
     setMsgsMap,
@@ -627,6 +660,7 @@ export default function App() {
     esRef,
     lastEventIdRef,
     activeBotIdRef,
+    seenIdsRef,
     msgsMapRef,
     lastMapRef,
     deskOpenRef,
@@ -636,6 +670,7 @@ export default function App() {
     unboxAutoPromptedRef,
     loginOpenRef,
     loadBots,
+    loadMessages,
     loadSettings,
     refreshNodes,
     refreshTakeovers,
@@ -662,6 +697,7 @@ export default function App() {
     setQuestions,
     setApprovals,
     setRoutineRefreshSeq,
+    setClusterRefreshSeq,
     setUpdateStatus,
     setCacheProbeEvent,
     setLocalEmbedEvent,
@@ -1141,6 +1177,7 @@ export default function App() {
             canApplyUpdate={canApplyUpdate}
             models={modelsMap}
             nodesFromEvents={nodesFromEvents}
+            clusterRefreshSeq={clusterRefreshSeq}
             cacheProbeEvent={cacheProbeEvent}
             localEmbedEvent={localEmbedEvent}
             lang={lang}

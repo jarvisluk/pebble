@@ -50,11 +50,11 @@ export const StageFilePreviewPane: React.FC<StageFilePreviewPaneProps> = ({
     } catch (e) {
       if (seq !== seqRef.current) return;
       setPreview(null);
-      setErr(e instanceof Error ? e.message : t('opFailed'));
+      setErr(e instanceof Error ? e.message : translate(lang, 'failed'));
     } finally {
       if (seq === seqRef.current) setLoading(false);
     }
-  }, [botId, filePath]);
+  }, [botId, filePath, lang]);
 
   useEffect(() => {
     setPreview(null);
@@ -83,7 +83,7 @@ export const StageFilePreviewPane: React.FC<StageFilePreviewPaneProps> = ({
       a.click();
       a.remove();
     } catch (e) {
-      onToast(e instanceof Error ? e.message : t('opFailed'));
+      onToast(e instanceof Error ? e.message : t('failed'));
     }
   };
 
@@ -135,7 +135,7 @@ export const StageFilePreviewPane: React.FC<StageFilePreviewPaneProps> = ({
             <div className="ws-empty ws-err">
               <div>{err}</div>
               <button type="button" className="btn ws-retry-btn" onClick={() => void loadFile()}>
-                {t('retry')}
+                {t('refresh')}
               </button>
             </div>
           ) : !preview ? null : preview.kind === 'image' ? (

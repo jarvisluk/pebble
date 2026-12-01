@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import type {
   BotStatus,
   HarnessInfo,
@@ -104,6 +104,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   topDock,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+  const uid = useId();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const modelBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -220,7 +221,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         />
         <textarea
           ref={inputRef}
-          id="input"
+          id={inDesktopSidebar ? `${uid}-input` : 'input'}
           data-testid="chat.composer.input"
           rows={1}
           placeholder={activeBot ? t('msgBotPh', { name: activeBot.name }) : t('msgPh')}
@@ -294,7 +295,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         />
         <div className="composer-bar">
           <button
-            id="plusBtn"
+            id={inDesktopSidebar ? `${uid}-plus` : 'plusBtn'}
             type="button"
             className="composer-plus"
             aria-label={t('attachFile')}
@@ -358,7 +359,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             )}
 
             <button
-              id="sendBtn"
+              id={inDesktopSidebar ? `${uid}-send` : 'sendBtn'}
               data-testid="chat.composer.send"
               type="button"
               className={`send${stopMode ? ' stop' : ''}`}

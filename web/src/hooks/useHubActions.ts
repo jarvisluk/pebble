@@ -175,8 +175,8 @@ export function useHubActions(opts: UseHubActionsOpts) {
   };
 
   const handleSendMessage = useCallback(
-    async (text: string, mediaIds?: string[]) => {
-      if (!activeBotId) return;
+    async (text: string, mediaIds?: string[]): Promise<boolean> => {
+      if (!activeBotId) return false;
       const pushLocal = (from: string, msgText: string) => {
         const msg: ChatMessage = {
           id: `${from}_${Date.now()}`,
@@ -201,6 +201,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
           pushLocal('command', data.text);
         }
         if (text === '/reset' || text === '/mode' || /^\/mode\s+/.test(text)) void loadBots();
+        return true;
       } catch (e) {
         if (
           e instanceof Error &&
@@ -209,6 +210,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
         ) {
           pushLocal('error', e.message);
         }
+        return false;
       }
     },
     [activeBotId, loadBots]

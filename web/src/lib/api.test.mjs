@@ -4,6 +4,7 @@ import {
   APIError,
   CLIENT_PROTOCOL,
   api,
+  checkAuthStatus,
   fetchBotTasks,
   fetchContextStats,
   fetchTaskEvents,
@@ -202,5 +203,38 @@ test('uploadBotAttachment sends multipart FormData with protocol headers and han
     () => uploadBotAttachment('bot/1', file),
     (err) => err instanceof APIError && err.status === 401
   );
+  assert.equal(unauthorized, 1);
+});
+
+test('checkAuthStatus reports ok, triggers unauthorizedHandler on 401, and returns error on network failures', async (t) => {
+  let unauthorized = 0;
+  setUnauthorizedHandler(() => {
+    unauthorized += 1;
+  });
+
+  let mode = 'ok';
+  mockFetch(t, async (path, init) => {
+    assert.equal(path, '/api/bots');
+    assert.equal(init.method, 'GET');
+    assert.equal(init.headers['X-Pebble-Client'], 'web');
+    if (mode === 'ok') return jsonResponse({ bots: [] }, 200);
+    if (mode === '401') return jsonResponse({ error: 'unauthorized' }, 401);
+    if (mode === '500') return jsonResponse({ error: 'boom' }, 500);
+    throw new Error('offline');
+  });
+
+  assert.equal(await checkAuthStatus(), 'ok');
+  assert.equal(unauthorized, 0);
+
+  mode = '401';
+  assert.equal(await checkAuthStatus(), 'unauthorized');
+  assert.equal(unauthorized, 1);
+
+  mode = '500';
+  assert.equal(await checkAuthStatus(), 'error');
+  assert.equal(unauthorized, 1);
+
+  mode = 'throw';
+  assert.equal(await checkAuthStatus(), 'error');
   assert.equal(unauthorized, 1);
 });

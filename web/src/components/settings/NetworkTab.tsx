@@ -15,6 +15,7 @@ import { DevicesMatrixCard } from './DevicesMatrixCard';
 
 interface NetworkTabProps {
   active: boolean;
+  clusterRefreshSeq?: number;
   nodesFromEvents: NodeInfo[] | null;
   lang: ResolvedLang;
   onToast: (msg: string) => void;
@@ -24,6 +25,7 @@ interface NetworkTabProps {
 
 export const NetworkTab: React.FC<NetworkTabProps> = ({
   active,
+  clusterRefreshSeq = 0,
   nodesFromEvents,
   lang,
   onToast,
@@ -271,6 +273,7 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
     <div id="sTabRemote" className="tab-pane tab-anim">
       <DevicesMatrixCard
         active={active}
+        refreshSeq={clusterRefreshSeq}
         lang={lang}
         onToast={onToast}
         onConfirm={onConfirm}

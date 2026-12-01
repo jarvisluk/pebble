@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import type {
   ActiveDesktopTarget,
   BotStatus,
@@ -62,6 +62,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   onCloseDesktopChat,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+  const uid = useId();
   const firstTakeover = takeovers[0] || null;
   const latestTitle = activeBot?.latestStage?.title || activeBot?.latestStage?.path || '';
   const stageLabel = latestTitle ? t('stageLatestTab', { title: latestTitle }) : t('stageOpenWorkspace');
@@ -278,8 +279,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     )}
 
     {firstTakeover && (
-      <div id="takeoverBanner" className="to-banner">
-        <span id="takeoverBannerText" className="to-banner-txt">
+      <div id={inDesktopSidebar ? `${uid}-takeoverBanner` : 'takeoverBanner'} className="to-banner">
+        <span id={inDesktopSidebar ? `${uid}-takeoverBannerText` : 'takeoverBannerText'} className="to-banner-txt">
           {t('takeoverBanner', {
             bot: firstTakeover.botName || firstTakeover.botId || 'Bot',
             target: firstTakeover.target === 'local' ? t('localHost') : firstTakeover.target,
@@ -289,7 +290,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         <div className="to-banner-acts">
           <button
             type="button"
-            id="toBannerOpen"
+            id={inDesktopSidebar ? `${uid}-toBannerOpen` : 'toBannerOpen'}
             className="btn"
             onClick={() => onOpenDesktopTarget(firstTakeover.target || 'local')}
           >
@@ -297,7 +298,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           </button>
           <button
             type="button"
-            id="toBannerResolve"
+            id={inDesktopSidebar ? `${uid}-toBannerResolve` : 'toBannerResolve'}
             className="btn go"
             onClick={() => onResolveTakeover(firstTakeover)}
           >

@@ -82,7 +82,7 @@ export async function connectWsH264Stream(opts: WsH264ConnectOpts): Promise<void
     t,
   } = opts;
 
-  if (!openRef.current) return;
+  if (!openRef.current || document.hidden) return;
   stopStreams();
   const gen = ++streamGenRef.current;
 
@@ -96,7 +96,7 @@ export async function connectWsH264Stream(opts: WsH264ConnectOpts): Promise<void
       preferHevc = Boolean(sup?.supported);
     } catch {}
   }
-  if (!openRef.current || gen !== streamGenRef.current) return;
+  if (!openRef.current || document.hidden || gen !== streamGenRef.current) return;
 
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsURL = `${proto}//${window.location.host}/api/desktop/stream/ws?target=${encodeURIComponent(
@@ -197,6 +197,8 @@ export async function connectWsH264Stream(opts: WsH264ConnectOpts): Promise<void
         }
       },
       error: () => {
+        decoderRef.current = null;
+        curCodec = '';
         if (!hadFrame) {
           handleWsFailure('decoder_error');
         } else {
@@ -280,6 +282,7 @@ export async function connectWsH264Stream(opts: WsH264ConnectOpts): Promise<void
     }
 
     if (ev.data instanceof ArrayBuffer) {
+      if (document.hidden) return;
       const bytes = new Uint8Array(ev.data);
       if (bytes.length < 2) return;
       const kind = bytes[0];
@@ -291,15 +294,16 @@ export async function connectWsH264Stream(opts: WsH264ConnectOpts): Promise<void
       if (isKey) {
         const mw = frameRef.current?.imageWidth || curWidth || 1280;
         const mh = frameRef.current?.imageHeight || curHeight || 720;
+        const needsReinit = !decoderRef.current || decoderRef.current.state !== 'configured';
         if (isHevcPkt) {
           streamCodec = 'hevc';
-          if (curCodec !== 'hev1.1.6.L153.B0') {
+          if (needsReinit || curCodec !== 'hev1.1.6.L153.B0') {
             ensureDecoder(mw, mh, 'hev1.1.6.L153.B0');
           }
         } else {
           const spsCodec = extractAvcCodecFromAnnexB(payload);
-          if (spsCodec && spsCodec !== curCodec) {
-            ensureDecoder(mw, mh, spsCodec);
+          if (needsReinit || (spsCodec && spsCodec !== curCodec)) {
+            ensureDecoder(mw, mh, spsCodec || undefined);
           }
         }
       }
@@ -320,6 +324,10 @@ export async function connectWsH264Stream(opts: WsH264ConnectOpts): Promise<void
           })
         );
       } catch {
+        if (dec.state !== 'configured') {
+          decoderRef.current = null;
+          curCodec = '';
+        }
         requestKeyframe();
       }
     }

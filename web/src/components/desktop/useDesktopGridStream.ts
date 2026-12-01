@@ -51,6 +51,7 @@ export function useDesktopGridStream({
 
     let disposed = false;
     let reconnectTimer: number | null = null;
+    let subscribedWs: WebSocket | null = null;
 
     const sendSubscribe = (ws: WebSocket) => {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -66,6 +67,7 @@ export function useDesktopGridStream({
           maxFps,
         })
       );
+      subscribedWs = ws;
     };
 
     const connect = () => {
@@ -141,6 +143,7 @@ export function useDesktopGridStream({
 
       ws.onclose = () => {
         if (wsRef.current === ws) wsRef.current = null;
+        if (subscribedWs === ws) subscribedWs = null;
         if (!disposed && activeRef.current) {
           reconnectTimer = window.setTimeout(connect, 1800);
         }
@@ -159,7 +162,11 @@ export function useDesktopGridStream({
       if (document.visibilityState === 'hidden') {
         ws.send(JSON.stringify({ type: 'pause' }));
       } else if (activeRef.current) {
-        ws.send(JSON.stringify({ type: 'resume' }));
+        if (subscribedWs !== ws) {
+          sendSubscribe(ws);
+        } else {
+          ws.send(JSON.stringify({ type: 'resume' }));
+        }
       }
     };
 

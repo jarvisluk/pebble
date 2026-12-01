@@ -12,7 +12,7 @@ import type {
 import { api } from '../lib/api';
 import { translate } from '../lib/i18n';
 import { useDesktopInput } from './desktop/useDesktopInput';
-import { useDesktopStream } from './desktop/useDesktopStream';
+import { useDesktopStream, type DesktopStreamSession } from './desktop/useDesktopStream';
 import { isLocalTarget, type DesktopMode } from './desktop/wsH264Client';
 
 interface DesktopStageProps {
@@ -92,7 +92,7 @@ export const DesktopStage: React.FC<DesktopStageProps> = ({
   const dcRef = useRef<RTCDataChannel | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
-  const sessionRef = useRef('');
+  const sessionRef = useRef<DesktopStreamSession | null>(null);
   const statsTimerRef = useRef<number | null>(null);
   const hostStatusRef = useRef<DesktopHostStatus | null>(null);
   const frameRef = useRef<DesktopFrame | null>(null);

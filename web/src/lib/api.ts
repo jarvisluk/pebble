@@ -55,6 +55,25 @@ export function setUnauthorizedHandler(fn: (() => void) | null): void {
   unauthorizedHandler = fn;
 }
 
+export async function checkAuthStatus(): Promise<'ok' | 'unauthorized' | 'error'> {
+  try {
+    const res = await fetch('/api/bots', {
+      method: 'GET',
+      headers: {
+        'X-Pebble-Protocol': String(CLIENT_PROTOCOL),
+        'X-Pebble-Client': 'web',
+      },
+    });
+    if (res.status === 401) {
+      unauthorizedHandler?.();
+      return 'unauthorized';
+    }
+    return res.ok ? 'ok' : 'error';
+  } catch {
+    return 'error';
+  }
+}
+
 export async function api<T = unknown>(
   path: string,
   opts: { method?: string; body?: unknown; signal?: AbortSignal } = {}

@@ -14,11 +14,16 @@ import type {
   TakeoverRequest,
 } from '../types';
 import { api, fetchBotTasks, fetchNodes } from '../lib/api';
+import { mergeFetchedMessages } from '../lib/hubSync';
 import { pickLastPreviewMessage } from '../lib/messagePreview';
+import type { BotStageState } from '../lib/stageTabs';
 
 export interface UseHubDataOpts {
   t: (k: string, vars?: Record<string, string | number>) => string;
   showToast: (msg: string) => void;
+  botsRef?: React.MutableRefObject<BotStatus[]>;
+  msgsMapRef?: React.MutableRefObject<Record<string, ChatMessage[]>>;
+  tasksMapRef?: React.MutableRefObject<Record<string, BotTask[]>>;
   activeBotIdRef: React.MutableRefObject<string | null>;
   activeBotDesktopTargetRef: React.MutableRefObject<string>;
   activeDeskTargetRef: React.MutableRefObject<ActiveDesktopTarget>;
@@ -30,6 +35,10 @@ export interface UseHubDataOpts {
   modelsInFlightRef: React.MutableRefObject<Record<string, Promise<string[]> | undefined>>;
   setBots: React.Dispatch<React.SetStateAction<BotStatus[]>>;
   setTasksMap: React.Dispatch<React.SetStateAction<Record<string, BotTask[]>>>;
+  setTaskChunksMap?: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  setTaskToolMap?: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  setTaskEventSeqMap?: React.Dispatch<React.SetStateAction<Record<string, number>>>;
+  setBotStages?: React.Dispatch<React.SetStateAction<Record<string, BotStageState>>>;
   setNodes: React.Dispatch<React.SetStateAction<NodeInfo[]>>;
   setActiveBotId: React.Dispatch<React.SetStateAction<string | null>>;
   setMsgsMap: React.Dispatch<React.SetStateAction<Record<string, ChatMessage[]>>>;
@@ -52,6 +61,9 @@ export function useHubData(opts: UseHubDataOpts) {
   const {
     t,
     showToast,
+    botsRef,
+    msgsMapRef,
+    tasksMapRef,
     activeBotIdRef,
     activeBotDesktopTargetRef,
     activeDeskTargetRef,
@@ -63,6 +75,10 @@ export function useHubData(opts: UseHubDataOpts) {
     modelsInFlightRef,
     setBots,
     setTasksMap,
+    setTaskChunksMap,
+    setTaskToolMap,
+    setTaskEventSeqMap,
+    setBotStages,
     setNodes,
     setActiveBotId,
     setMsgsMap,
@@ -88,19 +104,43 @@ export function useHubData(opts: UseHubDataOpts) {
     async (id: string, initial = false) => {
       const seq = (msgLoadSeqRef.current[id] || 0) + 1;
       msgLoadSeqRef.current[id] = seq;
+      const preFetchIds = new Set(
+        (msgsMapRef?.current[id] || []).map((m) => m.id).filter(Boolean)
+      );
       try {
         const data = await api<{ messages?: ChatMessage[] }>(
           `/api/bots/${encodeURIComponent(id)}/messages?limit=200`
         );
         if (msgLoadSeqRef.current[id] !== seq) return;
         const list = data.messages || [];
-        setMsgsMap((prev) => ({ ...prev, [id]: list }));
-        const lastVisible = pickLastPreviewMessage(list);
+        setMsgsMap((prev) => ({
+          ...prev,
+          [id]: mergeFetchedMessages(list, prev[id] || [], preFetchIds),
+        }));
+        const mergedForPreview = mergeFetchedMessages(
+          list,
+          msgsMapRef?.current[id] || [],
+          preFetchIds
+        );
+        const lastVisible = pickLastPreviewMessage(mergedForPreview);
         if (lastVisible) {
-          setLastMap((prev) => ({ ...prev, [id]: lastVisible }));
+          setLastMap((prev) => {
+            const cur = prev[id];
+            if (
+              cur?.id &&
+              !preFetchIds.has(cur.id) &&
+              !list.some((m) => m.id === cur.id) &&
+              cur.id !== lastVisible.id
+            ) {
+              return prev;
+            }
+            return { ...prev, [id]: lastVisible };
+          });
         }
         if (initial) {
-          list.forEach((m) => seenIdsRef.current.add(m.id));
+          list.forEach((m) => {
+            if (m.id) seenIdsRef.current.add(m.id);
+          });
         }
       } catch (e) {
         if (msgLoadSeqRef.current[id] !== seq) return;
@@ -161,7 +201,11 @@ export function useHubData(opts: UseHubDataOpts) {
             const d = await api<{ messages?: ChatMessage[] }>(
               `/api/bots/${encodeURIComponent(b.id)}/messages?limit=10`
             );
-            const m = pickLastPreviewMessage(d.messages || []);
+            const items = d.messages || [];
+            items.forEach((item) => {
+              if (item.id) seenIdsRef.current.add(item.id);
+            });
+            const m = pickLastPreviewMessage(items);
             if (m) setLastMap((prev) => ({ ...prev, [b.id]: m }));
           } catch {}
         })
@@ -296,47 +340,95 @@ export function useHubData(opts: UseHubDataOpts) {
 
   const removeBotLocally = useCallback(
     (id: string) => {
-      setBots((prev) => {
-        const nextList = prev.filter((b) => b.id !== id);
-        if (panelDetailRef.current?.id === id && panelOpenRef.current) {
-          setPanelOpen(false);
-        }
-        if (activeBotIdRef.current === id) {
-          const nextActive = nextList[0]?.id || null;
-          setActiveBotId(nextActive);
-          try {
-            if (nextActive) localStorage.setItem('bothub.active', nextActive);
-            else localStorage.removeItem('bothub.active');
-          } catch {}
-          if (nextActive) void loadMessages(nextActive, true);
-        }
-        return nextList;
-      });
+      const remaining = (botsRef?.current || []).filter((b) => b.id !== id);
+      const removedTaskIds = new Set((tasksMapRef?.current[id] || []).map((task) => task.id));
+
+      setBots((prev) => prev.filter((b) => b.id !== id));
+
+      if (panelDetailRef.current?.id === id && panelOpenRef.current) {
+        setPanelOpen(false);
+      }
+      if (activeBotIdRef.current === id) {
+        const nextActive = remaining[0]?.id || null;
+        setActiveBotId(nextActive);
+        try {
+          if (nextActive) localStorage.setItem('bothub.active', nextActive);
+          else localStorage.removeItem('bothub.active');
+        } catch {}
+        if (nextActive) void loadMessages(nextActive, true);
+      }
+
       setMsgsMap((prev) => {
+        if (!(id in prev)) return prev;
         const copy = { ...prev };
         delete copy[id];
         return copy;
       });
       setLastMap((prev) => {
+        if (!(id in prev)) return prev;
         const copy = { ...prev };
         delete copy[id];
         return copy;
       });
       setUnreadMap((prev) => {
+        if (!(id in prev)) return prev;
         const copy = { ...prev };
         delete copy[id];
         return copy;
       });
       setToolMap((prev) => {
+        if (!(id in prev)) return prev;
         const copy = { ...prev };
         delete copy[id];
         return copy;
       });
       setTasksMap((prev) => {
+        if (!(id in prev)) return prev;
         const copy = { ...prev };
         delete copy[id];
         return copy;
       });
+      setBotStages?.((prev) => {
+        if (!(id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
+      if (removedTaskIds.size > 0) {
+        setTaskChunksMap?.((prev) => {
+          let changed = false;
+          const copy = { ...prev };
+          for (const tid of removedTaskIds) {
+            if (tid in copy) {
+              delete copy[tid];
+              changed = true;
+            }
+          }
+          return changed ? copy : prev;
+        });
+        setTaskToolMap?.((prev) => {
+          let changed = false;
+          const copy = { ...prev };
+          for (const tid of removedTaskIds) {
+            if (tid in copy) {
+              delete copy[tid];
+              changed = true;
+            }
+          }
+          return changed ? copy : prev;
+        });
+        setTaskEventSeqMap?.((prev) => {
+          let changed = false;
+          const copy = { ...prev };
+          for (const tid of removedTaskIds) {
+            if (tid in copy) {
+              delete copy[tid];
+              changed = true;
+            }
+          }
+          return changed ? copy : prev;
+        });
+      }
     },
     [loadMessages]
   );

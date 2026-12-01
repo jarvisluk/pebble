@@ -13,6 +13,7 @@ interface DesktopGridPaneProps {
   lang: ResolvedLang;
   onOpenScreen: (target: string, label: string) => void;
   onTakeoversChange?: (items: TakeoverRequest[]) => void;
+  onToast?: (msg: string) => void;
 }
 
 interface GridScreenItem {
@@ -31,6 +32,7 @@ export const DesktopGridPane: React.FC<DesktopGridPaneProps> = ({
   lang,
   onOpenScreen,
   onTakeoversChange,
+  onToast,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
   const [screens, setScreens] = useState<GridScreenItem[]>([]);
@@ -120,10 +122,14 @@ export const DesktopGridPane: React.FC<DesktopGridPaneProps> = ({
     try {
       await api('/api/desktop/power', {
         method: 'POST',
-        body: JSON.stringify({ target, action: 'wake' }),
+        body: { target, action: 'wake' },
       });
       await loadDirectory();
-    } catch {} finally {
+    } catch (err) {
+      if (err instanceof Error && err.message !== 'unauthorized') {
+        onToast?.(err.message);
+      }
+    } finally {
       setWaking((prev) => ({ ...prev, [target]: false }));
     }
   };
