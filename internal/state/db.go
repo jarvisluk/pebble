@@ -415,6 +415,18 @@ CREATE INDEX IF NOT EXISTS idx_context_rotations_bot_created
   ON context_rotations(bot_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_context_rotations_new_session
   ON context_rotations(new_session_id);
+
+CREATE TABLE IF NOT EXISTS harness_bindings (
+  owner_kind          TEXT NOT NULL, -- 'session' | 'task'
+  owner_id            TEXT NOT NULL, -- sessions.id or bot_tasks.id
+  harness             TEXT NOT NULL,
+  runtime_session_id  TEXT NOT NULL DEFAULT '',
+  last_synced_seq     INTEGER NOT NULL DEFAULT 0,
+  last_model          TEXT NOT NULL DEFAULT '',
+  last_cache_touch_at TEXT NOT NULL DEFAULT '',
+  updated_at          TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (owner_kind, owner_id, harness)
+);
 `
 
 // DB exposes the underlying SQLite database handle for derived index packages.
