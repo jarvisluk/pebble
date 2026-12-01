@@ -22,6 +22,8 @@ type SendOptions struct {
 
 var askCmdRe = regexp.MustCompile(`(?s)^/ask\s+([a-zA-Z0-9_-]+)\s+(.+)$`)
 
+var rippleCmdRe = regexp.MustCompile(`(?s)^/ripple(?:\s+(.+))?$`)
+
 var mentionBotRe = regexp.MustCompile(`(?s)^@([A-Za-z0-9_.-]+)\s+(.+)$`)
 
 func (h *Hub) appendMessage(msg state.ChatMessage) state.ChatMessage {
@@ -290,6 +292,15 @@ func (h *Hub) handleInstantInput(botID, input string, opts SendOptions) (*harnes
 		}, true, nil
 	}
 
+	if input == "/ripple" {
+		rec, _ := h.store.Get(botID)
+		return &harness.TurnResult{
+			BotID:     botID,
+			SessionID: rec.SessionID,
+			Text:      h.formatBotRipplesStatus(botID),
+		}, true, nil
+	}
+
 	return nil, false, nil
 }
 
@@ -317,6 +328,18 @@ func (h *Hub) HandleInput(ctx context.Context, botID, rawInput string, opts Send
 		return res, err
 	}
 
+	if m := rippleCmdRe.FindStringSubmatch(input); len(m) == 2 && strings.TrimSpace(m[1]) != "" {
+		goal := strings.TrimSpace(m[1])
+		r, err := h.CreateRipple(ctx, RippleCreateRequest{
+			BotID: botID,
+			Goal:  goal,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return h.Send(ctx, botID, buildCoordinatorDirectivePrompt(*r, goal), opts)
+	}
+
 	if m := askCmdRe.FindStringSubmatch(input); len(m) == 3 {
 		targetID := m[1]
 		forwarded := m[2]
@@ -340,6 +363,17 @@ func (h *Hub) HandleInput(ctx context.Context, botID, rawInput string, opts Send
 				res.Text = fmt.Sprintf("[%s]\n%s", targetID, res.Text)
 				return res, nil
 			}
+		}
+		if member, ok := h.findActiveRippleMember(botID, targetID); ok {
+			if _, err := h.SendToTask(ctx, member.ID, forwarded); err != nil {
+				return nil, err
+			}
+			rec, _ := h.store.Get(botID)
+			return &harness.TurnResult{
+				BotID:     botID,
+				SessionID: rec.SessionID,
+				Text:      fmt.Sprintf("Sent directly to @%s (%s).", member.Alias, member.ID),
+			}, nil
 		}
 	}
 
@@ -386,6 +420,22 @@ func (h *Hub) HandleInputAsync(botID, rawInput string, opts SendOptions) (*harne
 		return nil
 	}
 
+	if m := rippleCmdRe.FindStringSubmatch(input); len(m) == 2 && strings.TrimSpace(m[1]) != "" {
+		goal := strings.TrimSpace(m[1])
+		r, err := h.CreateRipple(h.TurnContext(), RippleCreateRequest{
+			BotID: botID,
+			Goal:  goal,
+		})
+		if err != nil {
+			return nil, "", false, err
+		}
+		msgID, err := h.SendAsync(botID, buildCoordinatorDirectivePrompt(*r, goal), opts)
+		if err != nil {
+			return nil, "", false, err
+		}
+		return nil, msgID, true, nil
+	}
+
 	if m := askCmdRe.FindStringSubmatch(input); len(m) == 3 {
 		if err := dispatchAsk(m[1], m[2]); err != nil {
 			return nil, "", false, err
@@ -403,6 +453,17 @@ func (h *Hub) HandleInputAsync(botID, rawInput string, opts SendOptions) (*harne
 				}
 				return nil, "", true, nil
 			}
+		}
+		if member, ok := h.findActiveRippleMember(botID, targetID); ok {
+			if _, err := h.SendToTask(h.TurnContext(), member.ID, forwarded); err != nil {
+				return nil, "", false, err
+			}
+			rec, _ := h.store.Get(botID)
+			return &harness.TurnResult{
+				BotID:     botID,
+				SessionID: rec.SessionID,
+				Text:      fmt.Sprintf("Sent directly to @%s (%s).", member.Alias, member.ID),
+			}, "", false, nil
 		}
 	}
 

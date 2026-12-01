@@ -32,7 +32,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
@@ -146,6 +150,7 @@ private fun DrawScope.drawPebble(
     t: Double,
     busy: Boolean,
     fx: PebblePressFX?,
+    subBot: Boolean = false,
 ) {
     val k = min(size.width, size.height) / 100f
     val drawBodyAndEyes: DrawScope.() -> Unit = {
@@ -158,6 +163,7 @@ private fun DrawScope.drawPebble(
         val breathe = 1.0 + 0.018 * sin(t * params.breath * PI * (if (busy) 2.6 else 1.0))
         val bobY = sin(t * 1.2 + params.bob) * (if (busy) 1.2 else 0.6)
         val asym = 0.35
+        val scale = if (subBot) 0.84 else 1.0
 
         var minX = Double.POSITIVE_INFINITY
         var maxX = Double.NEGATIVE_INFINITY
@@ -166,7 +172,7 @@ private fun DrawScope.drawPebble(
         for (i in 0 until params.n) {
             val v = params.verts[i]
             val a = params.rot0 + (i.toDouble() / params.n.toDouble()) * PI * 2.0 + v.d * asym * 0.5
-            val rr = circ * (1.0 + (v.s - 1.0) * asym) * breathe
+            val rr = circ * scale * (1.0 + (v.s - 1.0) * asym) * breathe
             val px = cos(a) * rr * params.sx
             val py = sin(a) * rr / params.sx
             minX = min(minX, px); maxX = max(maxX, px)
@@ -181,7 +187,7 @@ private fun DrawScope.drawPebble(
             scratch.ptY[i] = ((scratch.rawY[i] + oy) * k).toFloat()
         }
 
-        val c = min(0.5, params.corner).toFloat()
+        val c = min(0.5, if (subBot) max(0.4, params.corner) else params.corner).toFloat()
         val bodyPath = scratch.bodyPath
         bodyPath.reset()
         for (i in 0 until params.n) {
@@ -200,7 +206,18 @@ private fun DrawScope.drawPebble(
 
         val bodyRotDeg = (params.tilt * 57.3 + sin(t * 0.6 + params.bob) * (if (busy) 3.0 else 1.5)).toFloat()
         rotate(degrees = bodyRotDeg, pivot = Offset(50f * k, 50f * k)) {
-            drawPath(bodyPath, color = color)
+            if (subBot) {
+                drawPath(bodyPath, color = color.copy(alpha = if (busy) 0.22f else 0.15f))
+                val stroke = Stroke(
+                    width = 8f * k,
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                    pathEffect = if (busy) null else PathEffect.dashPathEffect(floatArrayOf(17f * k, 11f * k), 0f),
+                )
+                drawPath(bodyPath, color = color.copy(alpha = if (busy) 1f else 0.88f), style = stroke)
+            } else {
+                drawPath(bodyPath, color = color)
+            }
         }
 
         val bp = ((t + params.blinkOff) % params.blinkEvery) / params.blinkEvery
@@ -234,20 +251,23 @@ private fun DrawScope.drawPebble(
             ly = pebbleLerp(targetY(idx), targetY(idx + 1), e)
         }
 
-        val ew = 5.0
-        val eh = 9.5 * max(0.12, blink * (fx?.eye ?: 1.0))
-        val gap = 19.0
-        val lean = (-params.side * 14.0).toFloat()
-        val ex = 50.0 + lx
-        val ey = 47.0 + bobY + ly
+        val lxEff = if (subBot) lx * 0.85 else lx
+        val lyEff = if (subBot) ly * 0.85 else ly
+        val ew = if (subBot) 4.4 else 5.0
+        val eh = (if (subBot) 7.6 else 9.5) * max(0.12, blink * (fx?.eye ?: 1.0))
+        val gap = if (subBot) 17.6 else 19.0
+        val lean = (-params.side * (if (subBot) 10.0 else 14.0)).toFloat()
+        val ex = 50.0 + lxEff
+        val ey = (if (subBot) 48.5 else 47.0) + bobY + lyEff
         val rx = min(ew, eh)
+        val resolvedEye = if (subBot) color.copy(alpha = if (busy) 1f else 0.90f) else eye
 
         for (eyeIdx in 0..1) {
             val cx = if (eyeIdx == 0) ex - gap / 2.0 else ex + gap / 2.0
             val pivot = Offset((cx * k).toFloat(), (ey * k).toFloat())
             rotate(degrees = lean, pivot = pivot) {
                 drawRoundRect(
-                    color = eye,
+                    color = resolvedEye,
                     topLeft = Offset(((cx - ew) * k).toFloat(), ((ey - eh) * k).toFloat()),
                     size = Size((ew * 2.0 * k).toFloat(), (eh * 2.0 * k).toFloat()),
                     cornerRadius = CornerRadius((rx * k).toFloat(), (rx * k).toFloat()),
@@ -280,6 +300,7 @@ fun BotAvatar(
     avatar: String? = null,
     color: String? = null,
     busy: Boolean = false,
+    subBot: Boolean = false,
     interactive: Boolean = false,
 ) {
     val p = LocalPalette.current
@@ -391,9 +412,10 @@ fun BotAvatar(
                 t = t,
                 busy = busy,
                 fx = fx,
+                subBot = subBot,
             )
         }
-        if (busy) {
+        if (busy && !subBot) {
             val dotSize = max(9f, (size.value * 0.24f)).dp
             val dotAlpha = if (isStarted && !reduceMotion) {
                 val inf = rememberInfiniteTransition(label = "busyDot")

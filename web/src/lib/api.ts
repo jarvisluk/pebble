@@ -7,9 +7,12 @@ import type {
   MentionCandidate,
   MessageMedia,
   NodeInfo,
+  Ripple,
+  RipplePost,
   SlashCommandItem,
   SpawnTaskRequest,
   TaskDiffResult,
+  TaskLandResult,
   TaskRollbackResult,
   UpdateStatus,
   WorkspaceFileContent,
@@ -271,10 +274,28 @@ export async function fetchTaskEvents(
   return data.events || [];
 }
 
-export async function sendToTask(taskId: string, message: string): Promise<BotTask> {
+export async function sendToTask(
+  taskId: string,
+  message: string,
+  mediaIds?: string[]
+): Promise<BotTask> {
+  const body: { message: string; mediaIds?: string[] } = { message };
+  if (mediaIds && mediaIds.length > 0) {
+    body.mediaIds = mediaIds;
+  }
   return api<BotTask>(`/api/tasks/${encodeURIComponent(taskId)}/send`, {
     method: 'POST',
-    body: { message },
+    body,
+  });
+}
+
+export async function updateTask(
+  taskId: string,
+  patch: { harness?: string; model?: string; permissionMode?: string }
+): Promise<BotTask> {
+  return api<BotTask>(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
+    body: patch,
   });
 }
 
@@ -293,6 +314,128 @@ export async function rollbackTask(taskId: string, removeWorktree = false): Prom
     method: 'POST',
     body: { removeWorktree },
   });
+}
+
+export async function landTask(taskId: string, removeWorktree = false): Promise<TaskLandResult> {
+  return api<TaskLandResult>(`/api/tasks/${encodeURIComponent(taskId)}/land`, {
+    method: 'POST',
+    body: { removeWorktree },
+  });
+}
+
+export async function fetchBotRipples(
+  botId: string,
+  opts: { status?: string; limit?: number } = {}
+): Promise<Ripple[]> {
+  const qs = new URLSearchParams();
+  if (opts.status) qs.set('status', opts.status);
+  if (opts.limit && opts.limit > 0) qs.set('limit', String(opts.limit));
+  const q = qs.toString();
+  const data = await api<{ ripples?: Ripple[] }>(
+    `/api/bots/${encodeURIComponent(botId)}/ripples${q ? `?${q}` : ''}`
+  );
+  return data.ripples || [];
+}
+
+export async function fetchRipple(rippleId: string): Promise<Ripple> {
+  return api<Ripple>(`/api/ripples/${encodeURIComponent(rippleId)}`);
+}
+
+export async function createRipple(
+  botId: string,
+  req: { title?: string; goal: string; maxTurns?: number }
+): Promise<Ripple> {
+  return api<Ripple>(`/api/bots/${encodeURIComponent(botId)}/ripples`, {
+    method: 'POST',
+    body: req,
+  });
+}
+
+export async function updateRipple(
+  rippleId: string,
+  patch: { title?: string; goal?: string; status?: string; summary?: string; cleanupWorktrees?: boolean }
+): Promise<Ripple> {
+  return api<Ripple>(`/api/ripples/${encodeURIComponent(rippleId)}`, {
+    method: 'PATCH',
+    body: patch,
+  });
+}
+
+export async function addRippleMembers(
+  rippleId: string,
+  req: {
+    alias: string;
+    role?: string;
+    brief: string;
+    harness?: string;
+    model?: string;
+    isolation?: string;
+    forkFrom?: string;
+  }
+): Promise<BotTask[]> {
+  const data = await api<{ members?: BotTask[] }>(
+    `/api/ripples/${encodeURIComponent(rippleId)}/members`,
+    { method: 'POST', body: req }
+  );
+  return data.members || [];
+}
+
+export async function fetchRipplePosts(
+  rippleId: string,
+  opts: { afterSeq?: number; limit?: number; member?: string } = {}
+): Promise<RipplePost[]> {
+  const qs = new URLSearchParams();
+  if (typeof opts.afterSeq === 'number' && opts.afterSeq > 0) qs.set('afterSeq', String(opts.afterSeq));
+  if (opts.limit && opts.limit > 0) qs.set('limit', String(opts.limit));
+  if (opts.member) qs.set('member', opts.member);
+  const q = qs.toString();
+  const data = await api<{ posts?: RipplePost[] }>(
+    `/api/ripples/${encodeURIComponent(rippleId)}/posts${q ? `?${q}` : ''}`
+  );
+  return data.posts || [];
+}
+
+export async function postRippleBoard(
+  rippleId: string,
+  req: { body: string; kind?: string; authorKind?: string; authorAlias?: string; mentions?: string[] }
+): Promise<RipplePost> {
+  return api<RipplePost>(`/api/ripples/${encodeURIComponent(rippleId)}/posts`, {
+    method: 'POST',
+    body: req,
+  });
+}
+
+export async function switchRippleMemberModel(
+  rippleId: string,
+  alias: string,
+  req: { harness?: string; model?: string; reason?: string; resume?: boolean }
+): Promise<BotTask> {
+  return api<BotTask>(
+    `/api/ripples/${encodeURIComponent(rippleId)}/members/${encodeURIComponent(alias)}/model`,
+    { method: 'POST', body: req }
+  );
+}
+
+export async function landRippleMember(
+  rippleId: string,
+  alias: string,
+  removeWorktree = false
+): Promise<TaskLandResult> {
+  return api<TaskLandResult>(
+    `/api/ripples/${encodeURIComponent(rippleId)}/members/${encodeURIComponent(alias)}/land`,
+    { method: 'POST', body: { removeWorktree } }
+  );
+}
+
+export async function retireRippleMember(
+  rippleId: string,
+  alias: string,
+  force = false
+): Promise<BotTask> {
+  return api<BotTask>(
+    `/api/ripples/${encodeURIComponent(rippleId)}/members/${encodeURIComponent(alias)}/retire`,
+    { method: 'POST', body: { force } }
+  );
 }
 
 export async function fetchCacheWindows(): Promise<CacheWindowsResponse> {

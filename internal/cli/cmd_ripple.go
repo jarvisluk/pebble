@@ -1,0 +1,327 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+
+	"bot-hub/internal/pebbleapi"
+)
+
+// --- ripple ---
+
+func runRippleCmd(ctx context.Context, args []string, cwd string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: pebble ripple <start|list|status|add|post|read|model|land|retire|close> [flags]")
+	}
+	action := args[0]
+	rest := args[1:]
+	var co connOpts
+
+	switch action {
+	case "start":
+		fs := newSubFlagSet("ripple start", stderr, &co)
+		botID := fs.String("bot", "", "target bot ID (defaults to current bot)")
+		title := fs.String("title", "", "optional Ripple title")
+		goal := fs.String("goal", "", "Ripple goal description")
+		goalFile := fs.String("goal-file", "", "path to file containing goal")
+		maxTurns := fs.Int("max-turns", 0, "optional max turns budget across members")
+		stallSec := fs.Int("stall-sec", 0, "optional idle watchdog threshold in seconds")
+		noStage := fs.Bool("no-stage", false, "do not submit a Stage jump card")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		gText, hasGoal, err := readTextInput(*goal, *goalFile, cwd, *goal != "", *goalFile != "", "goal")
+		if err != nil {
+			return err
+		}
+		if !hasGoal && fs.NArg() > 0 {
+			gText = strings.Join(fs.Args(), " ")
+			hasGoal = strings.TrimSpace(gText) != ""
+		}
+		if !hasGoal && strings.TrimSpace(*title) == "" {
+			return errors.New("--goal (or --title) is required")
+		}
+		openStage := !*noStage
+		c := resolveClient(co, cwd)
+		body, err := c.CreateRipple(ctx, pebbleapi.RippleCreateRequest{
+			BotID:           *botID,
+			Title:           *title,
+			Goal:            gText,
+			MaxTurns:        *maxTurns,
+			StallTimeoutSec: *stallSec,
+			OpenStage:       &openStage,
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, body)
+
+	case "list":
+		fs := newSubFlagSet("ripple list", stderr, &co)
+		botID := fs.String("bot", "", "target bot ID (defaults to current bot)")
+		status := fs.String("status", "", "optional status filter (active|paused|completed|cancelled)")
+		limit := fs.Int("limit", 0, "max ripples to return")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		body, err := c.ListRipples(ctx, pebbleapi.RippleListRequest{
+			BotID:  *botID,
+			Status: *status,
+			Limit:  *limit,
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, body)
+
+	case "status", "get":
+		fs := newSubFlagSet("ripple status", stderr, &co)
+		id := fs.String("id", "", "ripple ID (defaults to PEBBLE_RIPPLE_ID)")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if *id == "" && fs.NArg() > 0 {
+			*id = fs.Arg(0)
+		}
+		c := resolveClient(co, cwd)
+		body, err := c.GetRipple(ctx, *id)
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, body)
+
+	case "add":
+		fs := newSubFlagSet("ripple add", stderr, &co)
+		id := fs.String("id", "", "ripple ID (defaults to PEBBLE_RIPPLE_ID)")
+		alias := fs.String("alias", "", "member alias (lowercase, e.g. parser, verifier)")
+		role := fs.String("role", "", "member role (worker|verifier|reviewer)")
+		brief := fs.String("brief", "", "public assignment brief")
+		briefFile := fs.String("brief-file", "", "path to file containing brief")
+		count := fs.Int("count", 1, "spawn N homogeneous copies (<alias>-1..<alias>-N)")
+		var slices multiStringFlag
+		fs.Var(&slices, "slice", "per-member slice task (repeatable; spawns <alias>-1..<alias>-K)")
+		harnessName := fs.String("harness", "", "optional harness override")
+		model := fs.String("model", "", "optional model override")
+		isolation := fs.String("isolation", "", "workspace isolation (current|worktree|temp_dir)")
+		noDirty := fs.Bool("no-dirty", false, "do not copy uncommitted main workspace changes into worktree")
+		workdir := fs.String("workdir", "", "optional working directory")
+		device := fs.String("device", "", "optional target device ID (default local)")
+		workspaceID := fs.String("workspace-id", "", "optional remote workspace ID")
+		permMode := fs.String("permission-mode", "", "optional permission mode (auto|ask|plan)")
+		forkFrom := fs.String("fork-from", "", "optional source member alias or 'coordinator' to fork context from")
+		timeout := fs.Int("timeout", 0, "optional per-turn timeout in seconds")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		bText, hasBrief, err := readTextInput(*brief, *briefFile, cwd, *brief != "", *briefFile != "", "brief")
+		if err != nil {
+			return err
+		}
+		if !hasBrief && fs.NArg() > 0 {
+			bText = strings.Join(fs.Args(), " ")
+		}
+		if strings.TrimSpace(*alias) == "" {
+			return errors.New("--alias is required")
+		}
+		var includeDirty *bool
+		if *noDirty {
+			v := false
+			includeDirty = &v
+		}
+		c := resolveClient(co, cwd)
+		body, err := c.AddRippleMembers(ctx, pebbleapi.RippleAddMembersRequest{
+			RippleID:       *id,
+			Alias:          *alias,
+			Role:           *role,
+			Brief:          bText,
+			Count:          *count,
+			Tasks:          slices,
+			Harness:        *harnessName,
+			Model:          *model,
+			Isolation:      *isolation,
+			IncludeDirty:   includeDirty,
+			Workdir:        *workdir,
+			DeviceID:       *device,
+			WorkspaceID:    *workspaceID,
+			PermissionMode: *permMode,
+			ForkFrom:       *forkFrom,
+			TimeoutSec:     *timeout,
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, body)
+
+	case "post":
+		fs := newSubFlagSet("ripple post", stderr, &co)
+		id := fs.String("id", "", "ripple ID (defaults to PEBBLE_RIPPLE_ID)")
+		bodyText := fs.String("body", "", "board post markdown body")
+		bodyFile := fs.String("body-file", "", "path to file containing body")
+		kind := fs.String("kind", "", "post kind (brief|update|question|review|decision)")
+		authorKind := fs.String("author-kind", "", "optional author kind override")
+		authorAlias := fs.String("author-alias", "", "optional author alias override")
+		var mentions multiStringFlag
+		fs.Var(&mentions, "mention", "explicit mention alias (repeatable)")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		txt, hasTxt, err := readTextInput(*bodyText, *bodyFile, cwd, *bodyText != "", *bodyFile != "", "body")
+		if err != nil {
+			return err
+		}
+		if !hasTxt && fs.NArg() > 0 {
+			txt = strings.Join(fs.Args(), " ")
+		}
+		if strings.TrimSpace(txt) == "" {
+			return errors.New("--body is required")
+		}
+		c := resolveClient(co, cwd)
+		resp, err := c.PostRippleBoard(ctx, pebbleapi.RipplePostRequest{
+			RippleID:    *id,
+			AuthorKind:  *authorKind,
+			AuthorAlias: *authorAlias,
+			Kind:        *kind,
+			Body:        txt,
+			Mentions:    mentions,
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, resp)
+
+	case "read":
+		fs := newSubFlagSet("ripple read", stderr, &co)
+		id := fs.String("id", "", "ripple ID (defaults to PEBBLE_RIPPLE_ID)")
+		afterSeq := fs.Int64("after-seq", 0, "return posts with seq > after-seq")
+		limit := fs.Int("limit", 0, "max posts to return")
+		member := fs.String("member", "", "filter posts by author or @mention alias")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if *id == "" && fs.NArg() > 0 {
+			*id = fs.Arg(0)
+		}
+		c := resolveClient(co, cwd)
+		resp, err := c.ReadRipple(ctx, pebbleapi.RippleReadRequest{
+			RippleID: *id,
+			AfterSeq: *afterSeq,
+			Limit:    *limit,
+			Member:   *member,
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, resp)
+
+	case "model":
+		fs := newSubFlagSet("ripple model", stderr, &co)
+		id := fs.String("id", "", "ripple ID (defaults to PEBBLE_RIPPLE_ID)")
+		alias := fs.String("alias", "", "target member alias")
+		harnessName := fs.String("harness", "", "optional new harness")
+		model := fs.String("model", "", "optional new model")
+		reason := fs.String("reason", "", "reason for switching model")
+		noResume := fs.Bool("no-resume", false, "do not immediately wake a paused member after switching")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if *alias == "" && fs.NArg() > 0 {
+			*alias = fs.Arg(0)
+		}
+		var resume *bool
+		if *noResume {
+			v := false
+			resume = &v
+		}
+		c := resolveClient(co, cwd)
+		resp, err := c.SwitchRippleMemberModel(ctx, pebbleapi.RippleModelSwitchRequest{
+			RippleID: *id,
+			Alias:    *alias,
+			Harness:  *harnessName,
+			Model:    *model,
+			Reason:   *reason,
+			Resume:   resume,
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, resp)
+
+	case "land":
+		fs := newSubFlagSet("ripple land", stderr, &co)
+		id := fs.String("id", "", "ripple ID (defaults to PEBBLE_RIPPLE_ID)")
+		alias := fs.String("alias", "", "member alias whose worktree to land")
+		removeWorktree := fs.Bool("remove-worktree", false, "remove the member's worktree after landing")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if *alias == "" && fs.NArg() > 0 {
+			*alias = fs.Arg(0)
+		}
+		c := resolveClient(co, cwd)
+		resp, err := c.LandRippleMember(ctx, *id, *alias, *removeWorktree)
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, resp)
+
+	case "retire":
+		fs := newSubFlagSet("ripple retire", stderr, &co)
+		id := fs.String("id", "", "ripple ID (defaults to PEBBLE_RIPPLE_ID)")
+		alias := fs.String("alias", "", "member alias to retire")
+		force := fs.Bool("force", false, "retire even if unlanded worktree edits exist")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if *alias == "" && fs.NArg() > 0 {
+			*alias = fs.Arg(0)
+		}
+		c := resolveClient(co, cwd)
+		resp, err := c.RetireRippleMember(ctx, *id, *alias, *force)
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, resp)
+
+	case "close", "pause", "resume":
+		fs := newSubFlagSet("ripple "+action, stderr, &co)
+		id := fs.String("id", "", "ripple ID (defaults to PEBBLE_RIPPLE_ID)")
+		status := fs.String("status", "", "target status (completed|cancelled|paused|active)")
+		summary := fs.String("summary", "", "closing summary posted to board")
+		cleanup := fs.Bool("cleanup-worktrees", false, "remove remaining isolated worktrees on close")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if *id == "" && fs.NArg() > 0 {
+			*id = fs.Arg(0)
+		}
+		targetStatus := strings.TrimSpace(*status)
+		if targetStatus == "" {
+			switch action {
+			case "pause":
+				targetStatus = "paused"
+			case "resume":
+				targetStatus = "active"
+			default:
+				targetStatus = "completed"
+			}
+		}
+		c := resolveClient(co, cwd)
+		resp, err := c.UpdateRipple(ctx, pebbleapi.RippleUpdateRequest{
+			RippleID:         *id,
+			Status:           &targetStatus,
+			Summary:          *summary,
+			CleanupWorktrees: *cleanup,
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, resp)
+
+	default:
+		return fmt.Errorf("unknown ripple action %q (expected start|list|status|add|post|read|model|land|retire|close|pause|resume)", action)
+	}
+}

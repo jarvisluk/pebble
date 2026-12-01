@@ -790,6 +790,8 @@ export type BotTaskKind = 'worker' | 'routine' | 'desktop';
 export type BotTaskStatus =
   | 'queued'
   | 'running'
+  | 'waiting'
+  | 'paused_quota'
   | 'waiting_approval'
   | 'waiting_question'
   | 'waiting_takeover'
@@ -813,8 +815,16 @@ export interface BotTask {
   workspaceId?: string;
   isolation?: 'current' | 'worktree' | 'temp_dir' | string;
   branch?: string;
+  worktreeBranch?: string;
   worktreePath?: string;
   checkpointRef?: string;
+  baseRef?: string;
+  rippleId?: string;
+  alias?: string;
+  role?: 'worker' | 'verifier' | 'reviewer' | string;
+  groupName?: string;
+  lastReadSeq?: number;
+  forkedFrom?: string;
   delivery: BotTaskDelivery | string;
   dependsOn?: string[];
   parentTaskId?: string;
@@ -876,6 +886,59 @@ export interface TaskDiffFile {
   deletions?: number;
 }
 
+export interface TaskLandResult {
+  taskId: string;
+  landed: boolean;
+  clean?: boolean;
+  branch?: string;
+  appliedFiles?: string[];
+  conflicts?: string[];
+  removedWorktree?: boolean;
+  error?: string;
+}
+
+export type RippleStatus = 'active' | 'paused' | 'completed' | 'cancelled';
+export type RipplePostKind = 'brief' | 'update' | 'question' | 'review' | 'decision' | 'system';
+export type RippleAuthorKind = 'coordinator' | 'worker' | 'user' | 'system';
+
+export interface RipplePost {
+  seq: number;
+  rippleId: string;
+  botId: string;
+  authorKind: RippleAuthorKind | string;
+  authorId?: string;
+  authorAlias: string;
+  mentions?: string[];
+  kind: RipplePostKind | string;
+  body: string;
+  attachments?: Record<string, unknown>;
+  hop?: number;
+  createdAt: string;
+}
+
+export interface Ripple {
+  id: string;
+  botId: string;
+  title: string;
+  goal: string;
+  status: RippleStatus | string;
+  coordinatorReadSeq?: number;
+  maxTurns: number;
+  totalTurns: number;
+  totalCostUsd: number;
+  stallTimeoutSec?: number;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  postCount?: number;
+  activeCount?: number;
+  waitingCount?: number;
+  pausedCount?: number;
+  retiredCount?: number;
+  latestPost?: RipplePost;
+  members?: BotTask[];
+}
+
 export interface TaskDiffResult {
   taskId: string;
   branch?: string;
@@ -931,6 +994,7 @@ export type StageKind =
   | 'desktop'
   | 'desktop_grid'
   | 'task'
+  | 'ripple'
   | 'browser'
   | 'artifact'
   | 'mcp-app'
@@ -1053,6 +1117,7 @@ export interface StageRef {
   resourceUri?: string;
   target?: string;
   taskId?: string;
+  rippleId?: string;
   closable?: boolean;
   payload?: Record<string, unknown>;
   createdAt?: string;
@@ -1069,6 +1134,7 @@ export interface StageTab {
   resourceUri?: string;
   target?: string;
   taskId?: string;
+  rippleId?: string;
   closable?: boolean;
 }
 
@@ -1083,6 +1149,7 @@ export interface StageOpenEvent {
   resourceUri?: string;
   target?: string;
   taskId?: string;
+  rippleId?: string;
   closable?: boolean;
   autoOpen?: boolean;
   createdAt?: string;

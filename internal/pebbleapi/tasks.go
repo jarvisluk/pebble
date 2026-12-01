@@ -259,3 +259,16 @@ func (c *Client) TaskRollback(ctx context.Context, taskID string, removeWorktree
 		"removeWorktree": removeWorktree,
 	})
 }
+
+func (c *Client) TaskLand(ctx context.Context, taskID string, removeWorktree bool) ([]byte, error) {
+	if err := c.Check(CapTaskMutate, "task land"); err != nil {
+		return nil, err
+	}
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return nil, errors.New("taskId is required")
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(tid)+"/land", map[string]any{
+		"removeWorktree": removeWorktree,
+	})
+}

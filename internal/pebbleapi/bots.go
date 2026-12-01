@@ -42,6 +42,7 @@ type StageOpenRequest struct {
 	Kind     string
 	Path     string
 	TaskID   string
+	RippleID string
 	Title    string
 	Subtitle string
 	URL      string
@@ -160,6 +161,7 @@ func (c *Client) OpenStage(ctx context.Context, req StageOpenRequest) ([]byte, e
 		"kind":     kind,
 		"path":     strings.TrimSpace(req.Path),
 		"taskId":   strings.TrimSpace(req.TaskID),
+		"rippleId": strings.TrimSpace(req.RippleID),
 		"title":    strings.TrimSpace(req.Title),
 		"subtitle": strings.TrimSpace(req.Subtitle),
 		"url":      strings.TrimSpace(req.URL),

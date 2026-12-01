@@ -59,7 +59,7 @@ func Main(args []string) {
 		return
 	}
 	switch sub {
-	case "bot", "stage", "settings", "session", "cache", "routine", "task", "memory", "node", "desktop", "update":
+	case "bot", "stage", "settings", "session", "cache", "routine", "task", "ripple", "memory", "node", "desktop", "update":
 		cwd, _ := os.Getwd()
 		os.Exit(runCommand(context.Background(), args, cwd, os.Stdout, os.Stderr))
 	}
@@ -131,7 +131,8 @@ func usageText() string {
   pebble session  <list|recall|rotate|search> [flags]            Inspect, recall, rotate, or search bot sessions
   pebble cache    <list|probe|cancel|delete> [flags]             Inspect or manually probe prompt cache TTL windows
   pebble routine  <list|upsert|delete|run> [flags]               Manage and trigger scheduled routines
-  pebble task     <list|get|spawn|read|send|cancel|approve|diff|rollback> [flags] Manage durable background bot tasks
+  pebble task     <list|get|spawn|read|send|cancel|approve|diff|rollback|land> [flags] Manage durable background bot tasks
+  pebble ripple   <start|list|status|add|post|read|model|land|retire|close> [flags] Coordinate parallel named sub-sessions over a shared board
   pebble memory   <search|list|get|save|forget|status|dream|reindex|import-magpie|embed> [flags] Manage native Pebble memories
   pebble node     <list|exec|file> [flags]                       List or invoke remote computer nodes
   pebble desktop  <task|takeover|setup|power|targets|focus> [flags] Delegate desktop GUI tasks, inspect viewer focus/targets, setup, or power

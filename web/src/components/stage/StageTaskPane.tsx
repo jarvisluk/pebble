@@ -1,13 +1,19 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   BotStatus,
   BotTask,
   BotTaskEvent,
   ConfirmOptions,
+  HarnessInfo,
+  MessageMedia,
   NodeInfo,
   PendingApproval,
+  PendingAttachment,
   PendingQuestion,
+  PermissionMode,
   ResolvedLang,
+  Ripple,
+  SettingsData,
   TakeoverRequest,
   TaskDiffResult,
 } from '../../types';
@@ -16,21 +22,47 @@ import {
   fetchTask,
   fetchTaskDiff,
   fetchTaskEvents,
+  landTask,
   rollbackTask,
   sendToTask,
+  updateTask,
+  uploadBotAttachment,
 } from '../../lib/api';
-import { normalizePermissionMode } from '../../lib/composerModel';
-import { translate } from '../../lib/i18n';
-import { renderMarkdownHtml } from '../../lib/markdown';
-import { botColor, contrastText, formatClockTime, formatDurationMs } from '../../lib/theme';
 import {
+  clampPermissionMode,
+  normalizePermissionMode,
+  resolveHarnessPermissionModes,
+} from '../../lib/composerModel';
+import { translate } from '../../lib/i18n';
+import { insertImageTokens, removeImageTokenFromDraft } from '../../lib/inlineImages';
+import { renderMarkdownHtml } from '../../lib/markdown';
+import {
+  botColor,
+  contrastText,
+  formatClockTime,
+  formatDurationMs,
+  formatStamp,
+} from '../../lib/theme';
+import {
+  isSubBotRunning,
   isTaskActive,
   resolveRemoteDeviceName,
-  taskDisplayTitle,
+  subBotAvatarSeed,
+  subBotLabel,
   taskElapsedMs,
   taskStatusTone,
 } from '../../lib/tasks';
 import { ApprovalCard } from '../ApprovalCard';
+import { BotAvatar } from '../BotAvatar';
+import { ChatComposer } from '../chat/ChatComposer';
+import type { BotRuntimePatch } from '../chat/ChatSettingsPopover';
+import {
+  isImageMedia,
+  MessageAttachments,
+  UserImageThumbs,
+  UserMessageText,
+} from '../chat/MessageAttachments';
+import { useChatAutocomplete } from '../chat/useChatAutocomplete';
 import { QuestionCard } from '../QuestionCard';
 
 interface StageTaskPaneProps {
@@ -38,6 +70,10 @@ interface StageTaskPaneProps {
   task: BotTask | null;
   bots: BotStatus[];
   nodes: NodeInfo[];
+  settings?: SettingsData | null;
+  harnesses?: HarnessInfo[];
+  models?: Record<string, string[]>;
+  modelNames?: Record<string, Record<string, string>>;
   liveTool?: string;
   liveChunk?: string;
   taskRefreshSeq: number;
@@ -48,6 +84,9 @@ interface StageTaskPaneProps {
   onToast: (msg: string) => void;
   onConfirm: (opts: ConfirmOptions) => void;
   onTaskUpdated: (task: BotTask) => void;
+  onRippleUpdated?: (ripple: Ripple) => void;
+  onOpenRipple?: (rippleId: string) => void;
+  onLoadModels?: (harness: string, force?: boolean) => Promise<string[]>;
   onReplyApproval: (
     id: string,
     decision: 'allow_once' | 'allow_always' | 'reject',
@@ -59,11 +98,67 @@ interface StageTaskPaneProps {
   onOpenDesktopTarget: (target: string) => void;
 }
 
+interface StepEntry {
+  seq: number;
+  eventType: string;
+  toolName?: string;
+  text: string;
+  time: string;
+  isError: boolean;
+}
+
+type ChatStreamItem =
+  | {
+      kind: 'user';
+      id: string;
+      text: string;
+      media?: MessageMedia[];
+      time: string;
+      createdAt: string;
+      delegated?: boolean;
+    }
+  | {
+      kind: 'assistant';
+      id: string;
+      text: string;
+      media?: MessageMedia[];
+      time: string;
+      createdAt: string;
+    }
+  | { kind: 'steps'; id: string; tools: string[]; entries: StepEntry[]; createdAt: string }
+  | { kind: 'error'; id: string; text: string; time: string; createdAt: string };
+
+function parseEventMedia(raw: unknown): MessageMedia[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: MessageMedia[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const m = item as Record<string, unknown>;
+    const id = typeof m.id === 'string' ? m.id : '';
+    const url = typeof m.url === 'string' ? m.url : '';
+    if (!id && !url) continue;
+    out.push({
+      id: id || url,
+      kind: m.kind === 'image' ? 'image' : 'file',
+      url: url || `/api/media/${encodeURIComponent(id)}`,
+      mimeType: typeof m.mimeType === 'string' ? m.mimeType : undefined,
+      name: typeof m.name === 'string' ? m.name : undefined,
+      size: typeof m.size === 'number' ? m.size : undefined,
+      alt: typeof m.alt === 'string' ? m.alt : undefined,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   taskId,
   task,
   bots,
   nodes,
+  settings,
+  harnesses,
+  models = {},
+  modelNames = {},
   liveTool,
   liveChunk = '',
   taskRefreshSeq,
@@ -74,6 +169,8 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   onToast,
   onConfirm,
   onTaskUpdated,
+  onOpenRipple,
+  onLoadModels,
   onReplyApproval,
   onReplyQuestion,
   onResolveTakeover,
@@ -84,24 +181,131 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   const [events, setEvents] = useState<BotTaskEvent[]>([]);
   const [loadingEvents, setLoadingEvents] = useState(false);
   const [liveTail, setLiveTail] = useState('');
-  const [followUp, setFollowUp] = useState('');
+  const [draft, setDraft] = useState('');
+  const [cursorPos, setCursorPos] = useState(0);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [dragging, setDragging] = useState(false);
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [modeBusy, setModeBusy] = useState(false);
   const [diff, setDiff] = useState<TaskDiffResult | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffErr, setDiffErr] = useState('');
   const [rollingBack, setRollingBack] = useState(false);
+  const [landing, setLanding] = useState(false);
   const [patchOpen, setPatchOpen] = useState(false);
   const [err, setErr] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const [previewImg, setPreviewImg] = useState<MessageMedia | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [openSettingsTrigger, setOpenSettingsTrigger] = useState(0);
 
   const lastSeqRef = useRef(0);
   const prevGlobalChunkLenRef = useRef(0);
   const diffSeqRef = useRef(0);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const chatColRef = useRef<HTMLDivElement | null>(null);
+  const composerWrapRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const onTaskUpdatedRef = useRef(onTaskUpdated);
+  onTaskUpdatedRef.current = onTaskUpdated;
+
+  const {
+    acRef,
+    acContext,
+    filteredCommands,
+    mentionItems,
+    acOpen,
+    acIndex,
+    setAcIndex,
+    setAcDismissed,
+    applySlashCommand,
+    applyMention,
+  } = useChatAutocomplete({
+    botId: task?.botId,
+    draft,
+    cursorPos,
+    inputRef,
+    setDraft,
+    setCursorPos,
+  });
+
+  const acListLen = acContext?.kind === 'slash' ? filteredCommands.length : mentionItems.length;
 
   const active = Boolean(task && isTaskActive(task.status));
+  const running = Boolean(task && isSubBotRunning(task.status));
   const hasWorktreeInfo = Boolean(
     task && (task.isolation === 'worktree' || task.checkpointRef || task.worktreePath)
+  );
+  const canLand = Boolean(
+    task &&
+      (task.status === 'waiting' ||
+        task.status === 'completed' ||
+        task.status === 'paused_quota') &&
+      (task.isolation === 'worktree' || Boolean(task.worktreePath))
+  );
+
+  const avatarSeed = task ? subBotAvatarSeed(task) : taskId;
+  const parentBotId = task?.botId || '';
+  const parentBot = useMemo(
+    () => (parentBotId ? bots.find((b) => b.id === parentBotId) : undefined),
+    [bots, parentBotId]
+  );
+  const accentColor = parentBotId
+    ? botColor(parentBotId, bots)
+    : task
+      ? botColor(avatarSeed, bots)
+      : undefined;
+  const botAccentStyle: React.CSSProperties | undefined = accentColor
+    ? ({
+        '--bot-accent': accentColor,
+        '--bot-accent-text': contrastText(accentColor),
+      } as React.CSSProperties)
+    : undefined;
+
+  const displayName = task ? subBotLabel(task) : taskId;
+  const effectiveHarnesses = harnesses ?? settings?.harnesses;
+
+  const virtualBot = useMemo<BotStatus | undefined>(() => {
+    if (!task) return undefined;
+    const harnessId = task.harness || parentBot?.harness || settings?.defaultHarness || '';
+    const explicitModel = (task.model || '').trim();
+    const inheritedModel = explicitModel || parentBot?.model || '';
+    const perm =
+      normalizePermissionMode(task.permissionMode) || parentBot?.permissionMode || 'auto';
+    return {
+      ...(parentBot ?? {
+        id: task.botId,
+        name: displayName,
+        description: '',
+        workspace: task.workdir || '',
+        harness: harnessId,
+        model: inheritedModel,
+        busy: running,
+        sessionId: task.runtimeSessionId || '',
+      }),
+      id: task.id,
+      name: displayName,
+      harness: harnessId,
+      model: inheritedModel,
+      modelInherited: !explicitModel,
+      permissionMode: perm,
+      busy: running,
+    };
+  }, [task, parentBot, settings?.defaultHarness, displayName, running]);
+
+  const availableModes = useMemo<PermissionMode[]>(
+    () => resolveHarnessPermissionModes(virtualBot?.harness, effectiveHarnesses),
+    [effectiveHarnesses, virtualBot?.harness]
+  );
+  const currentMode: PermissionMode = clampPermissionMode(
+    virtualBot?.permissionMode,
+    availableModes
   );
 
   useEffect(() => {
@@ -110,6 +314,77 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [active]);
+
+  useEffect(() => {
+    if (!previewImg) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setPreviewImg(null);
+      }
+    };
+    document.addEventListener('keydown', onEsc, true);
+    return () => document.removeEventListener('keydown', onEsc, true);
+  }, [previewImg]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (!target.closest('.ac-pop, .subchat-shell textarea')) {
+        setAcDismissed(true);
+      }
+      const copyBtn = target.closest<HTMLElement>('[data-copy]');
+      if (copyBtn && copyBtn.closest('.subchat-inner')) {
+        const code =
+          copyBtn.closest('.code')?.querySelector('code')?.textContent ||
+          copyBtn.dataset.copy ||
+          '';
+        navigator.clipboard?.writeText(code).then(() => {
+          copyBtn.textContent = t('copied');
+          setTimeout(() => {
+            copyBtn.textContent = t('copy');
+          }, 1200);
+        });
+      }
+    };
+    document.addEventListener('click', onDocClick);
+    return () => document.removeEventListener('click', onDocClick);
+  }, [lang, setAcDismissed]);
+
+  useLayoutEffect(() => {
+    const ta = inputRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    if (draft) {
+      ta.style.height = `${Math.min(ta.scrollHeight, 200)}px`;
+    }
+  }, [draft]);
+
+  useLayoutEffect(() => {
+    const el = composerWrapRef.current;
+    const col = chatColRef.current;
+    if (!col) return;
+    if (!el) {
+      col.style.setProperty('--composer-h', '20px');
+      return;
+    }
+    let prevH = 0;
+    const sync = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      const sc = scrollRef.current;
+      const nearBottom = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160 : false;
+      col.style.setProperty('--composer-h', `${h}px`);
+      if (h > prevH && nearBottom && sc) {
+        sc.scrollTop = sc.scrollHeight;
+      }
+      prevH = h;
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [task?.status]);
 
   const loadDiff = useCallback(async () => {
     if (!taskId) return;
@@ -131,10 +406,21 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   useEffect(() => {
     diffSeqRef.current += 1;
     setDiffLoading(false);
+    setInspectorOpen(false);
+    setExpandedSteps({});
+    setPreviewImg(null);
+    setDraft('');
+    setCursorPos(0);
+    setAcDismissed(false);
+    setAttachments((prev) => {
+      prev.forEach((a) => {
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      });
+      return [];
+    });
     if (!taskId) {
       setEvents([]);
       setLiveTail('');
-      setFollowUp('');
       setDiff(null);
       setDiffErr('');
       setPatchOpen(false);
@@ -148,7 +434,6 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
     lastSeqRef.current = 0;
     prevGlobalChunkLenRef.current = liveChunk.length;
     setEvents([]);
-    setFollowUp('');
     setLiveTail('');
     setDiff(null);
     setDiffErr('');
@@ -158,7 +443,7 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
 
     Promise.all([
       fetchTask(taskId).then((fresh) => {
-        if (!cancelled) onTaskUpdated(fresh);
+        if (!cancelled) onTaskUpdatedRef.current(fresh);
         return fresh;
       }),
       fetchTaskEvents(taskId, { limit: 500 }).then((evs) => {
@@ -190,7 +475,7 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
       cancelled = true;
       diffSeqRef.current += 1;
     };
-  }, [taskId]);
+  }, [taskId, loadDiff, setAcDismissed]);
 
   useEffect(() => {
     if (!taskId || taskRefreshSeq <= 0) return;
@@ -228,10 +513,10 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
   }, [taskId, taskRefreshSeq]);
 
   useEffect(() => {
-    if (hasWorktreeInfo && !active) {
+    if (hasWorktreeInfo && !running) {
       void loadDiff();
     }
-  }, [hasWorktreeInfo, active, task?.status, loadDiff]);
+  }, [hasWorktreeInfo, running, task?.status, loadDiff]);
 
   useEffect(() => {
     if (!taskId) return;
@@ -245,95 +530,374 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
     }
   }, [taskId, liveChunk]);
 
-  const botAccentStyle: React.CSSProperties | undefined = task
-    ? ({
-        '--bot-accent': botColor(task.botId, bots),
-        '--bot-accent-text': contrastText(botColor(task.botId, bots)),
-      } as React.CSSProperties)
-    : undefined;
-
-  const persistedTurnChunks = useMemo(() => {
-    let lastAssistantIdx = -1;
-    for (let i = events.length - 1; i >= 0; i--) {
-      const ev = events[i];
-      if (
-        ev.eventType === 'message' &&
-        typeof ev.payload === 'object' &&
-        ev.payload !== null &&
-        (ev.payload as Record<string, unknown>).role === 'assistant'
-      ) {
-        lastAssistantIdx = i;
-        break;
-      }
-    }
-    let text = '';
-    for (let i = lastAssistantIdx + 1; i < events.length; i++) {
-      const ev = events[i];
-      if (ev.eventType === 'chunk' && typeof ev.payload === 'object' && ev.payload !== null) {
-        const c = (ev.payload as Record<string, unknown>).chunk;
-        if (typeof c === 'string') text += c;
-      }
-    }
-    return text;
-  }, [events]);
-
-  const outputText = useMemo(() => {
-    if (!task) return '';
-    if (active) {
-      return (persistedTurnChunks + liveTail).trim() || task.output || '';
-    }
-    return task.output || persistedTurnChunks || '';
-  }, [task, active, persistedTurnChunks, liveTail]);
-
-  const timelineEvents = useMemo(
-    () => events.filter((ev) => ev.eventType !== 'chunk'),
-    [events]
-  );
-
   const matchingApproval = useMemo(
-    () => (task ? approvals.find((a) => a.taskId === task.id) : undefined),
-    [approvals, task]
+    () => (taskId ? approvals.find((a) => a.taskId === taskId) || null : null),
+    [approvals, taskId]
   );
-
   const matchingQuestion = useMemo(
-    () => (task ? questions.find((q) => q.taskId === task.id) : undefined),
-    [questions, task]
+    () => (taskId ? questions.find((q) => q.taskId === taskId) || null : null),
+    [questions, taskId]
+  );
+  const matchingTakeover = useMemo(() => {
+    if (!taskId) return null;
+    const exact = takeovers.find((item) => item.taskId === taskId);
+    if (exact) return exact;
+    if (task && task.status === 'waiting_takeover') {
+      return takeovers.find((item) => item.botId === task.botId) || null;
+    }
+    return null;
+  }, [takeovers, taskId, task]);
+
+  const formatStepText = useCallback(
+    (ev: BotTaskEvent): { text: string; toolName?: string } => {
+      const p = (ev.payload && typeof ev.payload === 'object' ? ev.payload : {}) as Record<
+        string,
+        unknown
+      >;
+      switch (ev.eventType) {
+        case 'status': {
+          const st = String(p.status || '');
+          const key = `taskStatus_${st}`;
+          const lbl = translate(lang, key) === key ? st : t(key);
+          return { text: t('taskEventStatus', { status: lbl || st }) };
+        }
+        case 'tool_use': {
+          const toolName = String(p.tool || 'tool');
+          return { text: t('taskEventToolUse', { tool: toolName }), toolName };
+        }
+        case 'approval':
+          return { text: t('taskEventApproval', { tool: String(p.tool || p.title || '') }) };
+        case 'question':
+          return { text: t('taskEventQuestion', { title: String(p.title || t('questionTitle')) }) };
+        case 'takeover':
+          return { text: t('taskEventTakeover', { state: String(p.state || 'requested') }) };
+        case 'error':
+          return { text: t('taskEventError', { error: String(p.error || '') }) };
+        default:
+          return { text: ev.eventType };
+      }
+    },
+    [lang]
   );
 
-  const matchingTakeover = useMemo(
-    () =>
-      task
-        ? takeovers.find(
-            (to) =>
-              to.taskId === task.id ||
-              (task.kind === 'desktop' &&
-                to.botId === task.botId &&
-                (!task.deviceId || to.target === task.deviceId))
-          )
-        : undefined,
-    [takeovers, task]
-  );
+  const chatItems = useMemo<ChatStreamItem[]>(() => {
+    if (!task) return [];
+    const items: ChatStreamItem[] = [];
+    let pendingSteps: StepEntry[] = [];
+    let pendingStepsCreatedAt = '';
+    let hasAssistantMessage = false;
+
+    const flushSteps = () => {
+      if (pendingSteps.length === 0) return;
+      const tools = pendingSteps
+        .map((e) => e.toolName || '')
+        .filter((x): x is string => Boolean(x));
+      items.push({
+        kind: 'steps',
+        id: `steps-${pendingSteps[0].seq}-${pendingSteps[pendingSteps.length - 1].seq}`,
+        tools,
+        entries: pendingSteps,
+        createdAt: pendingStepsCreatedAt,
+      });
+      pendingSteps = [];
+      pendingStepsCreatedAt = '';
+    };
+
+    const firstMsgEv = events.find((ev) => ev.eventType === 'message');
+    const firstMsgPayload = (
+      firstMsgEv && typeof firstMsgEv.payload === 'object' && firstMsgEv.payload !== null
+        ? firstMsgEv.payload
+        : {}
+    ) as Record<string, unknown>;
+    const firstIsPromptDuplicate =
+      firstMsgEv &&
+      String(firstMsgPayload.role || '') === 'user' &&
+      String(firstMsgPayload.text || '').trim() === (task.prompt || '').trim();
+
+    if ((task.prompt || '').trim() && !firstIsPromptDuplicate) {
+      items.push({
+        kind: 'user',
+        id: `prompt-${task.id}`,
+        text: task.prompt.trim(),
+        time: formatClockTime(task.createdAt),
+        createdAt: task.createdAt || '',
+        delegated: true,
+      });
+    }
+
+    for (const ev of events) {
+      if (ev.eventType === 'chunk') continue;
+      const p = (ev.payload && typeof ev.payload === 'object' ? ev.payload : {}) as Record<
+        string,
+        unknown
+      >;
+      if (ev.eventType === 'message') {
+        flushSteps();
+        const role = String(p.role || 'assistant');
+        const txt = String(p.text || '').trim();
+        const media = parseEventMedia(p.media);
+        if (!txt && (!media || media.length === 0)) continue;
+        if (role === 'user') {
+          items.push({
+            kind: 'user',
+            id: `msg-${ev.seq}`,
+            text: txt,
+            media,
+            time: formatClockTime(ev.createdAt),
+            createdAt: ev.createdAt || '',
+          });
+        } else {
+          hasAssistantMessage = true;
+          items.push({
+            kind: 'assistant',
+            id: `msg-${ev.seq}`,
+            text: txt,
+            media,
+            time: formatClockTime(ev.createdAt),
+            createdAt: ev.createdAt || '',
+          });
+        }
+        continue;
+      }
+      if (ev.eventType === 'error') {
+        flushSteps();
+        items.push({
+          kind: 'error',
+          id: `err-${ev.seq}`,
+          text: String(p.error || t('opFailed')),
+          time: formatClockTime(ev.createdAt),
+          createdAt: ev.createdAt || '',
+        });
+        continue;
+      }
+      const { text, toolName } = formatStepText(ev);
+      if (!pendingStepsCreatedAt) {
+        pendingStepsCreatedAt = ev.createdAt || '';
+      }
+      pendingSteps.push({
+        seq: ev.seq,
+        eventType: ev.eventType,
+        toolName,
+        text,
+        time: formatClockTime(ev.createdAt),
+        isError: false,
+      });
+    }
+
+    flushSteps();
+
+    if (!hasAssistantMessage && (task.output || '').trim()) {
+      const ts = task.finishedAt || task.startedAt || task.createdAt || '';
+      items.push({
+        kind: 'assistant',
+        id: `out-${task.id}`,
+        text: task.output!.trim(),
+        time: formatClockTime(ts),
+        createdAt: ts,
+      });
+    }
+
+    return items;
+  }, [task, events, formatStepText]);
+
+  useEffect(() => {
+    const sc = scrollRef.current;
+    if (!sc) return;
+    const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;
+    if (nearBottom) {
+      sc.scrollTop = sc.scrollHeight;
+    }
+  }, [chatItems.length, liveTail, running, matchingApproval?.id, matchingQuestion?.id]);
+
+  const handleScroll = useCallback(() => {
+    const sc = scrollRef.current;
+    if (!sc) return;
+    const dist = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+    setShowScrollBottom(dist > 160);
+  }, []);
+
+  const handleUploadFiles = (fileList: FileList | File[]) => {
+    const botId = task?.botId;
+    if (!botId) return;
+    const files = Array.from(fileList);
+    const existingImages = attachments.filter((a) => a.kind === 'image').length;
+    const addedImages = files.filter((f) => f.type.startsWith('image/')).length;
+    if (addedImages > 0) {
+      const pos = inputRef.current?.selectionStart ?? cursorPos;
+      const { nextDraft, nextCursor } = insertImageTokens(draft, pos, existingImages + 1, addedImages);
+      setDraft(nextDraft);
+      setCursorPos(nextCursor);
+      window.requestAnimationFrame(() => {
+        const ta = inputRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    }
+    for (const file of files) {
+      const localId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const isImg = file.type.startsWith('image/');
+      const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
+      setAttachments((prev) => [
+        ...prev,
+        {
+          id: localId,
+          name: file.name || 'file',
+          kind: isImg ? 'image' : 'file',
+          previewUrl,
+          uploading: true,
+        },
+      ]);
+      void uploadBotAttachment(botId, file)
+        .then((res) => {
+          setAttachments((prev) =>
+            prev.map((a) =>
+              a.id === localId
+                ? {
+                    ...a,
+                    media: res.media,
+                    name: res.media.name || a.name,
+                    kind: res.media.kind === 'image' ? 'image' : 'file',
+                    uploading: false,
+                  }
+                : a
+            )
+          );
+        })
+        .catch((uploadErr) => {
+          setAttachments((prev) =>
+            prev.map((a) =>
+              a.id === localId
+                ? {
+                    ...a,
+                    uploading: false,
+                    error: uploadErr instanceof Error ? uploadErr.message : t('uploadFailed'),
+                  }
+                : a
+            )
+          );
+        });
+    }
+  };
+
+  const removeAttachment = (id: string) => {
+    const target = attachments.find((a) => a.id === id);
+    if (target?.kind === 'image') {
+      const imgList = attachments.filter((a) => a.kind === 'image');
+      const removedIdx = imgList.findIndex((a) => a.id === id) + 1;
+      if (removedIdx > 0) {
+        setDraft((prev) => removeImageTokenFromDraft(prev, removedIdx));
+      }
+    }
+    setAttachments((prev) => {
+      const found = prev.find((a) => a.id === id);
+      if (found?.previewUrl) URL.revokeObjectURL(found.previewUrl);
+      return prev.filter((a) => a.id !== id);
+    });
+  };
+
+  const readyMediaIds = attachments
+    .filter((a) => a.media?.id && !a.uploading && !a.error)
+    .map((a) => a.media!.id);
+  const hasUploading = attachments.some((a) => a.uploading);
+  const hasContent = Boolean(draft.trim()) || readyMediaIds.length > 0;
+  const stopMode = running && !hasContent;
+  const canSend = stopMode || (hasContent && !hasUploading && !sending && Boolean(task));
 
   const handleCancel = async () => {
-    if (!task || cancelling || !active) return;
+    if (!task || cancelling) return;
     setCancelling(true);
     setErr('');
     try {
       const updated = await cancelTask(task.id);
       onTaskUpdated(updated);
       onToast(t('taskCancelledToast'));
-    } catch (e) {
-      if (e instanceof Error && e.message !== 'unauthorized') setErr(e.message);
+    } catch (ex) {
+      if (ex instanceof Error && ex.message !== 'unauthorized') setErr(ex.message);
     } finally {
       setCancelling(false);
     }
   };
 
+  const handleComposerSend = async () => {
+    if (stopMode) {
+      await handleCancel();
+      return;
+    }
+    const msg = draft.trim();
+    if (!task || (!msg && readyMediaIds.length === 0) || hasUploading || sending) return;
+    const sentMediaIds = [...readyMediaIds];
+    setSending(true);
+    setErr('');
+    try {
+      const updated = await sendToTask(task.id, msg, sentMediaIds);
+      onTaskUpdated(updated);
+      setDraft('');
+      setCursorPos(0);
+      setAcDismissed(false);
+      setAttachments((prev) => {
+        prev.forEach((a) => {
+          if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+        });
+        return [];
+      });
+      const more = await fetchTaskEvents(task.id, { afterSeq: lastSeqRef.current, limit: 500 });
+      if (more.length > 0) {
+        setEvents((prev) => {
+          const existing = new Set(prev.map((x) => x.seq));
+          const merged = [...prev];
+          for (const ev of more) {
+            if (!existing.has(ev.seq)) merged.push(ev);
+          }
+          return merged;
+        });
+        lastSeqRef.current = more.reduce((acc, ev) => Math.max(acc, ev.seq), lastSeqRef.current);
+      }
+      threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    } catch (ex) {
+      if (ex instanceof Error && ex.message !== 'unauthorized') setErr(ex.message);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleUpdateRuntime = useCallback(
+    async (_id: string, patch: BotRuntimePatch): Promise<boolean> => {
+      if (!task) return false;
+      setModeBusy(true);
+      setErr('');
+      try {
+        const updated = await updateTask(task.id, {
+          harness: patch.harness,
+          model: patch.model,
+          permissionMode: patch.permissionMode,
+        });
+        onTaskUpdated(updated);
+        return true;
+      } catch (ex) {
+        if (ex instanceof Error && ex.message !== 'unauthorized') setErr(ex.message);
+        return false;
+      } finally {
+        setModeBusy(false);
+      }
+    },
+    [task, onTaskUpdated]
+  );
+
+  const handleSwitchMode = useCallback(
+    async (next: PermissionMode) => {
+      if (!task || next === currentMode || modeBusy) return;
+      await handleUpdateRuntime(task.id, { permissionMode: next });
+    },
+    [task, currentMode, modeBusy, handleUpdateRuntime]
+  );
+
   const handleRollback = () => {
     if (!task || rollingBack) return;
     onConfirm({
-      title: t('taskRollbackConfirmTitle', { title: taskDisplayTitle(task) }),
-      text: t('taskRollbackConfirmDesc'),
+      title: t('taskRollbackTitle'),
+      text: t('taskRollbackDesc'),
       okText: t('taskRollbackBtn'),
       okClass: 'bad',
       onOk: async () => {
@@ -342,11 +906,9 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
         try {
           await rollbackTask(task.id, false);
           onToast(t('taskRollbackDone'));
-          const fresh = await fetchTask(task.id).catch(() => null);
-          if (fresh) onTaskUpdated(fresh);
           await loadDiff();
-        } catch (e) {
-          if (e instanceof Error && e.message !== 'unauthorized') setDiffErr(e.message);
+        } catch (ex) {
+          if (ex instanceof Error && ex.message !== 'unauthorized') setDiffErr(ex.message);
         } finally {
           setRollingBack(false);
         }
@@ -354,65 +916,28 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
     });
   };
 
-  const handleSendFollowUp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const msg = followUp.trim();
-    if (!task || !msg || sending || task.status === 'cancelled') return;
-    setSending(true);
-    setErr('');
+  const handleLand = async () => {
+    if (!task || landing) return;
+    setLanding(true);
+    setDiffErr('');
     try {
-      const updated = await sendToTask(task.id, msg);
-      onTaskUpdated(updated);
-      setFollowUp('');
-      const more = await fetchTaskEvents(task.id, { afterSeq: lastSeqRef.current, limit: 200 });
-      if (more.length > 0) {
-        setEvents((prev) => [...prev, ...more]);
-        lastSeqRef.current = more.reduce((acc, ev) => Math.max(acc, ev.seq), lastSeqRef.current);
-      }
-    } catch (e2) {
-      if (e2 instanceof Error && e2.message !== 'unauthorized') setErr(e2.message);
+      const res = await landTask(task.id, false);
+      onToast(res.clean ? t('taskLandClean') : t('taskLandOk'));
+      await loadDiff();
+    } catch (ex) {
+      if (ex instanceof Error && ex.message !== 'unauthorized') setDiffErr(ex.message);
     } finally {
-      setSending(false);
+      setLanding(false);
     }
   };
 
-  const formatEventText = (ev: BotTaskEvent): string => {
-    const p =
-      typeof ev.payload === 'object' && ev.payload !== null
-        ? (ev.payload as Record<string, unknown>)
-        : {};
-    switch (ev.eventType) {
-      case 'status': {
-        const st = String(p.status || '');
-        const lbl =
-          translate(lang, `taskStatus_${st}`) === `taskStatus_${st}` ? st : t(`taskStatus_${st}`);
-        return t('taskEventStatus', { status: lbl });
-      }
-      case 'tool_use':
-        return t('taskEventToolUse', { tool: String(p.tool || '') });
-      case 'approval':
-        return String(
-          p.text ||
-            t('taskEventApproval', {
-              decision: String(p.decision || ''),
-              tool: String(p.toolName || ''),
-            })
-        );
-      case 'question':
-        return t('taskEventQuestion', { title: String(p.title || t('questionTitle')) });
-      case 'takeover':
-        return t('taskEventTakeover', { state: String(p.state || 'requested') });
-      case 'error':
-        return t('taskEventError', { error: String(p.error || '') });
-      case 'message': {
-        const role = String(p.role || '');
-        const txt = String(p.text || '').trim();
-        const prefix = role === 'user' ? t('taskEventUserMsg') : t('taskEventAssistantMsg');
-        return txt ? `${prefix}: ${txt.slice(0, 140)}${txt.length > 140 ? '…' : ''}` : prefix;
-      }
-      default:
-        return ev.eventType;
-    }
+  const handleCopyReply = (id: string, text: string) => {
+    navigator.clipboard?.writeText(text).then(() => {
+      setCopiedMsgId(id);
+      setTimeout(() => {
+        setCopiedMsgId((cur) => (cur === id ? null : cur));
+      }, 1200);
+    });
   };
 
   const remoteDevice = task ? resolveRemoteDeviceName(task.deviceId, nodes) : '';
@@ -430,180 +955,515 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
     : '';
   const tone = task ? taskStatusTone(task.status) : 'busy';
   const elapsed = task ? formatDurationMs(taskElapsedMs(task, nowMs)) : '';
+  const diffCount = diff?.files.length || 0;
+  const showErrorBanner = Boolean(
+    task?.error &&
+      task.status !== 'paused_quota' &&
+      !chatItems.some((it) => it.kind === 'error' && it.text === task.error)
+  );
+
+  let lastStampTs = 0;
 
   return (
     <div className="stage-file-wrap" style={botAccentStyle}>
-      <div className="stage-task-card">
-        <div className="stage-task-body">
-          <div className="stage-task-inner">
-            <div className="stage-task-hd">
-              <div className="stage-task-hd-main">
-                <div className="stage-task-title" title={task ? taskDisplayTitle(task) : taskId}>
-                  {task ? taskDisplayTitle(task) : taskId}
-                </div>
+      <div className="subchat-shell">
+        <header className="subchat-hd">
+          <div className="subchat-hd-who">
+            <BotAvatar
+              id={avatarSeed}
+              bots={bots}
+              busy={running}
+              subBot
+              parentBotId={parentBotId}
+              className="subchat-hd-av"
+            />
+            <div className="subchat-hd-meta">
+              <div className="subchat-hd-title-row">
+                <span className="subchat-hd-name" title={displayName}>
+                  {displayName}
+                </span>
                 {task && (
-                  <div className="task-drawer-badges">
-                    <span className={`task-pill ${tone}`}>
-                      {active && <span className="task-dot pulse" />}
-                      <span>{statusLabel}</span>
-                    </span>
-                    <span className="task-pill">{kindLabel}</span>
-                    <span className={`task-pill${remoteDevice ? ' device' : ''}`}>
-                      {remoteDevice || t('taskLocalDevice')}
-                    </span>
-                    {liveTool && active && (
-                      <span className="task-pill">{t('taskRunningTool', { tool: liveTool })}</span>
-                    )}
-                  </div>
+                  <span className={`task-pill ${tone}`}>
+                    {running && <span className="task-dot pulse" />}
+                    <span>{statusLabel}</span>
+                  </span>
                 )}
               </div>
-              {task && active && (
-                <button
-                  type="button"
-                  className="mp bad"
-                  disabled={cancelling}
-                  onClick={() => void handleCancel()}
-                >
-                  {t('taskCancelBtn')}
-                </button>
+              {task && (
+                <div className="subchat-hd-sub">
+                  {liveTool && running
+                    ? t('taskRunningTool', { tool: liveTool })
+                    : [task.role || kindLabel, task.model || task.harness, remoteDevice || '']
+                        .filter(Boolean)
+                        .join(' · ')}
+                </div>
               )}
             </div>
+          </div>
 
-            {!task ? (
-              <div className="ws-empty">{err || t('loadingEllipsis')}</div>
-            ) : (
-              <>
-                {task.status === 'waiting_approval' &&
-                  (matchingApproval ? (
-                    <ApprovalCard approval={matchingApproval} lang={lang} onReply={onReplyApproval} />
-                  ) : (
-                    <div className="note">{t('taskWaitingApprovalHint')}</div>
-                  ))}
+          <div className="subchat-hd-acts">
+            {task?.rippleId && onOpenRipple && (
+              <button
+                type="button"
+                className="mp"
+                onClick={() => onOpenRipple(task.rippleId!)}
+              >
+                {t('subBotOpenRipple')}
+              </button>
+            )}
+            {hasWorktreeInfo && (
+              <button
+                type="button"
+                className="mp"
+                onClick={() => setInspectorOpen(true)}
+              >
+                {diffCount > 0
+                  ? t('subBotChangesCount', { n: diffCount })
+                  : t('subBotChangesBtn')}
+              </button>
+            )}
+            {canLand && (
+              <button
+                type="button"
+                className="mp ok"
+                disabled={landing}
+                onClick={() => void handleLand()}
+              >
+                {t('taskLandAction')}
+              </button>
+            )}
+            {task && active && task.status !== 'waiting' && (
+              <button
+                type="button"
+                className="mp bad"
+                disabled={cancelling}
+                onClick={() => void handleCancel()}
+              >
+                {t('taskCancelBtn')}
+              </button>
+            )}
+            {task && (
+              <button
+                type="button"
+                className="ghost"
+                aria-label={t('subBotDetailsBtn')}
+                title={t('subBotDetailsBtn')}
+                onClick={() => setInspectorOpen(true)}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 16v-4M12 8h.01" />
+                </svg>
+              </button>
+            )}
+          </div>
+        </header>
 
-                {task.status === 'waiting_question' &&
-                  (matchingQuestion ? (
-                    <QuestionCard question={matchingQuestion} lang={lang} onReply={onReplyQuestion} />
-                  ) : (
-                    <div className="note">{t('taskWaitingQuestionHint')}</div>
-                  ))}
+        <div ref={chatColRef} className="chat-col">
+          <div ref={scrollRef} className="subchat-body" onScroll={handleScroll}>
+            <div className="subchat-inner">
+              {!task ? (
+                <div className="ws-empty">{err || t('loadingEllipsis')}</div>
+              ) : (
+                <>
+                  {err && <div className="msg-err">{err}</div>}
+                  {diffErr && <div className="msg-err">{diffErr}</div>}
 
-                {task.status === 'waiting_takeover' && (
-                  <div className="task-drawer-takeover">
-                    <div className="task-drawer-takeover-msg">
-                      {matchingTakeover?.reason || t('taskWaitingTakeoverHint')}
-                    </div>
-                    <div className="task-drawer-takeover-acts">
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() =>
-                          onOpenDesktopTarget(matchingTakeover?.target || task.deviceId || 'local')
-                        }
-                      >
-                        {t('taskOpenDesktop')}
-                      </button>
-                      {matchingTakeover && (
-                        <button
-                          type="button"
-                          className="btn go"
-                          onClick={() => void onResolveTakeover(matchingTakeover)}
-                        >
-                          {t('taskResumeAI')}
-                        </button>
+                  {chatItems.map((item) => {
+                    let stampEl: React.ReactNode = null;
+                    if (item.createdAt) {
+                      const ts = Date.parse(item.createdAt) || 0;
+                      if (ts > 0 && (!lastStampTs || ts - lastStampTs > 300000)) {
+                        const lbl = formatStamp(item.createdAt, lang);
+                        if (lbl) stampEl = <div className="stamp">{lbl}</div>;
+                        lastStampTs = ts;
+                      }
+                    }
+
+                    if (item.kind === 'user') {
+                      const userImages = (item.media || []).filter(isImageMedia);
+                      const userFiles = (item.media || []).filter((x) => !isImageMedia(x));
+                      const hasText = Boolean(item.text && item.text.trim());
+                      const showBox = hasText || userFiles.length > 0;
+                      return (
+                        <React.Fragment key={item.id}>
+                          {stampEl}
+                          <div className="subchat-turn me">
+                            {userImages.length > 0 && (
+                              <UserImageThumbs
+                                media={item.media}
+                                lang={lang}
+                                align="start"
+                                onPreviewImage={setPreviewImg}
+                              />
+                            )}
+                            {showBox ? (
+                              <div className="subchat-prompt-box">
+                                <div className="subchat-prompt-hd">
+                                  <span className="subchat-prompt-who">
+                                    {item.delegated ? t('subBotRoleDelegated') : t('subBotYou')}
+                                  </span>
+                                  {item.time && <span className="subchat-prompt-time">{item.time}</span>}
+                                </div>
+                                {hasText && (
+                                  userImages.length > 0 ? (
+                                    <div className="subchat-prompt-text">
+                                      <UserMessageText
+                                        text={item.text}
+                                        media={item.media}
+                                        lang={lang}
+                                        onPreviewImage={setPreviewImg}
+                                      />
+                                    </div>
+                                  ) : (
+                                    <div className="subchat-prompt-text">{item.text}</div>
+                                  )
+                                )}
+                                {userFiles.length > 0 && (
+                                  <MessageAttachments
+                                    media={userFiles}
+                                    hideImages
+                                    lang={lang}
+                                    onPreviewImage={setPreviewImg}
+                                  />
+                                )}
+                              </div>
+                            ) : (
+                              <div className="subchat-turn-foot">
+                                <span>{item.delegated ? t('subBotRoleDelegated') : t('subBotYou')}</span>
+                                {item.time && <span>{item.time}</span>}
+                              </div>
+                            )}
+                          </div>
+                        </React.Fragment>
+                      );
+                    }
+
+                    if (item.kind === 'steps') {
+                      const open = Boolean(expandedSteps[item.id]);
+                      const uniqTools = Array.from(new Set(item.tools));
+                      const summary =
+                        uniqTools.length > 0
+                          ? t('subBotToolsSummary', {
+                              n: item.tools.length,
+                              preview: uniqTools.slice(0, 3).join(', '),
+                            })
+                          : t('subBotStepsSummary', { n: item.entries.length });
+                      return (
+                        <React.Fragment key={item.id}>
+                          {stampEl}
+                          <div className="subchat-steps">
+                            <button
+                              type="button"
+                              className={`subchat-steps-btn${open ? ' open' : ''}`}
+                              aria-expanded={open}
+                              onClick={() =>
+                                setExpandedSteps((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                              }
+                            >
+                              <svg
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              >
+                                <path d="m9 18 6-6-6-6" />
+                              </svg>
+                              <span>{summary}</span>
+                            </button>
+                            {open && (
+                              <div className="subchat-steps-list">
+                                {item.entries.map((e) => (
+                                  <div key={e.seq} className="subchat-step-row">
+                                    <span className="subchat-step-txt">{e.text}</span>
+                                    <span className="subchat-step-time">{e.time}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </React.Fragment>
+                      );
+                    }
+
+                    if (item.kind === 'error') {
+                      return (
+                        <React.Fragment key={item.id}>
+                          {stampEl}
+                          <div className="task-drawer-err">{item.text}</div>
+                        </React.Fragment>
+                      );
+                    }
+
+                    return (
+                      <React.Fragment key={item.id}>
+                        {stampEl}
+                        <div className="subchat-turn bot">
+                          {item.text && (
+                            <div
+                              className="subchat-prose md"
+                              dangerouslySetInnerHTML={{
+                                __html: renderMarkdownHtml(item.text, t('copy'), {
+                                  details: t('mdDetails'),
+                                  image: t('mdImage'),
+                                }),
+                              }}
+                            />
+                          )}
+                          {item.media && item.media.length > 0 && (
+                            <MessageAttachments
+                              media={item.media}
+                              lang={lang}
+                              onPreviewImage={setPreviewImg}
+                            />
+                          )}
+                          {(item.time || item.text) && (
+                            <div className="subchat-turn-foot">
+                              {item.time && <span>{item.time}</span>}
+                              {item.text && (
+                                <button
+                                  type="button"
+                                  className="subchat-copy-btn"
+                                  onClick={() => handleCopyReply(item.id, item.text)}
+                                >
+                                  {copiedMsgId === item.id ? t('copied') : t('copy')}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </React.Fragment>
+                    );
+                  })}
+
+                  {running && (
+                    <div className="subchat-live">
+                      <div className="subchat-live-hd">
+                        <BotAvatar
+                          id={avatarSeed}
+                          bots={bots}
+                          busy
+                          subBot
+                          parentBotId={parentBotId}
+                          className="subchat-live-av"
+                        />
+                        <span className="subchat-live-status">
+                          {liveTool
+                            ? t('taskRunningTool', { tool: liveTool })
+                            : t('subBotWorking')}
+                        </span>
+                      </div>
+                      {liveTail.trim() && (
+                        <div
+                          className="subchat-prose md"
+                          dangerouslySetInnerHTML={{
+                            __html: renderMarkdownHtml(liveTail, t('copy'), {
+                              details: t('mdDetails'),
+                              image: t('mdImage'),
+                            }),
+                          }}
+                        />
                       )}
                     </div>
-                  </div>
-                )}
-
-                {task.error && <div className="task-drawer-err">{task.error}</div>}
-                {err && <div className="msg-err">{err}</div>}
-
-                <dl className="kv stage-task-kv">
-                  <div>
-                    <dt>{t('taskMetaDevice')}</dt>
-                    <dd>{remoteDevice || t('taskLocalDevice')}</dd>
-                  </div>
-                  {task.harness && (
-                    <div>
-                      <dt>{t('taskMetaHarness')}</dt>
-                      <dd>{task.harness}</dd>
-                    </div>
                   )}
-                  {task.model && (
-                    <div>
-                      <dt>{t('taskMetaModel')}</dt>
-                      <dd>{task.model}</dd>
-                    </div>
+
+                  {loadingEvents && chatItems.length === 0 && !running && (
+                    <div className="task-drawer-empty">{t('loadingEllipsis')}</div>
                   )}
-                  {task.permissionMode && (() => {
-                    const mode = normalizePermissionMode(task.permissionMode);
-                    return (
-                      <div>
-                        <dt>{t('taskMetaMode')}</dt>
-                        <dd>{mode ? t(`permMode_${mode}`) : task.permissionMode}</dd>
+
+                  {task.status === 'waiting_approval' &&
+                    (matchingApproval ? (
+                      <ApprovalCard
+                        approval={matchingApproval}
+                        lang={lang}
+                        onReply={onReplyApproval}
+                      />
+                    ) : (
+                      <div className="note">{t('taskWaitingApprovalHint')}</div>
+                    ))}
+
+                  {task.status === 'waiting_question' &&
+                    (matchingQuestion ? (
+                      <QuestionCard
+                        question={matchingQuestion}
+                        lang={lang}
+                        onReply={onReplyQuestion}
+                      />
+                    ) : (
+                      <div className="note">{t('taskWaitingQuestionHint')}</div>
+                    ))}
+
+                  {task.status === 'waiting_takeover' && (
+                    <div className="task-drawer-takeover">
+                      <div className="task-drawer-takeover-msg">
+                        {matchingTakeover?.reason || t('taskWaitingTakeoverHint')}
                       </div>
-                    );
-                  })()}
-                  {task.isolation && (
-                    <div>
-                      <dt>{t('taskMetaIsolation')}</dt>
-                      <dd>{task.isolation}</dd>
+                      <div className="task-drawer-takeover-acts">
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            onOpenDesktopTarget(matchingTakeover?.target || task.deviceId || 'local')
+                          }
+                        >
+                          {t('taskOpenDesktop')}
+                        </button>
+                        {matchingTakeover && (
+                          <button
+                            type="button"
+                            className="btn go"
+                            onClick={() => void onResolveTakeover(matchingTakeover)}
+                          >
+                            {t('taskResumeAI')}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )}
-                  {(diff?.branch || task.branch) && (
-                    <div>
-                      <dt>{t('taskMetaBranch')}</dt>
-                      <dd className="mono">{diff?.branch || task.branch}</dd>
-                    </div>
-                  )}
-                  {task.workdir && (
-                    <div>
-                      <dt>{t('taskMetaWorkdir')}</dt>
-                      <dd className="mono">{task.workdir}</dd>
-                    </div>
-                  )}
-                  <div>
-                    <dt>{t('taskMetaDelivery')}</dt>
-                    <dd>{task.delivery}</dd>
-                  </div>
-                  {elapsed && (
-                    <div>
-                      <dt>{t('taskMetaDuration')}</dt>
-                      <dd>{elapsed}</dd>
-                    </div>
-                  )}
-                  {(task.costUsd || 0) > 0 && (
-                    <div>
-                      <dt>{t('taskMetaCost')}</dt>
-                      <dd>${Number(task.costUsd).toFixed(4)}</dd>
-                    </div>
-                  )}
-                  {((task.inputTokens || 0) > 0 || (task.outputTokens || 0) > 0) && (
-                    <div>
-                      <dt>{t('taskMetaTokens')}</dt>
-                      <dd>{`${task.inputTokens || 0} / ${task.outputTokens || 0}`}</dd>
-                    </div>
-                  )}
-                </dl>
 
-                <div className="sec">{t('taskPromptLabel')}</div>
-                <div className="task-drawer-prompt">{task.prompt}</div>
+                  {task.status === 'paused_quota' && (
+                    <div className="subchat-quota-card">
+                      <div className="subchat-quota-msg">
+                        {task.error || t('subBotQuotaPausedHint')}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn go ripple-mini-btn"
+                        onClick={() => setOpenSettingsTrigger((n) => n + 1)}
+                      >
+                        {t('subBotSwitchModelBtn')}
+                      </button>
+                    </div>
+                  )}
 
-                <div className="sec">{t('taskOutputLabel')}</div>
-                {outputText ? (
-                  <div
-                    className="md stage-task-output"
-                    dangerouslySetInnerHTML={{
-                      __html: renderMarkdownHtml(outputText, t('copy'), {
-                        details: t('mdDetails'),
-                        image: t('mdImage'),
-                      }),
-                    }}
+                  {showErrorBanner && <div className="task-drawer-err">{task.error}</div>}
+                  <div ref={threadEndRef} />
+                </>
+              )}
+            </div>
+          </div>
+
+          {showScrollBottom && (
+            <button
+              type="button"
+              className="subchat-scroll-btn"
+              aria-label="↓"
+              onClick={() => threadEndRef.current?.scrollIntoView({ behavior: 'smooth' })}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M12 5v14M5 12l7 7 7-7" />
+              </svg>
+            </button>
+          )}
+
+          {task && task.status !== 'cancelled' && virtualBot && (
+            <ChatComposer
+              composerWrapRef={composerWrapRef}
+              fileInputRef={fileInputRef}
+              inputRef={inputRef}
+              acRef={acRef}
+              inDesktopSidebar
+              activeBot={virtualBot}
+              settings={settings}
+              harnesses={effectiveHarnesses}
+              models={models}
+              modelNames={modelNames}
+              lang={lang}
+              draft={draft}
+              dragging={dragging}
+              attachments={attachments}
+              canSend={canSend}
+              stopMode={stopMode}
+              availableModes={availableModes}
+              currentMode={currentMode}
+              modeBusy={modeBusy}
+              acContext={acContext}
+              acOpen={acOpen}
+              acIndex={acIndex}
+              acListLen={acListLen}
+              canChangeMode
+              filteredCommands={filteredCommands}
+              mentionItems={mentionItems}
+              placeholder={t('subBotComposerPh', { name: displayName })}
+              openSettingsTrigger={openSettingsTrigger}
+              onSetDraft={setDraft}
+              onSetCursorPos={setCursorPos}
+              onSetDragging={setDragging}
+              onSetAcDismissed={setAcDismissed}
+              onSetAcIndex={setAcIndex}
+              onUploadFiles={handleUploadFiles}
+              onRemoveAttachment={removeAttachment}
+              onSend={handleComposerSend}
+              onSwitchMode={handleSwitchMode}
+              onLoadModels={onLoadModels}
+              onUpdateBotRuntime={handleUpdateRuntime}
+              onApplySlashCommand={applySlashCommand}
+              onApplyMention={applyMention}
+            />
+          )}
+        </div>
+
+        {inspectorOpen && task && (
+          <div
+            className="subchat-sheet-shade"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('subBotDetailsTitle')}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setInspectorOpen(false);
+            }}
+          >
+            <div className="subchat-sheet">
+              <div className="subchat-sheet-hd">
+                <div className="subchat-sheet-who">
+                  <BotAvatar
+                    id={avatarSeed}
+                    bots={bots}
+                    busy={running}
+                    subBot
+                    parentBotId={parentBotId}
+                    className="subchat-hd-av"
                   />
-                ) : (
-                  <div className="task-drawer-empty">{t('taskNoOutput')}</div>
-                )}
+                  <div>
+                    <div className="subchat-sheet-title">{displayName}</div>
+                    <div className="subchat-hd-sub">{t('subBotDetailsTitle')}</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="ghost"
+                  aria-label={t('close')}
+                  onClick={() => setInspectorOpen(false)}
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                  >
+                    <path d="M18 6 6 18M6 6l12 12" />
+                  </svg>
+                </button>
+              </div>
 
+              <div className="subchat-sheet-body">
                 {hasWorktreeInfo && (
                   <section className="stage-task-diff">
                     <div className="sec row-between">
@@ -617,6 +1477,16 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
                         >
                           {t('taskDiffRefresh')}
                         </button>
+                        {canLand && (
+                          <button
+                            type="button"
+                            className="mp ok"
+                            disabled={landing}
+                            onClick={() => void handleLand()}
+                          >
+                            {t('taskLandAction')}
+                          </button>
+                        )}
                         {!active && (diff?.checkpointRef || task.checkpointRef) && (
                           <button
                             type="button"
@@ -671,39 +1541,93 @@ export const StageTaskPane: React.FC<StageTaskPaneProps> = ({
                   </section>
                 )}
 
-                <div className="sec">{t('taskTimelineLabel')}</div>
-                {loadingEvents && timelineEvents.length === 0 ? (
-                  <div className="task-drawer-empty">{t('loadingEllipsis')}</div>
-                ) : timelineEvents.length === 0 ? (
-                  <div className="task-drawer-empty">{t('taskNoEvents')}</div>
-                ) : (
-                  <div className="task-timeline">
-                    {timelineEvents.map((ev) => (
-                      <div key={ev.seq} className={`task-ev${ev.eventType === 'error' ? ' err' : ''}`}>
-                        <span className="task-ev-txt">{formatEventText(ev)}</span>
-                        <span className="task-ev-time">{formatClockTime(ev.createdAt)}</span>
-                      </div>
-                    ))}
+                <div className="sec">{t('subBotDetailsBtn')}</div>
+                <dl className="kv stage-task-kv">
+                  <div>
+                    <dt>{t('taskMetaDevice')}</dt>
+                    <dd>{remoteDevice || t('taskLocalDevice')}</dd>
                   </div>
-                )}
-              </>
-            )}
+                  {task.harness && (
+                    <div>
+                      <dt>{t('taskMetaHarness')}</dt>
+                      <dd>{task.harness}</dd>
+                    </div>
+                  )}
+                  {task.model && (
+                    <div>
+                      <dt>{t('taskMetaModel')}</dt>
+                      <dd>{task.model}</dd>
+                    </div>
+                  )}
+                  {task.permissionMode &&
+                    (() => {
+                      const mode = normalizePermissionMode(task.permissionMode);
+                      return (
+                        <div>
+                          <dt>{t('taskMetaMode')}</dt>
+                          <dd>{mode ? t(`permMode_${mode}`) : task.permissionMode}</dd>
+                        </div>
+                      );
+                    })()}
+                  {task.isolation && (
+                    <div>
+                      <dt>{t('taskMetaIsolation')}</dt>
+                      <dd>{task.isolation}</dd>
+                    </div>
+                  )}
+                  {(diff?.branch || task.branch) && (
+                    <div>
+                      <dt>{t('taskMetaBranch')}</dt>
+                      <dd className="mono">{diff?.branch || task.branch}</dd>
+                    </div>
+                  )}
+                  {task.workdir && (
+                    <div>
+                      <dt>{t('taskMetaWorkdir')}</dt>
+                      <dd className="mono">{task.workdir}</dd>
+                    </div>
+                  )}
+                  <div>
+                    <dt>{t('taskMetaDelivery')}</dt>
+                    <dd>{task.delivery}</dd>
+                  </div>
+                  {elapsed && (
+                    <div>
+                      <dt>{t('taskMetaDuration')}</dt>
+                      <dd>{elapsed}</dd>
+                    </div>
+                  )}
+                  {(task.costUsd || 0) > 0 && (
+                    <div>
+                      <dt>{t('taskMetaCost')}</dt>
+                      <dd>${Number(task.costUsd).toFixed(4)}</dd>
+                    </div>
+                  )}
+                  {((task.inputTokens || 0) > 0 || (task.outputTokens || 0) > 0) && (
+                    <div>
+                      <dt>{t('taskMetaTokens')}</dt>
+                      <dd>{`${task.inputTokens || 0} / ${task.outputTokens || 0}`}</dd>
+                    </div>
+                  )}
+                </dl>
+              </div>
+            </div>
           </div>
-        </div>
+        )}
 
-        {task && task.status !== 'cancelled' && (
-          <form className="stage-task-foot" onSubmit={(e) => void handleSendFollowUp(e)}>
-            <input
-              type="text"
-              placeholder={t('taskFollowUpPh')}
-              disabled={sending}
-              value={followUp}
-              onChange={(e) => setFollowUp(e.target.value)}
+        {previewImg && (
+          <div
+            className="img-lightbox"
+            role="dialog"
+            aria-modal="true"
+            onClick={() => setPreviewImg(null)}
+          >
+            <img
+              src={previewImg.url}
+              alt={previewImg.alt || previewImg.name || t('imageAltFallback')}
+              onClick={(e) => e.stopPropagation()}
             />
-            <button type="submit" className="btn go" disabled={sending || !followUp.trim()}>
-              {sending ? t('taskSending') : t('taskSendBtn')}
-            </button>
-          </form>
+          </div>
         )}
       </div>
     </div>

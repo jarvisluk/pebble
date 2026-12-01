@@ -266,6 +266,18 @@ class PebbleRouter {
         openStage(botId = botId, tab = StageStateOps.taskTab(task), replaceNew = replaceNew)
     }
 
+    fun openRipple(botId: String, ripple: ai.pebble.android.data.Ripple, replaceNew: Boolean = false) {
+        openStage(botId = botId, tab = StageStateOps.rippleTab(ripple), replaceNew = replaceNew)
+    }
+
+    fun openRippleById(botId: String, rippleId: String, title: String? = null) {
+        openStage(
+            botId = botId,
+            tab = StageStateOps.rippleTab(rippleId = rippleId, title = title, botId = botId, defaultTitle = translate("stageRippleTab")),
+            replaceNew = false,
+        )
+    }
+
     fun handleStageOpen(ev: StageOpenEvent) {
         val bid = ev.botId?.takeIf { it.isNotBlank() } ?: selectedBotId.orEmpty()
         val tab = StageStateOps.tabFromOpenEvent(
@@ -427,11 +439,19 @@ fun RootScaffold(
                     }
                 }
                 else -> {
+                    val activeTab = router.desktop?.let { d ->
+                        val bid = d.botId ?: router.selectedBotId.orEmpty()
+                        router.botStages[bid]?.let { st -> st.tabs.firstOrNull { it.id == st.activeTabId } }
+                    }
                     BotListScreen(
                         store = store,
                         selectedBotId = router.selectedBotId,
                         compact = true,
+                        activeStageTaskId = if (activeTab?.kind == StageKind.TASK) activeTab.taskId ?: activeTab.id.removePrefix("task:") else null,
+                        activeStageRippleId = if (activeTab?.kind == StageKind.RIPPLE) activeTab.rippleId ?: activeTab.id.removePrefix("ripple:") else null,
                         onSelectBot = { router.openBot(it) },
+                        onSelectSubBot = { bid, tk -> router.openTask(bid, tk) },
+                        onSelectRipple = { bid, rp -> router.openRipple(bid, rp) },
                         onDeletedBot = { if (router.selectedBotId == it) router.closeBot() },
                         onOpenSettings = { router.openSettings(compact = true) },
                         onOpenDesktop = { router.openDesktop(it) },
@@ -468,11 +488,19 @@ fun RootScaffold(
             } else {
                 Row(modifier = Modifier.fillMaxSize()) {
                     Box(modifier = Modifier.width(sidebarWidth).fillMaxHeight()) {
+                        val activeTab = router.desktop?.let { d ->
+                            val bid = d.botId ?: router.selectedBotId.orEmpty()
+                            router.botStages[bid]?.let { st -> st.tabs.firstOrNull { it.id == st.activeTabId } }
+                        }
                         BotListScreen(
                             store = store,
                             selectedBotId = router.selectedBotId,
                             compact = false,
+                            activeStageTaskId = if (activeTab?.kind == StageKind.TASK) activeTab.taskId ?: activeTab.id.removePrefix("task:") else null,
+                            activeStageRippleId = if (activeTab?.kind == StageKind.RIPPLE) activeTab.rippleId ?: activeTab.id.removePrefix("ripple:") else null,
                             onSelectBot = { router.openBot(it) },
+                            onSelectSubBot = { bid, tk -> router.openTask(bid, tk) },
+                            onSelectRipple = { bid, rp -> router.openRipple(bid, rp) },
                             onDeletedBot = { if (router.selectedBotId == it) router.closeBot() },
                             onOpenSettings = { router.openSettings(compact = false) },
                             onOpenDesktop = { router.openDesktop(it) },

@@ -24,9 +24,10 @@ func runStageCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 	case "open":
 		fs := newSubFlagSet("stage open", stderr, &co)
 		botID := fs.String("bot", "", "target bot ID (defaults to current bot)")
-		kind := fs.String("kind", "", "stage tab kind (file|files|desktop|task|browser|artifact|mcp-app)")
+		kind := fs.String("kind", "", "stage tab kind (file|files|desktop|task|ripple|browser|artifact|mcp-app)")
 		filePath := fs.String("path", "", "workspace-relative file path (for kind=file or files)")
 		taskID := fs.String("task-id", "", "child BotTask ID (for kind=task)")
+		rippleID := fs.String("ripple-id", "", "Ripple ID (for kind=ripple)")
 		title := fs.String("title", "", "optional custom tab title")
 		subtitle := fs.String("subtitle", "", "optional short subtitle for the chat jump card")
 		rawURL := fs.String("url", "", "optional URL (for kind=browser or artifact)")
@@ -39,7 +40,7 @@ func runStageCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 			*kind = fs.Arg(0)
 		}
 		if strings.TrimSpace(*kind) == "" {
-			return errors.New("--kind is required (file|files|desktop|task|browser|artifact|mcp-app)")
+			return errors.New("--kind is required (file|files|desktop|task|ripple|browser|artifact|mcp-app)")
 		}
 		c := resolveClient(co, cwd)
 		body, err := c.OpenStage(ctx, pebbleapi.StageOpenRequest{
@@ -47,6 +48,7 @@ func runStageCmd(ctx context.Context, args []string, cwd string, stdout, stderr 
 			Kind:     *kind,
 			Path:     *filePath,
 			TaskID:   *taskID,
+			RippleID: *rippleID,
 			Title:    *title,
 			Subtitle: *subtitle,
 			URL:      *rawURL,

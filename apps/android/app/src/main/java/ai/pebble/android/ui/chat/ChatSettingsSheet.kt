@@ -107,6 +107,7 @@ internal fun ChatSettingsSheet(
     bot: BotStatus?,
     pal: BotAccent,
     onDismiss: () -> Unit,
+    onCustomSave: (suspend (Map<String, Any?>) -> Unit)? = null,
 ) {
     val p = LocalPalette.current
     val scope = rememberCoroutineScope()
@@ -238,7 +239,11 @@ internal fun ChatSettingsSheet(
         saving = true
         scope.launch {
             try {
-                store.updateBot(botId, pendingPatch)
+                if (onCustomSave != null) {
+                    onCustomSave(pendingPatch)
+                } else {
+                    store.updateBot(botId, pendingPatch)
+                }
                 onDismiss()
             } catch (e: Throwable) {
                 err = errText(e, store.t("updateFailed"))

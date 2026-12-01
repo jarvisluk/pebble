@@ -9,11 +9,12 @@ import type {
   NodeInfo,
   PendingApproval,
   PendingQuestion,
+  Ripple,
   ServerInfo,
   SettingsData,
   TakeoverRequest,
 } from '../types';
-import { api, fetchBotTasks, fetchNodes } from '../lib/api';
+import { api, fetchBotRipples, fetchBotTasks, fetchNodes } from '../lib/api';
 import { pickLastPreviewMessage } from '../lib/messagePreview';
 
 export interface UseHubDataOpts {
@@ -30,6 +31,7 @@ export interface UseHubDataOpts {
   modelsInFlightRef: React.MutableRefObject<Record<string, Promise<string[]> | undefined>>;
   setBots: React.Dispatch<React.SetStateAction<BotStatus[]>>;
   setTasksMap: React.Dispatch<React.SetStateAction<Record<string, BotTask[]>>>;
+  setRipplesMap: React.Dispatch<React.SetStateAction<Record<string, Ripple[]>>>;
   setNodes: React.Dispatch<React.SetStateAction<NodeInfo[]>>;
   setActiveBotId: React.Dispatch<React.SetStateAction<string | null>>;
   setMsgsMap: React.Dispatch<React.SetStateAction<Record<string, ChatMessage[]>>>;
@@ -63,6 +65,7 @@ export function useHubData(opts: UseHubDataOpts) {
     modelsInFlightRef,
     setBots,
     setTasksMap,
+    setRipplesMap,
     setNodes,
     setActiveBotId,
     setMsgsMap,
@@ -83,6 +86,7 @@ export function useHubData(opts: UseHubDataOpts) {
 
   const msgLoadSeqRef = useRef<Record<string, number>>({});
   const taskLoadSeqRef = useRef<Record<string, number>>({});
+  const rippleLoadSeqRef = useRef<Record<string, number>>({});
 
   const loadMessages = useCallback(
     async (id: string, initial = false) => {
@@ -121,6 +125,17 @@ export function useHubData(opts: UseHubDataOpts) {
     } catch {}
   }, []);
 
+  const loadBotRipples = useCallback(async (id: string) => {
+    if (!id) return;
+    const seq = (rippleLoadSeqRef.current[id] || 0) + 1;
+    rippleLoadSeqRef.current[id] = seq;
+    try {
+      const list = await fetchBotRipples(id, { limit: 30 });
+      if (rippleLoadSeqRef.current[id] !== seq) return;
+      setRipplesMap((prev) => ({ ...prev, [id]: list }));
+    } catch {}
+  }, []);
+
   const refreshNodes = useCallback(async () => {
     try {
       const list = await fetchNodes();
@@ -143,22 +158,31 @@ export function useHubData(opts: UseHubDataOpts) {
       setActiveBotId(nextActive);
     }
     if (nextActive) {
-      await Promise.all([loadMessages(nextActive, true), loadBotTasks(nextActive)]);
+      await Promise.all([
+        loadMessages(nextActive, true),
+        loadBotTasks(nextActive),
+        loadBotRipples(nextActive),
+      ]);
     }
     await Promise.all(
       list
         .filter((b) => b.id !== nextActive)
         .map(async (b) => {
-          try {
-            const d = await api<{ messages?: ChatMessage[] }>(
+          await Promise.all([
+            api<{ messages?: ChatMessage[] }>(
               `/api/bots/${encodeURIComponent(b.id)}/messages?limit=10`
-            );
-            const m = pickLastPreviewMessage(d.messages || []);
-            if (m) setLastMap((prev) => ({ ...prev, [b.id]: m }));
-          } catch {}
+            )
+              .then((d) => {
+                const m = pickLastPreviewMessage(d.messages || []);
+                if (m) setLastMap((prev) => ({ ...prev, [b.id]: m }));
+              })
+              .catch(() => {}),
+            loadBotTasks(b.id),
+            loadBotRipples(b.id),
+          ]);
         })
     );
-  }, [loadMessages]);
+  }, [loadBotRipples, loadBotTasks, loadMessages]);
 
   const loadSettings = useCallback(async (fresh = false) => {
     const s = await api<SettingsData>(fresh ? '/api/settings?fresh=1' : '/api/settings');
@@ -337,6 +361,7 @@ export function useHubData(opts: UseHubDataOpts) {
   return {
     loadMessages,
     loadBotTasks,
+    loadBotRipples,
     loadBots,
     loadSettings,
     loadModels,

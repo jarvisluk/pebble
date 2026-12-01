@@ -21,7 +21,10 @@ type Options struct {
 	CoordinatorCanApprove *bool
 	Hop                   *int
 	TaskID                string
+	TaskKind              string
 	DeviceID              string
+	RippleID              string
+	RippleAlias           string
 }
 
 // ResolveOptions resolves connection, context, and policy fields according to:
@@ -37,7 +40,10 @@ func ResolveOptions(explicit Options, cwd string) Options {
 		CoordinatorCanApprove: explicit.CoordinatorCanApprove,
 		Hop:                   explicit.Hop,
 		TaskID:                strings.TrimSpace(explicit.TaskID),
+		TaskKind:              strings.TrimSpace(explicit.TaskKind),
 		DeviceID:              strings.TrimSpace(explicit.DeviceID),
+		RippleID:              strings.TrimSpace(explicit.RippleID),
+		RippleAlias:           strings.TrimSpace(explicit.RippleAlias),
 	}
 
 	if out.HubURL == "" {
@@ -66,8 +72,17 @@ func ResolveOptions(explicit Options, cwd string) Options {
 	if out.TaskID == "" {
 		out.TaskID = config.LookupEnv("PEBBLE_TASK_ID", "")
 	}
+	if out.TaskKind == "" {
+		out.TaskKind = config.LookupEnv("PEBBLE_TASK_KIND", "")
+	}
 	if out.DeviceID == "" {
 		out.DeviceID = config.LookupEnv("PEBBLE_DEVICE_ID", "")
+	}
+	if out.RippleID == "" {
+		out.RippleID = config.LookupEnv("PEBBLE_RIPPLE_ID", "")
+	}
+	if out.RippleAlias == "" {
+		out.RippleAlias = config.LookupEnv("PEBBLE_RIPPLE_ALIAS", "")
 	}
 
 	if (out.HubURL == "" || out.BotID == "" || out.ConfigPath == "" || out.Token == "") && strings.TrimSpace(cwd) != "" {

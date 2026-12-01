@@ -133,6 +133,9 @@ class PebbleStore(context: Context) {
     val taskEvents = mutableStateMapOf<String, List<BotTaskEvent>>()
     val taskTools = mutableStateMapOf<String, String>()
     val taskStreamText = mutableStateMapOf<String, String>()
+    val ripples = mutableStateMapOf<String, List<Ripple>>()
+    val ripplePosts = mutableStateMapOf<String, List<RipplePost>>()
+    val rippleEventSeq = mutableStateMapOf<String, Int>()
     var pendingStageOpen by mutableStateOf<StageOpenEvent?>(null)
         internal set
     var pendingChatInsert by mutableStateOf<PendingChatInsert?>(null)
@@ -212,6 +215,7 @@ class PebbleStore(context: Context) {
     internal val modelLoadJobs = mutableMapOf<String, Deferred<List<String>>>()
     internal val messageLoadSeq = mutableMapOf<String, Int>()
     internal val taskLoadSeq = mutableMapOf<String, Int>()
+    internal val rippleLoadSeq = mutableMapOf<String, Int>()
 
     init {
         L.lang = resolvedLang
@@ -369,6 +373,10 @@ class PebbleStore(context: Context) {
             taskTools.remove(t.id)
             taskStreamText.remove(t.id)
         }
+        ripples.remove(id)?.forEach { r ->
+            ripplePosts.remove(r.id)
+            rippleEventSeq.remove(r.id)
+        }
     }
 
     internal fun pushIncoming(botId: String, msg: ChatMessage) {
@@ -515,11 +523,43 @@ class PebbleStore(context: Context) {
     ): BotTask = spawnBotTaskImpl(botId, title, prompt, kind, deviceId, harness, model, permissionMode, workdir, delivery)
     suspend fun fetchTaskEvents(taskId: String, afterSeq: Long = 0L, limit: Int = 200): List<BotTaskEvent> =
         fetchTaskEventsImpl(taskId, afterSeq, limit)
-    suspend fun sendToTask(taskId: String, message: String): BotTask = sendToTaskImpl(taskId, message)
+    suspend fun sendToTask(taskId: String, message: String, mediaIds: List<String> = emptyList()): BotTask =
+        sendToTaskImpl(taskId, message, mediaIds)
+    suspend fun updateTask(taskId: String, patch: Map<String, Any?>): BotTask =
+        updateTaskImpl(taskId, patch)
     suspend fun cancelTask(taskId: String): BotTask = cancelTaskImpl(taskId)
     suspend fun fetchTaskDiff(taskId: String): TaskDiffResult = fetchTaskDiffImpl(taskId)
     suspend fun rollbackTask(taskId: String, removeWorktree: Boolean = false): TaskRollbackResult =
         rollbackTaskImpl(taskId, removeWorktree)
+    suspend fun landTask(taskId: String, removeWorktree: Boolean = false): TaskLandResult =
+        landTaskImpl(taskId, removeWorktree)
+    fun upsertRipple(ripple: Ripple) = upsertRippleImpl(ripple)
+    suspend fun fetchBotRipples(botId: String, status: String? = null, limit: Int = 30): List<Ripple> =
+        fetchBotRipplesImpl(botId, status, limit)
+    suspend fun fetchRipple(rippleId: String): Ripple = fetchRippleImpl(rippleId)
+    suspend fun updateRipple(rippleId: String, title: String? = null, status: String? = null): Ripple =
+        updateRippleImpl(rippleId, title, status)
+    suspend fun addRippleMembers(rippleId: String, body: Map<String, Any?>): List<BotTask> =
+        addRippleMembersImpl(rippleId, body)
+    suspend fun fetchRipplePosts(rippleId: String, afterSeq: Long = 0L, limit: Int = 300): List<RipplePost> =
+        fetchRipplePostsImpl(rippleId, afterSeq, limit)
+    suspend fun postRippleBoard(
+        rippleId: String,
+        body: String,
+        authorKind: String = "user",
+        authorAlias: String = "user",
+    ): RipplePost = postRippleBoardImpl(rippleId, body, authorKind, authorAlias)
+    suspend fun switchRippleMemberModel(
+        rippleId: String,
+        alias: String,
+        harness: String? = null,
+        model: String? = null,
+        reason: String? = null,
+    ): BotTask = switchRippleMemberModelImpl(rippleId, alias, harness, model, reason)
+    suspend fun landRippleMember(rippleId: String, alias: String, removeWorktree: Boolean = false): TaskLandResult =
+        landRippleMemberImpl(rippleId, alias, removeWorktree)
+    suspend fun retireRippleMember(rippleId: String, alias: String, force: Boolean = false): BotTask =
+        retireRippleMemberImpl(rippleId, alias, force)
 
     suspend fun loadSettings(fresh: Boolean = false) : SettingsData = loadSettingsImpl(fresh)
     suspend fun loadModels(harness: String, force: Boolean = false) : List<String> = loadModelsImpl(harness, force)

@@ -112,7 +112,7 @@ extension HubStore {
             let list = data.bots ?? []
             bots = list
             msgs = [:]; last = [:]; unread = [:]; tools = [:]; routines = [:]
-            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]
+            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]; ripples = [:]
             cacheWindowProfiles = []; activeCacheProbes = []; contextStats = nil
             resetModelsCache()
             usingStandby = isStandby
@@ -130,6 +130,12 @@ extension HubStore {
                         let taskList = t.tasks ?? []
                         tasks[b.id] = taskList
                         LiveActivityManager.shared.handleTasks(botId: b.id, tasks: taskList)
+                    }
+                }
+                Task {
+                    if let r: RipplesResp = try? await client.call("/api/bots/\(enc(b.id))/ripples?limit=20"),
+                       seq == connSeq {
+                        ripples[b.id] = r.ripples ?? []
                     }
                 }
             }
@@ -309,7 +315,7 @@ extension HubStore {
             let list = data.bots ?? []
             bots = list
             msgs = [:]; last = [:]; unread = [:]; tools = [:]; routines = [:]
-            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]
+            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]; ripples = [:]
             cacheWindowProfiles = []; activeCacheProbes = []; contextStats = nil
             resetModelsCache()
             connState = .connected
@@ -326,6 +332,12 @@ extension HubStore {
                         let taskList = t.tasks ?? []
                         tasks[b.id] = taskList
                         LiveActivityManager.shared.handleTasks(botId: b.id, tasks: taskList)
+                    }
+                }
+                Task {
+                    if let r: RipplesResp = try? await client.call("/api/bots/\(enc(b.id))/ripples?limit=20"),
+                       seq == connSeq {
+                        ripples[b.id] = r.ripples ?? []
                     }
                 }
             }

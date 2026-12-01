@@ -172,6 +172,7 @@ fun ChatScreen(
         store.setActiveChat(botId)
         runCatching { store.loadMessages(botId) }
         runCatching { store.fetchBotTasks(botId) }
+        runCatching { store.fetchBotRipples(botId) }
         commands = runCatching { store.fetchCommands(botId) }.getOrDefault(emptyList())
     }
 
@@ -201,6 +202,7 @@ fun ChatScreen(
         scope.launch {
             val info = withContext(Dispatchers.IO) { readUriPayload(context, uri, forceImage) } ?: return@launch
             val localId = UUID.randomUUID().toString()
+            val nextImgIdx = pendingAttachments.count { it.isImage } + 1
             pendingAttachments.add(
                 PendingAttachment(
                     id = localId,
@@ -210,6 +212,9 @@ fun ChatScreen(
                     uploading = true,
                 ),
             )
+            if (info.isImage) {
+                input = insertImageTokensIntoDraft(input, nextImgIdx, 1)
+            }
             try {
                 val res = store.uploadAttachment(botId, info.bytes, info.name, info.mime)
                 val idx = pendingAttachments.indexOfFirst { it.id == localId }
@@ -412,7 +417,14 @@ fun ChatScreen(
                 onInputChange = ::onInputChange,
                 onUpdateInput = { input = it },
                 onDismissAutocomplete = { acDismissed = true },
-                onRemoveAttachment = { id -> pendingAttachments.removeAll { it.id == id } },
+                onRemoveAttachment = { id ->
+                    val target = pendingAttachments.firstOrNull { it.id == id }
+                    if (target?.isImage == true) {
+                        val imgIdx = pendingAttachments.filter { it.isImage }.indexOfFirst { it.id == id } + 1
+                        if (imgIdx > 0) input = removeImageTokenFromDraft(input, imgIdx)
+                    }
+                    pendingAttachments.removeAll { it.id == id }
+                },
                 onPickPhotos = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                 onPickFiles = { filePicker.launch(arrayOf("*/*")) },
                 onInterrupt = ::interrupt,
@@ -432,6 +444,17 @@ fun ChatScreen(
                                         kind = "task",
                                         taskId = task.id,
                                         title = task.displayTitle,
+                                    ),
+                                )
+                            },
+                            onSelectRipple = { ripple ->
+                                onOpenStageRef(
+                                    botId,
+                                    StageRef(
+                                        id = "ripple:${ripple.id}",
+                                        kind = "ripple",
+                                        rippleId = ripple.id,
+                                        title = ripple.displayTitle,
                                     ),
                                 )
                             },

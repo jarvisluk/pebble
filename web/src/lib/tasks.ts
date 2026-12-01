@@ -1,4 +1,4 @@
-import type { BotTask, NodeInfo } from '../types';
+import type { BotTask, NodeInfo, Ripple } from '../types';
 
 export function isTaskTerminal(status?: string): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
@@ -25,6 +25,7 @@ export function taskStatusTone(status?: string): TaskStatusTone {
       return 'ok';
     case 'failed':
     case 'cancelled':
+    case 'paused_quota':
       return 'bad';
     default:
       return 'busy';
@@ -78,6 +79,73 @@ export function upsertTaskList(list: BotTask[], task: BotTask): BotTask[] {
   return next.sort((a, b) => {
     const ta = Date.parse(a.createdAt) || 0;
     const tb = Date.parse(b.createdAt) || 0;
+    return tb - ta;
+  });
+}
+
+export function isRippleActive(status?: string): boolean {
+  return status === 'active' || status === 'paused';
+}
+
+export function subBotAvatarSeed(task: Pick<BotTask, 'id' | 'botId' | 'alias'>): string {
+  const key = (task.alias || task.id || '').trim();
+  return task.botId ? `${task.botId}:${key}` : key;
+}
+
+export function subBotLabel(task: BotTask): string {
+  const alias = (task.alias || '').trim();
+  if (alias) return `@${alias}`;
+  return taskDisplayTitle(task);
+}
+
+export function isSubBotRunning(status?: string): boolean {
+  return status === 'running' || status === 'queued';
+}
+
+export function visibleSubBotsForSidebar(
+  tasks: BotTask[],
+  ripples: Ripple[]
+): { activeRipples: Ripple[]; tasksByRipple: Record<string, BotTask[]>; standalone: BotTask[] } {
+  const activeRipples = ripples.filter((r) => isRippleActive(r.status));
+  const activeRippleIds = new Set(activeRipples.map((r) => r.id));
+  const tasksByRipple: Record<string, BotTask[]> = {};
+  const standalone: BotTask[] = [];
+  const rank = (s?: string): number => {
+    if (s === 'running' || s === 'queued') return 0;
+    if (s === 'waiting_approval' || s === 'waiting_question' || s === 'waiting_takeover') return 1;
+    if (s === 'paused_quota') return 2;
+    if (s === 'waiting') return 3;
+    return 4;
+  };
+  const sortTasks = (arr: BotTask[]) =>
+    arr.sort((a, b) => {
+      const ra = rank(a.status);
+      const rb = rank(b.status);
+      if (ra !== rb) return ra - rb;
+      return (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0);
+    });
+
+  for (const tk of tasks) {
+    if (tk.rippleId && activeRippleIds.has(tk.rippleId)) {
+      if (!tasksByRipple[tk.rippleId]) tasksByRipple[tk.rippleId] = [];
+      tasksByRipple[tk.rippleId].push(tk);
+    } else if (isTaskActive(tk.status)) {
+      standalone.push(tk);
+    }
+  }
+  for (const rid of Object.keys(tasksByRipple)) {
+    sortTasks(tasksByRipple[rid]);
+  }
+  sortTasks(standalone);
+  return { activeRipples, tasksByRipple, standalone };
+}
+
+export function upsertRippleList(list: Ripple[], ripple: Ripple): Ripple[] {
+  const idx = list.findIndex((r) => r.id === ripple.id);
+  const next = idx >= 0 ? list.map((r, i) => (i === idx ? ripple : r)) : [ripple, ...list];
+  return next.sort((a, b) => {
+    const ta = Date.parse(a.updatedAt || a.createdAt) || 0;
+    const tb = Date.parse(b.updatedAt || b.createdAt) || 0;
     return tb - ta;
   });
 }

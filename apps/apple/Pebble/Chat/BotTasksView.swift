@@ -22,9 +22,9 @@ func taskStatusVisual(_ status: String, palette p: Palette) -> (fg: Color, bg: C
     switch status {
     case "running":
         return (p.sageInk, p.sage)
-    case "queued":
+    case "queued", "waiting":
         return (p.text2, p.s1)
-    case "waiting_approval", "waiting_question":
+    case "waiting_approval", "waiting_question", "paused_quota":
         return (p.busy, p.busy.opacity(0.16))
     case "waiting_takeover":
         return (p.pinkInk, p.pink)
@@ -53,11 +53,114 @@ func taskKindText(_ kind: String, hub: HubStore) -> String {
     return val == key ? kind : val
 }
 
-private func stripTasks(from allTasks: [BotTask]) -> [BotTask] {
-    Array(allTasks.filter(\.isActive).prefix(6))
+@MainActor
+func rippleStatusVisual(_ status: String, palette p: Palette) -> (fg: Color, bg: Color) {
+    switch status {
+    case "active":
+        return (p.sageInk, p.sage)
+    case "paused":
+        return (p.busy, p.busy.opacity(0.16))
+    case "completed":
+        return (p.sageInk, p.sage)
+    case "cancelled", "closed":
+        return (p.mute, p.s1)
+    default:
+        return (p.text2, p.s1)
+    }
 }
 
-/// Compact horizontal strip displayed in active Bot Chat for running & recent child tasks.
+@MainActor
+func rippleStatusText(_ status: String, hub: HubStore) -> String {
+    let key = "rippleStatus_\(status)"
+    let val = hub.t(key)
+    return val == key ? status : val
+}
+
+func subBotAvatarSeed(_ task: BotTask) -> String {
+    let key = (task.alias?.isEmpty == false ? task.alias! : task.id)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return task.botId.isEmpty ? key : "\(task.botId):\(key)"
+}
+
+func parentBotColorHex(_ botId: String, bots: [BotStatus]) -> String {
+    let idx = bots.firstIndex(where: { $0.id == botId }) ?? -1
+    let custom = idx >= 0 ? bots[idx].color : nil
+    return botColorHex(botId, idx, custom: custom)
+}
+
+func subBotLabel(_ task: BotTask) -> String {
+    if let alias = task.alias?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+        return "@\(alias)"
+    }
+    return task.displayTitle
+}
+
+func isSubBotRunning(_ status: String) -> Bool {
+    status == "running" || status == "queued"
+}
+
+struct SidebarSubBotTree {
+    let activeRipples: [Ripple]
+    let tasksByRipple: [String: [BotTask]]
+    let standalone: [BotTask]
+
+    var isEmpty: Bool { activeRipples.isEmpty && standalone.isEmpty }
+
+    var totalSubCount: Int {
+        standalone.count + activeRipples.reduce(0) { sum, rp in
+            let cnt = tasksByRipple[rp.id]?.count ?? rp.members?.count ?? 0
+            return sum + cnt
+        }
+    }
+}
+
+func visibleSubBotsForSidebar(tasks: [BotTask], ripples: [Ripple]) -> SidebarSubBotTree {
+    let activeRipples = ripples.filter(\.isActive)
+    let activeRippleIds = Set(activeRipples.map(\.id))
+    var tasksByRipple: [String: [BotTask]] = [:]
+    var standalone: [BotTask] = []
+
+    func rank(_ status: String) -> Int {
+        switch status {
+        case "running", "queued": return 0
+        case "waiting_approval", "waiting_question", "waiting_takeover": return 1
+        case "paused_quota": return 2
+        case "waiting": return 3
+        default: return 4
+        }
+    }
+
+    func sortList(_ arr: [BotTask]) -> [BotTask] {
+        arr.sorted { a, b in
+            let ra = rank(a.status)
+            let rb = rank(b.status)
+            if ra != rb { return ra < rb }
+            return (a.createdAt ?? "") > (b.createdAt ?? "")
+        }
+    }
+
+    for tk in tasks {
+        if let rid = tk.rippleId, activeRippleIds.contains(rid) {
+            tasksByRipple[rid, default: []].append(tk)
+        } else if tk.isActive {
+            standalone.append(tk)
+        }
+    }
+    for key in tasksByRipple.keys {
+        tasksByRipple[key] = sortList(tasksByRipple[key] ?? [])
+    }
+    return SidebarSubBotTree(
+        activeRipples: activeRipples,
+        tasksByRipple: tasksByRipple,
+        standalone: sortList(standalone)
+    )
+}
+
+private func stripTasks(from allTasks: [BotTask], activeRippleIds: Set<String>) -> [BotTask] {
+    Array(allTasks.filter { $0.isActive && !activeRippleIds.contains($0.rippleId ?? "") }.prefix(6))
+}
+
+/// Compact horizontal strip displayed in active Bot Chat for running Ripples & child tasks.
 struct BotChatTaskStrip: View {
     @Environment(HubStore.self) private var hub
     @Environment(\.palette) private var p
@@ -65,15 +168,27 @@ struct BotChatTaskStrip: View {
     var botId: String
     var pal: (accent: Color, text: Color, soft: Color)
     var onSelectTask: (BotTask) -> Void
+    var onSelectRipple: (Ripple) -> Void
+
+    private var activeRipples: [Ripple] {
+        (hub.ripples[botId] ?? []).filter(\.isActive)
+    }
+
+    private var activeRippleIds: Set<String> {
+        Set(activeRipples.map(\.id))
+    }
 
     private var items: [BotTask] {
-        stripTasks(from: hub.tasks[botId] ?? [])
+        stripTasks(from: hub.tasks[botId] ?? [], activeRippleIds: activeRippleIds)
     }
 
     var body: some View {
-        if !items.isEmpty {
+        if !activeRipples.isEmpty || !items.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
+                    ForEach(activeRipples) { r in
+                        rippleCapsule(r)
+                    }
                     ForEach(items) { task in
                         taskCapsule(task)
                     }
@@ -87,6 +202,49 @@ struct BotChatTaskStrip: View {
         }
     }
 
+    private func rippleCapsule(_ r: Ripple) -> some View {
+        let vis = rippleStatusVisual(r.status, palette: p)
+        let members = (hub.tasks[botId] ?? []).filter { $0.rippleId == r.id }
+        let total = max(members.count, r.members?.count ?? 0)
+        let running = members.filter { $0.status == "running" }.count
+
+        return Button {
+            onSelectRipple(r)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: StageStateOps.symbolName(for: .ripple))
+                    .font(.system(size: AppFont.caption, weight: .semibold))
+                    .foregroundStyle(pal.accent)
+
+                Text(r.displayTitle)
+                    .font(.system(size: AppFont.caption, weight: .semibold))
+                    .foregroundStyle(p.text)
+                    .lineLimit(1)
+                    .frame(maxWidth: 160, alignment: .leading)
+
+                if total > 0 {
+                    Text(running > 0 ? "\(running)/\(total)" : "\(total)")
+                        .font(.system(size: AppFont.caption, design: .monospaced))
+                        .foregroundStyle(p.text2)
+                        .lineLimit(1)
+                }
+
+                Text(rippleStatusText(r.status, hub: hub))
+                    .font(.system(size: AppFont.caption, weight: .semibold))
+                    .foregroundStyle(vis.fg)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(vis.bg, in: Capsule())
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(p.card, in: Capsule())
+            .overlay(Capsule().stroke(pal.accent.opacity(0.45), lineWidth: 0.75))
+        }
+        .buttonStyle(PressStyle())
+    }
+
     private func taskCapsule(_ task: BotTask) -> some View {
         let vis = taskStatusVisual(task.status, palette: p)
         let deviceLabel = taskDeviceLabel(task.deviceId, nodes: hub.nodes)
@@ -97,11 +255,15 @@ struct BotChatTaskStrip: View {
             onSelectTask(task)
         } label: {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(task.isActive ? vis.fg : p.mute)
-                    .frame(width: 7, height: 7)
+                BotAvatar(
+                    id: subBotAvatarSeed(task),
+                    size: 18,
+                    color: parentBotColorHex(task.botId.isEmpty ? botId : task.botId, bots: hub.bots),
+                    busy: isSubBotRunning(task.status),
+                    subBot: true
+                )
 
-                Text(task.displayTitle)
+                Text(subBotLabel(task))
                     .font(.system(size: AppFont.caption, weight: .semibold))
                     .foregroundStyle(p.text)
                     .lineLimit(1)

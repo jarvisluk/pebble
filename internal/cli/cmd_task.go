@@ -294,7 +294,31 @@ func runTaskCmd(ctx context.Context, args []string, cwd string, stdout, stderr i
 		}
 		return writeJSONOut(stdout, body)
 
+	case "land":
+		fs := newSubFlagSet("task land", stderr, &co)
+		id := fs.String("id", "", "task ID")
+		removeWorktree := fs.Bool("remove-worktree", false, "remove the isolated worktree after landing")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapTaskMutate, "task land"); err != nil {
+			return err
+		}
+		if *id == "" && fs.NArg() > 0 {
+			*id = fs.Arg(0)
+		}
+		tid := strings.TrimSpace(*id)
+		if tid == "" {
+			return errors.New("--id is required")
+		}
+		body, err := c.TaskLand(ctx, tid, *removeWorktree)
+		if err != nil {
+			return err
+		}
+		return writeJSONOut(stdout, body)
+
 	default:
-		return fmt.Errorf("unknown task action %q (expected list|get|spawn|read|send|cancel|approve|diff|rollback)", action)
+		return fmt.Errorf("unknown task action %q (expected list|get|spawn|read|send|cancel|approve|diff|rollback|land)", action)
 	}
 }

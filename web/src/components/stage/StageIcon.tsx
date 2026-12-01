@@ -44,6 +44,14 @@ export const StageIcon: React.FC<StageIconProps> = ({ kind, className }) => {
           <path d="m7.5 10 2.5 2-2.5 2M12.5 14h4" />
         </svg>
       );
+    case 'ripple':
+      return (
+        <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="12" cy="12" r="2.2" />
+          <circle cx="12" cy="12" r="5.8" />
+          <circle cx="12" cy="12" r="9.4" />
+        </svg>
+      );
     case 'browser':
       return (
         <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">

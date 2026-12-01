@@ -111,9 +111,16 @@ struct ChatView: View {
             topBanners(pal)
             thread(pal)
             if !inDesktopSidebar {
-                BotChatTaskStrip(botId: botId, pal: pal) { task in
-                    router.openTask(botId: botId, task: task)
-                }
+                BotChatTaskStrip(
+                    botId: botId,
+                    pal: pal,
+                    onSelectTask: { task in
+                        router.openTask(botId: botId, task: task)
+                    },
+                    onSelectRipple: { ripple in
+                        router.openRipple(botId: botId, ripple: ripple)
+                    }
+                )
             }
             ChatComposerView(
                 botId: botId,
@@ -161,6 +168,7 @@ struct ChatView: View {
                 hub.setActiveChat(botId)
                 try? await hub.loadMessages(botId)
                 _ = try? await hub.fetchBotTasks(botId)
+                _ = try? await hub.fetchBotRipples(botId)
             }
             .onDisappear { hub.clearActiveChat(ifMatching: botId) }
             .onChange(of: hub.bots.map(\.id)) { _, ids in

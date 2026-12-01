@@ -952,11 +952,18 @@ struct BotTask: Codable, Identifiable, Hashable {
     var workspaceId: String?
     var isolation: String?
     var branch: String?
+    var baseRef: String?
     var worktreePath: String?
     var checkpointRef: String?
     var delivery: String?
     var dependsOn: [String]?
     var parentTaskId: String?
+    var rippleId: String?
+    var alias: String?
+    var role: String?
+    var groupName: String?
+    var lastReadSeq: Int64?
+    var forkedFrom: String?
     var routineId: String?
     var routineName: String?
     var trigger: String?
@@ -988,7 +995,11 @@ struct BotTask: Codable, Identifiable, Hashable {
     }
 
     var isWaiting: Bool {
-        status == "waiting_approval" || status == "waiting_question" || status == "waiting_takeover"
+        status == "waiting_approval" || status == "waiting_question" || status == "waiting_takeover" || status == "paused_quota"
+    }
+
+    var isStandingBy: Bool {
+        status == "waiting"
     }
 
     var isActive: Bool {
@@ -1034,6 +1045,74 @@ struct TaskRollbackResult: Codable, Hashable {
     var branch: String?
     var worktreePath: String?
 }
+
+struct TaskLandResult: Codable, Hashable {
+    var taskId: String
+    var landed: Bool
+    var branch: String?
+    var baseRef: String?
+    var worktreePath: String?
+    var files: [TaskDiffFile]?
+    var conflicts: [String]?
+}
+
+struct Ripple: Codable, Identifiable, Hashable {
+    var id: String
+    var botId: String
+    var title: String?
+    var goal: String?
+    var status: String
+    var coordinatorReadSeq: Int64?
+    var maxTurns: Int?
+    var totalTurns: Int?
+    var totalCostUsd: Double?
+    var stallTimeoutSec: Int?
+    var postCount: Int?
+    var activeCount: Int?
+    var waitingCount: Int?
+    var pausedCount: Int?
+    var retiredCount: Int?
+    var latestPost: RipplePost?
+    var members: [BotTask]?
+    var createdAt: String?
+    var updatedAt: String?
+    var finishedAt: String?
+
+    var displayTitle: String {
+        let t = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { return t }
+        let g = (goal ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !g.isEmpty {
+            let line = g.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? g
+            return line.count > 48 ? String(line.prefix(48)) + "…" : line
+        }
+        return id
+    }
+
+    var isActive: Bool {
+        status == "active" || status == "paused"
+    }
+}
+
+struct RipplePost: Codable, Identifiable, Hashable {
+    var seq: Int64
+    var rippleId: String
+    var botId: String?
+    var authorKind: String
+    var authorId: String?
+    var authorAlias: String?
+    var kind: String?
+    var body: String
+    var mentions: [String]?
+    var hop: Int?
+    var createdAt: String?
+
+    var id: Int64 { seq }
+}
+
+struct RipplesResp: Decodable { var ripples: [Ripple]? }
+struct RipplePostsResp: Decodable { var posts: [RipplePost]? }
+struct RippleMembersResp: Decodable { var members: [BotTask]? }
 struct ModelsResp: Decodable {
     var models: [String]?
     var modelNames: [String: String]?
@@ -1283,6 +1362,7 @@ enum StageKind: String, Codable, Hashable {
     case desktop
     case desktopGrid = "desktop_grid"
     case task
+    case ripple
     case browser
     case artifact
     case mcpApp = "mcp-app"
@@ -1303,6 +1383,7 @@ struct StageRef: Codable, Hashable, Identifiable {
     var resourceUri: String?
     var target: String?
     var taskId: String?
+    var rippleId: String?
     var closable: Bool?
     var createdAt: String?
 
@@ -1311,6 +1392,7 @@ struct StageRef: Codable, Hashable, Identifiable {
         if let path, !path.isEmpty { return "\(kind):\(path)" }
         if let target, !target.isEmpty { return "\(kind):\(target)" }
         if let taskId, !taskId.isEmpty { return "\(kind):\(taskId)" }
+        if let rippleId, !rippleId.isEmpty { return "\(kind):\(rippleId)" }
         return kind
     }
 
@@ -1332,6 +1414,7 @@ struct StageTab: Identifiable, Hashable {
     var resourceUri: String?
     var target: String?
     var taskId: String?
+    var rippleId: String?
     var closable: Bool = true
 }
 
@@ -1346,6 +1429,7 @@ struct StageOpenEvent: Decodable, Equatable {
     var resourceUri: String?
     var target: String?
     var taskId: String?
+    var rippleId: String?
     var closable: Bool?
     var autoOpen: Bool?
     var createdAt: String?

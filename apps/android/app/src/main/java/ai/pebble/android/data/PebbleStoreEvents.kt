@@ -200,6 +200,21 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
                 taskTools[taskId] = tool
             }
         }
+        "ripple_created", "ripple_updated" -> {
+            val ripple = runCatching { HubJson.decodeFromJsonElement<Ripple>(p) }.getOrNull() ?: return
+            upsertRipple(ripple)
+            rippleEventSeq[ripple.id] = (rippleEventSeq[ripple.id] ?: 0) + 1
+        }
+        "ripple_post" -> {
+            val post = runCatching { HubJson.decodeFromJsonElement<RipplePost>(p) }.getOrNull() ?: return
+            val list = ripplePosts[post.rippleId].orEmpty().toMutableList()
+            if (list.none { it.seq == post.seq }) {
+                list.add(post)
+                list.sortBy { it.seq }
+                ripplePosts[post.rippleId] = list
+            }
+            rippleEventSeq[post.rippleId] = (rippleEventSeq[post.rippleId] ?: 0) + 1
+        }
         "cache_probe_updated" -> {
             val job = runCatching { HubJson.decodeFromJsonElement<CacheProbeJob>(p) }.getOrNull() ?: return
             upsertCacheProbeJob(job)

@@ -11,6 +11,7 @@ import type {
   PendingQuestion,
   PermissionMode,
   ResolvedLang,
+  Ripple,
   ScreenState,
   SettingsData,
   StageRef,
@@ -26,6 +27,7 @@ import {
   createFileTab,
   createFilesTab,
   createNewTab,
+  createRippleTab,
   createTaskTab,
   ensureNonEmptyStageState,
 } from '../lib/stageTabs';
@@ -39,6 +41,7 @@ import { WorkspaceFilesPane } from './WorkspaceFilesPane';
 import { StageExtensionPane } from './stage/StageExtensionPane';
 import { StageFilePreviewPane } from './stage/StageFilePreviewPane';
 import { StageNewTabPane } from './stage/StageNewTabPane';
+import { StageRipplePane } from './stage/StageRipplePane';
 import { StageTabBar } from './stage/StageTabBar';
 import { StageTaskPane } from './stage/StageTaskPane';
 
@@ -52,9 +55,11 @@ interface StageShellProps {
   activeBotId: string | null;
   msgsMap: Record<string, ChatMessage[]>;
   tasksMap: Record<string, BotTask[]>;
+  ripplesMap: Record<string, Ripple[]>;
   taskToolMap: Record<string, string>;
   taskChunksMap: Record<string, string>;
   taskEventSeqMap: Record<string, number>;
+  rippleEventSeqMap: Record<string, number>;
   nodes: NodeInfo[];
   seenIds: Set<string>;
   toolMap: Record<string, string>;
@@ -91,6 +96,7 @@ interface StageShellProps {
   setTakeovers: React.Dispatch<React.SetStateAction<TakeoverRequest[]>>;
   onConfirm: React.Dispatch<React.SetStateAction<ConfirmOptions | null>>;
   onTaskUpdated: (task: BotTask) => void;
+  onRippleUpdated: (ripple: Ripple) => void;
   closeAllOverlays: () => void;
   selectBot: (id: string) => Promise<void>;
   selectDesktopTarget: (next: string) => Promise<void>;
@@ -109,6 +115,7 @@ interface StageShellProps {
   handleSendMessage: (text: string, mediaIds?: string[]) => Promise<void>;
   handleInterrupt: () => Promise<void>;
   onInspectTask: (taskId: string) => void;
+  onInspectRipple: (rippleId: string) => void;
   onOpenPermissions: () => void;
   showToast: (msg: string) => void;
 }
@@ -123,9 +130,11 @@ export const StageShell: React.FC<StageShellProps> = ({
   activeBotId,
   msgsMap,
   tasksMap,
+  ripplesMap,
   taskToolMap,
   taskChunksMap,
   taskEventSeqMap,
+  rippleEventSeqMap,
   nodes,
   seenIds,
   toolMap,
@@ -162,6 +171,7 @@ export const StageShell: React.FC<StageShellProps> = ({
   setTakeovers,
   onConfirm,
   onTaskUpdated,
+  onRippleUpdated,
   closeAllOverlays,
   selectBot,
   selectDesktopTarget,
@@ -175,6 +185,7 @@ export const StageShell: React.FC<StageShellProps> = ({
   handleSendMessage,
   handleInterrupt,
   onInspectTask,
+  onInspectRipple,
   onOpenPermissions,
   showToast,
 }) => {
@@ -240,6 +251,7 @@ export const StageShell: React.FC<StageShellProps> = ({
     };
   }, []);
   const activeBotTasks = activeBotId ? tasksMap[activeBotId] || [] : [];
+  const activeBotRipples = activeBotId ? ripplesMap[activeBotId] || [] : [];
   const activeTaskId =
     activeTab?.kind === 'task'
       ? activeTab.taskId ||
@@ -249,6 +261,16 @@ export const StageShell: React.FC<StageShellProps> = ({
     ? Object.values(tasksMap)
         .flat()
         .find((item) => item.id === activeTaskId) || null
+    : null;
+  const activeRippleId =
+    activeTab?.kind === 'ripple'
+      ? activeTab.rippleId ||
+        (activeTab.id.startsWith('ripple:') ? activeTab.id.slice('ripple:'.length) : activeTab.id)
+      : '';
+  const activeRipple = activeRippleId
+    ? Object.values(ripplesMap)
+        .flat()
+        .find((item) => item.id === activeRippleId) || null
     : null;
 
   const botAccentStyle: React.CSSProperties | undefined = activeBot
@@ -279,6 +301,7 @@ export const StageShell: React.FC<StageShellProps> = ({
             activeBot={activeBot}
             messages={activeBotId ? msgsMap[activeBotId] || [] : []}
             tasks={activeBotId ? tasksMap[activeBotId] || [] : []}
+            ripples={activeBotRipples}
             taskToolMap={taskToolMap}
             nodes={nodes}
             seenIds={seenIds}
@@ -317,6 +340,7 @@ export const StageShell: React.FC<StageShellProps> = ({
             onResolveTakeover={(to) => void handleResolveTakeover(to)}
             onOpenDetail={() => {}}
             onInspectTask={onInspectTask}
+            onInspectRipple={onInspectRipple}
             onOpenCollab={(peerId) => {
               setCollabPeerId(peerId);
             }}
@@ -406,6 +430,7 @@ export const StageShell: React.FC<StageShellProps> = ({
                 <StageNewTabPane
                   canUseFiles={canUseFiles}
                   tasks={activeBotTasks}
+                  ripples={activeBotRipples}
                   nodes={nodes}
                   lang={lang}
                   onOpenFiles={() => onOpenStageTab(createFilesTab(t), true)}
@@ -416,6 +441,7 @@ export const StageShell: React.FC<StageShellProps> = ({
                     onOpenStageTab(createDesktopTab(t, target, label), true);
                   }}
                   onOpenTask={(task) => onOpenStageTab(createTaskTab(task, t), true)}
+                  onOpenRipple={(rp) => onOpenStageTab(createRippleTab(rp, t), true)}
                 />
               </div>
             )}
@@ -454,6 +480,10 @@ export const StageShell: React.FC<StageShellProps> = ({
                   task={activeTask}
                   bots={bots}
                   nodes={nodes}
+                  settings={settings}
+                  harnesses={harnesses}
+                  models={models}
+                  modelNames={modelNames}
                   liveTool={taskToolMap[activeTaskId]}
                   liveChunk={taskChunksMap[activeTaskId] || ''}
                   taskRefreshSeq={taskEventSeqMap[activeTaskId] || 0}
@@ -464,6 +494,15 @@ export const StageShell: React.FC<StageShellProps> = ({
                   onToast={showToast}
                   onConfirm={onConfirm}
                   onTaskUpdated={onTaskUpdated}
+                  onRippleUpdated={onRippleUpdated}
+                  onOpenRipple={(rid) => {
+                    const rp =
+                      Object.values(ripplesMap)
+                        .flat()
+                        .find((r) => r.id === rid) || { id: rid, botId: activeBotId || '' };
+                    onOpenStageTab(createRippleTab(rp, t), false);
+                  }}
+                  onLoadModels={onLoadModels}
                   onReplyApproval={handleReplyApproval}
                   onReplyQuestion={handleReplyQuestion}
                   onResolveTakeover={handleResolveTakeover}
@@ -476,12 +515,28 @@ export const StageShell: React.FC<StageShellProps> = ({
               </div>
             )}
 
+            {activeTab.kind === 'ripple' && activeRippleId && (
+              <div className="stage-pane-slot">
+                <StageRipplePane
+                  rippleId={activeRippleId}
+                  ripple={activeRipple}
+                  bots={bots}
+                  rippleRefreshSeq={rippleEventSeqMap[activeRippleId] || 0}
+                  lang={lang}
+                  onToast={showToast}
+                  onRippleUpdated={onRippleUpdated}
+                  onOpenMemberTask={(task) => onOpenStageTab(createTaskTab(task, t), false)}
+                />
+              </div>
+            )}
+
             {activeTab.kind !== 'new' &&
               activeTab.kind !== 'files' &&
               activeTab.kind !== 'file' &&
               activeTab.kind !== 'desktop' &&
               activeTab.kind !== 'desktop_grid' &&
-              activeTab.kind !== 'task' && (
+              activeTab.kind !== 'task' &&
+              activeTab.kind !== 'ripple' && (
                 <div className="stage-pane-slot">
                   <StageExtensionPane tab={activeTab} lang={lang} />
                 </div>

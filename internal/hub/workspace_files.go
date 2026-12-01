@@ -79,6 +79,7 @@ type StageOpenPayload struct {
 	ResourceURI string         `json:"resourceUri,omitempty"`
 	Target      string         `json:"target,omitempty"`
 	TaskID      string         `json:"taskId,omitempty"`
+	RippleID    string         `json:"rippleId,omitempty"`
 	Closable    *bool          `json:"closable,omitempty"`
 	AutoOpen    bool           `json:"autoOpen,omitempty"`
 	Silent      bool           `json:"silent,omitempty"`
@@ -486,7 +487,7 @@ func (h *Hub) OpenBotStage(botID string, req StageOpenPayload) (*StageOpenPayloa
 	}
 	kind := strings.TrimSpace(req.Kind)
 	switch kind {
-	case "file", "files", "desktop", "task", "browser", "artifact", "mcp-app":
+	case "file", "files", "desktop", "task", "ripple", "browser", "artifact", "mcp-app":
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrInvalidStageKind, kind)
 	}
@@ -503,6 +504,7 @@ func (h *Hub) OpenBotStage(botID string, req StageOpenPayload) (*StageOpenPayloa
 		ResourceURI: strings.TrimSpace(req.ResourceURI),
 		Target:      strings.TrimSpace(req.Target),
 		TaskID:      strings.TrimSpace(req.TaskID),
+		RippleID:    strings.TrimSpace(req.RippleID),
 		Closable:    req.Closable,
 		AutoOpen:    req.AutoOpen,
 		Silent:      req.Silent,
@@ -586,6 +588,33 @@ func (h *Hub) OpenBotStage(botID string, req StageOpenPayload) (*StageOpenPayloa
 			}
 			out.Subtitle = strings.Join(parts, " · ")
 		}
+	} else if kind == "ripple" {
+		resolvedRippleID := out.RippleID
+		if resolvedRippleID == "" && out.Payload != nil {
+			if v, ok := out.Payload["rippleId"].(string); ok {
+				resolvedRippleID = strings.TrimSpace(v)
+			}
+		}
+		if resolvedRippleID == "" && strings.HasPrefix(out.ID, "ripple:") {
+			resolvedRippleID = strings.TrimSpace(strings.TrimPrefix(out.ID, "ripple:"))
+		}
+		if resolvedRippleID == "" {
+			return nil, fmt.Errorf("%w: rippleId is required", state.ErrRippleNotFound)
+		}
+		ripple, err := h.GetRipple(resolvedRippleID)
+		if err != nil {
+			return nil, err
+		}
+		if ripple.BotID != botID {
+			return nil, fmt.Errorf("%w: ripple %s does not belong to bot %s", state.ErrRippleNotFound, ripple.ID, botID)
+		}
+		out.RippleID = ripple.ID
+		if out.Title == "" {
+			out.Title = ripple.Title
+		}
+		if out.Subtitle == "" {
+			out.Subtitle = fmt.Sprintf("%s · %d members · %d posts", ripple.Status, len(ripple.Members), ripple.PostCount)
+		}
 	} else if kind == "browser" || kind == "artifact" || kind == "mcp-app" {
 		if out.Subtitle == "" {
 			if out.URL != "" {
@@ -610,6 +639,8 @@ func (h *Hub) OpenBotStage(botID string, req StageOpenPayload) (*StageOpenPayloa
 			}
 		case kind == "task":
 			out.ID = "task:" + out.TaskID
+		case kind == "ripple":
+			out.ID = "ripple:" + out.RippleID
 		default:
 			out.ID = kind + ":" + botID + ":" + strconv.FormatInt(time.Now().UnixMilli(), 10)
 		}
@@ -625,6 +656,7 @@ func (h *Hub) OpenBotStage(botID string, req StageOpenPayload) (*StageOpenPayloa
 		ResourceURI: out.ResourceURI,
 		Target:      out.Target,
 		TaskID:      out.TaskID,
+		RippleID:    out.RippleID,
 		Closable:    out.Closable,
 		Payload:     out.Payload,
 		CreatedAt:   out.CreatedAt,

@@ -26,6 +26,7 @@ func (h *Hub) ListBotCommands(ctx context.Context, botID string) ([]harness.Slas
 	}
 
 	hubBuiltins := []harness.SlashCommand{
+		{Name: "ripple", Description: "Show active Ripple status, or explicitly start a Ripple", ArgumentHint: "[task]", Source: "hub"},
 		{Name: "status", Description: "Show current session status and cost", Source: "hub"},
 		{Name: "bots", Description: "List all bots", Source: "hub"},
 		{Name: "mode", Description: "View or switch permission mode", ArgumentHint: "[auto|ask|plan]", Source: "hub"},
@@ -205,7 +206,17 @@ func (h *Hub) ListBotMentions(ctx context.Context, botID, query string, limit in
 		}
 	}
 
-	// 1. Other bots in the hub.
+	// 1. Active Ripple members on this bot.
+	for _, rm := range h.ListActiveRippleMentions(botID) {
+		if sc, ok := matchScore(rm.Value, rm.Label); ok {
+			all = append(all, scored{
+				item:  rm,
+				score: sc + 12,
+			})
+		}
+	}
+
+	// 2. Other bots in the hub.
 	h.lanesMu.RLock()
 	for _, id := range h.order {
 		if id == botID {

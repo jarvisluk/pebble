@@ -170,6 +170,7 @@ struct DesktopView: View {
         .task(id: resolvedBotId) {
             guard !resolvedBotId.isEmpty else { return }
             _ = try? await hub.fetchBotTasks(resolvedBotId)
+            _ = try? await hub.fetchBotRipples(resolvedBotId)
         }
         .onChange(of: hub.supports("stage.files")) { _, canFiles in
             if !canFiles {
@@ -266,6 +267,9 @@ struct DesktopView: View {
                     },
                     onOpenTask: { task in
                         router.openTask(botId: resolvedBotId, task: task, replaceNew: true)
+                    },
+                    onOpenRipple: { ripple in
+                        router.openRipple(botId: resolvedBotId, ripple: ripple, replaceNew: true)
                     }
                 )
             } else if activeTab.kind == .files, hub.supports("stage.files") {
@@ -304,6 +308,14 @@ struct DesktopView: View {
                     inWideStage: isWide
                 )
                 .id("task:\(resolvedBotId):\(tid)")
+            } else if activeTab.kind == .ripple {
+                let rid = activeTab.rippleId ?? (activeTab.id.hasPrefix("ripple:") ? String(activeTab.id.dropFirst(7)) : activeTab.id)
+                StageRippleView(
+                    botId: resolvedBotId,
+                    rippleId: rid,
+                    inWideStage: isWide
+                )
+                .id("ripple:\(resolvedBotId):\(rid)")
             } else if activeTab.kind != .desktop {
                 ContentUnavailableView(
                     activeTab.title,

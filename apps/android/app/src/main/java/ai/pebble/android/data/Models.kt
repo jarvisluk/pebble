@@ -856,11 +856,18 @@ data class BotTask(
     val workspaceId: String? = null,
     val isolation: String? = null,
     val branch: String? = null,
+    val baseRef: String? = null,
     val worktreePath: String? = null,
     val checkpointRef: String? = null,
     val delivery: String? = null,
     val dependsOn: List<String>? = null,
     val parentTaskId: String? = null,
+    val rippleId: String? = null,
+    val alias: String? = null,
+    val role: String? = null,
+    val groupName: String? = null,
+    val lastReadSeq: Long? = null,
+    val forkedFrom: String? = null,
     val routineId: String? = null,
     val routineName: String? = null,
     val trigger: String? = null,
@@ -892,7 +899,10 @@ data class BotTask(
         get() = status == "completed" || status == "failed" || status == "cancelled"
 
     val isWaiting: Boolean
-        get() = status == "waiting_approval" || status == "waiting_question" || status == "waiting_takeover"
+        get() = status == "waiting_approval" || status == "waiting_question" || status == "waiting_takeover" || status == "paused_quota"
+
+    val isStandingBy: Boolean
+        get() = status == "waiting"
 
     val isActive: Boolean
         get() = !isTerminal
@@ -946,6 +956,75 @@ data class TaskRollbackResult(
     val branch: String? = null,
     val worktreePath: String? = null,
 )
+
+@Serializable
+data class TaskLandResult(
+    val taskId: String,
+    val landed: Boolean = false,
+    val branch: String? = null,
+    val baseRef: String? = null,
+    val worktreePath: String? = null,
+    val files: List<TaskDiffFile>? = null,
+    val conflicts: List<String>? = null,
+)
+
+@Serializable
+data class Ripple(
+    val id: String,
+    val botId: String,
+    val title: String? = null,
+    val goal: String? = null,
+    val status: String = "active",
+    val coordinatorReadSeq: Long? = null,
+    val maxTurns: Int? = null,
+    val totalTurns: Int? = null,
+    val totalCostUsd: Double? = null,
+    val stallTimeoutSec: Int? = null,
+    val postCount: Int? = null,
+    val activeCount: Int? = null,
+    val waitingCount: Int? = null,
+    val pausedCount: Int? = null,
+    val retiredCount: Int? = null,
+    val latestPost: RipplePost? = null,
+    val members: List<BotTask>? = null,
+    val createdAt: String? = null,
+    val updatedAt: String? = null,
+    val finishedAt: String? = null,
+) {
+    val displayTitle: String
+        get() {
+            val t = title.orEmpty().trim()
+            if (t.isNotEmpty()) return t
+            val g = goal.orEmpty().trim()
+            if (g.isNotEmpty()) {
+                val line = g.lineSequence().firstOrNull().orEmpty().trim()
+                return if (line.length > 48) line.take(48) + "…" else line
+            }
+            return id
+        }
+
+    val isActive: Boolean
+        get() = status == "active" || status == "paused"
+}
+
+@Serializable
+data class RipplePost(
+    val seq: Long,
+    val rippleId: String,
+    val botId: String? = null,
+    val authorKind: String = "worker",
+    val authorId: String? = null,
+    val authorAlias: String? = null,
+    val kind: String? = null,
+    val body: String = "",
+    val mentions: List<String>? = null,
+    val hop: Int? = null,
+    val createdAt: String? = null,
+)
+
+@Serializable data class RipplesResp(val ripples: List<Ripple>? = null)
+@Serializable data class RipplePostsResp(val posts: List<RipplePost>? = null)
+@Serializable data class RippleMembersResp(val members: List<BotTask>? = null)
 @Serializable data class ModelsResp(
     val models: List<String>? = null,
     val modelNames: Map<String, String>? = null,
@@ -1094,6 +1173,7 @@ enum class StageKind(val raw: String) {
     DESKTOP("desktop"),
     DESKTOP_GRID("desktop_grid"),
     TASK("task"),
+    RIPPLE("ripple"),
     BROWSER("browser"),
     ARTIFACT("artifact"),
     MCP_APP("mcp_app");
@@ -1120,6 +1200,7 @@ data class StageRef(
     val resourceUri: String? = null,
     val target: String? = null,
     val taskId: String? = null,
+    val rippleId: String? = null,
     val closable: Boolean? = null,
     val createdAt: String? = null,
 ) {
@@ -1138,6 +1219,7 @@ data class StageRef(
                 }
                 StageKind.DESKTOP_GRID -> "desktop_grid"
                 StageKind.TASK -> "task:${taskId.orEmpty().ifEmpty { "default" }}"
+                StageKind.RIPPLE -> "ripple:${rippleId.orEmpty().ifEmpty { "default" }}"
                 StageKind.NEW -> "new"
                 StageKind.BROWSER -> "browser:${url.orEmpty().ifEmpty { "default" }}"
                 StageKind.ARTIFACT -> "artifact:${path.orEmpty().ifEmpty { title.orEmpty().ifEmpty { "default" } }}"
@@ -1158,6 +1240,7 @@ data class StageTab(
     val resourceUri: String? = null,
     val target: String? = null,
     val taskId: String? = null,
+    val rippleId: String? = null,
     val closable: Boolean = true,
 ) {
     val isDesktop: Boolean get() = kind == StageKind.DESKTOP
@@ -1217,6 +1300,7 @@ data class StageOpenEvent(
     val resourceUri: String? = null,
     val target: String? = null,
     val taskId: String? = null,
+    val rippleId: String? = null,
     val closable: Boolean? = null,
     val autoOpen: Boolean? = null,
     val createdAt: String? = null,

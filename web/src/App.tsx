@@ -13,6 +13,7 @@ import type {
   PendingApproval,
   PendingQuestion,
   ResolvedLang,
+  Ripple,
   ScreenState,
   ServerInfo,
   SettingsData,
@@ -48,13 +49,14 @@ import {
   createDesktopTab,
   createFilesTab,
   createNewTab,
+  createRippleTab,
   createTaskTab,
   ensureNonEmptyStageState,
   replaceNewTabOrOpen,
   stageTabFromRef,
   upsertTab,
 } from './lib/stageTabs';
-import { upsertTaskList } from './lib/tasks';
+import { upsertRippleList, upsertTaskList } from './lib/tasks';
 import { Sidebar } from './components/Sidebar';
 import { ChatView } from './components/ChatView';
 import { AppOverlays } from './components/AppOverlays';
@@ -80,9 +82,11 @@ export default function App() {
   const [unreadMap, setUnreadMap] = useState<Record<string, number>>({});
   const [toolMap, setToolMap] = useState<Record<string, string>>({});
   const [tasksMap, setTasksMap] = useState<Record<string, BotTask[]>>({});
+  const [ripplesMap, setRipplesMap] = useState<Record<string, Ripple[]>>({});
   const [taskToolMap, setTaskToolMap] = useState<Record<string, string>>({});
   const [taskChunksMap, setTaskChunksMap] = useState<Record<string, string>>({});
   const [taskEventSeqMap, setTaskEventSeqMap] = useState<Record<string, number>>({});
+  const [rippleEventSeqMap, setRippleEventSeqMap] = useState<Record<string, number>>({});
   const [filter, setFilter] = useState('');
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [modelsMap, setModelsMap] = useState<Record<string, string[]>>({});
@@ -371,6 +375,7 @@ export default function App() {
   const {
     loadMessages,
     loadBotTasks,
+    loadBotRipples,
     loadBots,
     loadSettings,
     loadModels,
@@ -397,6 +402,7 @@ export default function App() {
     modelsInFlightRef,
     setBots,
     setTasksMap,
+    setRipplesMap,
     setNodes,
     setActiveBotId,
     setMsgsMap,
@@ -440,6 +446,7 @@ export default function App() {
     confirmLeaveSettingsThen,
     loadMessages,
     loadBotTasks,
+    loadBotRipples,
     loadBots,
     refreshApprovals,
     refreshQuestions,
@@ -526,6 +533,21 @@ export default function App() {
       openStageWithTab(botId, createTaskTab(resolved, t), false);
     },
     [openStageWithTab, t, tasksMap]
+  );
+
+  const openRippleInStage = useCallback(
+    (botId: string, rippleOrId: Ripple | string) => {
+      if (!botId) return;
+      const resolved =
+        typeof rippleOrId === 'string'
+          ? (ripplesMap[botId] || []).find((item) => item.id === rippleOrId) || {
+              id: rippleOrId,
+              botId,
+            }
+          : rippleOrId;
+      openStageWithTab(botId, createRippleTab(resolved, t), false);
+    },
+    [openStageWithTab, ripplesMap, t]
   );
 
   const openStageByRef = useCallback(
@@ -630,6 +652,8 @@ export default function App() {
     setTaskToolMap,
     setTaskChunksMap,
     setTaskEventSeqMap,
+    setRipplesMap,
+    setRippleEventSeqMap,
     setNodesFromEvents,
     setLiveScreen,
     setScreenSeq,
@@ -746,6 +770,23 @@ export default function App() {
           settingsTab={settingsTab}
           bots={bots}
           activeBotId={activeBotId}
+          tasksMap={tasksMap}
+          ripplesMap={ripplesMap}
+          taskToolMap={taskToolMap}
+          activeStageTaskId={(() => {
+            if (!deskOpen || !activeBotId) return '';
+            const st = botStages[activeBotId];
+            const tab = st?.tabs.find((x) => x.id === st.activeTabId);
+            if (!tab || tab.kind !== 'task') return '';
+            return tab.taskId || (tab.id.startsWith('task:') ? tab.id.slice(5) : tab.id);
+          })()}
+          activeStageRippleId={(() => {
+            if (!deskOpen || !activeBotId) return '';
+            const st = botStages[activeBotId];
+            const tab = st?.tabs.find((x) => x.id === st.activeTabId);
+            if (!tab || tab.kind !== 'ripple') return '';
+            return tab.rippleId || (tab.id.startsWith('ripple:') ? tab.id.slice(7) : tab.id);
+          })()}
           lastMessages={lastMap}
           unread={unreadMap}
           toolUse={toolMap}
@@ -774,6 +815,18 @@ export default function App() {
               : undefined
           }
           onSelectBot={(id) => void selectBot(id)}
+          onSelectSubBot={(botId, task) => {
+            if (botId !== activeBotIdRef.current) {
+              void selectBot(botId);
+            }
+            openTaskInStage(botId, task);
+          }}
+          onSelectRipple={(botId, ripple) => {
+            if (botId !== activeBotIdRef.current) {
+              void selectBot(botId);
+            }
+            openRippleInStage(botId, ripple);
+          }}
           onOpenCreate={() => {
             closeAllOverlays();
             setCreateOpen(true);
@@ -828,6 +881,7 @@ export default function App() {
             activeBot={activeBot}
             messages={activeBotId ? msgsMap[activeBotId] || [] : []}
             tasks={activeBotId ? tasksMap[activeBotId] || [] : []}
+            ripples={activeBotId ? ripplesMap[activeBotId] || [] : []}
             taskToolMap={taskToolMap}
             nodes={effectiveNodes}
             seenIds={seenIdsRef.current}
@@ -894,6 +948,9 @@ export default function App() {
             onOpenDetail={() => void openPanel()}
             onInspectTask={(taskId) => {
               if (activeBotId) openTaskInStage(activeBotId, taskId);
+            }}
+            onInspectRipple={(rippleId) => {
+              if (activeBotId) openRippleInStage(activeBotId, rippleId);
             }}
             onOpenCollab={(peerId) => {
               setPanelOpen(false);
@@ -979,9 +1036,11 @@ export default function App() {
         activeBotId={activeBotId}
         msgsMap={msgsMap}
         tasksMap={tasksMap}
+        ripplesMap={ripplesMap}
         taskToolMap={taskToolMap}
         taskChunksMap={taskChunksMap}
         taskEventSeqMap={taskEventSeqMap}
+        rippleEventSeqMap={rippleEventSeqMap}
         nodes={effectiveNodes}
         seenIds={seenIdsRef.current}
         toolMap={toolMap}
@@ -1046,6 +1105,12 @@ export default function App() {
             [task.botId]: upsertTaskList(prev[task.botId] || [], task),
           }));
         }}
+        onRippleUpdated={(ripple) => {
+          setRipplesMap((prev) => ({
+            ...prev,
+            [ripple.botId]: upsertRippleList(prev[ripple.botId] || [], ripple),
+          }));
+        }}
         closeAllOverlays={closeAllOverlays}
         selectBot={selectBot}
         selectDesktopTarget={selectDesktopTarget}
@@ -1060,6 +1125,9 @@ export default function App() {
         handleInterrupt={handleInterrupt}
         onInspectTask={(taskId) => {
           if (activeBotId) openTaskInStage(activeBotId, taskId);
+        }}
+        onInspectRipple={(rippleId) => {
+          if (activeBotId) openRippleInStage(activeBotId, rippleId);
         }}
         onOpenPermissions={() => {
           setDeskOpen(false);

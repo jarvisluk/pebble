@@ -20,12 +20,18 @@ const (
 
 	TaskStatusQueued          = "queued"
 	TaskStatusRunning         = "running"
+	TaskStatusWaiting         = "waiting"
+	TaskStatusPausedQuota     = "paused_quota"
 	TaskStatusWaitingApproval = "waiting_approval"
 	TaskStatusWaitingQuestion = "waiting_question"
 	TaskStatusWaitingTakeover = "waiting_takeover"
 	TaskStatusCompleted       = "completed"
 	TaskStatusFailed          = "failed"
 	TaskStatusCancelled       = "cancelled"
+
+	TaskRoleWorker   = "worker"
+	TaskRoleVerifier = "verifier"
+	TaskRoleReviewer = "reviewer"
 
 	TaskDeliveryWake    = "wake"
 	TaskDeliveryReceipt = "receipt"
@@ -62,6 +68,13 @@ type BotTask struct {
 	WorktreeBranch   string   `json:"worktreeBranch,omitempty"`
 	WorktreePath     string   `json:"worktreePath,omitempty"`
 	CheckpointRef    string   `json:"checkpointRef,omitempty"`
+	BaseRef          string   `json:"baseRef,omitempty"`
+	RippleID         string   `json:"rippleId,omitempty"`
+	Alias            string   `json:"alias,omitempty"`
+	Role             string   `json:"role,omitempty"`
+	GroupName        string   `json:"groupName,omitempty"`
+	LastReadSeq      int64    `json:"lastReadSeq,omitempty"`
+	ForkedFrom       string   `json:"forkedFrom,omitempty"`
 	Delivery         string   `json:"delivery"`
 	DependsOn        []string `json:"dependsOn,omitempty"`
 	ParentTaskID     string   `json:"parentTaskId,omitempty"`
@@ -95,14 +108,16 @@ type BotTaskEvent struct {
 
 // TaskListFilter narrows BotTask queries.
 type TaskListFilter struct {
-	Kind   string
-	Status string
-	Limit  int
+	Kind     string
+	Status   string
+	RippleID string
+	Limit    int
 }
 
 const botTaskSelectCols = `
   id, bot_id, kind, title, prompt, status, device_id, harness, model, permission_mode,
   workdir, workspace_id, isolation, worktree_branch, worktree_path, checkpoint_ref,
+  base_ref, ripple_id, alias, role, group_name, last_read_seq, forked_from,
   delivery, depends_on_json, parent_task_id, routine_id, routine_name, trigger,
   slot_key, runtime_session_id, output, error, tools_json, duration_ms, cost_usd,
   input_tokens, output_tokens, created_at, started_at, finished_at, injected_at
@@ -159,6 +174,13 @@ func scanBotTaskRow(scanner interface{ Scan(...any) error }) (BotTask, error) {
 		&t.WorktreeBranch,
 		&t.WorktreePath,
 		&t.CheckpointRef,
+		&t.BaseRef,
+		&t.RippleID,
+		&t.Alias,
+		&t.Role,
+		&t.GroupName,
+		&t.LastReadSeq,
+		&t.ForkedFrom,
 		&t.Delivery,
 		&depsJSON,
 		&t.ParentTaskID,
@@ -214,10 +236,11 @@ func (s *Store) CreateBotTask(t BotTask) (BotTask, error) {
 
 	_, err := s.db.Exec(`
 		INSERT INTO bot_tasks(`+botTaskSelectCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		t.ID, t.BotID, t.Kind, t.Title, t.Prompt, t.Status, t.DeviceID, t.Harness, t.Model, t.PermissionMode,
 		t.Workdir, t.WorkspaceID, t.Isolation, t.WorktreeBranch, t.WorktreePath, t.CheckpointRef,
+		t.BaseRef, t.RippleID, t.Alias, t.Role, t.GroupName, t.LastReadSeq, t.ForkedFrom,
 		t.Delivery, encodeStringSliceJSON(t.DependsOn), t.ParentTaskID, t.RoutineID, t.RoutineName, t.Trigger,
 		t.SlotKey, t.RuntimeSessionID, t.Output, t.Error, encodeStringSliceJSON(t.Tools), t.DurationMs, t.CostUSD,
 		t.InputTokens, t.OutputTokens, t.CreatedAt, t.StartedAt, t.FinishedAt, t.InjectedAt,
@@ -251,14 +274,18 @@ func (s *Store) UpdateBotTask(t BotTask) error {
 		UPDATE bot_tasks
 		SET title = ?, prompt = ?, status = ?, device_id = ?, harness = ?, model = ?,
 		    permission_mode = ?, workdir = ?, workspace_id = ?, isolation = ?,
-		    worktree_branch = ?, worktree_path = ?, checkpoint_ref = ?, delivery = ?, runtime_session_id = ?,
+		    worktree_branch = ?, worktree_path = ?, checkpoint_ref = ?, base_ref = ?,
+		    ripple_id = ?, alias = ?, role = ?, group_name = ?, last_read_seq = ?, forked_from = ?,
+		    delivery = ?, runtime_session_id = ?,
 		    output = ?, error = ?, tools_json = ?, duration_ms = ?, cost_usd = ?,
 		    input_tokens = ?, output_tokens = ?, started_at = ?, finished_at = ?, injected_at = ?
 		WHERE id = ?
 	`,
 		t.Title, t.Prompt, t.Status, t.DeviceID, t.Harness, t.Model,
 		t.PermissionMode, t.Workdir, t.WorkspaceID, t.Isolation,
-		t.WorktreeBranch, t.WorktreePath, t.CheckpointRef, t.Delivery, t.RuntimeSessionID,
+		t.WorktreeBranch, t.WorktreePath, t.CheckpointRef, t.BaseRef,
+		t.RippleID, t.Alias, t.Role, t.GroupName, t.LastReadSeq, t.ForkedFrom,
+		t.Delivery, t.RuntimeSessionID,
 		t.Output, t.Error, encodeStringSliceJSON(t.Tools), t.DurationMs, t.CostUSD,
 		t.InputTokens, t.OutputTokens, t.StartedAt, t.FinishedAt, t.InjectedAt,
 		t.ID,
@@ -297,6 +324,10 @@ func (s *Store) ListBotTasks(botID string, filter TaskListFilter) ([]BotTask, er
 	if st := strings.TrimSpace(filter.Status); st != "" {
 		where = append(where, "status = ?")
 		args = append(args, st)
+	}
+	if rid := strings.TrimSpace(filter.RippleID); rid != "" {
+		where = append(where, "ripple_id = ?")
+		args = append(args, rid)
 	}
 	clause := ""
 	if len(where) > 0 {

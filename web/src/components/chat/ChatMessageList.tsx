@@ -21,7 +21,12 @@ import { BotAvatar } from '../BotAvatar';
 import { QuestionCard } from '../QuestionCard';
 import { StageJumpCard } from '../stage/StageJumpCard';
 import { ChatErrorCard } from './ChatErrorCard';
-import { MessageAttachments } from './MessageAttachments';
+import {
+  isImageMedia,
+  MessageAttachments,
+  UserImageThumbs,
+  UserMessageText,
+} from './MessageAttachments';
 
 export type TimelineEntry =
   | { kind: 'msg'; msg: ChatMessage }
@@ -327,22 +332,50 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                   m.from && !['web', 'user', 'cli'].includes(m.from) ? (
                     <div className="label">{t('fromLabel', { from: m.from })}</div>
                   ) : null;
+                const userImages = (m.media || []).filter(isImageMedia);
+                const userFiles = (m.media || []).filter((x) => !isImageMedia(x));
+                const hasText = Boolean(m.text && m.text.trim());
+                const showBubble = hasText || userFiles.length > 0;
                 body = (
                   <div className={`msg me${fresh}`}>
                     {via}
-                    <div className="bubble">
-                      {m.text ? (
-                        <div
-                          dangerouslySetInnerHTML={{
-                            __html: renderMarkdownHtml(m.text, t('copy'), {
-                              details: t('mdDetails'),
-                              image: t('mdImage'),
-                            }),
-                          }}
-                        />
-                      ) : null}
-                      {mediaEl}
-                    </div>
+                    <UserImageThumbs
+                      media={m.media}
+                      lang={lang}
+                      align="end"
+                      onPreviewImage={onPreviewImage}
+                    />
+                    {showBubble && (
+                      <div className="bubble">
+                        {hasText ? (
+                          userImages.length > 0 ? (
+                            <UserMessageText
+                              text={m.text}
+                              media={m.media}
+                              lang={lang}
+                              onPreviewImage={onPreviewImage}
+                            />
+                          ) : (
+                            <div
+                              dangerouslySetInnerHTML={{
+                                __html: renderMarkdownHtml(m.text, t('copy'), {
+                                  details: t('mdDetails'),
+                                  image: t('mdImage'),
+                                }),
+                              }}
+                            />
+                          )
+                        ) : null}
+                        {userFiles.length > 0 && (
+                          <MessageAttachments
+                            media={userFiles}
+                            hideImages
+                            lang={lang}
+                            onPreviewImage={onPreviewImage}
+                          />
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               } else if (m.role === 'assistant') {

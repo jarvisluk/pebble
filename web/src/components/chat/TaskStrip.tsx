@@ -1,52 +1,118 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import type { BotTask, NodeInfo, ResolvedLang } from '../../types';
+import type { BotStatus, BotTask, NodeInfo, ResolvedLang, Ripple } from '../../types';
 import { translate } from '../../lib/i18n';
 import { formatDurationMs } from '../../lib/theme';
 import {
   activeTasksForStrip,
+  isRippleActive,
+  isSubBotRunning,
   resolveRemoteDeviceName,
-  taskDisplayTitle,
+  subBotAvatarSeed,
+  subBotLabel,
   taskElapsedMs,
   taskStatusTone,
 } from '../../lib/tasks';
+import { BotAvatar } from '../BotAvatar';
+import { StageIcon } from '../stage/StageIcon';
 
 interface TaskStripProps {
+  bots?: BotStatus[];
   tasks: BotTask[];
+  ripples?: Ripple[];
   taskToolMap: Record<string, string>;
   nodes: NodeInfo[];
   lang: ResolvedLang;
   onInspectTask: (taskId: string) => void;
+  onInspectRipple?: (rippleId: string) => void;
 }
 
 export const TaskStrip: React.FC<TaskStripProps> = ({
+  bots = [],
   tasks,
+  ripples = [],
   taskToolMap,
   nodes,
   lang,
   onInspectTask,
+  onInspectRipple,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
   const [expanded, setExpanded] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const activeTasks = useMemo(() => activeTasksForStrip(tasks, 6), [tasks]);
+  const activeRipples = useMemo(
+    () => ripples.filter((r) => isRippleActive(r.status)).slice(0, 3),
+    [ripples]
+  );
+  const activeRippleIds = useMemo(
+    () => new Set(activeRipples.map((r) => r.id)),
+    [activeRipples]
+  );
+  const standaloneActiveTasks = useMemo(
+    () => activeTasksForStrip(tasks.filter((tk) => !tk.rippleId || !activeRippleIds.has(tk.rippleId)), 6),
+    [tasks, activeRippleIds]
+  );
 
   useEffect(() => {
-    if (activeTasks.length === 0) return;
+    if (standaloneActiveTasks.length === 0 && activeRipples.length === 0) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [activeTasks.length]);
+  }, [standaloneActiveTasks.length, activeRipples.length]);
 
-  if (activeTasks.length === 0) return null;
+  if (standaloneActiveTasks.length === 0 && activeRipples.length === 0) return null;
 
-  const showSummary = activeTasks.length >= 2;
+  const showSummary = standaloneActiveTasks.length >= 2;
   const showList = !showSummary || expanded;
 
   return (
     <div className="task-strip-wrap">
       <div className="task-strip" role="region" aria-label={t('tasksActivityTitle')}>
-        {showSummary && (
+        {activeRipples.map((rp) => {
+          const statusKey = `rippleStatus_${rp.status}`;
+          const statusLabel = translate(lang, statusKey) === statusKey ? rp.status : t(statusKey);
+          const latestExcerpt = (rp.latestPost?.body || '').replace(/\s+/g, ' ').trim();
+          return (
+            <div key={rp.id} className="task-card-wrap ripple-strip-row">
+              <button
+                type="button"
+                className="task-card"
+                onClick={() => onInspectRipple?.(rp.id)}
+              >
+                <span className="ripple-strip-ico">
+                  <StageIcon kind="ripple" />
+                </span>
+                <div className="task-card-main">
+                  <div className="task-card-top">
+                    <span className="task-card-title">{rp.title || rp.id}</span>
+                    <span className="task-pill ok">
+                      {(rp.activeCount || 0) > 0 && <span className="task-dot pulse" />}
+                      <span>{statusLabel}</span>
+                    </span>
+                  </div>
+                  <div className="task-card-meta">
+                    <span>
+                      {t('rippleStripSummary', {
+                        active: rp.activeCount || 0,
+                        waiting: rp.waitingCount || 0,
+                        posts: rp.postCount || 0,
+                      })}
+                    </span>
+                    {latestExcerpt && (
+                      <span className="ripple-strip-excerpt">
+                        {rp.latestPost?.authorAlias ? `@${rp.latestPost.authorAlias}: ` : ''}
+                        {latestExcerpt.length > 72 ? `${latestExcerpt.slice(0, 69)}…` : latestExcerpt}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <span className="ripple-strip-open">{t('rippleOpenBoard')}</span>
+              </button>
+            </div>
+          );
+        })}
+
+        {standaloneActiveTasks.length > 0 && showSummary && (
           <div className="task-strip-hd">
             <button
               type="button"
@@ -54,7 +120,7 @@ export const TaskStrip: React.FC<TaskStripProps> = ({
               onClick={() => setExpanded((v) => !v)}
             >
               <span className="task-dot pulse" />
-              <span>{t('taskStripActiveOnly', { active: activeTasks.length })}</span>
+              <span>{t('taskStripActiveOnly', { active: standaloneActiveTasks.length })}</span>
             </button>
             <button
               type="button"
@@ -70,9 +136,9 @@ export const TaskStrip: React.FC<TaskStripProps> = ({
           </div>
         )}
 
-        {showList && (
+        {standaloneActiveTasks.length > 0 && showList && (
           <div className="task-strip-list">
-            {activeTasks.map((task) => {
+            {standaloneActiveTasks.map((task) => {
               const tone = taskStatusTone(task.status);
               const remoteName = resolveRemoteDeviceName(task.deviceId, nodes);
               const liveTool = taskToolMap[task.id] || '';
@@ -87,9 +153,17 @@ export const TaskStrip: React.FC<TaskStripProps> = ({
                     className="task-card"
                     onClick={() => onInspectTask(task.id)}
                   >
+                    <BotAvatar
+                      id={subBotAvatarSeed(task)}
+                      bots={bots}
+                      busy={isSubBotRunning(task.status)}
+                      subBot
+                      parentBotId={task.botId}
+                      className="task-strip-av"
+                    />
                     <div className="task-card-main">
                       <div className="task-card-top">
-                        <span className="task-card-title">{taskDisplayTitle(task)}</span>
+                        <span className="task-card-title">{subBotLabel(task)}</span>
                         {remoteName && <span className="task-pill device">{remoteName}</span>}
                       </div>
                       <div className="task-card-meta">

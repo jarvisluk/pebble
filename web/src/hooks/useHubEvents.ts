@@ -12,6 +12,8 @@ import type {
   NodeInfo,
   PendingApproval,
   PendingQuestion,
+  Ripple,
+  RipplePost,
   ScreenState,
   SettingsData,
   StageOpenEvent,
@@ -19,7 +21,7 @@ import type {
   UpdateStatus,
 } from '../types';
 import { isAgentReplyShadowedByAssistant, messageTurnKey } from '../lib/messagePreview';
-import { isTaskTerminal, upsertTaskList } from '../lib/tasks';
+import { isTaskTerminal, upsertRippleList, upsertTaskList } from '../lib/tasks';
 
 export interface UseHubEventsOpts {
   esRef: React.MutableRefObject<EventSource | null>;
@@ -53,6 +55,8 @@ export interface UseHubEventsOpts {
   setTaskToolMap: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   setTaskChunksMap: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   setTaskEventSeqMap: React.Dispatch<React.SetStateAction<Record<string, number>>>;
+  setRipplesMap: React.Dispatch<React.SetStateAction<Record<string, Ripple[]>>>;
+  setRippleEventSeqMap: React.Dispatch<React.SetStateAction<Record<string, number>>>;
   setNodesFromEvents: React.Dispatch<React.SetStateAction<NodeInfo[] | null>>;
   setLiveScreen: React.Dispatch<React.SetStateAction<ScreenState | null>>;
   setScreenSeq: React.Dispatch<React.SetStateAction<number>>;
@@ -101,6 +105,8 @@ export function useHubEvents(opts: UseHubEventsOpts) {
     setTaskToolMap,
     setTaskChunksMap,
     setTaskEventSeqMap,
+    setRipplesMap,
+    setRippleEventSeqMap,
     setNodesFromEvents,
     setLiveScreen,
     setScreenSeq,
@@ -374,6 +380,32 @@ export function useHubEvents(opts: UseHubEventsOpts) {
       if (!p?.taskId) return;
       setTaskToolMap((prev) => ({ ...prev, [p.taskId!]: p.tool || '' }));
       setTaskEventSeqMap((prev) => ({ ...prev, [p.taskId!]: (prev[p.taskId!] || 0) + 1 }));
+    });
+
+    on('ripple_created', ({ payload: rp }: { payload?: Ripple }) => {
+      if (!rp?.id || !rp.botId) return;
+      setRipplesMap((prev) => ({
+        ...prev,
+        [rp.botId]: upsertRippleList(prev[rp.botId] || [], rp),
+      }));
+      setRippleEventSeqMap((prev) => ({ ...prev, [rp.id]: (prev[rp.id] || 0) + 1 }));
+    });
+
+    on('ripple_updated', ({ payload: rp }: { payload?: Ripple }) => {
+      if (!rp?.id || !rp.botId) return;
+      setRipplesMap((prev) => ({
+        ...prev,
+        [rp.botId]: upsertRippleList(prev[rp.botId] || [], rp),
+      }));
+      setRippleEventSeqMap((prev) => ({ ...prev, [rp.id]: (prev[rp.id] || 0) + 1 }));
+    });
+
+    on('ripple_post', ({ payload: post }: { payload?: RipplePost }) => {
+      if (!post?.rippleId) return;
+      setRippleEventSeqMap((prev) => ({
+        ...prev,
+        [post.rippleId]: (prev[post.rippleId] || 0) + 1,
+      }));
     });
   }, [removeBotLocally]);
 

@@ -174,7 +174,7 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
   - `pebble memory import-magpie [--mode bots_only|all] [--bot <id>] [--dry-run]`
   - `pebble memory embed <status|install|cancel|uninstall|stop> [--model embeddinggemma-300m|qwen3-embedding-0.6b] [--mirror <url>] [--activate=true|false] [--remove-runtime]`
 - **Stage**:
-  - `pebble stage open --kind <file|files|desktop|task|browser|artifact|mcp-app> [--path <p>] [--task-id <id>] [--title <t>] [--subtitle <s>] [--url <u>] [--target <t>] [--auto-open]`
+  - `pebble stage open --kind <file|files|desktop|task|ripple|browser|artifact|mcp-app> [--path <p>] [--task-id <id>] [--ripple-id <id>] [--title <t>] [--subtitle <s>] [--url <u>] [--target <t>] [--auto-open]`
 - **Tasks (Background Workers & Approvals)**:
   - `pebble task list [--bot <id>] [--kind worker|routine|desktop] [--status <s>] [--limit N]`
   - `pebble task get --id <taskId>`
@@ -185,6 +185,18 @@ By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 co
   - `pebble task approve --id <approvalId> --decision allow_once|allow_always|reject [--option-id <oid>] [--reason "..."]` (requires `PEBBLE_COORDINATOR_CAN_APPROVE=1` when invoked by a bot)
   - `pebble task diff --id <taskId>`
   - `pebble task rollback --id <taskId> [--remove-worktree]`
+  - `pebble task land --id <taskId> [--remove-worktree]`
+- **Ripples (Parallel Named Sub-Sessions + Shared Board)**:
+  - `pebble ripple start [--bot <id>] [--title <t>] --goal "..." [--max-turns N] [--stall-sec N]`
+  - `pebble ripple list [--bot <id>] [--status active|paused|completed|cancelled] [--limit N]`
+  - `pebble ripple status --id <rippleId>`
+  - `pebble ripple add --id <rippleId> --alias <name> [--role worker|verifier|reviewer] --brief "..." [--count N | --slice "..."] [--harness <h>] [--model <m>] [--isolation current|worktree|temp_dir] [--no-dirty] [--fork-from <alias|coordinator>] [--device <id>]`
+  - `pebble ripple post --id <rippleId> --body "..." [--kind brief|update|question|review|decision] [--mention <alias>]`
+  - `pebble ripple read --id <rippleId> [--after-seq N] [--limit N] [--member <alias>]`
+  - `pebble ripple model --id <rippleId> --alias <name> [--harness <h>] [--model <m>] [--reason "..."] [--no-resume]`
+  - `pebble ripple land --id <rippleId> --alias <name> [--remove-worktree]`
+  - `pebble ripple retire --id <rippleId> --alias <name> [--force]`
+  - `pebble ripple close|pause|resume --id <rippleId> [--summary "..."] [--cleanup-worktrees]`
 - **Routines (Schedules & Webhooks)**:
   - `pebble routine list [--bot <id>]`
   - `pebble routine upsert [--bot <id>] [--id <rid>] --name <name> --prompt <prompt> [--every-minutes N | --daily-at HH:MM | --cron "<expr>"] [--webhook-trigger] [--webhook-secret <s>] [--webhook-url <url>] [--model <m>] [--main-delivery receipt|notify|none] [--enabled=true|false]`

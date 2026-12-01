@@ -136,7 +136,7 @@ private struct PebblePressFX {
     var eye: Double
 }
 
-private func drawPebble(in ctx: inout GraphicsContext, size: CGSize, params P: PebbleParams, color: Color, eye: Color, t: Double, busy: Bool, fx: PebblePressFX? = nil) {
+private func drawPebble(in ctx: inout GraphicsContext, size: CGSize, params P: PebbleParams, color: Color, eye: Color, t: Double, busy: Bool, fx: PebblePressFX? = nil, subBot: Bool = false) {
     let k = min(size.width, size.height) / 100.0
     if let fx {
         ctx.translateBy(x: 0, y: fx.dy * k)
@@ -153,6 +153,7 @@ private func drawPebble(in ctx: inout GraphicsContext, size: CGSize, params P: P
     let breathe = 1.0 + 0.018 * sin(t * P.breath * .pi * (busy ? 2.6 : 1.0))
     let bobY = sin(t * 1.2 + P.bob) * (busy ? 1.2 : 0.6)
     let asym = 0.35
+    let scale = subBot ? 0.84 : 1.0
 
     var pts: [CGPoint] = []
     pts.reserveCapacity(P.n)
@@ -161,7 +162,7 @@ private func drawPebble(in ctx: inout GraphicsContext, size: CGSize, params P: P
     for i in 0..<P.n {
         let v = P.verts[i]
         let a = P.rot0 + (Double(i) / Double(P.n)) * .pi * 2.0 + v.d * asym * 0.5
-        let rr = circ * (1.0 + (v.s - 1.0) * asym) * breathe
+        let rr = circ * scale * (1.0 + (v.s - 1.0) * asym) * breathe
         let px = cos(a) * rr * P.sx
         let py = sin(a) * rr / P.sx
         minX = min(minX, px); maxX = max(maxX, px)
@@ -174,7 +175,7 @@ private func drawPebble(in ctx: inout GraphicsContext, size: CGSize, params P: P
         pts[i] = CGPoint(x: (pts[i].x + ox) * k, y: (pts[i].y + oy) * k)
     }
 
-    let c = CGFloat(min(0.5, P.corner))
+    let c = CGFloat(min(0.5, subBot ? max(0.4, P.corner) : P.corner))
     func cut(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
         CGPoint(x: a.x + (b.x - a.x) * c, y: a.y + (b.y - a.y) * c)
     }
@@ -199,7 +200,18 @@ private func drawPebble(in ctx: inout GraphicsContext, size: CGSize, params P: P
     bodyCtx.translateBy(x: 50 * k, y: 50 * k)
     bodyCtx.rotate(by: .degrees(bodyRotDeg))
     bodyCtx.translateBy(x: -50 * k, y: -50 * k)
-    bodyCtx.fill(bodyPath, with: .color(color))
+    if subBot {
+        bodyCtx.fill(bodyPath, with: .color(color.opacity(busy ? 0.22 : 0.15)))
+        let strokeStyle = StrokeStyle(
+            lineWidth: 8.0 * k,
+            lineCap: .round,
+            lineJoin: .round,
+            dash: busy ? [] : [17.0 * k, 11.0 * k]
+        )
+        bodyCtx.stroke(bodyPath, with: .color(color.opacity(busy ? 1.0 : 0.88)), style: strokeStyle)
+    } else {
+        bodyCtx.fill(bodyPath, with: .color(color))
+    }
 
     let bp = (t + P.blinkOff).truncatingRemainder(dividingBy: P.blinkEvery) / P.blinkEvery
     let blink = bp > 0.965 ? max(0.12, abs(cos((bp - 0.965) / 0.035 * .pi))) : 1.0
@@ -228,20 +240,26 @@ private func drawPebble(in ctx: inout GraphicsContext, size: CGSize, params P: P
         ly = pebbleLerp(a.1, b.1, e)
     }
 
-    let ew = 5.0
-    let eh = 9.5 * max(0.12, blink * (fx?.eye ?? 1.0))
-    let gap = 19.0
-    let lean = -P.side * 14.0
+    if subBot {
+        lx *= 0.85
+        ly *= 0.85
+    }
+
+    let ew = subBot ? 4.4 : 5.0
+    let eh = (subBot ? 7.6 : 9.5) * max(0.12, blink * (fx?.eye ?? 1.0))
+    let gap = subBot ? 17.6 : 19.0
+    let lean = -P.side * (subBot ? 10.0 : 14.0)
     let ex = 50.0 + lx
-    let ey = 47.0 + bobY + ly
+    let ey = (subBot ? 48.5 : 47.0) + bobY + ly
     let rx = min(ew, eh)
+    let resolvedEye = subBot ? color.opacity(busy ? 1.0 : 0.90) : eye
 
     for cx in [ex - gap / 2.0, ex + gap / 2.0] {
         var eCtx = ctx
         eCtx.translateBy(x: cx * k, y: ey * k)
         eCtx.rotate(by: .degrees(lean))
         let rect = CGRect(x: -ew * k, y: -eh * k, width: ew * 2.0 * k, height: eh * 2.0 * k)
-        eCtx.fill(Path(roundedRect: rect, cornerRadius: rx * k), with: .color(eye))
+        eCtx.fill(Path(roundedRect: rect, cornerRadius: rx * k), with: .color(resolvedEye))
     }
 }
 
@@ -255,6 +273,7 @@ struct BotAvatar: View {
     var avatar: String? = nil
     var color: String? = nil
     var busy = false
+    var subBot = false
     var bounceTrigger: Int = 0
     @State private var pulse = false
     @State private var startTime = Date()
@@ -303,12 +322,12 @@ struct BotAvatar: View {
                     let t = reduceMotion ? 0.0 : max(0.0, timeline.date.timeIntervalSince(startTime))
                     let fx = pressEffect(at: timeline.date.timeIntervalSinceReferenceDate)
                     Canvas { ctx, sz in
-                        drawPebble(in: &ctx, size: sz, params: params, color: blob, eye: p.eye, t: t, busy: busy, fx: fx)
+                        drawPebble(in: &ctx, size: sz, params: params, color: blob, eye: p.eye, t: t, busy: busy, fx: fx, subBot: subBot)
                     }
                 }
             } else {
                 Canvas { ctx, sz in
-                    drawPebble(in: &ctx, size: sz, params: params, color: blob, eye: p.eye, t: 0, busy: busy, fx: nil)
+                    drawPebble(in: &ctx, size: sz, params: params, color: blob, eye: p.eye, t: 0, busy: busy, fx: nil, subBot: subBot)
                 }
             }
         }
@@ -347,7 +366,7 @@ struct BotAvatar: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            if busy {
+            if busy && !subBot {
                 let d = max(9, (size * 0.24).rounded())
                 Circle().fill(p.busy)
                     .frame(width: d, height: d)
