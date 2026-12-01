@@ -1,6 +1,14 @@
 import type { LangPref, SettingsTab, ThemePref } from '../types';
 
 export type BotHashPanel = 'chat' | 'detail' | 'info' | 'files' | 'stage';
+export type BotStageKind = 'task' | 'ripple' | 'file' | 'files' | 'desktop' | 'new';
+export type HashScrollPosition = 'top' | 'bottom';
+
+export interface HashRouteScrollRequest {
+  seq: number;
+  botId: string;
+  position: HashScrollPosition;
+}
 
 export interface HashRouteAppearance {
   theme?: ThemePref;
@@ -9,7 +17,16 @@ export interface HashRouteAppearance {
 
 export type HashRoute =
   | ({ kind: 'chat' } & HashRouteAppearance)
-  | ({ kind: 'bot'; botId: string; panel: BotHashPanel } & HashRouteAppearance)
+  | ({
+      kind: 'bot';
+      botId: string;
+      panel: BotHashPanel;
+      stageKind?: BotStageKind;
+      taskId?: string;
+      rippleId?: string;
+      path?: string;
+      scroll?: HashScrollPosition;
+    } & HashRouteAppearance)
   | ({ kind: 'settings'; tab: SettingsTab } & HashRouteAppearance)
   | ({ kind: 'close-settings' } & HashRouteAppearance)
   | ({ kind: 'create-bot' } & HashRouteAppearance)
@@ -33,12 +50,39 @@ export const VALID_BOT_PANELS: readonly BotHashPanel[] = [
   'stage',
 ];
 
+export const VALID_BOT_STAGE_KINDS: readonly BotStageKind[] = [
+  'task',
+  'ripple',
+  'file',
+  'files',
+  'desktop',
+  'new',
+];
+
+export const VALID_SCROLL_POSITIONS: readonly HashScrollPosition[] = ['top', 'bottom'];
+
 function safeDecodeSegment(raw: string): string | null {
   try {
     return decodeURIComponent(raw);
   } catch {
     return null;
   }
+}
+
+function getQueryParam(params: URLSearchParams, name: string): string | null {
+  const direct = params.get(name);
+  if (direct !== null) return direct;
+  const lower = name.toLowerCase();
+  for (const [k, v] of params.entries()) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return null;
+}
+
+function parseNonEmptyParam(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return trimmed || undefined;
 }
 
 function parseThemePref(raw: string | null): ThemePref | undefined {
@@ -64,6 +108,24 @@ function parseBotPanel(raw: string | null): BotHashPanel {
     return v as BotHashPanel;
   }
   return 'chat';
+}
+
+function parseBotStageKind(raw: string | null): BotStageKind | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if ((VALID_BOT_STAGE_KINDS as readonly string[]).includes(v)) {
+    return v as BotStageKind;
+  }
+  return undefined;
+}
+
+function parseScrollPosition(raw: string | null): HashScrollPosition | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if ((VALID_SCROLL_POSITIONS as readonly string[]).includes(v)) {
+    return v as HashScrollPosition;
+  }
+  return undefined;
 }
 
 function parseSettingsTab(raw: string): SettingsTab | null {
@@ -102,8 +164,8 @@ export function parseHashRoute(hash: string): HashRoute | null {
 
   const params = new URLSearchParams(rawQuery);
   const appearance: HashRouteAppearance = {};
-  const theme = parseThemePref(params.get('theme'));
-  const lang = parseLangPref(params.get('lang'));
+  const theme = parseThemePref(getQueryParam(params, 'theme'));
+  const lang = parseLangPref(getQueryParam(params, 'lang'));
   if (theme !== undefined) appearance.theme = theme;
   if (lang !== undefined) appearance.lang = lang;
 
@@ -118,8 +180,36 @@ export function parseHashRoute(hash: string): HashRoute | null {
       if (segments.length !== 2) return null;
       const botId = segments[1].trim();
       if (!botId) return null;
-      const panel = parseBotPanel(params.get('panel'));
-      return { kind: 'bot', botId, panel, ...appearance };
+
+      const explicitKind = parseBotStageKind(getQueryParam(params, 'kind'));
+      const taskId = parseNonEmptyParam(getQueryParam(params, 'taskId'));
+      const rippleId = parseNonEmptyParam(getQueryParam(params, 'rippleId'));
+      const path = parseNonEmptyParam(getQueryParam(params, 'path'));
+      const scroll = parseScrollPosition(getQueryParam(params, 'scroll'));
+
+      const stageKind: BotStageKind | undefined =
+        explicitKind ?? (taskId ? 'task' : rippleId ? 'ripple' : path ? 'file' : undefined);
+
+      const rawPanel = getQueryParam(params, 'panel');
+      const hasExplicitPanel = Boolean(rawPanel && rawPanel.trim());
+      const panel: BotHashPanel = hasExplicitPanel
+        ? parseBotPanel(rawPanel)
+        : stageKind
+          ? 'stage'
+          : 'chat';
+
+      const route: Extract<HashRoute, { kind: 'bot' }> = {
+        kind: 'bot',
+        botId,
+        panel,
+        ...appearance,
+      };
+      if (stageKind !== undefined) route.stageKind = stageKind;
+      if (taskId !== undefined) route.taskId = taskId;
+      if (rippleId !== undefined) route.rippleId = rippleId;
+      if (path !== undefined) route.path = path;
+      if (scroll !== undefined) route.scroll = scroll;
+      return route;
     }
 
     case 'settings': {
@@ -144,8 +234,8 @@ export function parseHashRoute(hash: string): HashRoute | null {
 
     case 'desktop': {
       if (segments.length !== 1) return null;
-      const target = (params.get('target') || '').trim();
-      const botId = (params.get('bot') || '').trim();
+      const target = (getQueryParam(params, 'target') || '').trim();
+      const botId = (getQueryParam(params, 'bot') || '').trim();
       const route: HashRoute = { kind: 'desktop', ...appearance };
       if (target) route.target = target;
       if (botId) route.botId = botId;

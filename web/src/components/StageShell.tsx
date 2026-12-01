@@ -19,6 +19,7 @@ import type {
   TakeoverRequest,
 } from '../types';
 import { DEFAULT_CONTEXT_WINDOW_TOKENS } from '../lib/contextStats';
+import type { HashRouteScrollRequest } from '../lib/hashRoute';
 import { translate } from '../lib/i18n';
 import {
   type BotStageState,
@@ -75,6 +76,7 @@ interface StageShellProps {
   contextWindowTokens?: number;
   lang: ResolvedLang;
   deskInputRef: React.RefObject<HTMLTextAreaElement | null>;
+  scrollRequest?: HashRouteScrollRequest | null;
   stageInsert: { seq: number; botId: string; text: string } | null;
   deskTarget: string;
   activeDeskTarget: ActiveDesktopTarget;
@@ -150,6 +152,7 @@ export const StageShell: React.FC<StageShellProps> = ({
   contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
   lang,
   deskInputRef,
+  scrollRequest,
   stageInsert,
   deskTarget,
   activeDeskTarget,
@@ -192,6 +195,8 @@ export const StageShell: React.FC<StageShellProps> = ({
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
   const [gridLayout, setGridLayout] = useState<GridLayoutMode>('grid');
   const viewerClientIdRef = useRef(`web-${Math.random().toString(36).slice(2, 10)}`);
+  const stageBodyRef = useRef<HTMLDivElement>(null);
+  const appliedStageScrollSeqRef = useRef(0);
 
   const stageState = ensureNonEmptyStageState(botStageState, t);
   const activeTab =
@@ -250,6 +255,34 @@ export const StageShell: React.FC<StageShellProps> = ({
       api('/api/desktop/viewer', { method: 'POST', body: { clientId, clear: true } }).catch(() => {});
     };
   }, []);
+
+  useEffect(() => {
+    if (!deskOpen || !scrollRequest || scrollRequest.botId !== activeBotId) return;
+    if (appliedStageScrollSeqRef.current === scrollRequest.seq) return;
+    appliedStageScrollSeqRef.current = scrollRequest.seq;
+
+    const applyStageScroll = () => {
+      const body = stageBodyRef.current;
+      if (!body) return;
+      const sc = body.querySelector<HTMLElement>(
+        '.subchat-body, .ripple-feed, .ws-preview-body'
+      );
+      if (!sc) return;
+      const top = scrollRequest.position === 'top' ? 0 : sc.scrollHeight;
+      if (typeof sc.scrollTo === 'function') {
+        sc.scrollTo({ top, behavior: 'smooth' });
+      } else {
+        sc.scrollTop = top;
+      }
+    };
+
+    const rafId = window.requestAnimationFrame(applyStageScroll);
+    const timerId = window.setTimeout(applyStageScroll, 250);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
+  }, [deskOpen, activeBotId, scrollRequest]);
   const activeBotTasks = activeBotId ? tasksMap[activeBotId] || [] : [];
   const activeBotRipples = activeBotId ? ripplesMap[activeBotId] || [] : [];
   const activeTaskId =
@@ -320,6 +353,7 @@ export const StageShell: React.FC<StageShellProps> = ({
             inDesktopSidebar
             lang={lang}
             inputRef={deskInputRef}
+            scrollRequest={scrollRequest}
             pendingInsert={stageInsert}
             onConsumePendingInsert={(seq) =>
               setStageInsert((cur) => (cur?.seq === seq ? null : cur))
@@ -378,7 +412,7 @@ export const StageShell: React.FC<StageShellProps> = ({
         />
 
         {deskOpen && (
-          <div className="stage-body">
+          <div ref={stageBodyRef} className="stage-body">
             {activeTab.kind === 'desktop_grid' && (
               <div className="stage-pane-slot">
                 <DesktopGridPane

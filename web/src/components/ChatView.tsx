@@ -20,6 +20,7 @@ import type {
 import { uploadBotAttachment } from '../lib/api';
 import { clampPermissionMode, resolveHarnessPermissionModes } from '../lib/composerModel';
 import { DEFAULT_CONTEXT_WINDOW_TOKENS } from '../lib/contextStats';
+import type { HashRouteScrollRequest } from '../lib/hashRoute';
 import { translate } from '../lib/i18n';
 import { insertImageTokens, removeImageTokenFromDraft } from '../lib/inlineImages';
 import { botColor, contrastText } from '../lib/theme';
@@ -65,6 +66,7 @@ interface ChatViewProps {
   inDesktopSidebar?: boolean;
   lang: ResolvedLang;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
+  scrollRequest?: HashRouteScrollRequest | null;
   pendingInsert?: { seq: number; botId?: string; text: string } | null;
   onConsumePendingInsert?: (seq: number) => void;
   onOpenMenu: () => void;
@@ -125,6 +127,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   inDesktopSidebar = false,
   lang,
   inputRef,
+  scrollRequest,
   pendingInsert,
   onConsumePendingInsert,
   onOpenMenu,
@@ -175,6 +178,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   });
   const [previewImg, setPreviewImg] = useState<MessageMedia | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const appliedScrollSeqRef = useRef(0);
+  const suppressAutoBottomUntilRef = useRef(0);
   const chatColRef = useRef<HTMLDivElement>(null);
   const composerWrapRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -291,10 +296,31 @@ export const ChatView: React.FC<ChatViewProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!scrollRequest || (hidden && !inDesktopSidebar)) return;
+    if (scrollRequest.botId !== activeBot?.id) return;
+    if (appliedScrollSeqRef.current === scrollRequest.seq) return;
+    appliedScrollSeqRef.current = scrollRequest.seq;
+    suppressAutoBottomUntilRef.current =
+      scrollRequest.position === 'top' ? Date.now() + 1000 : 0;
+
+    const rafId = window.requestAnimationFrame(() => {
+      const sc = scrollRef.current;
+      if (!sc) return;
+      const top = scrollRequest.position === 'top' ? 0 : sc.scrollHeight;
+      if (typeof sc.scrollTo === 'function') {
+        sc.scrollTo({ top, behavior: 'smooth' });
+      } else {
+        sc.scrollTop = top;
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [scrollRequest, activeBot?.id, hidden, inDesktopSidebar]);
+
+  useEffect(() => {
     const sc = scrollRef.current;
     if (!sc) return;
     const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;
-    if (nearBottom) {
+    if (nearBottom && Date.now() > suppressAutoBottomUntilRef.current) {
       sc.scrollTop = sc.scrollHeight;
     }
     messages.forEach((m) => seenIds.add(m.id));
