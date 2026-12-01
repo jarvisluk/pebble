@@ -201,8 +201,8 @@ func TestBotStatusCacheInvalidationAccuracy(t *testing.T) {
 	}
 	nextH := "mock-b"
 	updSt, err := h.UpdateBot("gamma", BotUpdate{Harness: &nextH})
-	if err != nil || updSt.Harness != "mock-b" || updSt.Session != nil || updSt.ArchivedSessions != 1 {
-		t.Fatalf("expected harness switch to archive session cleanly, got %+v err=%v", updSt, err)
+	if err != nil || updSt.Harness != "mock-b" || updSt.Session == nil || updSt.Session.Harness != "mock-b" || updSt.ArchivedSessions != 0 {
+		t.Fatalf("expected harness switch to keep logical session active on mock-b, got %+v err=%v", updSt, err)
 	}
 	if err := h.DeleteBot("gamma"); err != nil {
 		t.Fatalf("DeleteBot: %v", err)
