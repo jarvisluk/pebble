@@ -339,6 +339,7 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
+                        Color.clear.frame(height: 1).id("top")
                         ForEach(Array(timelineEntries.enumerated()), id: \.element.id) { i, entry in
                             let prevAt = i > 0 ? timelineEntries[i - 1].createdAt : nil
                             if showStamp(entry.createdAt, prevAt) {
@@ -395,12 +396,34 @@ struct ChatView: View {
                 }
                 .defaultScrollAnchor(.bottom)
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: list.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                .onAppear {
+                    applyPendingChatScroll(proxy: proxy)
+                }
+                .onChange(of: router.pendingChatScroll) { _, _ in
+                    applyPendingChatScroll(proxy: proxy)
+                }
+                .onChange(of: list.count) { _, _ in
+                    if let req = router.pendingChatScroll, req.botId == botId {
+                        applyPendingChatScroll(proxy: proxy)
+                    } else {
+                        withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
+                }
                 .onChange(of: botApprovals.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: botQuestions.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: bot?.isBusy) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: bot?.isCompacting) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
             }
+        }
+    }
+
+    private func applyPendingChatScroll(proxy: ScrollViewProxy) {
+        guard let req = router.pendingChatScroll, req.botId == botId, !list.isEmpty else { return }
+        router.pendingChatScroll = nil
+        let targetId = req.position == "top" ? "top" : "bottom"
+        let anchor: UnitPoint = req.position == "top" ? .top : .bottom
+        Task { @MainActor in
+            proxy.scrollTo(targetId, anchor: anchor)
         }
     }
 

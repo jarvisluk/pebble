@@ -85,8 +85,28 @@ enum DeepLinkRouteTests {
         )
         expectEqual(
             DeepLinkRoute.parse("pebble://connect?link=http%3A%2F%2F127.0.0.1%3A45678&token=tok&bot=%20&theme=light"),
-            DeepLinkRoute(action: .connect(link: "http://127.0.0.1:45678", token: "tok", botId: nil), theme: "light", lang: nil),
+            DeepLinkRoute(action: .connect(link: "http://127.0.0.1:45678", token: "tok", botId: nil, ephemeral: false), theme: "light", lang: nil),
             "connect blank bot becomes nil"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://connect?link=http%3A%2F%2F127.0.0.1%3A45678&token=tok&ephemeral=1"),
+            DeepLinkRoute(action: .connect(link: "http://127.0.0.1:45678", token: "tok", botId: nil, ephemeral: true), theme: nil, lang: nil),
+            "connect ephemeral=1"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://connect?link=http%3A%2F%2F127.0.0.1%3A45678&token=tok&bot=assistant&EPHEMERAL=TRUE&theme=dark&lang=zh-CN"),
+            DeepLinkRoute(action: .connect(link: "http://127.0.0.1:45678", token: "tok", botId: "assistant", ephemeral: true), theme: "dark", lang: "zh-CN"),
+            "connect EPHEMERAL=TRUE with bot theme and lang"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://connect?link=http%3A%2F%2F127.0.0.1%3A45678&ephemeral=0"),
+            DeepLinkRoute(action: .connect(link: "http://127.0.0.1:45678", token: nil, botId: nil, ephemeral: false), theme: nil, lang: nil),
+            "connect ephemeral=0 stays false"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://connect?link=http%3A%2F%2F127.0.0.1%3A45678&ephemeral=false"),
+            DeepLinkRoute(action: .connect(link: "http://127.0.0.1:45678", token: nil, botId: nil, ephemeral: false), theme: nil, lang: nil),
+            "connect ephemeral=false stays false"
         )
         expectNil(DeepLinkRoute.parse("pebble://connect"), "connect missing link")
         expectNil(DeepLinkRoute.parse("pebble://connect?link=&token=abc"), "connect empty link")
@@ -122,6 +142,186 @@ enum DeepLinkRouteTests {
             DeepLinkRoute.parse("pebble://bot/coder?panel=stage"),
             DeepLinkRoute(action: .bot(id: "coder", panel: .stage), theme: nil, lang: nil),
             "bot stage panel"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=task&taskId=tsk_regress_parser&theme=dark&lang=zh-CN"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "task", taskId: "tsk_regress_parser"),
+                theme: "dark",
+                lang: "zh-CN"
+            ),
+            "bot stage explicit task tab"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&taskId=tsk_regress_parser"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "task", taskId: "tsk_regress_parser"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage infers task kind from taskId"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=ripple&rippleId=rpl_regress_1"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "ripple", rippleId: "rpl_regress_1"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage explicit ripple tab"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&rippleId=rpl_regress_1"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "ripple", rippleId: "rpl_regress_1"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage infers ripple kind from rippleId"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=file&path=README.md"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "file", path: "README.md"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage explicit file tab"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&path=src%2Fapp.ts"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "file", path: "src/app.ts"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage infers file kind from percent-encoded path"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=files&path=docs"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "files", path: "docs"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage explicit files kind preserves kind over path inference"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=desktop"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "desktop"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage desktop tab"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=new"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "new"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage new tab"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=TASK&TASKID=tsk_upper"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "task", taskId: "tsk_upper"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage case-insensitive kind and taskId"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=bogus"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: nil),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage unknown kind falls back to nil"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=stage&kind=bogus&taskId=tsk_fallback"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "task", taskId: "tsk_fallback"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot stage unknown kind falls back to taskId inference"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=chat&scroll=top"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .chat, scroll: "top"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot chat scroll top"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?scroll=BOTTOM"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .chat, scroll: "bottom"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot chat scroll bottom case-insensitive"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?scroll=middle"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .chat, scroll: nil),
+                theme: nil,
+                lang: nil
+            ),
+            "bot chat invalid scroll becomes nil"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?taskId=tsk_auto"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "task", taskId: "tsk_auto"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot omitted panel auto-promotes to stage when taskId present"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?rippleId=rpl_auto"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "ripple", rippleId: "rpl_auto"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot omitted panel auto-promotes to stage when rippleId present"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?path=README.md"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "file", path: "README.md"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot omitted panel auto-promotes to stage when path present"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?kind=desktop"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .stage, stageKind: "desktop"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot omitted panel auto-promotes to stage when valid kind present"
+        )
+        expectEqual(
+            DeepLinkRoute.parse("pebble://bot/assistant?panel=files&path=README.md"),
+            DeepLinkRoute(
+                action: .bot(id: "assistant", panel: .files, stageKind: "file", path: "README.md"),
+                theme: nil,
+                lang: nil
+            ),
+            "bot explicit files panel is not overridden by path"
         )
         expectEqual(
             DeepLinkRoute.parse("pebble://bot/coder?panel=unknown"),
@@ -291,6 +491,114 @@ enum DeepLinkRouteTests {
             ),
             "regression config ignores invalid optional fields"
         )
+
+        // MARK: - Regression Command/Ack Channel Config & I/O Tests
+
+        expectEqual(
+            RegressionLaunchConfig.validateControlFilePath("/tmp/pebble-regress/macos_cmd.json"),
+            "/tmp/pebble-regress/macos_cmd.json",
+            "valid control file path"
+        )
+        expectEqual(
+            RegressionLaunchConfig.validateControlFilePath("  /var/folders/ab/cd/T/macos_ack.json  "),
+            "/var/folders/ab/cd/T/macos_ack.json",
+            "valid trimmed control file path"
+        )
+        expectNil(RegressionLaunchConfig.validateControlFilePath(nil), "reject nil control path")
+        expectNil(RegressionLaunchConfig.validateControlFilePath(""), "reject empty control path")
+        expectNil(RegressionLaunchConfig.validateControlFilePath("relative/cmd.json"), "reject relative control path")
+        expectNil(RegressionLaunchConfig.validateControlFilePath("/tmp/../etc/passwd"), "reject traversal control path")
+        expectNil(RegressionLaunchConfig.validateControlFilePath("/tmp/"), "reject directory control path")
+        expectNil(RegressionLaunchConfig.validateControlFilePath("/"), "reject root control path")
+        expectNil(RegressionLaunchConfig.validateControlFilePath("/tmp/foo\nbar.json"), "reject newline in control path")
+
+        expectEqual(
+            RegressionLaunchConfig.from(environment: [
+                "PEBBLE_REGRESSION_URL": "http://127.0.0.1:41234",
+                "PEBBLE_REGRESSION_CMD_FILE": "/tmp/pebble-regress/macos_cmd.json",
+                "PEBBLE_REGRESSION_ACK_FILE": "/tmp/pebble-regress/macos_ack.json",
+            ]),
+            RegressionLaunchConfig(
+                url: "http://127.0.0.1:41234",
+                token: "",
+                theme: nil,
+                lang: nil,
+                initialRoute: nil,
+                cmdFile: "/tmp/pebble-regress/macos_cmd.json",
+                ackFile: "/tmp/pebble-regress/macos_ack.json"
+            ),
+            "regression config parses cmdFile and ackFile"
+        )
+        expectEqual(
+            RegressionLaunchConfig.from(environment: [
+                "PEBBLE_REGRESSION_URL": "http://127.0.0.1:41234",
+                "PEBBLE_REGRESSION_CMD_FILE": "/tmp/pebble-regress/same.json",
+                "PEBBLE_REGRESSION_ACK_FILE": "/tmp/pebble-regress/same.json",
+            ]),
+            RegressionLaunchConfig(
+                url: "http://127.0.0.1:41234",
+                token: "",
+                theme: nil,
+                lang: nil,
+                initialRoute: nil,
+                cmdFile: "/tmp/pebble-regress/same.json",
+                ackFile: nil
+            ),
+            "regression config ignores ackFile identical to cmdFile"
+        )
+        expectNil(
+            RegressionLaunchConfig.from(environment: [
+                "PEBBLE_REGRESSION_URL": "http://evil.com:41234",
+                "PEBBLE_REGRESSION_CMD_FILE": "/tmp/pebble-regress/macos_cmd.json",
+                "PEBBLE_REGRESSION_ACK_FILE": "/tmp/pebble-regress/macos_ack.json",
+            ]),
+            "non-loopback url rejects cmdFile and ackFile"
+        )
+
+        // File I/O roundtrip for RegressionCommandChannel
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pebble-deeplink-tests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let cmdPath = tmpDir.appendingPathComponent("macos_cmd.json").path
+        let ackPath = tmpDir.appendingPathComponent("macos_ack.json").path
+
+        expectNil(RegressionCommandChannel.readCommand(from: cmdPath), "missing cmd file returns nil")
+        try? Data("not json".utf8).write(to: URL(fileURLWithPath: cmdPath))
+        expectNil(RegressionCommandChannel.readCommand(from: cmdPath), "invalid cmd json returns nil")
+
+        let sampleURL = "pebble://bot/assistant?panel=stage&kind=task&taskId=tsk_regress_parser&theme=dark"
+        let cmdJSON = "{\"seq\": 3, \"url\": \"\(sampleURL)\"}"
+        try? Data(cmdJSON.utf8).write(to: URL(fileURLWithPath: cmdPath))
+        expectEqual(
+            RegressionCommandChannel.readCommand(from: cmdPath),
+            RegressionCommandPayload(seq: 3, url: sampleURL),
+            "read valid cmd payload"
+        )
+
+        let ack1 = RegressionAckPayload(seq: 3, ok: true, url: sampleURL)
+        expectEqual(RegressionCommandChannel.writeAck(ack1, to: ackPath), true, "write ack succeeds")
+        if let ackData = try? Data(contentsOf: URL(fileURLWithPath: ackPath)),
+           let ackText = String(data: ackData, encoding: .utf8),
+           let decoded = try? JSONDecoder().decode(RegressionAckPayload.self, from: ackData) {
+            expectEqual(decoded, ack1, "ack roundtrip matches payload")
+            expectEqual(ackText.contains("pebble://bot/assistant"), true, "ack json does not escape slashes")
+        } else {
+            expectEqual(false, true, "ack file readable and decodable")
+        }
+
+        let ack2 = RegressionAckPayload(seq: 4, ok: false, url: "https://invalid.example")
+        expectEqual(RegressionCommandChannel.writeAck(ack2, to: ackPath), true, "atomic ack overwrite succeeds")
+        if let ackData = try? Data(contentsOf: URL(fileURLWithPath: ackPath)),
+           let decoded = try? JSONDecoder().decode(RegressionAckPayload.self, from: ackData) {
+            expectEqual(decoded, ack2, "overwritten ack matches payload")
+        } else {
+            expectEqual(false, true, "overwritten ack readable and decodable")
+        }
+        let leftoverTmp = (try? FileManager.default.contentsOfDirectory(atPath: tmpDir.path))?
+            .filter { $0.contains(".tmp.") } ?? []
+        expectEqual(leftoverTmp, [], "no leftover tmp files after atomic ack write")
 
         if failed > 0 {
             fputs("DeepLinkRouteTests: \(passed) passed, \(failed) failed\n", stderr)

@@ -169,8 +169,12 @@ struct DesktopView: View {
         }
         .task(id: resolvedBotId) {
             guard !resolvedBotId.isEmpty else { return }
-            _ = try? await hub.fetchBotTasks(resolvedBotId)
-            _ = try? await hub.fetchBotRipples(resolvedBotId)
+            if let taskList = try? await hub.fetchBotTasks(resolvedBotId) {
+                router.syncStageMetadata(botId: resolvedBotId, tasks: taskList, ripples: hub.ripples[resolvedBotId] ?? [])
+            }
+            if let rippleList = try? await hub.fetchBotRipples(resolvedBotId) {
+                router.syncStageMetadata(botId: resolvedBotId, tasks: hub.tasks[resolvedBotId] ?? [], ripples: rippleList)
+            }
         }
         .onChange(of: hub.supports("stage.files")) { _, canFiles in
             if !canFiles {

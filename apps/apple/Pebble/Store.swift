@@ -9,7 +9,7 @@ import AppKit
 @Observable
 final class HubStore {
     // Preferences
-    @ObservationIgnored var ephemeralPrefs: Bool = false
+    var ephemeralPrefs: Bool = false
     var themePref: String {
         didSet {
             let normalized = normalizeThemePref(themePref)
@@ -54,6 +54,7 @@ final class HubStore {
     // 连接
     var servers: [ServerProfile] = []
     var activeServerId: String?
+    var ephemeralServer: ServerProfile? = nil
     var connState: ConnState = .idle
     var connError = ""
     var baseURL = ""
@@ -220,7 +221,7 @@ final class HubStore {
         return L.t(key, vars)
     }
 
-    var activeServer: ServerProfile? { servers.first { $0.id == activeServerId } }
+    var activeServer: ServerProfile? { ephemeralServer ?? servers.first { $0.id == activeServerId } }
     var api: APIClient { APIClient(base: baseURL, token: authToken) }
     var isConnected: Bool { connState == .connected }
     var showContextStatsInChat: Bool { settings?.sessionContext?.showContextStats == true }
@@ -262,7 +263,7 @@ final class HubStore {
             return try await op(usedClient)
         } catch let err as HubError where err.unauthorized {
             #if os(macOS)
-            if managedMode && DesktopHostManager.shared.ready {
+            if !ephemeralPrefs && managedMode && DesktopHostManager.shared.ready {
                 await DesktopHostManager.shared.refreshStatus()
                 let snap = DesktopHostManager.shared.snapshot
                 let snapURL = normalizeEndpointURL(snap.activeUrl)

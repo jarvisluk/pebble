@@ -93,11 +93,15 @@ extension HubStore {
                 await Tunnel.stop()
             }
             guard seq == connSeq else { return }
-            if !isStandby, tok != profile.token || norm.cleanAddress != profile.address,
-               let i = servers.firstIndex(where: { $0.id == profile.id }) {
-                servers[i].address = norm.cleanAddress
-                servers[i].token = tok
-                persistServers()
+            if !isStandby, tok != profile.token || norm.cleanAddress != profile.address {
+                if ephemeralServer?.id == profile.id {
+                    ephemeralServer?.address = norm.cleanAddress
+                    ephemeralServer?.token = tok
+                } else if !ephemeralPrefs, let i = servers.firstIndex(where: { $0.id == profile.id }) {
+                    servers[i].address = norm.cleanAddress
+                    servers[i].token = tok
+                    persistServers()
+                }
             }
             isTailcat = norm.isTailcat
             isTailscale = norm.isTailscale
@@ -112,7 +116,8 @@ extension HubStore {
             let list = data.bots ?? []
             bots = list
             msgs = [:]; last = [:]; unread = [:]; tools = [:]; routines = [:]
-            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]; ripples = [:]
+            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]
+            ripples = [:]; ripplePosts = [:]; rippleEventSeq = [:]
             cacheWindowProfiles = []; activeCacheProbes = []; contextStats = nil
             resetModelsCache()
             usingStandby = isStandby
@@ -153,9 +158,11 @@ extension HubStore {
             Task { if let q: QuestionsResp = try? await client.call("/api/questions"), seq == connSeq { questions = q.items ?? [] } }
             Task { if let a: ApprovalsResp = try? await client.call("/api/approvals"), seq == connSeq { approvals = a.items ?? [] } }
             Task { if let u: UpdateStatus = try? await client.call("/api/update"), seq == connSeq { updateStatus = u } }
-            PushManager.shared.activeChatBotId = { [weak self] in self?.activeChat }
-            PushManager.shared.configureConnection(base: url, token: tok)
-            LiveActivityManager.shared.startObservingTokens()
+            if !ephemeralPrefs {
+                PushManager.shared.activeChatBotId = { [weak self] in self?.activeChat }
+                PushManager.shared.configureConnection(base: url, token: tok)
+                LiveActivityManager.shared.startObservingTokens()
+            }
             startStream(url, tok)
         } catch {
             guard seq == connSeq else { throw error }
@@ -185,7 +192,30 @@ extension HubStore {
         }
     }
 
+    /// Connects to a temporary Hub endpoint strictly in memory without writing
+    /// servers, credentials, or preferences to Keychain/SecureStore or UserDefaults.
+    func connectEphemeralServer(address: String, token: String) async throws {
+        let norm = normalizeAddress(address)
+        if norm.cleanAddress.isEmpty { throw HubError(message: L.t("enterValidAddr")) }
+        let tok = (token.isEmpty ? norm.token : token).trimmingCharacters(in: .whitespaces)
+        ephemeralPrefs = true
+        let def = norm.isTailcat ? L.t("remoteHostDefault")
+            : norm.cleanAddress.replacingOccurrences(of: "^https?://", with: "", options: .regularExpression)
+        let profile = ServerProfile(
+            id: "__ephemeral__",
+            label: def,
+            address: norm.cleanAddress,
+            token: tok,
+            standbyAddress: nil,
+            standbyToken: nil,
+            fallbackHosts: nil
+        )
+        ephemeralServer = profile
+        await connectProfile(profile)
+    }
+
     func addAndConnectServer(label: String, address: String, token: String, standbyAddress: String? = nil, standbyToken: String? = nil) async throws {
+        ephemeralServer = nil
         let norm = normalizeAddress(address)
         if norm.cleanAddress.isEmpty { throw HubError(message: L.t("enterValidAddr")) }
         let tok = (token.isEmpty ? norm.token : token).trimmingCharacters(in: .whitespaces)
@@ -232,6 +262,7 @@ extension HubStore {
 
     func selectServer(_ id: String) async {
         guard let target = servers.first(where: { $0.id == id }) else { return }
+        ephemeralServer = nil
         activeServerId = id
         persistServers()
         await connectProfile(target)
@@ -271,7 +302,9 @@ extension HubStore {
             if token != authToken {
                 let seq = connSeq
                 authToken = token
-                PushManager.shared.configureConnection(base: cleanURL, token: token)
+                if !ephemeralPrefs {
+                    PushManager.shared.configureConnection(base: cleanURL, token: token)
+                }
                 startStream(cleanURL, token)
                 Task { try? await self.refreshBots() }
                 Task { if let s: SettingsData = try? await self.callAPI("/api/settings"), seq == self.connSeq { self.settings = s } }
@@ -315,7 +348,8 @@ extension HubStore {
             let list = data.bots ?? []
             bots = list
             msgs = [:]; last = [:]; unread = [:]; tools = [:]; routines = [:]
-            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]; ripples = [:]
+            tasks = [:]; taskEvents = [:]; taskTools = [:]; taskStreamText = [:]
+            ripples = [:]; ripplePosts = [:]; rippleEventSeq = [:]
             cacheWindowProfiles = []; activeCacheProbes = []; contextStats = nil
             resetModelsCache()
             connState = .connected
@@ -355,8 +389,10 @@ extension HubStore {
             Task { if let q: QuestionsResp = try? await client.call("/api/questions"), seq == connSeq { questions = q.items ?? [] } }
             Task { if let a: ApprovalsResp = try? await client.call("/api/approvals"), seq == connSeq { approvals = a.items ?? [] } }
             Task { if let u: UpdateStatus = try? await client.call("/api/update"), seq == connSeq { updateStatus = u } }
-            PushManager.shared.activeChatBotId = { [weak self] in self?.activeChat }
-            PushManager.shared.configureConnection(base: cleanURL, token: token)
+            if !ephemeralPrefs {
+                PushManager.shared.activeChatBotId = { [weak self] in self?.activeChat }
+                PushManager.shared.configureConnection(base: cleanURL, token: token)
+            }
             startStream(cleanURL, token)
         } catch {
             guard seq == connSeq else { return }
@@ -384,6 +420,9 @@ extension HubStore {
         taskEvents = [:]
         taskTools = [:]
         taskStreamText = [:]
+        ripples = [:]
+        ripplePosts = [:]
+        rippleEventSeq = [:]
         takeovers = []
         questions = []
         approvals = []

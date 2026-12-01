@@ -52,12 +52,14 @@ enum StageStateOps {
         )
     }
 
-    static func filesTab(title: String) -> StageTab {
-        StageTab(
+    static func filesTab(title: String, path: String? = nil) -> StageTab {
+        let clean = (path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return StageTab(
             id: "files",
             kind: .files,
             rawKind: StageKind.files.rawValue,
             title: title,
+            path: clean.isEmpty ? nil : clean,
             closable: true
         )
     }
