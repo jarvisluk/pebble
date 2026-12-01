@@ -75,6 +75,7 @@ type BotTask struct {
 	GroupName        string   `json:"groupName,omitempty"`
 	LastReadSeq      int64    `json:"lastReadSeq,omitempty"`
 	ForkedFrom       string   `json:"forkedFrom,omitempty"`
+	DispatchSeq      int64    `json:"dispatchSeq,omitempty"`
 	Delivery         string   `json:"delivery"`
 	DependsOn        []string `json:"dependsOn,omitempty"`
 	ParentTaskID     string   `json:"parentTaskId,omitempty"`
@@ -117,11 +118,35 @@ type TaskListFilter struct {
 const botTaskSelectCols = `
   id, bot_id, kind, title, prompt, status, device_id, harness, model, permission_mode,
   workdir, workspace_id, isolation, worktree_branch, worktree_path, checkpoint_ref,
-  base_ref, ripple_id, alias, role, group_name, last_read_seq, forked_from,
+  base_ref, ripple_id, alias, role, group_name, last_read_seq, forked_from, dispatch_seq,
   delivery, depends_on_json, parent_task_id, routine_id, routine_name, trigger,
   slot_key, runtime_session_id, output, error, tools_json, duration_ms, cost_usd,
   input_tokens, output_tokens, created_at, started_at, finished_at, injected_at
 `
+
+// dispatch_seq is monotonically managed by BumpBotTaskDispatchSeq and intentionally
+// excluded from the generic SET clause so stale metadata updates cannot regress it.
+const botTaskUpdateSetSQL = `
+	title = ?, prompt = ?, status = ?, device_id = ?, harness = ?, model = ?,
+	permission_mode = ?, workdir = ?, workspace_id = ?, isolation = ?,
+	worktree_branch = ?, worktree_path = ?, checkpoint_ref = ?, base_ref = ?,
+	ripple_id = ?, alias = ?, role = ?, group_name = ?, last_read_seq = ?, forked_from = ?,
+	delivery = ?, runtime_session_id = ?,
+	output = ?, error = ?, tools_json = ?, duration_ms = ?, cost_usd = ?,
+	input_tokens = ?, output_tokens = ?, started_at = ?, finished_at = ?, injected_at = ?
+`
+
+func botTaskUpdateArgs(t BotTask) []any {
+	return []any{
+		t.Title, t.Prompt, t.Status, t.DeviceID, t.Harness, t.Model,
+		t.PermissionMode, t.Workdir, t.WorkspaceID, t.Isolation,
+		t.WorktreeBranch, t.WorktreePath, t.CheckpointRef, t.BaseRef,
+		t.RippleID, t.Alias, t.Role, t.GroupName, t.LastReadSeq, t.ForkedFrom,
+		t.Delivery, t.RuntimeSessionID,
+		t.Output, t.Error, encodeStringSliceJSON(t.Tools), t.DurationMs, t.CostUSD,
+		t.InputTokens, t.OutputTokens, t.StartedAt, t.FinishedAt, t.InjectedAt,
+	}
+}
 
 func IsTaskTerminalStatus(status string) bool {
 	switch status {
@@ -181,6 +206,7 @@ func scanBotTaskRow(scanner interface{ Scan(...any) error }) (BotTask, error) {
 		&t.GroupName,
 		&t.LastReadSeq,
 		&t.ForkedFrom,
+		&t.DispatchSeq,
 		&t.Delivery,
 		&depsJSON,
 		&t.ParentTaskID,
@@ -238,11 +264,11 @@ func (s *Store) CreateBotTask(t BotTask) (BotTask, error) {
 
 	_, err := s.db.Exec(`
 		INSERT INTO bot_tasks(`+botTaskSelectCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		t.ID, t.BotID, t.Kind, t.Title, t.Prompt, t.Status, t.DeviceID, t.Harness, t.Model, t.PermissionMode,
 		t.Workdir, t.WorkspaceID, t.Isolation, t.WorktreeBranch, t.WorktreePath, t.CheckpointRef,
-		t.BaseRef, t.RippleID, t.Alias, t.Role, t.GroupName, t.LastReadSeq, t.ForkedFrom,
+		t.BaseRef, t.RippleID, t.Alias, t.Role, t.GroupName, t.LastReadSeq, t.ForkedFrom, t.DispatchSeq,
 		t.Delivery, encodeStringSliceJSON(t.DependsOn), t.ParentTaskID, t.RoutineID, t.RoutineName, t.Trigger,
 		t.SlotKey, t.RuntimeSessionID, t.Output, t.Error, encodeStringSliceJSON(t.Tools), t.DurationMs, t.CostUSD,
 		t.InputTokens, t.OutputTokens, t.CreatedAt, t.StartedAt, t.FinishedAt, t.InjectedAt,
@@ -272,26 +298,12 @@ func (s *Store) UpdateBotTask(t BotTask) error {
 		return errors.New("state store unavailable")
 	}
 	t.CostUSD = roundCost(t.CostUSD)
+	args := append(botTaskUpdateArgs(t), t.ID)
 	res, err := s.db.Exec(`
 		UPDATE bot_tasks
-		SET title = ?, prompt = ?, status = ?, device_id = ?, harness = ?, model = ?,
-		    permission_mode = ?, workdir = ?, workspace_id = ?, isolation = ?,
-		    worktree_branch = ?, worktree_path = ?, checkpoint_ref = ?, base_ref = ?,
-		    ripple_id = ?, alias = ?, role = ?, group_name = ?, last_read_seq = ?, forked_from = ?,
-		    delivery = ?, runtime_session_id = ?,
-		    output = ?, error = ?, tools_json = ?, duration_ms = ?, cost_usd = ?,
-		    input_tokens = ?, output_tokens = ?, started_at = ?, finished_at = ?, injected_at = ?
+		SET `+botTaskUpdateSetSQL+`
 		WHERE id = ?
-	`,
-		t.Title, t.Prompt, t.Status, t.DeviceID, t.Harness, t.Model,
-		t.PermissionMode, t.Workdir, t.WorkspaceID, t.Isolation,
-		t.WorktreeBranch, t.WorktreePath, t.CheckpointRef, t.BaseRef,
-		t.RippleID, t.Alias, t.Role, t.GroupName, t.LastReadSeq, t.ForkedFrom,
-		t.Delivery, t.RuntimeSessionID,
-		t.Output, t.Error, encodeStringSliceJSON(t.Tools), t.DurationMs, t.CostUSD,
-		t.InputTokens, t.OutputTokens, t.StartedAt, t.FinishedAt, t.InjectedAt,
-		t.ID,
-	)
+	`, args...)
 	if err != nil {
 		return err
 	}
@@ -299,6 +311,64 @@ func (s *Store) UpdateBotTask(t BotTask) error {
 		return ErrTaskNotFound
 	}
 	return nil
+}
+
+// BumpBotTaskDispatchSeq atomically increments dispatch_seq for taskID and returns the new value.
+func (s *Store) BumpBotTaskDispatchSeq(taskID string) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, errors.New("state store unavailable")
+	}
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return 0, ErrTaskNotFound
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`UPDATE bot_tasks SET dispatch_seq = dispatch_seq + 1 WHERE id = ?`, id)
+	if err != nil {
+		return 0, err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return 0, ErrTaskNotFound
+	}
+	var next int64
+	if err := tx.QueryRow(`SELECT dispatch_seq FROM bot_tasks WHERE id = ?`, id).Scan(&next); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrTaskNotFound
+		}
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return next, nil
+}
+
+// UpdateBotTaskFenced persists mutable fields of t back to SQLite only when
+// the stored dispatch_seq matches expectedDispatchSeq.
+func (s *Store) UpdateBotTaskFenced(t BotTask, expectedDispatchSeq int64) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, errors.New("state store unavailable")
+	}
+	t.CostUSD = roundCost(t.CostUSD)
+	args := append(botTaskUpdateArgs(t), t.ID, expectedDispatchSeq)
+	res, err := s.db.Exec(`
+		UPDATE bot_tasks
+		SET `+botTaskUpdateSetSQL+`
+		WHERE id = ? AND dispatch_seq = ?
+	`, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // ListBotTasks returns tasks optionally filtered by botID, kind, and status.
