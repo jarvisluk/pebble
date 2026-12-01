@@ -18,6 +18,42 @@ import type {
 
 export const CLIENT_PROTOCOL = 2;
 
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Validates an external URL strictly against the https: scheme without
+ * embedded credentials or control characters. Returns the normalized URL
+ * string, or '' if rejected.
+ */
+export function safeHttpsUrl(raw?: string | null): string {
+  const s = (raw ?? '').trim();
+  if (!s || CONTROL_CHARS_RE.test(s) || !/^https:\/\//i.test(s)) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:' || !u.hostname || u.username || u.password) {
+      return '';
+    }
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Appends (or replaces) the explicit `proto=<CLIENT_PROTOCOL>` query parameter
+ * on SSE/WebSocket URLs while preserving existing query parameters and hashes.
+ */
+export function withProtocolQuery(rawUrl: string, protocol: number = CLIENT_PROTOCOL): string {
+  const hashIdx = rawUrl.indexOf('#');
+  const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+  const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : '';
+  const queryIdx = base.indexOf('?');
+  const pathPart = queryIdx >= 0 ? base.slice(0, queryIdx) : base;
+  const params = new URLSearchParams(queryIdx >= 0 ? base.slice(queryIdx + 1) : '');
+  params.set('proto', String(protocol));
+  return `${pathPart}?${params.toString()}${hash}`;
+}
+
 export class APIError extends Error {
   status: number;
   code?: string;

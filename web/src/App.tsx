@@ -32,6 +32,7 @@ import {
   CLIENT_PROTOCOL,
   fetchUpdateStatus,
   isUnsupportedCapabilityError,
+  safeHttpsUrl,
   saveUpdateConfig,
   setUnauthorizedHandler,
 } from './lib/api';
@@ -974,15 +975,16 @@ export default function App() {
         })()
       : null;
 
+  const safeUpdateUrl = safeHttpsUrl(updateStatus?.latest?.url);
   const updateNotice =
     !compatNotice?.required &&
     updateStatus?.hasUpdate &&
     updateStatus.latest?.version &&
-    updateStatus.latest.url &&
+    safeUpdateUrl &&
     dismissedUpdateVer !== updateStatus.latest.version
       ? {
           version: updateStatus.latest.version,
-          url: updateStatus.latest.url,
+          url: safeUpdateUrl,
           text: t('updateBannerText', { version: updateStatus.latest.tag || `v${updateStatus.latest.version}` }),
         }
       : null;

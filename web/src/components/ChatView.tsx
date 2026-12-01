@@ -168,7 +168,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setCursorPos,
   });
   const [previewImg, setPreviewImg] = useState<MessageMedia | null>(null);
-  const [sending, setSending] = useState(false);
+  const [sendingByBot, setSendingByBot] = useState<Record<string, number>>({});
+  const sending = Boolean(activeBot?.id && (sendingByBot[activeBot.id] ?? 0) > 0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const chatColRef = useRef<HTMLDivElement>(null);
   const composerWrapRef = useRef<HTMLDivElement>(null);
@@ -197,7 +198,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setCursorPos(0);
     setAcDismissed(false);
     setPreviewImg(null);
-    setSending(false);
     setAttachments((prev) => {
       prev.forEach((a) => {
         if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
@@ -413,7 +413,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const sendBotId = activeBot.id;
     const sentMediaIds = [...readyMediaIds];
     const sentAttIds = new Set(readyAttachments.map((a) => a.id));
-    setSending(true);
+    setSendingByBot((prev) => ({ ...prev, [sendBotId]: (prev[sendBotId] ?? 0) + 1 }));
     let ok = false;
     try {
       const res = await onSendMessage(text, sentMediaIds);
@@ -421,7 +421,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
     } catch {
       ok = false;
     } finally {
-      if (mountedRef.current) setSending(false);
+      if (mountedRef.current) {
+        setSendingByBot((prev) => {
+          const nextCount = (prev[sendBotId] ?? 1) - 1;
+          if (nextCount <= 0) {
+            if (!(sendBotId in prev)) return prev;
+            const next = { ...prev };
+            delete next[sendBotId];
+            return next;
+          }
+          return { ...prev, [sendBotId]: nextCount };
+        });
+      }
     }
     if (!ok || !mountedRef.current || activeBotIdRef.current !== sendBotId) return;
     setDraft((cur) => (cur === rawDraft ? '' : cur));

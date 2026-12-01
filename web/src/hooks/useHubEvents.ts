@@ -18,7 +18,7 @@ import type {
   TakeoverRequest,
   UpdateStatus,
 } from '../types';
-import { checkAuthStatus } from '../lib/api';
+import { checkAuthStatus, withProtocolQuery } from '../lib/api';
 import {
   advanceEventSeqCursor,
   appendBoundedTaskChunk,
@@ -139,7 +139,7 @@ export function useHubEvents(opts: UseHubEventsOpts) {
       // prioritizes ?since= over Last-Event-ID, which would pin every browser
       // reconnect to the initial cursor forever. Native EventSource tracks and
       // sends Last-Event-ID automatically across reconnects.
-      const es = new EventSource('/api/events');
+      const es = new EventSource(withProtocolQuery('/api/events'));
       optsRef.current.esRef.current = es;
       let openedCount = 0;
       let resyncOnFirstReady = Boolean(connectOpts?.resyncOnFirstReady);

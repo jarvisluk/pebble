@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { withProtocolQuery } from '../../lib/api';
 
 export type GridTileState =
   | 'connecting'
@@ -73,7 +74,7 @@ export function useDesktopGridStream({
     const connect = () => {
       if (disposed) return;
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${location.host}/api/desktop/grid/ws`;
+      const url = withProtocolQuery(`${proto}//${location.host}/api/desktop/grid/ws`);
       const ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;

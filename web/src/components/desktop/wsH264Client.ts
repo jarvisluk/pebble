@@ -1,5 +1,6 @@
 import type React from 'react';
 import type { DesktopFrame } from '../../types';
+import { withProtocolQuery } from '../../lib/api';
 
 export type DesktopMode = 'idle' | 'connecting' | 'webrtc' | 'ws-h264' | 'frame' | 'error' | 'sleeping';
 
@@ -99,9 +100,11 @@ export async function connectWsH264Stream(opts: WsH264ConnectOpts): Promise<void
   if (!openRef.current || document.hidden || gen !== streamGenRef.current) return;
 
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsURL = `${proto}//${window.location.host}/api/desktop/stream/ws?target=${encodeURIComponent(
-    targetRef.current
-  )}&codec=${preferHevc ? 'hevc' : 'h264'}`;
+  const wsURL = withProtocolQuery(
+    `${proto}//${window.location.host}/api/desktop/stream/ws?target=${encodeURIComponent(
+      targetRef.current
+    )}&codec=${preferHevc ? 'hevc' : 'h264'}`
+  );
 
   const ws = new WebSocket(wsURL);
   ws.binaryType = 'arraybuffer';

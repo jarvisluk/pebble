@@ -43,9 +43,10 @@ export const StageFilePreviewPane: React.FC<StageFilePreviewPaneProps> = ({
       if (seq !== seqRef.current) return;
       setPreview(doc);
       if (doc.kind === 'image') {
-        const tk = await requestWorkspaceFileTicket(botId, filePath);
+        const targetPath = doc.path || filePath;
+        const tk = await requestWorkspaceFileTicket(botId, targetPath);
         if (seq !== seqRef.current) return;
-        setImageUrl(workspaceFileRawURL(botId, filePath, tk.ticket, false));
+        setImageUrl(workspaceFileRawURL(botId, tk.path || targetPath, tk.ticket, false));
       }
     } catch (e) {
       if (seq !== seqRef.current) return;
@@ -73,9 +74,11 @@ export const StageFilePreviewPane: React.FC<StageFilePreviewPaneProps> = ({
 
   const handleDownload = async () => {
     try {
-      const fileName = preview?.name || filePath.split('/').pop() || 'file';
-      const tk = await requestWorkspaceFileTicket(botId, filePath);
-      const url = workspaceFileRawURL(botId, filePath, tk.ticket, true);
+      const targetPath = preview?.path || filePath;
+      const tk = await requestWorkspaceFileTicket(botId, targetPath);
+      const canonicalPath = tk.path || targetPath;
+      const fileName = preview?.name || canonicalPath.split('/').pop() || 'file';
+      const url = workspaceFileRawURL(botId, canonicalPath, tk.ticket, true);
       const a = document.createElement('a');
       a.href = url;
       a.download = fileName;
