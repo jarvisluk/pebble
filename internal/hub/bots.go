@@ -114,67 +114,283 @@ func (h *Hub) GetBot(botID string) (config.BotConfig, bool) {
 	return lane.bot, true
 }
 
-func (h *Hub) Status(botID string) ([]BotStatus, error) {
-	h.lanesMu.RLock()
-	defer h.lanesMu.RUnlock()
-
-	ids := h.order
-	if botID != "" {
-		if _, ok := h.lanes[botID]; !ok {
-			return nil, fmt.Errorf("bot %q not found", botID)
-		}
-		ids = []string{botID}
-	}
-
-	out := make([]BotStatus, 0, len(ids))
-	for _, id := range ids {
-		out = append(out, h.statusOfLocked(h.lanes[id]))
-	}
-	return out, nil
+type botStatusStats struct {
+	hasSession    bool
+	session       state.SessionRecord
+	archivedCount int
+	profileKey    string
+	profileFound  bool
+	profile       cachewindow.Profile
 }
 
-func (h *Hub) statusOfLocked(lane *botLane) BotStatus {
+type botLaneSnapshot struct {
+	bot         config.BotConfig
+	effectiveSC *config.SessionContextConfig
+	busy        bool
+	compacting  bool
+	queued      int64
+}
+
+// InvalidateBotStatusCache invalidates cached SQLite-backed status stats for botID
+// (or all bots when botID is empty) so the next Status() call re-reads fresh state.
+func (h *Hub) InvalidateBotStatusCache(botID string) {
+	if h == nil {
+		return
+	}
+	h.botStatsMu.Lock()
+	if botID == "" {
+		clear(h.botStats)
+		h.botStatsAllGen++
+	} else {
+		delete(h.botStats, botID)
+		if h.botStatsGen == nil {
+			h.botStatsGen = make(map[string]uint64)
+		}
+		h.botStatsGen[botID]++
+	}
+	h.botStatsMu.Unlock()
+}
+
+// onActiveSessionEnsured reconciles the cache after EnsureActiveSession without
+// allowing a concurrent caller goroutine (e.g. prepareTurnJob) to overwrite a
+// newer TurnCount/CostUSD written by RecordTurnDetail on the bot's serial lane.
+func (h *Hub) onActiveSessionEnsured(botID string, rec state.SessionRecord, harnessKind, botModel string) {
+	if h == nil || botID == "" {
+		return
+	}
+	wantKey := cachewindow.NormalizeTarget(harnessKind, rec.Provider, rec.Model, botModel).Key()
+	h.botStatsMu.RLock()
+	cached, ok := h.botStats[botID]
+	h.botStatsMu.RUnlock()
+	if ok && cached.hasSession && cached.session.ID == rec.ID &&
+		cached.session.Harness == rec.Harness && cached.session.Model == rec.Model &&
+		cached.profileKey == wantKey {
+		return
+	}
+	h.InvalidateBotStatusCache(botID)
+}
+
+// updateCachedBotSession writes through an already-loaded active SessionRecord
+// from the serialized bot lane (RecordTurnDetail) into the per-bot status cache
+// when the session ID and cache-profile key match, avoiding redundant SQLite
+// round-trips on hot turns. Otherwise it invalidates botID.
+func (h *Hub) updateCachedBotSession(botID string, rec state.SessionRecord, harnessKind, botModel string) {
+	if h == nil || botID == "" {
+		return
+	}
+	wantKey := cachewindow.NormalizeTarget(harnessKind, rec.Provider, rec.Model, botModel).Key()
+	h.botStatsMu.Lock()
+	if cached, ok := h.botStats[botID]; ok && cached.hasSession && cached.session.ID == rec.ID && cached.profileKey == wantKey {
+		cached.session = rec
+		h.botStats[botID] = cached
+		if h.botStatsGen == nil {
+			h.botStatsGen = make(map[string]uint64)
+		}
+		h.botStatsGen[botID]++
+		h.botStatsMu.Unlock()
+		return
+	}
+	delete(h.botStats, botID)
+	if h.botStatsGen == nil {
+		h.botStatsGen = make(map[string]uint64)
+	}
+	h.botStatsGen[botID]++
+	h.botStatsMu.Unlock()
+}
+
+// onSessionMessageAppended keeps cached session metadata synchronized with
+// state.Store.AppendMessage without invalidating unrelated assistant/system messages.
+func (h *Hub) onSessionMessageAppended(saved state.ChatMessage) {
+	if h == nil || saved.BotID == "" || saved.SessionID == "" {
+		return
+	}
+	if saved.Role != "user" && !(saved.Role == "bot_in" && saved.To == "") {
+		return
+	}
+	if strings.TrimSpace(saved.Text) == "" {
+		return
+	}
+	h.botStatsMu.Lock()
+	if cached, ok := h.botStats[saved.BotID]; ok && cached.hasSession && cached.session.ID == saved.SessionID && cached.session.Title != "" {
+		cached.session.LastActiveAt = saved.CreatedAt
+		h.botStats[saved.BotID] = cached
+		if h.botStatsGen == nil {
+			h.botStatsGen = make(map[string]uint64)
+		}
+		h.botStatsGen[saved.BotID]++
+		h.botStatsMu.Unlock()
+		return
+	}
+	delete(h.botStats, saved.BotID)
+	if h.botStatsGen == nil {
+		h.botStatsGen = make(map[string]uint64)
+	}
+	h.botStatsGen[saved.BotID]++
+	h.botStatsMu.Unlock()
+}
+
+func (h *Hub) loadBotStatusStats(botID, harnessKind, botModel string) botStatusStats {
+	if h.store == nil {
+		return botStatusStats{}
+	}
+	for {
+		h.botStatsMu.RLock()
+		cached, ok := h.botStats[botID]
+		h.botStatsMu.RUnlock()
+		if ok {
+			if !cached.hasSession {
+				return cached
+			}
+			wantKey := cachewindow.NormalizeTarget(harnessKind, cached.session.Provider, cached.session.Model, botModel).Key()
+			if cached.profileKey == wantKey {
+				return cached
+			}
+		}
+
+		// Coalesce concurrent cache misses for the same botID so polling storms do not
+		// stampede SQLite while a single refresh is already in flight.
+		h.botStatsMu.Lock()
+		if cached, ok = h.botStats[botID]; ok {
+			if !cached.hasSession || cached.profileKey == cachewindow.NormalizeTarget(harnessKind, cached.session.Provider, cached.session.Model, botModel).Key() {
+				h.botStatsMu.Unlock()
+				return cached
+			}
+		}
+		if waitCh, loading := h.botStatsLoading[botID]; loading {
+			h.botStatsMu.Unlock()
+			<-waitCh
+			continue
+		}
+		done := make(chan struct{})
+		if h.botStatsLoading == nil {
+			h.botStatsLoading = make(map[string]chan struct{})
+		}
+		h.botStatsLoading[botID] = done
+		botGen := h.botStatsGen[botID]
+		allGen := h.botStatsAllGen
+		h.botStatsMu.Unlock()
+
+		var stats botStatusStats
+		func() {
+			defer func() {
+				h.botStatsMu.Lock()
+				if cur, exists := h.botStatsLoading[botID]; exists && cur == done {
+					delete(h.botStatsLoading, botID)
+				}
+				h.botStatsMu.Unlock()
+				close(done)
+			}()
+
+			if rec, found := h.store.Get(botID); found {
+				stats.hasSession = true
+				stats.session = rec
+				target := cachewindow.NormalizeTarget(harnessKind, rec.Provider, rec.Model, botModel)
+				stats.profileKey = target.Key()
+				if sp, pFound, err := h.store.GetCacheWindowProfile(stats.profileKey); err == nil && pFound {
+					stats.profileFound = true
+					stats.profile = stateProfileToCacheWindow(sp)
+				}
+			}
+			stats.archivedCount = h.store.ArchivedCount(botID)
+
+			h.botStatsMu.Lock()
+			if h.botStatsAllGen == allGen && h.botStatsGen[botID] == botGen {
+				if h.botStats == nil {
+					h.botStats = make(map[string]botStatusStats)
+				}
+				h.botStats[botID] = stats
+			}
+			h.botStatsMu.Unlock()
+		}()
+		return stats
+	}
+}
+
+func (h *Hub) snapshotLaneLocked(lane *botLane) botLaneSnapshot {
+	botCopy := lane.bot
+	botCopy.Schedules = nil
+	botCopy.Env = nil
+	if lane.bot.CoordinatorCanApprove != nil {
+		v := *lane.bot.CoordinatorCanApprove
+		botCopy.CoordinatorCanApprove = &v
+	}
+	botCopy.SessionContext = cloneSessionContextConfig(lane.bot.SessionContext)
+	return botLaneSnapshot{
+		bot:         botCopy,
+		effectiveSC: lane.bot.EffectiveSessionContext(h.cfg),
+		busy:        lane.busy.Load(),
+		compacting:  lane.compacting.Load(),
+		queued:      lane.queued.Load(),
+	}
+}
+
+func (h *Hub) buildBotStatus(snap botLaneSnapshot) BotStatus {
 	var sessPtr *state.SessionRecord
 	archivedCount := 0
 	if h.store != nil {
-		if rec, ok := h.store.Get(lane.bot.ID); ok {
-			recCopy := rec
-			sc := lane.bot.EffectiveSessionContext(h.cfg)
-			fallbackTTL := sc.EffectiveFallbackTTLSec()
-			target := cachewindow.NormalizeTarget(lane.bot.Harness, recCopy.Provider, recCopy.Model, lane.bot.Model)
+		stats := h.loadBotStatusStats(snap.bot.ID, snap.bot.Harness, snap.bot.Model)
+		archivedCount = stats.archivedCount
+		if stats.hasSession {
+			recCopy := stats.session
 			var prof cachewindow.Profile
-			if sp, found, err := h.store.GetCacheWindowProfile(target.Key()); err == nil && found {
-				prof = stateProfileToCacheWindow(sp)
+			if stats.profileFound {
+				prof = stats.profile
 			}
-			recCopy.EffectiveTTLSec = cachewindow.EffectiveTTL(prof, fallbackTTL)
-			recCopy.ContextWindowTokens = effectiveContextWindowTokens(sc, recCopy.LastContextWindowTokens)
+			recCopy.EffectiveTTLSec = cachewindow.EffectiveTTL(prof, snap.effectiveSC.EffectiveFallbackTTLSec())
+			recCopy.ContextWindowTokens = effectiveContextWindowTokens(snap.effectiveSC, recCopy.LastContextWindowTokens)
 			sessPtr = &recCopy
 		}
-		archivedCount = h.store.ArchivedCount(lane.bot.ID)
 	}
 	return BotStatus{
-		ID:               lane.bot.ID,
-		Name:             lane.bot.Name,
-		Description:      lane.bot.Description,
-		Avatar:           lane.bot.Avatar,
-		Color:            lane.bot.Color,
-		Workspace:        lane.bot.Workspace,
-		Harness:          lane.bot.Harness,
-		Model:            lane.bot.Model,
-		ModelInherited:   lane.bot.ModelInherited,
-		PrivateSessions:  lane.bot.PrivateSessions,
-		DesktopTarget:         lane.bot.DesktopTarget,
-		BrowserMode:           lane.bot.BrowserMode,
-		PermissionMode:        lane.bot.EffectivePermissionMode(),
-		CoordinatorCanApprove: lane.bot.CoordinatorCanApprove,
-		SessionContext:        cloneSessionContextConfig(lane.bot.SessionContext),
+		ID:                    snap.bot.ID,
+		Name:                  snap.bot.Name,
+		Description:           snap.bot.Description,
+		Avatar:                snap.bot.Avatar,
+		Color:                 snap.bot.Color,
+		Workspace:             snap.bot.Workspace,
+		Harness:               snap.bot.Harness,
+		Model:                 snap.bot.Model,
+		ModelInherited:        snap.bot.ModelInherited,
+		PrivateSessions:       snap.bot.PrivateSessions,
+		DesktopTarget:         snap.bot.DesktopTarget,
+		BrowserMode:           snap.bot.BrowserMode,
+		PermissionMode:        snap.bot.EffectivePermissionMode(),
+		CoordinatorCanApprove: snap.bot.CoordinatorCanApprove,
+		SessionContext:        snap.bot.SessionContext,
 		ArchivedSessions:      archivedCount,
-		Busy:             lane.busy.Load(),
-		Compacting:       lane.compacting.Load(),
-		Queued:           lane.queued.Load(),
-		Session:          sessPtr,
-		LatestStage:      h.getBotLatestStage(lane.bot.ID),
+		Busy:                  snap.busy,
+		Compacting:            snap.compacting,
+		Queued:                snap.queued,
+		Session:               sessPtr,
+		LatestStage:           h.getBotLatestStage(snap.bot.ID),
 	}
+}
+
+func (h *Hub) Status(botID string) ([]BotStatus, error) {
+	h.lanesMu.RLock()
+	var snaps []botLaneSnapshot
+	if botID != "" {
+		lane, ok := h.lanes[botID]
+		if !ok {
+			h.lanesMu.RUnlock()
+			return nil, fmt.Errorf("bot %q not found", botID)
+		}
+		snaps = []botLaneSnapshot{h.snapshotLaneLocked(lane)}
+	} else {
+		snaps = make([]botLaneSnapshot, 0, len(h.order))
+		for _, id := range h.order {
+			if lane := h.lanes[id]; lane != nil {
+				snaps = append(snaps, h.snapshotLaneLocked(lane))
+			}
+		}
+	}
+	h.lanesMu.RUnlock()
+
+	out := make([]BotStatus, len(snaps))
+	for i, snap := range snaps {
+		out[i] = h.buildBotStatus(snap)
+	}
+	return out, nil
 }
 
 func (h *Hub) GetBotDetail(botID string) (*BotDetail, error) {
@@ -290,9 +506,11 @@ func (h *Hub) CreateBot(req CreateBotRequest) (*BotStatus, error) {
 	}
 
 	h.startLaneLocked(bot)
-	st := h.statusOfLocked(h.lanes[bot.ID])
+	snap := h.snapshotLaneLocked(h.lanes[bot.ID])
 	h.lanesMu.Unlock()
 
+	h.InvalidateBotStatusCache(bot.ID)
+	st := h.buildBotStatus(snap)
 	h.broadcast(Event{
 		Type:    "bot_created",
 		BotID:   bot.ID,
@@ -599,21 +817,26 @@ func (h *Hub) UpdateBot(botID string, upd BotUpdate) (*BotStatus, error) {
 			h.cfg.Bots[i] = bot
 		}
 	}
-	st := h.statusOfLocked(lane)
+	snap := h.snapshotLaneLocked(lane)
 	h.lanesMu.Unlock()
 
+	h.InvalidateBotStatusCache(botID)
+	var st BotStatus
 	if harnessChanged {
 		if bot.Harness == "claude" {
 			_ = config.EnsureWorkspaceSkill(&bot)
 		}
 		lane.sessionGen.Add(1)
 		if prev, existed, _ := h.store.ArchiveActive(botID, "harness_changed", "", ""); existed {
+			h.InvalidateBotStatusCache(botID)
 			h.appendMessage(state.ChatMessage{
 				BotID: botID, SessionID: prev.ID, Role: "system", From: "system",
 				Text: fmt.Sprintf("Switched to %s and started a new session (previous: %s).", bot.Harness, prev.SessionID),
 			})
 		}
 		st, _ = h.statusOne(botID)
+	} else {
+		st = h.buildBotStatus(snap)
 	}
 	if harnessChanged || permChanged {
 		h.CancelApprovalsByBot(botID)
@@ -695,8 +918,13 @@ func (h *Hub) DeleteBot(botID string) error {
 		_, _, _ = h.store.Reset(botID)
 		_ = h.store.DeleteBotLatestStage(botID)
 	}
+	h.InvalidateBotStatusCache(botID)
 	h.stageMu.Lock()
 	delete(h.latestStages, botID)
+	if h.stageGen == nil {
+		h.stageGen = make(map[string]uint64)
+	}
+	h.stageGen[botID]++
 	h.stageMu.Unlock()
 	h.broadcast(Event{
 		Type:    "bot_deleted",

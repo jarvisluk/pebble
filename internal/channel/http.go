@@ -78,6 +78,10 @@ type HTTPServer struct {
 	sseClosed  bool
 	sseConns   map[uint64]*sseDeadlineGuard
 	sseConnSeq uint64
+
+	virtualSupOnce        sync.Once
+	virtualSup            bool
+	hevcSupportedOverride *bool
 }
 
 type mediaTicket struct {
@@ -563,6 +567,33 @@ func (s *HTTPServer) Shutdown(ctx context.Context) error {
 
 const authCookie = "bot_hub_token"
 
+func isPublicRootAsset(reqPath string) bool {
+	switch reqPath {
+	case "/favicon.svg", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *HTTPServer) enforceClientProtocol(w http.ResponseWriter, r *http.Request) bool {
+	if err := protocol.CheckClientProtocol(protocol.ParseClientMeta(r)); err != nil {
+		w.Header().Set(protocol.HeaderProtocol, strconv.Itoa(protocol.CurrentProtocol))
+		writeJSON(w, http.StatusUpgradeRequired, protocol.WriteErrorPayload(err))
+		return false
+	}
+	return true
+}
+
+func (s *HTTPServer) enforceNodeProtocol(w http.ResponseWriter, r *http.Request, bodyProto int) bool {
+	if err := protocol.CheckNodeProtocol(protocol.ParseClientMeta(r), bodyProto); err != nil {
+		w.Header().Set(protocol.HeaderProtocol, strconv.Itoa(protocol.CurrentProtocol))
+		writeJSON(w, http.StatusUpgradeRequired, protocol.WriteErrorPayload(err))
+		return false
+	}
+	return true
+}
+
 // guard blocks cross-site requests (CSRF / DNS rebinding) and enforces auth and scopes.
 func (s *HTTPServer) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -600,6 +631,7 @@ func (s *HTTPServer) guard(next http.Handler) http.Handler {
 
 		publicAssetOrTicket := r.URL.Path == "/" ||
 			strings.HasPrefix(r.URL.Path, "/assets/") ||
+			((r.Method == http.MethodGet || r.Method == http.MethodHead) && isPublicRootAsset(r.URL.Path)) ||
 			r.URL.Path == "/api/login" ||
 			(r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/media/") && s.validMediaTicket(strings.TrimPrefix(r.URL.Path, "/api/media/"), r.URL.Query().Get("ticket"))) ||
 			(r.Method == http.MethodGet && s.validWorkspaceFileRawRequest(r))
@@ -620,6 +652,15 @@ func (s *HTTPServer) guard(next http.Handler) http.Handler {
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set(protocol.HeaderProtocol, strconv.Itoa(protocol.CurrentProtocol))
+			if !publicAssetOrTicket {
+				if isNodeAgentRoute(r.Method, r.URL.Path) {
+					if !s.enforceNodeProtocol(w, r, 0) {
+						return
+					}
+				} else if !s.enforceClientProtocol(w, r) {
+					return
+				}
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -715,17 +756,28 @@ func (s *HTTPServer) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-const sseWriteTimeout = 10 * time.Second
+const (
+	sseWriteTimeout  = 10 * time.Second
+	sseMaxFlushBatch = 16
+)
 
-func writeSSEFormatted(w http.ResponseWriter, guard *sseDeadlineGuard, format string, args ...any) error {
+var (
+	sseReadyFrame = []byte("event: ready\ndata: {}\n\n")
+	ssePingFrame  = []byte(": ping\n\n")
+)
+
+func writeSSEBytes(w http.ResponseWriter, guard *sseDeadlineGuard, data []byte) error {
 	if guard != nil && !guard.setWriteDeadline(time.Now().Add(sseWriteTimeout)) {
 		return context.Canceled
 	}
-	_, err := fmt.Fprintf(w, format, args...)
+	_, err := w.Write(data)
 	return err
 }
 
 func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if !s.enforceClientProtocol(w, r) {
+		return
+	}
 	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
@@ -767,14 +819,14 @@ func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	subID, ch, missed := s.hub.SubscribeSince(since, replay)
+	subID, ch, missed := s.hub.SubscribeSSESince(since, replay)
 	defer s.hub.Unsubscribe(subID)
 
 	// Send an initial ping so clients mark connected immediately.
-	if err := writeSSEFormatted(w, guard, "event: ready\ndata: {}\n\n"); err != nil {
+	if err := writeSSEBytes(w, guard, sseReadyFrame); err != nil {
 		return
 	}
-	for _, evt := range missed {
+	for _, frame := range missed {
 		select {
 		case <-r.Context().Done():
 			return
@@ -782,18 +834,11 @@ func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		default:
 		}
-		raw, err := json.Marshal(evt)
-		if err != nil {
+		if len(frame.Wire) == 0 {
 			continue
 		}
-		if evt.Seq > 0 {
-			if err := writeSSEFormatted(w, guard, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Type, raw); err != nil {
-				return
-			}
-		} else {
-			if err := writeSSEFormatted(w, guard, "event: %s\ndata: %s\n\n", evt.Type, raw); err != nil {
-				return
-			}
+		if err := writeSSEBytes(w, guard, frame.Wire); err != nil {
+			return
 		}
 	}
 	if err := rc.Flush(); err != nil {
@@ -818,42 +863,83 @@ func (s *HTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-resetCh:
 			return
 		case <-keepalive.C:
-			if err := writeSSEFormatted(w, guard, ": ping\n\n"); err != nil {
+			if err := writeSSEBytes(w, guard, ssePingFrame); err != nil {
 				return
 			}
 			if err := rc.Flush(); err != nil {
 				return
 			}
-		case evt, ok := <-ch:
+		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
-			raw, err := json.Marshal(evt)
-			if err != nil {
-				continue
-			}
-			if evt.Seq > 0 {
-				if err := writeSSEFormatted(w, guard, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Type, raw); err != nil {
+			written := 0
+			if len(frame.Wire) > 0 {
+				if err := writeSSEBytes(w, guard, frame.Wire); err != nil {
 					return
 				}
-			} else {
-				if err := writeSSEFormatted(w, guard, "event: %s\ndata: %s\n\n", evt.Type, raw); err != nil {
+				written++
+			}
+			// Drain already-buffered frames in small batches without blocking so burst fanout
+			// minimizes chunked-write flushes while keeping single-event latency unchanged.
+			for written < sseMaxFlushBatch {
+				select {
+				case <-r.Context().Done():
 					return
+				case <-resetCh:
+					return
+				default:
+				}
+				select {
+				case nextFrame, ok := <-ch:
+					if !ok {
+						if written > 0 {
+							_ = rc.Flush()
+						}
+						return
+					}
+					if len(nextFrame.Wire) == 0 {
+						continue
+					}
+					if err := writeSSEBytes(w, guard, nextFrame.Wire); err != nil {
+						return
+					}
+					written++
+				default:
+					goto flushBatch
 				}
 			}
-			if err := rc.Flush(); err != nil {
-				return
+		flushBatch:
+			if written > 0 {
+				if err := rc.Flush(); err != nil {
+					return
+				}
 			}
 		}
 	}
 }
 
-func (s *HTTPServer) serverInfo() protocol.ServerInfo {
-	virtualSupported := false
-	if pool := s.localDeskPool(); pool != nil {
-		virtualSupported = pool.VirtualSupported()
+func (s *HTTPServer) virtualSupported() bool {
+	s.virtualSupOnce.Do(func() {
+		if pool := s.localDeskPool(); pool != nil {
+			s.virtualSup = pool.VirtualSupported()
+		}
+	})
+	return s.virtualSup
+}
+
+func (s *HTTPServer) hevcSupported() bool {
+	if s.hevcSupportedOverride != nil {
+		return *s.hevcSupportedOverride
 	}
-	return protocol.BuildServerInfo(virtualSupported)
+	return protocol.HostSupportsDesktopWSHEVC()
+}
+
+func (s *HTTPServer) serverInfo() protocol.ServerInfo {
+	return protocol.BuildServerInfoWithOptions(protocol.ServerCapabilitiesOptions{
+		VirtualSupported: s.virtualSupported(),
+		HEVCSupported:    s.hevcSupported(),
+	})
 }
 
 func (s *HTTPServer) handleMeta(w http.ResponseWriter, r *http.Request) {

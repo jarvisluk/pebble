@@ -42,6 +42,9 @@ type gridTargetSlot struct {
 // It uses lightweight hash-deduped JPEG thumbnails (0 hardware H.264/HEVC encoder slots),
 // drops immediately to 0 FPS when paused, and never wakes frozen/stopped virtual screens.
 func (s *HTTPServer) handleDesktopGridWS(w http.ResponseWriter, r *http.Request) {
+	if !s.enforceClientProtocol(w, r) {
+		return
+	}
 	resetCh := s.sseResetChan()
 	select {
 	case <-resetCh:

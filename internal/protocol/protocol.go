@@ -5,6 +5,7 @@ package protocol
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"sort"
@@ -17,11 +18,13 @@ const (
 	// Peers or clients omitting protocolVersion default to 1 (legacy).
 	CurrentProtocol = 2
 
-	// MinClientProtocol is the minimum client protocol still accepted by the hub.
-	MinClientProtocol = 1
+	// MinClientProtocol is the minimum explicitly declared client protocol accepted by the hub.
+	// Clients omitting protocol metadata remain accepted for backwards compatibility.
+	MinClientProtocol = 2
 
-	// MinNodeProtocol is the minimum remote node protocol still accepted by the hub.
-	MinNodeProtocol = 1
+	// MinNodeProtocol is the minimum explicitly declared remote node protocol accepted by the hub.
+	// Legacy nodes omitting protocol metadata remain accepted for backwards compatibility.
+	MinNodeProtocol = 2
 )
 
 // AppVersion can be overridden at build time via:
@@ -41,9 +44,10 @@ const (
 )
 
 const (
-	ErrCodeClientUpgradeRequired = "client_upgrade_required"
-	ErrCodeNodeUpgradeRequired   = "node_upgrade_required"
-	ErrCodeCapabilityUnsupported = "capability_unsupported"
+	ErrCodeClientUpgradeRequired   = "client_upgrade_required"
+	ErrCodeNodeUpgradeRequired     = "node_upgrade_required"
+	ErrCodeProtocolUpgradeRequired = "protocol_upgrade_required"
+	ErrCodeCapabilityUnsupported   = "capability_unsupported"
 )
 
 // Server capabilities advertised in GET /api/bots ("server") and GET /api/meta.
@@ -100,6 +104,7 @@ type ServerInfo struct {
 // ClientMeta captures optional client identification headers sent on API requests.
 type ClientMeta struct {
 	ProtocolVersion int    `json:"protocolVersion"`
+	Declared        bool   `json:"declared,omitempty"`
 	Client          string `json:"client,omitempty"`
 	Version         string `json:"version,omitempty"`
 }
@@ -125,11 +130,46 @@ func ParseClientMeta(r *http.Request) ClientMeta {
 	if rawProto != "" {
 		if n, err := strconv.Atoi(rawProto); err == nil {
 			meta.ProtocolVersion = NormalizeProtocol(n)
+			meta.Declared = true
 		}
 	}
 	meta.Client = strings.TrimSpace(r.Header.Get(HeaderClient))
 	meta.Version = strings.TrimSpace(r.Header.Get(HeaderVersion))
 	return meta
+}
+
+// CheckClientProtocol rejects requests that explicitly declare a protocol version
+// below MinClientProtocol while remaining backwards-compatible when protocol metadata is omitted.
+func CheckClientProtocol(meta ClientMeta) error {
+	if !meta.Declared || meta.ProtocolVersion >= MinClientProtocol {
+		return nil
+	}
+	return &UpgradeError{
+		Code:        ErrCodeProtocolUpgradeRequired,
+		Message:     fmt.Sprintf("client protocol version %d is unsupported; minimum supported protocol is %d", meta.ProtocolVersion, MinClientProtocol),
+		MinProtocol: MinClientProtocol,
+	}
+}
+
+// CheckNodeProtocol rejects remote nodes that explicitly declare a protocol version
+// (via request header/query or a positive body protocolVersion) below MinNodeProtocol
+// while remaining backwards-compatible when protocol metadata is omitted.
+func CheckNodeProtocol(meta ClientMeta, bodyProto int) error {
+	if meta.Declared && meta.ProtocolVersion < MinNodeProtocol {
+		return &UpgradeError{
+			Code:        ErrCodeProtocolUpgradeRequired,
+			Message:     fmt.Sprintf("node protocol version %d is unsupported; minimum supported protocol is %d", meta.ProtocolVersion, MinNodeProtocol),
+			MinProtocol: MinNodeProtocol,
+		}
+	}
+	if bodyProto > 0 && bodyProto < MinNodeProtocol {
+		return &UpgradeError{
+			Code:        ErrCodeProtocolUpgradeRequired,
+			Message:     fmt.Sprintf("node protocol version %d is unsupported; minimum supported protocol is %d", bodyProto, MinNodeProtocol),
+			MinProtocol: MinNodeProtocol,
+		}
+	}
+	return nil
 }
 
 // NormalizeCapabilities trims, deduplicates, and sorts capability strings deterministically.
@@ -166,8 +206,21 @@ func HasCapability(caps []string, capName string) bool {
 	return slices.Contains(caps, want)
 }
 
-// ServerCapabilities builds the deterministic list of capabilities advertised by the hub.
-func ServerCapabilities(virtualSupported bool) []string {
+// HostSupportsDesktopWSHEVC reports whether this host binary supports native
+// desktop WebSocket HEVC streaming (macOS with cgo / ScreenCaptureKit).
+func HostSupportsDesktopWSHEVC() bool {
+	return defaultDesktopWSHEVCSupported
+}
+
+// ServerCapabilitiesOptions controls dynamic host-dependent server capabilities.
+type ServerCapabilitiesOptions struct {
+	VirtualSupported bool
+	HEVCSupported    bool
+}
+
+// ServerCapabilitiesWithOptions builds the deterministic list of capabilities
+// advertised by the hub for the given host capability flags.
+func ServerCapabilitiesWithOptions(opts ServerCapabilitiesOptions) []string {
 	caps := []string{
 		CapBotBrowserIsolation,
 		CapBotDesktopBinding,
@@ -179,7 +232,6 @@ func ServerCapabilities(virtualSupported bool) []string {
 		CapDesktopPermissions,
 		CapDesktopRemoteWSVideo,
 		CapDesktopWSH264,
-		CapDesktopWSHEVC,
 		CapQuestions,
 		CapRoutines,
 		CapStageFiles,
@@ -188,10 +240,22 @@ func ServerCapabilities(virtualSupported bool) []string {
 		CapUpdateApply,
 		CapUpdateCheck,
 	}
-	if virtualSupported {
+	if opts.VirtualSupported {
 		caps = append(caps, CapDesktopVirtualSlots)
 	}
+	if opts.HEVCSupported {
+		caps = append(caps, CapDesktopWSHEVC)
+	}
 	return NormalizeCapabilities(caps)
+}
+
+// ServerCapabilities builds the deterministic list of capabilities advertised by the hub
+// using the current host's native HEVC support detection.
+func ServerCapabilities(virtualSupported bool) []string {
+	return ServerCapabilitiesWithOptions(ServerCapabilitiesOptions{
+		VirtualSupported: virtualSupported,
+		HEVCSupported:    HostSupportsDesktopWSHEVC(),
+	})
 }
 
 // DaemonCapabilities builds the deterministic list of host-daemon capabilities.
@@ -203,15 +267,23 @@ func DaemonCapabilities() []string {
 	})
 }
 
-// BuildServerInfo creates a ServerInfo snapshot for API responses.
-func BuildServerInfo(virtualSupported bool) ServerInfo {
+// BuildServerInfoWithOptions creates a ServerInfo snapshot using explicit capability flags.
+func BuildServerInfoWithOptions(opts ServerCapabilitiesOptions) ServerInfo {
 	return ServerInfo{
 		ProtocolVersion:   CurrentProtocol,
 		MinClientProtocol: MinClientProtocol,
 		MinNodeProtocol:   MinNodeProtocol,
 		Version:           AppVersion,
-		Capabilities:      ServerCapabilities(virtualSupported),
+		Capabilities:      ServerCapabilitiesWithOptions(opts),
 	}
+}
+
+// BuildServerInfo creates a ServerInfo snapshot for API responses.
+func BuildServerInfo(virtualSupported bool) ServerInfo {
+	return BuildServerInfoWithOptions(ServerCapabilitiesOptions{
+		VirtualSupported: virtualSupported,
+		HEVCSupported:    HostSupportsDesktopWSHEVC(),
+	})
 }
 
 // UpgradeError carries structured capability/protocol mismatch context alongside a readable message.

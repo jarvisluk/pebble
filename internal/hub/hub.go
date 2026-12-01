@@ -10,9 +10,12 @@ import (
 	"bot-hub/internal/push"
 	"bot-hub/internal/state"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,6 +61,43 @@ type Event struct {
 	Payload any    `json:"payload"`
 }
 
+// SSEFrame carries a pre-serialized SSE wire frame safe for lock-free sharing across subscribers.
+type SSEFrame struct {
+	Seq  uint64
+	Wire []byte
+}
+
+// EncodeSSEFrame encodes evt into its complete SSE wire representation
+// ("id: <seq>\nevent: <type>\ndata: <json>\n\n", omitting id when Seq == 0).
+// The returned byte slice is immutable and may be written directly to any number of subscribers.
+func EncodeSSEFrame(evt Event) ([]byte, error) {
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		return nil, err
+	}
+	n := len("event: ") + len(evt.Type) + len("\ndata: ") + len(raw) + len("\n\n")
+	if evt.Seq > 0 {
+		n += len("id: ") + 20 + 1
+	}
+	buf := make([]byte, 0, n)
+	if evt.Seq > 0 {
+		buf = append(buf, "id: "...)
+		buf = strconv.AppendUint(buf, evt.Seq, 10)
+		buf = append(buf, '\n')
+	}
+	buf = append(buf, "event: "...)
+	buf = append(buf, evt.Type...)
+	buf = append(buf, "\ndata: "...)
+	buf = append(buf, raw...)
+	buf = append(buf, '\n', '\n')
+	return buf, nil
+}
+
+type eventRingEntry struct {
+	evt  Event
+	wire []byte
+}
+
 type Hub struct {
 	cfg           *config.HubConfig
 	store         *state.Store
@@ -101,12 +141,15 @@ type Hub struct {
 	schedMu            sync.RWMutex
 	onSchedulesChanged func()
 
-	subsMu       sync.Mutex
-	subs         map[uint64]chan Event
-	subSeq       atomic.Uint64
-	eventSeq     uint64
-	eventRing    []Event
-	eventRingCap int
+	subsMu         sync.Mutex
+	subs           map[uint64]chan Event
+	sseSubs        map[uint64]chan SSEFrame
+	subSeq         atomic.Uint64
+	eventSeq       uint64
+	eventRing      []eventRingEntry
+	eventRingHead  int
+	eventRingCount int
+	eventRingCap   int
 
 	taskBaseCtx      context.Context
 	taskBaseCancel   context.CancelFunc
@@ -154,6 +197,13 @@ type Hub struct {
 
 	stageMu      sync.RWMutex
 	latestStages map[string]*state.StageRef
+	stageGen     map[string]uint64
+
+	botStatsMu      sync.RWMutex
+	botStats        map[string]botStatusStats
+	botStatsGen     map[string]uint64
+	botStatsLoading map[string]chan struct{}
+	botStatsAllGen  uint64
 
 	cacheProber       *cachewindow.Prober
 	probeRunner       *hubProbeRunner
@@ -219,6 +269,7 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		isolatedCancels:    make(map[string]map[uint64]context.CancelFunc),
 		activeDesktopTasks: make(map[string]string),
 		subs:               make(map[uint64]chan Event),
+		sseSubs:            make(map[uint64]chan SSEFrame),
 		eventRingCap:       2048,
 		taskBaseCtx:        taskBaseCtx,
 		taskBaseCancel:     taskBaseCancel,
@@ -237,6 +288,10 @@ func New(cfg *config.HubConfig, store *state.Store, messages *state.MessageStore
 		sessionAllow:       make(map[string]map[string]bool),
 		inboundAtts:        make(map[string]inboundAttEntry),
 		latestStages:       make(map[string]*state.StageRef),
+		stageGen:           make(map[string]uint64),
+		botStats:           make(map[string]botStatusStats),
+		botStatsGen:        make(map[string]uint64),
+		botStatsLoading:    make(map[string]chan struct{}),
 		probeJobs:          make(map[string]CacheProbeJob),
 		probeRuns:          make(map[string]*activeHubProbe),
 		push:               push.NewManager(cfg, store),
@@ -503,14 +558,61 @@ func (h *Hub) SubscribeSince(since uint64, replay bool) (uint64, <-chan Event, [
 	ch := make(chan Event, 128)
 	h.subsMu.Lock()
 	var missed []Event
-	if replay && len(h.eventRing) > 0 {
-		for _, ev := range h.eventRing {
-			if ev.Seq > since {
-				missed = append(missed, ev)
+	if replay && h.eventRingCount > 0 {
+		n := h.eventRingCount
+		ringLen := len(h.eventRing)
+		start := sort.Search(n, func(i int) bool {
+			return h.eventRing[(h.eventRingHead+i)%ringLen].evt.Seq > since
+		})
+		if start < n {
+			missed = make([]Event, 0, n-start)
+			for i := start; i < n; i++ {
+				missed = append(missed, h.eventRing[(h.eventRingHead+i)%ringLen].evt)
 			}
 		}
 	}
 	h.subs[id] = ch
+	h.subsMu.Unlock()
+	return id, ch, missed
+}
+
+// SubscribeSSESince registers an SSE subscriber that receives pre-serialized wire frames.
+// When replay is true, buffered events with Seq > since are returned as pre-encoded frames
+// atomically before live delivery begins, caching encoded bytes in the replay ring so
+// reconnect storms never re-marshal JSON per subscriber.
+func (h *Hub) SubscribeSSESince(since uint64, replay bool) (uint64, <-chan SSEFrame, []SSEFrame) {
+	id := h.subSeq.Add(1)
+	ch := make(chan SSEFrame, 128)
+	h.subsMu.Lock()
+	var missed []SSEFrame
+	if replay && h.eventRingCount > 0 {
+		n := h.eventRingCount
+		ringLen := len(h.eventRing)
+		start := sort.Search(n, func(i int) bool {
+			return h.eventRing[(h.eventRingHead+i)%ringLen].evt.Seq > since
+		})
+		if start < n {
+			missed = make([]SSEFrame, 0, n-start)
+			for i := start; i < n; i++ {
+				entry := &h.eventRing[(h.eventRingHead+i)%ringLen]
+				if entry.wire == nil {
+					wire, err := EncodeSSEFrame(entry.evt)
+					if err != nil {
+						continue
+					}
+					entry.wire = wire
+				}
+				missed = append(missed, SSEFrame{
+					Seq:  entry.evt.Seq,
+					Wire: entry.wire,
+				})
+			}
+		}
+	}
+	if h.sseSubs == nil {
+		h.sseSubs = make(map[uint64]chan SSEFrame)
+	}
+	h.sseSubs[id] = ch
 	h.subsMu.Unlock()
 	return id, ch, missed
 }
@@ -521,6 +623,10 @@ func (h *Hub) Unsubscribe(id uint64) {
 		delete(h.subs, id)
 		close(ch)
 	}
+	if ch, ok := h.sseSubs[id]; ok {
+		delete(h.sseSubs, id)
+		close(ch)
+	}
 	h.subsMu.Unlock()
 }
 
@@ -528,19 +634,38 @@ func (h *Hub) broadcast(evt Event) {
 	h.subsMu.Lock()
 	h.eventSeq++
 	evt.Seq = h.eventSeq
+	var wire []byte
+	if len(h.sseSubs) > 0 {
+		if encoded, err := EncodeSSEFrame(evt); err == nil {
+			wire = encoded
+		}
+	}
 	if h.eventRingCap > 0 {
-		h.eventRing = append(h.eventRing, evt)
-		if len(h.eventRing) > h.eventRingCap {
-			drop := len(h.eventRing) - h.eventRingCap
-			copy(h.eventRing, h.eventRing[drop:])
-			h.eventRing = h.eventRing[:h.eventRingCap]
+		entry := eventRingEntry{evt: evt, wire: wire}
+		if len(h.eventRing) < h.eventRingCap {
+			h.eventRing = append(h.eventRing, entry)
+			h.eventRingCount = len(h.eventRing)
+		} else {
+			h.eventRing[h.eventRingHead] = entry
+			h.eventRingHead = (h.eventRingHead + 1) % h.eventRingCap
+			h.eventRingCount = h.eventRingCap
 		}
 	}
 	for _, ch := range h.subs {
 		select {
 		case ch <- evt:
 		default:
-			// Drop if a slow web client lags behind.
+			// Drop if a slow subscriber lags behind.
+		}
+	}
+	if len(wire) > 0 {
+		frame := SSEFrame{Seq: evt.Seq, Wire: wire}
+		for _, ch := range h.sseSubs {
+			select {
+			case ch <- frame:
+			default:
+				// Drop if a slow web client lags behind.
+			}
 		}
 	}
 	h.subsMu.Unlock()

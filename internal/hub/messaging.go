@@ -199,6 +199,9 @@ func (h *Hub) appendMessage(msg state.ChatMessage) state.ChatMessage {
 	)
 	if h.store != nil {
 		saved, err = h.store.AppendMessage(msg)
+		if err == nil {
+			h.onSessionMessageAppended(saved)
+		}
 	} else if h.messages != nil {
 		saved, err = h.messages.Append(msg)
 	} else {
@@ -319,6 +322,7 @@ func (h *Hub) SendOutboundMessage(botID, text string, images []OutboundImage, fi
 
 	if sessID == "" && h.store != nil {
 		if sess, err := h.store.EnsureActiveSession(botID, laneBot.Harness, laneBot.Model); err == nil {
+			h.onActiveSessionEnsured(botID, sess, laneBot.Harness, laneBot.Model)
 			sessID = sess.ID
 			turn = sess.TurnCount
 		}
@@ -754,6 +758,7 @@ func (h *Hub) prepareTurnJob(ctx context.Context, botID, prompt string, opts Sen
 	var queuedTurn int
 	if h.store != nil {
 		if sess, err := h.store.EnsureActiveSession(botID, laneBot.Harness, laneBot.Model); err == nil {
+			h.onActiveSessionEnsured(botID, sess, laneBot.Harness, laneBot.Model)
 			queuedSessID = sess.ID
 			queuedTurn = sess.TurnCount + 1
 		}

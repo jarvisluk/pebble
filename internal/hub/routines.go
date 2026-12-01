@@ -435,6 +435,8 @@ func (h *Hub) saveRoutine(botID string, raw config.ScheduleConfig, targetID stri
 	saved := normalized[idx]
 	h.lanesMu.Unlock()
 
+	h.InvalidateBotStatusCache(botID)
+
 	redacted := saved
 	webhookSecretSet := strings.TrimSpace(saved.WebhookSecret) != ""
 	redacted.WebhookSecret = ""
@@ -506,6 +508,8 @@ func (h *Hub) DeleteRoutine(botID, routineID string) error {
 	h.setBotSchedulesLocked(lane, config.NormalizeSchedules(next))
 	h.lanesMu.Unlock()
 
+	h.InvalidateBotStatusCache(botID)
+
 	h.broadcast(Event{
 		Type:    "routine_updated",
 		BotID:   botID,
@@ -561,7 +565,11 @@ func (h *Hub) RecordRoutineRun(run state.RoutineRun) (state.RoutineRun, error) {
 	if h.store == nil {
 		return run, nil
 	}
-	return h.store.RecordRoutineRun(run)
+	saved, err := h.store.RecordRoutineRun(run)
+	if err == nil && saved.BotID != "" {
+		h.InvalidateBotStatusCache(saved.BotID)
+	}
+	return saved, err
 }
 
 func (h *Hub) ListRoutineRuns(botID, routineID string, limit int) ([]state.RoutineRun, error) {

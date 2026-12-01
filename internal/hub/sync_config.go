@@ -135,8 +135,8 @@ func (h *Hub) ApplyPortableBundle(bundle config.PortableBundle) (changed bool, a
 		}
 	}
 
-	var addedStatuses []BotStatus
-	var updatedStatuses []BotStatus
+	var addedSnaps []botLaneSnapshot
+	var updatedSnaps []botLaneSnapshot
 	nextOrder := make([]string, 0, len(h.cfg.Bots))
 	for i := range h.cfg.Bots {
 		b := h.cfg.Bots[i]
@@ -144,7 +144,7 @@ func (h *Hub) ApplyPortableBundle(bundle config.PortableBundle) (changed bool, a
 		if lane, exists := h.lanes[b.ID]; exists {
 			lane.bot = b
 			if updatedSet[b.ID] {
-				updatedStatuses = append(updatedStatuses, h.statusOfLocked(lane))
+				updatedSnaps = append(updatedSnaps, h.snapshotLaneLocked(lane))
 			}
 			continue
 		}
@@ -153,7 +153,7 @@ func (h *Hub) ApplyPortableBundle(bundle config.PortableBundle) (changed bool, a
 		h.startLaneLocked(b)
 		h.syncBotWorkspaceTokenLocked(&b)
 		if lane := h.lanes[b.ID]; lane != nil {
-			addedStatuses = append(addedStatuses, h.statusOfLocked(lane))
+			addedSnaps = append(addedSnaps, h.snapshotLaneLocked(lane))
 		}
 	}
 	h.order = nextOrder
@@ -180,16 +180,28 @@ func (h *Hub) ApplyPortableBundle(bundle config.PortableBundle) (changed bool, a
 			h.localDeskPool.RemoveSlot(rem.botID)
 		}
 		rem.lane.waitStopped()
+		h.InvalidateBotStatusCache(rem.botID)
+		h.stageMu.Lock()
+		delete(h.latestStages, rem.botID)
+		if h.stageGen == nil {
+			h.stageGen = make(map[string]uint64)
+		}
+		h.stageGen[rem.botID]++
+		h.stageMu.Unlock()
 		h.broadcast(Event{
 			Type:    "bot_deleted",
 			BotID:   rem.botID,
 			Payload: map[string]any{"id": rem.botID},
 		})
 	}
-	for _, st := range addedStatuses {
+	for _, snap := range addedSnaps {
+		h.InvalidateBotStatusCache(snap.bot.ID)
+		st := h.buildBotStatus(snap)
 		h.broadcast(Event{Type: "bot_created", BotID: st.ID, Payload: st})
 	}
-	for _, st := range updatedStatuses {
+	for _, snap := range updatedSnaps {
+		h.InvalidateBotStatusCache(snap.bot.ID)
+		st := h.buildBotStatus(snap)
 		h.broadcast(Event{Type: "bot_status", BotID: st.ID, Payload: st})
 	}
 	if changed {

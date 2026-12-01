@@ -500,22 +500,35 @@ func (h *Hub) getBotLatestStage(botID string) *state.StageRef {
 		return nil
 	}
 	h.stageMu.RLock()
-	cached := h.latestStages[botID]
+	cached, ok := h.latestStages[botID]
+	gen := h.stageGen[botID]
 	h.stageMu.RUnlock()
-	if cached != nil {
+	if ok {
+		if cached == nil {
+			return nil
+		}
 		cp := *cached
 		return &cp
 	}
+	var loaded *state.StageRef
 	if h.store != nil {
-		if ref, ok := h.store.GetBotLatestStage(botID); ok && ref != nil {
-			h.stageMu.Lock()
-			h.latestStages[botID] = ref
-			h.stageMu.Unlock()
-			cp := *ref
-			return &cp
+		if ref, found := h.store.GetBotLatestStage(botID); found && ref != nil {
+			loaded = ref
 		}
 	}
-	return nil
+	h.stageMu.Lock()
+	if h.stageGen[botID] == gen {
+		if h.latestStages == nil {
+			h.latestStages = make(map[string]*state.StageRef)
+		}
+		h.latestStages[botID] = loaded
+	}
+	h.stageMu.Unlock()
+	if loaded == nil {
+		return nil
+	}
+	cp := *loaded
+	return &cp
 }
 
 func (h *Hub) setBotLatestStage(botID string, ref state.StageRef) {
@@ -527,6 +540,10 @@ func (h *Hub) setBotLatestStage(botID string, ref state.StageRef) {
 	if h.latestStages == nil {
 		h.latestStages = make(map[string]*state.StageRef)
 	}
+	if h.stageGen == nil {
+		h.stageGen = make(map[string]uint64)
+	}
+	h.stageGen[botID]++
 	h.latestStages[botID] = &cp
 	h.stageMu.Unlock()
 	if h.store != nil {

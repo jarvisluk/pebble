@@ -40,6 +40,7 @@ func (h *Hub) ResetSession(botID string) (state.SessionRecord, bool, error) {
 
 	prev, existed, err := h.store.ArchiveActive(botID, "reset", "", "")
 	if err == nil {
+		h.InvalidateBotStatusCache(botID)
 		_ = h.store.DismissPendingReceipts(botID)
 	}
 	if err == nil && existed {
@@ -85,6 +86,7 @@ func (h *Hub) RotateSession(botID, handoffNote string, deferUntilTurnEnd bool) (
 	if err != nil {
 		return nil, err
 	}
+	h.InvalidateBotStatusCache(botID)
 	if h.store != nil {
 		_ = h.store.DismissPendingReceipts(botID)
 	}

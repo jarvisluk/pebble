@@ -50,6 +50,9 @@ func resolveWSProfileUpdate(curPreset, maxPreset, rawWant string) (nextCur, next
 }
 
 func (s *HTTPServer) handleDesktopStreamWS(w http.ResponseWriter, r *http.Request) {
+	if !s.enforceClientProtocol(w, r) {
+		return
+	}
 	resetCh := s.sseResetChan()
 	select {
 	case <-resetCh:

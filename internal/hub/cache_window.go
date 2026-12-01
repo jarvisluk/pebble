@@ -532,6 +532,7 @@ func (h *Hub) StartCacheWindowProbe(req StartCacheProbeRequest) (CacheProbeJob, 
 			now := h.now().UTC()
 			if res.Profile.Status == cachewindow.StatusUnsupported {
 				_ = h.store.UpsertCacheWindowProfile(cacheWindowProfileToState(res.Profile, now))
+				h.InvalidateBotStatusCache("")
 			} else if len(res.Observations) > 0 {
 				h.recomputeAndUpsertProfile(target, runErr == nil && !res.Cancelled, now)
 			}
@@ -654,7 +655,11 @@ func (h *Hub) DeleteCacheWindowProfile(profileKey string) error {
 	if h.store == nil {
 		return nil
 	}
-	return h.store.DeleteCacheWindowProfile(profileKey)
+	err := h.store.DeleteCacheWindowProfile(profileKey)
+	if err == nil {
+		h.InvalidateBotStatusCache("")
+	}
+	return err
 }
 
 func (h *Hub) appendProbeObservation(target cachewindow.Target, o cachewindow.Observation) {
@@ -725,6 +730,7 @@ func (h *Hub) recomputeAndUpsertProfile(target cachewindow.Target, markProbed bo
 		}
 	}
 	_ = h.store.UpsertCacheWindowProfile(cacheWindowProfileToState(prof, now))
+	h.InvalidateBotStatusCache("")
 }
 
 func resolveProbeModelArg(harnessKind, provider, rawModel string) string {

@@ -33,6 +33,9 @@ func (s *HTTPServer) handleNodes(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *HTTPServer) handleNodeWS(w http.ResponseWriter, r *http.Request) {
+	if !s.enforceNodeProtocol(w, r, 0) {
+		return
+	}
 	auth := s.nodeAuthForRequest(r)
 	resetCh := s.sseResetChan()
 	if auth.TokenID == "" {
@@ -79,6 +82,9 @@ func (s *HTTPServer) handleNodePoll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
+	if !s.enforceNodeProtocol(w, r, req.ProtocolVersion) {
+		return
+	}
 	cmd, err := s.nodes().PollWithAuth(r.Context(), req, 25*time.Second, s.nodeAuthForRequest(r))
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -99,6 +105,9 @@ func (s *HTTPServer) handleNodePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) handleNodeResult(w http.ResponseWriter, r *http.Request) {
+	if !s.enforceNodeProtocol(w, r, 0) {
+		return
+	}
 	var res node.Result
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&res); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})

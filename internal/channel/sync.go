@@ -288,6 +288,9 @@ func (s *HTTPServer) handleSyncDeltaPost(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	if msgIns > 0 || runIns > 0 {
+		s.hub.InvalidateBotStatusCache("")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
 		"messagesInserted":    msgIns,
