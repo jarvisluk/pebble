@@ -82,6 +82,11 @@ type HTTPServer struct {
 	virtualSupOnce        sync.Once
 	virtualSup            bool
 	hevcSupportedOverride *bool
+
+	v2ViewersMu  sync.Mutex
+	v2Viewers    map[string]int
+	v2MaxViewers int
+	v2LocalHooks *desktopV2LocalHooks
 }
 
 type mediaTicket struct {
@@ -330,6 +335,8 @@ func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
 	mux.HandleFunc("POST /api/desktop/stream/close", s.handleDesktopStreamClose)
 	mux.HandleFunc("GET /api/desktop/stream/ws", s.handleDesktopStreamWS)
 	mux.HandleFunc("GET /api/desktop/grid/ws", s.handleDesktopGridWS)
+	mux.HandleFunc("GET /api/desktop/v2/video/ws", s.handleDesktopV2VideoWS)
+	mux.HandleFunc("GET /api/desktop/v2/control/ws", s.handleDesktopV2ControlWS)
 	mux.HandleFunc("POST /api/desktop/control/claim", s.handleDesktopControlClaim)
 	mux.HandleFunc("POST /api/desktop/control/release", s.handleDesktopControlRelease)
 	mux.HandleFunc("GET /api/peer/desktop/thumb", s.handlePeerDesktopThumb)
@@ -338,6 +345,8 @@ func NewHTTPServer(h *hub.Hub, cfg config.HTTPConfig) *HTTPServer {
 	mux.HandleFunc("GET /api/peer/desktop/windows", s.handlePeerDesktopWindows)
 	mux.HandleFunc("POST /api/peer/desktop/focus", s.handlePeerDesktopFocus)
 	mux.HandleFunc("POST /api/peer/desktop/input", s.handlePeerDesktopInput)
+	mux.HandleFunc("GET /api/peer/desktop/v2/video/ws", s.handlePeerDesktopV2VideoWS)
+	mux.HandleFunc("GET /api/peer/desktop/v2/control/ws", s.handlePeerDesktopV2ControlWS)
 	mux.HandleFunc("POST /api/desktop/setup", s.handleDesktopSetup)
 	mux.HandleFunc("POST /api/desktop/power", s.handleDesktopPower)
 	mux.HandleFunc("GET /api/desktop/takeovers", s.handleDesktopTakeovers)
@@ -974,10 +983,12 @@ func (s *HTTPServer) hevcSupported() bool {
 }
 
 func (s *HTTPServer) serverInfo() protocol.ServerInfo {
-	return protocol.BuildServerInfoWithOptions(protocol.ServerCapabilitiesOptions{
+	info := protocol.BuildServerInfoWithOptions(protocol.ServerCapabilitiesOptions{
 		VirtualSupported: s.virtualSupported(),
 		HEVCSupported:    s.hevcSupported(),
 	})
+	info.HostID = s.selfHostID()
+	return info
 }
 
 func (s *HTTPServer) handleMeta(w http.ResponseWriter, r *http.Request) {
