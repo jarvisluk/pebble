@@ -251,6 +251,7 @@ export function useDesktopControl(opts: UseDesktopControlOpts): DesktopControlHa
     let disposed = false;
     let everOpened = false;
     let preOpenFailures = 0;
+    let slowRetryTimer: number | null = null;
     let backoffIndex = 0;
     let connectedSinceMs: number | null = null;
     let lastPongAt = 0;
@@ -271,6 +272,10 @@ export function useDesktopControl(opts: UseDesktopControlOpts): DesktopControlHa
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
+      }
+      if (slowRetryTimer !== null) {
+        window.clearTimeout(slowRetryTimer);
+        slowRetryTimer = null;
       }
     };
 

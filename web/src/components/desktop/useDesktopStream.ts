@@ -1112,11 +1112,14 @@ export function useDesktopStream(opts: UseDesktopStreamOpts) {
           const tr = fsmRef.current.dispatch({ type: 'pause' });
           executeTransitionRef.current(tr);
         }
-      } else if (suspendedByHiddenRef.current) {
+      } else {
+        const wasSuspended = suspendedByHiddenRef.current;
         suspendedByHiddenRef.current = false;
         if (fsmRef.current.snapshot.state === 'paused') {
           const tr = fsmRef.current.dispatch({ type: 'resume' });
           executeTransitionRef.current(tr);
+        } else if (wasSuspended && fsmRef.current.snapshot.state === 'disconnected') {
+          void startStream();
         }
       }
     };
