@@ -83,8 +83,11 @@ interface StageShellProps {
   activeDeskTarget: ActiveDesktopTarget;
   screenSeq: number;
   liveScreen: ScreenState | null;
+  supportsV2: boolean;
+  supportsV2HEVC: boolean;
   supportsWS: boolean;
   supportsHEVC: boolean;
+  selfHostId?: string;
   onUnsupportedCap: (cap: string) => void;
   setDeskOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setDeskChatOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -160,8 +163,11 @@ export const StageShell: React.FC<StageShellProps> = ({
   activeDeskTarget,
   screenSeq,
   liveScreen,
+  supportsV2,
+  supportsV2HEVC,
   supportsWS,
   supportsHEVC,
+  selfHostId,
   onUnsupportedCap,
   setDeskOpen,
   setDeskChatOpen,
@@ -465,8 +471,11 @@ export const StageShell: React.FC<StageShellProps> = ({
                   embeddedInStage
                   activeBotName={activeBot?.name}
                   lang={lang}
+                  supportsV2={supportsV2}
+                  supportsV2HEVC={supportsV2HEVC}
                   supportsWS={supportsWS}
                   supportsHEVC={supportsHEVC}
+                  selfHostId={selfHostId}
                   onUnsupportedCap={onUnsupportedCap}
                   onChangeTarget={(next) => {
                     setDeskTarget(next);
