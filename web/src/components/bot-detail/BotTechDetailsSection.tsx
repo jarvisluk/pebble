@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import type { BotDetail, DesktopTarget, PermissionMode, ResolvedLang, SettingsData } from '../../types';
+import { clampPermissionMode, resolveHarnessPermissionModes } from '../../lib/composerModel';
 import { harnessSelectionLabel, installedHarnesses as getInstalledHarnesses } from '../../lib/harnesses';
 import { translate } from '../../lib/i18n';
 
@@ -14,6 +15,7 @@ interface BotTechDetailsSectionProps {
   editDesktopTarget: string;
   editBrowserMode: string;
   editPermissionMode: PermissionMode;
+  editRecentMessages: string;
   editPrivate: boolean;
   editInst: string;
   canBindDesktop: boolean;
@@ -24,6 +26,7 @@ interface BotTechDetailsSectionProps {
   onChangeDesktopTarget: (v: string) => void;
   onChangeBrowserMode: (v: string) => void;
   onChangePermissionMode: (v: PermissionMode) => void;
+  onChangeRecentMessages: (v: string) => void;
   onChangePrivate: (v: boolean) => void;
   onChangeInst: (v: string) => void;
   onLoadModels: (harness: string, force?: boolean) => Promise<unknown>;
@@ -41,6 +44,7 @@ export const BotTechDetailsSection: React.FC<BotTechDetailsSectionProps> = ({
   editDesktopTarget,
   editBrowserMode,
   editPermissionMode,
+  editRecentMessages,
   editPrivate,
   editInst,
   canBindDesktop,
@@ -51,6 +55,7 @@ export const BotTechDetailsSection: React.FC<BotTechDetailsSectionProps> = ({
   onChangeDesktopTarget,
   onChangeBrowserMode,
   onChangePermissionMode,
+  onChangeRecentMessages,
   onChangePrivate,
   onChangeInst,
   onLoadModels,
@@ -140,11 +145,10 @@ export const BotTechDetailsSection: React.FC<BotTechDetailsSectionProps> = ({
                 if (nextH === editHarness) return;
                 onChangeHarness(nextH);
                 onChangeModel('');
-                const nextCaps = settings?.harnesses.find((h) => h.id === nextH)?.permissions?.modes;
-                const nextSupported: PermissionMode[] =
-                  nextCaps && nextCaps.length > 0 ? nextCaps : ['auto', 'edit', 'ask', 'plan'];
-                if (!nextSupported.includes(editPermissionMode)) {
-                  onChangePermissionMode(nextSupported[0] || 'auto');
+                const nextSupported = resolveHarnessPermissionModes(nextH, settings?.harnesses);
+                const nextMode = clampPermissionMode(editPermissionMode, nextSupported);
+                if (nextMode !== editPermissionMode) {
+                  onChangePermissionMode(nextMode);
                 }
                 void onLoadModels(nextH);
               }}
@@ -262,9 +266,8 @@ export const BotTechDetailsSection: React.FC<BotTechDetailsSectionProps> = ({
                 </div>
               )}
               {(() => {
-                const hCaps = settings?.harnesses.find((h) => h.id === editHarness)?.permissions?.modes;
-                const supported: PermissionMode[] = hCaps && hCaps.length > 0 ? hCaps : ['auto', 'edit', 'ask', 'plan'];
-                const activeVal = supported.includes(editPermissionMode) ? editPermissionMode : supported[0] || 'auto';
+                const supported = resolveHarnessPermissionModes(editHarness, settings?.harnesses);
+                const activeVal = clampPermissionMode(editPermissionMode, supported);
                 return (
                   <div className="fld">
                     <label htmlFor="pePermissionMode">{t('permMode')}</label>
@@ -291,6 +294,22 @@ export const BotTechDetailsSection: React.FC<BotTechDetailsSectionProps> = ({
             </div>
           );
         })()}
+        <div className="fld mt-10">
+          <label htmlFor="peRecentMessages">{t('botRecentMessages')}</label>
+          <input
+            id="peRecentMessages"
+            type="number"
+            min={0}
+            max={100}
+            className="mono"
+            placeholder={t('botRecentMessagesPh', {
+              n: settings?.sessionContext?.recentMessages ?? 16,
+            })}
+            value={editRecentMessages}
+            onChange={(e) => onChangeRecentMessages(e.target.value)}
+          />
+          <div className="set-card-desc mt-4">{t('botRecentMessagesHint')}</div>
+        </div>
         <label className="perm self-start mt-10">
           <input
             type="checkbox"

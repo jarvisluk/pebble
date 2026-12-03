@@ -53,11 +53,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.TopAppBarScrollBehavior
+import ai.pebble.android.ui.theme.pebbleTopAppBarColors
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,15 +82,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.pebble.android.data.ChatMessage
+import ai.pebble.android.data.ContextThermalInfo
 import ai.pebble.android.data.MentionCandidate
 import ai.pebble.android.data.MessageMedia
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.PendingAttachment
+import ai.pebble.android.data.SessionRecord
 import ai.pebble.android.data.SlashCommandItem
+import ai.pebble.android.data.computeContextFillState
+import ai.pebble.android.data.computeContextThermal
 import ai.pebble.android.data.errText
+import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatStamp
 import ai.pebble.android.data.parseIsoInstant
 import ai.pebble.android.ui.theme.BotAccent
+import ai.pebble.android.ui.desktop.StageBotDropdownMenu
 import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.LocalPalette
@@ -101,9 +110,59 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Duration
+import java.time.Instant
 import java.util.UUID
 import androidx.compose.ui.res.painterResource
 import ai.pebble.android.ui.theme.PebbleIcons
+
+
+@Composable
+fun rememberContextThermal(
+    session: SessionRecord?,
+    fallbackTtlSec: Int,
+): ContextThermalInfo? {
+    var tick by remember(
+        session?.lastCacheTouchAt,
+        session?.lastContextTokens,
+        session?.effectiveTtlSec,
+        fallbackTtlSec,
+    ) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+    val info = computeContextThermal(
+        session = session,
+        fallbackTtlSec = fallbackTtlSec,
+        now = Instant.ofEpochMilli(tick),
+    )
+    LaunchedEffect(
+        session?.lastCacheTouchAt,
+        session?.effectiveTtlSec,
+        fallbackTtlSec,
+        info?.isHot,
+    ) {
+        if (info?.isHot != true) return@LaunchedEffect
+        while (true) {
+            val cur = computeContextThermal(
+                session = session,
+                fallbackTtlSec = fallbackTtlSec,
+                now = Instant.now(),
+            )
+            if (cur == null || !cur.isHot) {
+                tick = System.currentTimeMillis()
+                break
+            }
+            val remainSec = (cur.ttlSec.toLong() - cur.idleSec).coerceAtLeast(1L)
+            delay(minOf(remainSec + 1L, 15L) * 1000L)
+            tick = System.currentTimeMillis()
+        }
+    }
+    return info
+}
+
+fun formatThermalPillLabel(store: PebbleStore, thermal: ContextThermalInfo): String {
+    val state = store.t(if (thermal.isHot) "ctxThermalHot" else "ctxThermalCold")
+    return "${formatCompactTokens(thermal.contextTokens)} \u00b7 $state"
+}
 
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -124,9 +183,18 @@ internal fun ChatTopBar(
     onOpenBotInfo: (() -> Unit)?,
     onSelectBot: ((String) -> Unit)?,
     onCloseSidebar: (() -> Unit)?,
+    scrollBehavior: TopAppBarScrollBehavior? = null,
 ) {
     val p = LocalPalette.current
     var botSwitcherOpen by remember { mutableStateOf(false) }
+    val fallbackTtl = store.effectiveFallbackTtlSecFor(botId, bot?.sessionContext)
+    val fallbackWindow = store.effectiveContextWindowTokensFor(botId, bot?.sessionContext)
+    val fillState = computeContextFillState(session = bot?.session, fallbackWindowTokens = fallbackWindow)
+    val thermal = if (store.showContextStatsInChatFor(botId, bot?.sessionContext)) {
+        rememberContextThermal(session = bot?.session, fallbackTtlSec = fallbackTtl)
+    } else {
+        null
+    }
 
     if (inDesktopSidebar) {
         Row(
@@ -136,10 +204,11 @@ internal fun ChatTopBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box {
+                val canSwitchBot = onSelectBot != null && store.bots.isNotEmpty()
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .then(if (store.bots.size > 1) Modifier.clickable { botSwitcherOpen = true } else Modifier)
+                        .then(if (canSwitchBot) Modifier.clickable { botSwitcherOpen = true } else Modifier)
                         .padding(vertical = 2.dp, horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -153,39 +222,36 @@ internal fun ChatTopBar(
                         busy = bot?.isBusy == true,
                         interactive = true,
                     )
-                    Text(
-                        text = botName,
-                        color = p.text,
-                        fontSize = PebbleFont.cardTitle,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Column(
                         modifier = Modifier.weight(1f, fill = false),
-                    )
-                    if (store.bots.size > 1) {
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = botName,
+                            color = p.text,
+                            fontSize = PebbleFont.cardTitle,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (fillState != null) {
+                            ContextFillPill(
+                                fill = fillState,
+                                thermalHot = thermal?.isHot,
+                            )
+                        }
+                    }
+                    if (canSwitchBot) {
                         Icon(painterResource(PebbleIcons.KeyboardArrowDown), contentDescription = null, tint = p.mute, modifier = Modifier.size(16.dp))
                     }
                 }
-                DropdownMenu(
+                StageBotDropdownMenu(
+                    store = store,
+                    selectedBotId = botId,
                     expanded = botSwitcherOpen,
                     onDismissRequest = { botSwitcherOpen = false },
-                    containerColor = p.card,
-                ) {
-                    store.bots.forEach { b ->
-                        DropdownMenuItem(
-                            text = { Text(b.displayName, color = p.text) },
-                            trailingIcon = {
-                                if (b.id == botId) {
-                                    Icon(painterResource(PebbleIcons.Check), contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
-                                }
-                            },
-                            onClick = {
-                                botSwitcherOpen = false
-                                onSelectBot?.invoke(b.id)
-                            },
-                        )
-                    }
-                }
+                    onSelectBot = { nextId -> onSelectBot?.invoke(nextId) },
+                )
             }
             Spacer(Modifier.weight(1f))
             if (onCloseSidebar != null) {
@@ -197,10 +263,8 @@ internal fun ChatTopBar(
         HorizontalDivider(thickness = 0.5.dp, color = p.s2)
     } else {
         TopAppBar(
-            colors = TopAppBarDefaults.topAppBarColors(
-                containerColor = p.page,
-                titleContentColor = p.text,
-            ),
+            scrollBehavior = scrollBehavior,
+            colors = pebbleTopAppBarColors(containerColor = p.page, scrolledContainerColor = p.card),
             navigationIcon = {
                 if (compact && onBack != null) {
                     IconButton(onClick = onBack) {
@@ -226,14 +290,39 @@ internal fun ChatTopBar(
                         busy = bot?.isBusy == true,
                         interactive = true,
                     )
-                    Text(
-                        text = botName,
-                        fontSize = PebbleFont.title,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
+                    if (compact && fillState != null) {
+                        Column(
+                            modifier = Modifier.weight(1f, fill = false),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = botName,
+                                fontSize = PebbleFont.cardTitle,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            ContextFillPill(
+                                fill = fillState,
+                                thermalHot = thermal?.isHot,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = botName,
+                            fontSize = PebbleFont.title,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (fillState != null) {
+                            ContextFillPill(
+                                fill = fillState,
+                                thermalHot = thermal?.isHot,
+                            )
+                        }
+                    }
                 }
             },
             actions = {

@@ -1,0 +1,274 @@
+package pebbleapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+type TaskListRequest struct {
+	BotID  string
+	Kind   string
+	Status string
+	Limit  int
+}
+
+type TaskSpawnRequest struct {
+	BotID          string
+	Title          string
+	Prompt         string
+	Kind           string
+	DeviceID       string
+	WorkspaceID    string
+	Isolation      string
+	Harness        string
+	Model          string
+	PermissionMode string
+	Workdir        string
+	Delivery       string
+	DependsOn      []string
+	ParentTaskID   string
+	TimeoutSec     int
+	Hop            *int
+}
+
+type TaskReadRequest struct {
+	TaskID   string
+	AfterSeq int64
+	Limit    int
+}
+
+type TaskApproveRequest struct {
+	ApprovalID string
+	Decision   string
+	OptionID   string
+	Reason     string
+}
+
+func (c *Client) ListTasks(ctx context.Context, req TaskListRequest) ([]byte, error) {
+	if err := c.Check(CapTaskRead, "task_status"); err != nil {
+		return nil, err
+	}
+	target := c.ResolveBotID(req.BotID)
+	if target == "" {
+		return nil, errors.New("botId or taskId is required")
+	}
+	q := url.Values{}
+	if strings.TrimSpace(req.Kind) != "" {
+		q.Set("kind", strings.TrimSpace(req.Kind))
+	}
+	if strings.TrimSpace(req.Status) != "" {
+		q.Set("status", strings.TrimSpace(req.Status))
+	}
+	if req.Limit > 0 {
+		q.Set("limit", strconv.Itoa(req.Limit))
+	}
+	apiPath := "/api/bots/" + url.PathEscape(target) + "/tasks"
+	if enc := q.Encode(); enc != "" {
+		apiPath += "?" + enc
+	}
+	return c.DoJSON(ctx, http.MethodGet, apiPath, nil)
+}
+
+func (c *Client) GetTask(ctx context.Context, taskID string) ([]byte, error) {
+	if err := c.Check(CapTaskRead, "task_status"); err != nil {
+		return nil, err
+	}
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return nil, errors.New("taskId is required")
+	}
+	return c.DoJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(tid), nil)
+}
+
+func (c *Client) SpawnTask(ctx context.Context, req TaskSpawnRequest) ([]byte, error) {
+	if err := c.Check(CapTaskMutate, "task_spawn"); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return nil, errors.New("prompt is required")
+	}
+	target := c.ResolveBotID(req.BotID)
+	if target == "" {
+		return nil, errors.New("caller bot ID is unknown")
+	}
+	hop := c.hop
+	if req.Hop != nil {
+		hop = *req.Hop
+	}
+	parentTaskID := strings.TrimSpace(req.ParentTaskID)
+	if parentTaskID == "" {
+		parentTaskID = c.taskID
+	}
+
+	payload := map[string]any{
+		"prompt": req.Prompt,
+		"hop":    hop,
+	}
+	if strings.TrimSpace(req.Title) != "" {
+		payload["title"] = strings.TrimSpace(req.Title)
+	}
+	if strings.TrimSpace(req.Kind) != "" {
+		payload["kind"] = strings.TrimSpace(req.Kind)
+	}
+	if strings.TrimSpace(req.DeviceID) != "" {
+		payload["deviceId"] = strings.TrimSpace(req.DeviceID)
+	}
+	if strings.TrimSpace(req.WorkspaceID) != "" {
+		payload["workspaceId"] = strings.TrimSpace(req.WorkspaceID)
+	}
+	if strings.TrimSpace(req.Isolation) != "" {
+		payload["isolation"] = strings.TrimSpace(req.Isolation)
+	}
+	if strings.TrimSpace(req.Harness) != "" {
+		payload["harness"] = strings.TrimSpace(req.Harness)
+	}
+	if strings.TrimSpace(req.Model) != "" {
+		payload["model"] = strings.TrimSpace(req.Model)
+	}
+	if strings.TrimSpace(req.PermissionMode) != "" {
+		payload["permissionMode"] = strings.TrimSpace(req.PermissionMode)
+	}
+	if strings.TrimSpace(req.Workdir) != "" {
+		payload["workdir"] = strings.TrimSpace(req.Workdir)
+	}
+	if strings.TrimSpace(req.Delivery) != "" {
+		payload["delivery"] = strings.TrimSpace(req.Delivery)
+	}
+	if len(req.DependsOn) > 0 {
+		payload["dependsOn"] = req.DependsOn
+	}
+	if parentTaskID != "" {
+		payload["parentTaskId"] = parentTaskID
+	}
+	if req.TimeoutSec > 0 {
+		payload["timeoutSec"] = req.TimeoutSec
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/bots/"+url.PathEscape(target)+"/tasks", payload)
+}
+
+func (c *Client) ReadTask(ctx context.Context, req TaskReadRequest) ([]byte, error) {
+	if err := c.Check(CapTaskRead, "task_read"); err != nil {
+		return nil, err
+	}
+	tid := strings.TrimSpace(req.TaskID)
+	if tid == "" {
+		return nil, errors.New("taskId is required")
+	}
+	taskBody, err := c.DoJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(tid), nil)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if req.AfterSeq > 0 {
+		q.Set("afterSeq", strconv.FormatInt(req.AfterSeq, 10))
+	}
+	if req.Limit > 0 {
+		q.Set("limit", strconv.Itoa(req.Limit))
+	}
+	evPath := "/api/tasks/" + url.PathEscape(tid) + "/events"
+	if enc := q.Encode(); enc != "" {
+		evPath += "?" + enc
+	}
+	evBody, err := c.DoJSON(ctx, http.MethodGet, evPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	var evDoc struct {
+		Events json.RawMessage `json:"events"`
+	}
+	_ = json.Unmarshal(evBody, &evDoc)
+	return json.Marshal(map[string]any{
+		"task":   json.RawMessage(taskBody),
+		"events": evDoc.Events,
+	})
+}
+
+func (c *Client) SendTask(ctx context.Context, taskID, message string) ([]byte, error) {
+	if err := c.Check(CapTaskMutate, "task_send"); err != nil {
+		return nil, err
+	}
+	tid := strings.TrimSpace(taskID)
+	if tid == "" || strings.TrimSpace(message) == "" {
+		return nil, errors.New("taskId and message are required")
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(tid)+"/send", map[string]any{
+		"message": message,
+	})
+}
+
+func (c *Client) CancelTask(ctx context.Context, taskID string) ([]byte, error) {
+	if err := c.Check(CapTaskMutate, "task_cancel"); err != nil {
+		return nil, err
+	}
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return nil, errors.New("taskId is required")
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(tid)+"/cancel", nil)
+}
+
+func (c *Client) ApproveTask(ctx context.Context, req TaskApproveRequest) ([]byte, error) {
+	if err := c.CheckLive(ctx, CapTaskApprove, "task_approve"); err != nil {
+		return nil, err
+	}
+	aid := strings.TrimSpace(req.ApprovalID)
+	decision := strings.TrimSpace(req.Decision)
+	if aid == "" || decision == "" {
+		return nil, errors.New("approvalId and decision are required")
+	}
+	payload := map[string]any{
+		"decision": decision,
+	}
+	if opt := strings.TrimSpace(req.OptionID); opt != "" {
+		payload["optionId"] = opt
+	}
+	if reason := strings.TrimSpace(req.Reason); reason != "" {
+		payload["reason"] = reason
+	}
+	if c.selfBotID != "" {
+		payload["callerBotId"] = c.selfBotID
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/approvals/"+url.PathEscape(aid)+"/reply", payload)
+}
+
+func (c *Client) TaskDiff(ctx context.Context, taskID string) ([]byte, error) {
+	if err := c.Check(CapTaskRead, "task diff"); err != nil {
+		return nil, err
+	}
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return nil, errors.New("taskId is required")
+	}
+	return c.DoJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(tid)+"/diff", nil)
+}
+
+func (c *Client) TaskRollback(ctx context.Context, taskID string, removeWorktree bool) ([]byte, error) {
+	if err := c.Check(CapTaskMutate, "task rollback"); err != nil {
+		return nil, err
+	}
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return nil, errors.New("taskId is required")
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(tid)+"/rollback", map[string]any{
+		"removeWorktree": removeWorktree,
+	})
+}
+
+func (c *Client) TaskLand(ctx context.Context, taskID string, removeWorktree bool) ([]byte, error) {
+	if err := c.Check(CapTaskMutate, "task land"); err != nil {
+		return nil, err
+	}
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return nil, errors.New("taskId is required")
+	}
+	return c.DoJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(tid)+"/land", map[string]any{
+		"removeWorktree": removeWorktree,
+	})
+}

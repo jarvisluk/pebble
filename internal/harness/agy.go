@@ -24,24 +24,28 @@ type AgyHarness struct {
 	pool    procPool[*agyProc]
 	acpPool procPool[*agyACPProc]
 
-	modelsMu sync.Mutex
-	models   []string
+	modelsMu   sync.Mutex
+	models     []string
+	modelNames map[string]string
 
 	acpProbeMu   sync.Mutex
 	acpSupported map[string]bool
+	probeTimeout time.Duration // 0 = 3s default
 
-	cmdMu       sync.Mutex
-	botCommands map[string][]SlashCommand
+	commands acpCommandCache
 }
 
 type agyProc struct {
 	*lineProc
+	binary         string
+	workspace      string
 	model          string
 	sessionID      string
 	permissionMode string
 	prevInput      int
 	prevOutput     int
 	prevCacheRead  int
+	prevCacheWrite int
 }
 
 type agyEvent struct {
@@ -58,12 +62,14 @@ type agyEvent struct {
 	Result *struct {
 		ConversationID string `json:"conversation_id"`
 		Status         string `json:"status"`
+		Model          string `json:"model"`
 		Response       string `json:"response"`
 		Error          string `json:"error"`
 		Usage          *struct {
-			InputTokens     int `json:"input_tokens"`
-			OutputTokens    int `json:"output_tokens"`
-			CacheReadTokens int `json:"cache_read_tokens"`
+			InputTokens      int `json:"input_tokens"`
+			OutputTokens     int `json:"output_tokens"`
+			CacheReadTokens  int `json:"cache_read_tokens"`
+			CacheWriteTokens int `json:"cache_write_tokens"`
 		} `json:"usage"`
 	} `json:"result"`
 }
@@ -72,7 +78,6 @@ func NewAgyHarness() *AgyHarness {
 	return &AgyHarness{
 		binary:       resolveAgyBin(),
 		acpSupported: make(map[string]bool),
-		botCommands:  make(map[string][]SlashCommand),
 	}
 }
 
@@ -104,17 +109,39 @@ func (h *AgyHarness) Kind() string { return "agy" }
 
 func (h *AgyHarness) Label() string { return "Antigravity CLI" }
 
-func (h *AgyHarness) PermissionCapabilities() PermissionCapabilities {
-	return PermissionCapabilities{
-		Modes: []string{
-			config.PermissionModeAuto,
-			config.PermissionModeEdit,
-			config.PermissionModeAsk,
-			config.PermissionModePlan,
-		},
-		InteractiveApproval: true,
-		SupportsAllowAlways: true,
+// inferAgyProvider maps an Antigravity model ID to its upstream provider using
+// the same prefix rules as cachewindow.NormalizeTarget so live turns and manual
+// probes produce identical canonical profile keys.
+func inferAgyProvider(model string) string {
+	if p, rest := splitProviderModel(model); p != "" {
+		_ = rest
+		return strings.ToLower(p)
 	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.HasPrefix(m, "claude"):
+		return "anthropic"
+	case strings.HasPrefix(m, "gpt-"),
+		strings.HasPrefix(m, "gpt4"),
+		strings.HasPrefix(m, "gpt5"),
+		strings.HasPrefix(m, "o1"),
+		strings.HasPrefix(m, "o3"),
+		strings.HasPrefix(m, "o4"),
+		strings.HasPrefix(m, "chatgpt"):
+		return "openai"
+	case strings.HasPrefix(m, "deepseek"):
+		return "deepseek"
+	case strings.HasPrefix(m, "grok"):
+		return "xai"
+	case strings.HasPrefix(m, "gemini"):
+		return "google"
+	default:
+		return "google"
+	}
+}
+
+func (h *AgyHarness) PermissionCapabilities() PermissionCapabilities {
+	return acpPermissionCapabilities()
 }
 
 func (h *AgyHarness) ListCommands(_ context.Context, bot config.BotConfig) ([]SlashCommand, error) {
@@ -134,9 +161,7 @@ func (h *AgyHarness) ListCommands(_ context.Context, bot config.BotConfig) ([]Sl
 		{Name: "help", Description: "Show available commands", Source: "harness"},
 	}
 
-	h.cmdMu.Lock()
-	cached := append([]SlashCommand(nil), h.botCommands[bot.ID]...)
-	h.cmdMu.Unlock()
+	cached := h.commands.get(bot.ID)
 
 	var local []SlashCommand
 	if bot.Workspace != "" {
@@ -161,37 +186,6 @@ func (h *AgyHarness) ListAgents(_ context.Context, bot config.BotConfig) ([]Agen
 	return mergeAgents(local), nil
 }
 
-func (h *AgyHarness) captureAvailableCommands(botID string, raw []struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Input       *struct {
-		Hint string `json:"hint"`
-	} `json:"input"`
-}) {
-	if botID == "" {
-		return
-	}
-	list := make([]SlashCommand, 0, len(raw))
-	for _, c := range raw {
-		hint := ""
-		if c.Input != nil {
-			hint = c.Input.Hint
-		}
-		list = append(list, SlashCommand{
-			Name:         c.Name,
-			Description:  c.Description,
-			ArgumentHint: hint,
-			Source:       "harness",
-		})
-	}
-	h.cmdMu.Lock()
-	if h.botCommands == nil {
-		h.botCommands = make(map[string][]SlashCommand)
-	}
-	h.botCommands[botID] = list
-	h.cmdMu.Unlock()
-}
-
 // Models lists model slugs from `agy models` (cached on success).
 func (h *AgyHarness) Models(ctx context.Context) ([]string, error) {
 	h.modelsMu.Lock()
@@ -212,6 +206,7 @@ func (h *AgyHarness) Models(ctx context.Context) ([]string, error) {
 		return nil, nil
 	}
 	var list []string
+	names := make(map[string]string)
 	for _, line := range strings.Split(string(out), "\n") {
 		if i := strings.LastIndexByte(line, '\r'); i >= 0 {
 			line = line[i+1:]
@@ -224,12 +219,41 @@ func (h *AgyHarness) Models(ctx context.Context) ([]string, error) {
 		if len(f) == 0 || strings.Contains(f[0], ":") {
 			continue
 		}
-		list = append(list, f[0])
+		slug := f[0]
+		list = append(list, slug)
+		if label := strings.TrimSpace(trimmed[len(slug):]); label != "" && label != slug {
+			names[slug] = label
+		}
 	}
 	if len(list) > 0 {
 		h.models = list
+		if len(names) > 0 {
+			h.modelNames = names
+		} else {
+			h.modelNames = nil
+		}
 	}
 	return append([]string(nil), h.models...), nil
+}
+
+// ModelDisplayNames returns human-readable labels reported by `agy models`.
+func (h *AgyHarness) ModelDisplayNames(ctx context.Context) map[string]string {
+	h.modelsMu.Lock()
+	hasModels := len(h.models) > 0
+	h.modelsMu.Unlock()
+	if !hasModels {
+		_, _ = h.Models(ctx)
+	}
+	h.modelsMu.Lock()
+	defer h.modelsMu.Unlock()
+	if len(h.modelNames) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(h.modelNames))
+	for k, v := range h.modelNames {
+		out[k] = v
+	}
+	return out
 }
 
 func (h *AgyHarness) Close() {
@@ -244,30 +268,59 @@ func (h *AgyHarness) Reload() {
 	h.acpPool.clear()
 	h.modelsMu.Lock()
 	h.models = nil
+	h.modelNames = nil
 	h.modelsMu.Unlock()
 	h.acpProbeMu.Lock()
 	h.acpSupported = make(map[string]bool)
 	h.acpProbeMu.Unlock()
 }
 
-func (h *AgyHarness) supportsACP(bin string) bool {
+func (h *AgyHarness) effectiveProbeTimeout() time.Duration {
+	if h.probeTimeout > 0 {
+		return h.probeTimeout
+	}
+	return 3 * time.Second
+}
+
+func (h *AgyHarness) supportsACP(ctx context.Context, bin string) (bool, error) {
 	h.acpProbeMu.Lock()
 	if h.acpSupported != nil {
 		if ok, cached := h.acpSupported[bin]; cached {
 			h.acpProbeMu.Unlock()
-			return ok
+			return ok, nil
 		}
 	}
 	h.acpProbeMu.Unlock()
 
-	pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(pctx, bin, "acp", "--help").CombinedOutput()
-	text := string(out)
-	supported := err == nil && (strings.Contains(text, "Agent Client Protocol") || strings.Contains(text, "agy acp"))
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
+	pctx, cancel := context.WithTimeout(ctx, h.effectiveProbeTimeout())
+	defer cancel()
+	probeCmd := exec.CommandContext(pctx, bin, "acp", "--help")
+	probeCmd.Env = augmentedEnv(nil)
+	out, err := probeCmd.CombinedOutput()
+	if ctx.Err() != nil {
+		// Caller cancelled/timed out: never cache false or fall back to legacy stream-json.
+		return false, ctx.Err()
+	}
+	if pctx.Err() != nil {
+		// Transient probe timeout: do not poison cache or downgrade to legacy stream-json.
+		return true, nil
+	}
+	text := string(out)
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			h.setACPSupported(bin, false)
+			return false, nil
+		}
+		return false, err
+	}
+	supported := strings.Contains(text, "Agent Client Protocol") || strings.Contains(text, "agy acp")
 	h.setACPSupported(bin, supported)
-	return supported
+	return supported, nil
 }
 
 func (h *AgyHarness) setACPSupported(bin string, supported bool) {
@@ -281,10 +334,17 @@ func (h *AgyHarness) setACPSupported(bin string, supported bool) {
 
 // writeAgyWorkspaceFiles configures workspace-local .agents/mcp_config.json and
 // .agents/rules/pebble.md for Antigravity CLI without touching global configs.
+// Ephemeral, NoPool, and Probe runs skip mutating shared .agents/mcp_config.json
+// so concurrent main-lane sessions are never clobbered with short-lived tokens or roles.
 func writeAgyWorkspaceFiles(workspace string, opts RunOptions) error {
+	if opts.isTextOnly() || opts.SkipWorkspaceWrites || opts.isComputerUseRole() {
+		return nil
+	}
 	agentsDir := filepath.Join(workspace, ".agents")
-	if err := upsertMCPConfig(filepath.Join(agentsDir, "mcp_config.json"), opts); err != nil {
-		return err
+	if !opts.Ephemeral && !opts.NoPool {
+		if err := upsertMCPConfig(filepath.Join(agentsDir, "mcp_config.json"), opts); err != nil {
+			return err
+		}
 	}
 
 	if opts.PlatformInstructionsPath != "" {
@@ -315,11 +375,21 @@ func (h *AgyHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 	defer cancel()
 
 	bin := h.effectiveBinary()
-	if h.supportsACP(bin) {
+	supported, probeErr := h.supportsACP(ctx, bin)
+	if probeErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+		}
+		return nil, probeErr
+	}
+	if supported {
 		res, fallback, err := h.runACPTurn(ctx, bin, opts, started)
 		if !fallback {
 			return res, err
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctxErr(ctx, bot.ID, bot.TimeoutSec)
 	}
 	return h.runStreamTurn(ctx, bin, opts, started)
 }

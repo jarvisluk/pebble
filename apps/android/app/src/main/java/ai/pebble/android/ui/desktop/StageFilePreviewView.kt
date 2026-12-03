@@ -23,6 +23,7 @@ import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.WorkspaceFileContent
 import ai.pebble.android.data.errText
 import ai.pebble.android.ui.theme.LocalPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
@@ -65,6 +66,8 @@ internal fun StageFilePreviewView(
                 if (cur != seq) return
                 imageUrl = url
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             if (cur != seq) return
             preview = null

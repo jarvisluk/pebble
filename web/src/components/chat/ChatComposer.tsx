@@ -1,13 +1,21 @@
-import React from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import type {
   BotStatus,
+  HarnessInfo,
   MentionCandidate,
   PendingAttachment,
   PermissionMode,
   ResolvedLang,
+  SettingsData,
   SlashCommandItem,
 } from '../../types';
+import {
+  resolveEffectiveBotModel,
+  splitCompactModelDisplay,
+} from '../../lib/composerModel';
 import { translate } from '../../lib/i18n';
+import { HarnessIcon } from '../HarnessIcon';
+import { ChatSettingsPopover, type BotRuntimePatch } from './ChatSettingsPopover';
 import type { AcContext } from './useChatAutocomplete';
 
 interface ChatComposerProps {
@@ -17,6 +25,10 @@ interface ChatComposerProps {
   acRef: React.RefObject<HTMLDivElement | null>;
   inDesktopSidebar: boolean;
   activeBot?: BotStatus;
+  settings?: SettingsData | null;
+  harnesses?: HarnessInfo[];
+  models?: Record<string, string[]>;
+  modelNames?: Record<string, Record<string, string>>;
   lang: ResolvedLang;
   draft: string;
   dragging: boolean;
@@ -42,8 +54,12 @@ interface ChatComposerProps {
   onRemoveAttachment: (id: string) => void;
   onSend: () => Promise<void>;
   onSwitchMode: (next: PermissionMode) => Promise<void>;
+  onLoadModels?: (harness: string, force?: boolean) => Promise<string[]>;
+  onUpdateBotRuntime?: (botId: string, patch: BotRuntimePatch) => Promise<boolean>;
   onApplySlashCommand: (cmd: SlashCommandItem) => void;
   onApplyMention: (item: MentionCandidate) => void;
+  placeholder?: string;
+  openSettingsTrigger?: number;
   topDock?: React.ReactNode;
 }
 
@@ -54,6 +70,10 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   acRef,
   inDesktopSidebar,
   activeBot,
+  settings,
+  harnesses,
+  models = {},
+  modelNames = {},
   lang,
   draft,
   dragging,
@@ -79,45 +99,115 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   onRemoveAttachment,
   onSend,
   onSwitchMode,
+  onLoadModels,
+  onUpdateBotRuntime,
   onApplySlashCommand,
   onApplyMention,
+  placeholder,
+  openSettingsTrigger,
   topDock,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+  const uid = useId();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const modelBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setSettingsOpen(false);
+  }, [activeBot?.id]);
+
+  useEffect(() => {
+    if (openSettingsTrigger && openSettingsTrigger > 0) {
+      onSetAcDismissed(true);
+      setSettingsOpen(true);
+    }
+  }, [openSettingsTrigger, onSetAcDismissed]);
+
+  useEffect(() => {
+    if (acOpen) setSettingsOpen(false);
+  }, [acOpen]);
+
+  const effectiveHarnesses = harnesses ?? settings?.harnesses;
+  const activeHarnessId = activeBot?.harness || settings?.defaultHarness || '';
+  const activeHarnessInfo = effectiveHarnesses?.find((h) => h.id === activeHarnessId);
+  const activeHarnessLabel =
+    activeHarnessInfo?.label || activeHarnessId || t('defaultModelLabel');
+  const effectiveRawModel = resolveEffectiveBotModel(activeBot, settings);
+  const activeCatalog = models[activeHarnessId];
+  const activeModelNames = modelNames[activeHarnessId];
+  const compactDisplay = splitCompactModelDisplay(
+    effectiveRawModel,
+    activeCatalog,
+    activeHarnessLabel,
+    activeModelNames
+  );
+
+  useEffect(() => {
+    if (
+      activeHarnessId &&
+      effectiveRawModel &&
+      (!activeCatalog || activeCatalog.length === 0) &&
+      onLoadModels
+    ) {
+      void onLoadModels(activeHarnessId, false);
+    }
+  }, [activeHarnessId, effectiveRawModel, activeCatalog, onLoadModels]);
+
+  const modelTriggerTitle = activeBot
+    ? [
+        activeHarnessLabel,
+        effectiveRawModel && effectiveRawModel !== activeHarnessLabel ? effectiveRawModel : '',
+        compactDisplay.thinkingLevel
+          ? `${t('thinkingLevel')}: ${t(`thinkingLevel_${compactDisplay.thinkingLevel}`)}`
+          : '',
+        `${t('permMode')}: ${t(`permMode_${currentMode}`)}`,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : t('chatSettings');
 
   return (
     <div ref={composerWrapRef} className="composer-wrap">
       {topDock}
       {attachments.length > 0 && (
         <div className="composer-attachments">
-          {attachments.map((att) => (
-            <div
-              key={att.id}
-              className={`att-chip${att.kind === 'image' ? ' is-img' : ''}${att.error ? ' is-err' : ''}`}
-              title={att.error || att.name}
-            >
-              {att.kind === 'image' && (att.previewUrl || att.media?.url) ? (
-                <img src={att.previewUrl || att.media?.url} alt={att.name} className="att-thumb" />
-              ) : (
-                <span className="att-file-body">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
-                    <path d="M14 3v5h5" />
-                  </svg>
-                  <span className="att-name">{att.name}</span>
-                </span>
-              )}
-              {att.uploading && <span className="att-status">{t('uploading')}</span>}
-              <button
-                type="button"
-                className="att-rm"
-                aria-label={t('removeAttachment')}
-                onClick={() => onRemoveAttachment(att.id)}
-              >
-                ×
-              </button>
-            </div>
-          ))}
+          {(() => {
+            let imgCounter = 0;
+            return attachments.map((att) => {
+              const imgIdx = att.kind === 'image' ? ++imgCounter : 0;
+              return (
+                <div
+                  key={att.id}
+                  className={`att-chip${att.kind === 'image' ? ' is-img' : ''}${att.error ? ' is-err' : ''}`}
+                  title={att.error || att.name}
+                >
+                  {att.kind === 'image' && (att.previewUrl || att.media?.url) ? (
+                    <>
+                      <img src={att.previewUrl || att.media?.url} alt={att.name} className="att-thumb" />
+                      <span className="att-img-idx">#{imgIdx}</span>
+                    </>
+                  ) : (
+                    <span className="att-file-body">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+                        <path d="M14 3v5h5" />
+                      </svg>
+                      <span className="att-name">{att.name}</span>
+                    </span>
+                  )}
+                  {att.uploading && <span className="att-status">{t('uploading')}</span>}
+                  <button
+                    type="button"
+                    className="att-rm"
+                    aria-label={t('removeAttachment')}
+                    onClick={() => onRemoveAttachment(att.id)}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            });
+          })()}
         </div>
       )}
       <div
@@ -149,24 +239,12 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             }
           }}
         />
-        <button
-          id="plusBtn"
-          type="button"
-          className="circle"
-          aria-label={t('attachFile')}
-          title={t('attachFile')}
-          disabled={!activeBot}
-          onClick={() => fileInputRef.current?.click()}
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M21.44 11.05l-8.49 8.49a5 5 0 0 1-7.07-7.07l8.49-8.49a3.5 3.5 0 0 1 4.95 4.95l-8.49 8.49a2 2 0 0 1-2.83-2.83l7.78-7.78" />
-          </svg>
-        </button>
         <textarea
           ref={inputRef}
-          id="input"
+          id={inDesktopSidebar ? `${uid}-input` : 'input'}
+          data-testid={inDesktopSidebar ? undefined : 'chat.composer.input'}
           rows={1}
-          placeholder={activeBot ? t('msgBotPh', { name: activeBot.name }) : t('msgPh')}
+          placeholder={placeholder ?? (activeBot ? t('msgBotPh', { name: activeBot.name }) : t('msgPh'))}
           value={draft}
           onChange={(e) => {
             onSetAcDismissed(false);
@@ -215,7 +293,14 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 return;
               }
             }
-            if (e.key === 'Tab' && e.shiftKey && !draft && !e.nativeEvent.isComposing && availableModes.length > 1) {
+            if (
+              e.key === 'Tab' &&
+              e.shiftKey &&
+              !draft &&
+              !e.nativeEvent.isComposing &&
+              canChangeMode &&
+              availableModes.length > 1
+            ) {
               e.preventDefault();
               const curIdx = availableModes.indexOf(currentMode);
               const nextMode = availableModes[(curIdx + 1) % availableModes.length];
@@ -228,49 +313,116 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             }
           }}
         />
-        {activeBot && availableModes.length > 1 && canChangeMode && (
-          <select
-            id={inDesktopSidebar ? undefined : 'composerModeSel'}
-            className="composer-mode-sel"
-            aria-label={t('permMode')}
-            title={`${t('permMode')} (Shift+Tab)`}
-            data-mode={currentMode}
-            disabled={modeBusy}
-            value={currentMode}
-            onChange={(e) => void onSwitchMode(e.target.value as PermissionMode)}
+        <div className="composer-bar">
+          <button
+            id={inDesktopSidebar ? `${uid}-plus` : 'plusBtn'}
+            type="button"
+            className="composer-plus"
+            aria-label={t('attachFile')}
+            title={t('attachFile')}
+            disabled={!activeBot}
+            onClick={() => fileInputRef.current?.click()}
           >
-            {availableModes.map((m) => (
-              <option key={m} value={m}>
-                {t(`permMode_${m}`)}
-              </option>
-            ))}
-          </select>
-        )}
-        <button
-          id="sendBtn"
-          type="button"
-          className={`send${stopMode ? ' stop' : ''}`}
-          disabled={!canSend}
-          aria-label={stopMode ? t('stop') : t('send')}
-          onClick={() => void onSend()}
-        >
-          {stopMode ? (
-            <svg viewBox="0 0 24 24" fill="currentColor">
-              <rect x="7" y="7" width="10" height="10" rx="2" />
-            </svg>
-          ) : (
             <svg
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              strokeWidth="2.4"
+              strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
             >
-              <path d="M12 19V5M5 12l7-7 7 7" />
+              <path d="M12 5v14M5 12h14" />
             </svg>
-          )}
-        </button>
+          </button>
+
+          <div className="composer-bar-end">
+            {activeBot && (
+              <button
+                ref={modelBtnRef}
+                id={inDesktopSidebar ? undefined : 'composerModelBtn'}
+                data-testid="chat.composer.modelTrigger"
+                type="button"
+                className={`composer-model-btn${settingsOpen ? ' open' : ''}`}
+                aria-label={t('chatSettings')}
+                aria-haspopup="dialog"
+                aria-expanded={settingsOpen}
+                title={modelTriggerTitle}
+                disabled={modeBusy || !onUpdateBotRuntime}
+                onClick={() => {
+                  onSetAcDismissed(true);
+                  setSettingsOpen((v) => !v);
+                }}
+              >
+                <HarnessIcon id={activeBot.harness || ''} />
+                <span className="composer-model-label">{compactDisplay.label}</span>
+                {compactDisplay.thinkingLevel && (
+                  <span className="composer-model-level">
+                    {t(`thinkingLevel_${compactDisplay.thinkingLevel}`)}
+                  </span>
+                )}
+                {currentMode === 'plan' && (
+                  <span className="composer-plan-tag">{t('permMode_plan')}</span>
+                )}
+                <svg
+                  className="composer-model-chev"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M4.5 6.5L8 10l3.5-3.5" />
+                </svg>
+              </button>
+            )}
+
+            <button
+              id={inDesktopSidebar ? `${uid}-send` : 'sendBtn'}
+              data-testid={inDesktopSidebar ? undefined : 'chat.composer.send'}
+              type="button"
+              className={`send${stopMode ? ' stop' : ''}`}
+              disabled={!canSend}
+              aria-label={stopMode ? t('stop') : t('send')}
+              onClick={() => void onSend()}
+            >
+              {stopMode ? (
+                <svg viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="7" y="7" width="10" height="10" rx="2" />
+                </svg>
+              ) : (
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M12 19V5M5 12l7-7 7 7" />
+                </svg>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {activeBot && onUpdateBotRuntime && (
+          <ChatSettingsPopover
+            open={settingsOpen}
+            activeBot={activeBot}
+            settings={settings}
+            harnesses={effectiveHarnesses}
+            models={models}
+            modelNames={modelNames}
+            lang={lang}
+            anchorRef={modelBtnRef}
+            onLoadModels={onLoadModels}
+            onUpdateBotRuntime={onUpdateBotRuntime}
+            onClose={() => setSettingsOpen(false)}
+          />
+        )}
+
         {acOpen && (
           <div ref={acRef} className="ac-pop open" role="listbox">
             {acContext?.kind === 'slash'

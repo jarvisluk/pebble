@@ -18,59 +18,85 @@ import (
 // `dsh --profile acp` process (Agent Client Protocol over stdio). Every bot
 // is one ACP session on that connection.
 type DshHarness struct {
-	binary  string
-	startMu sync.Mutex // serializes process start + initialize
+	binary     string
+	cancelWait time.Duration // 0 = 15s default cancelDeadline
+	startMu    sync.Mutex    // serializes process start + initialize
 
 	mu           sync.Mutex
-	proc         *lineProc
-	seq          int
-	pending      map[int]chan acpResponse
-	subs         map[string]chan acpUpdate // sessionID → turn listener
-	open         map[string]*dshSession    // sessions live on the current proc
+	closed       bool
+	closeCh      chan struct{}
+	reloadCh     chan struct{}
+	reloadGen    uint64
+	conn         *dshConn
 	models       []string
-	botCommands  map[string][]SlashCommand
 	sessionToBot map[string]string
+	commands     acpCommandCache
+}
+
+// dshConn encapsulates all per-process state for a single `dsh --profile acp`
+// instance so restarts never cross-contaminate pending RPCs, subscriptions, or
+// open sessions across processes.
+type dshConn struct {
+	proc *lineProc
+
+	mu          sync.Mutex
+	seq         int
+	pending     map[int]chan acpResponse
+	subs        map[string]chan acpSessionUpdate // sessionID → turn listener
+	open        map[string]*dshSession           // sessions live on this proc
+	pendingCmds map[string][]SlashCommand        // early available_commands_update before sessionToBot is registered
+	closed      bool
+	exitErr     error
+}
+
+func newDshConn(p *lineProc) *dshConn {
+	return &dshConn{
+		proc:        p,
+		pending:     make(map[int]chan acpResponse),
+		subs:        make(map[string]chan acpSessionUpdate),
+		open:        make(map[string]*dshSession),
+		pendingCmds: make(map[string][]SlashCommand),
+	}
 }
 
 type dshSession struct {
-	model       string
-	turnMu      sync.Mutex
-	turnCtx     context.Context
-	turnOpts    *RunOptions
-	permMu      sync.Mutex
-	activePerms map[string]context.CancelFunc
+	acpTurnState
+	mu       sync.Mutex
+	model    string
+	turnLock chan struct{} // buffered(1) semaphore serializing turns on this session
 }
 
-type acpMessage struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
-	Result json.RawMessage `json:"result"`
-	Error  *struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
+func newDshSession() *dshSession {
+	return &dshSession{
+		turnLock: make(chan struct{}, 1),
+	}
+}
+
+func (s *dshSession) acquireTurn(ctx context.Context) error {
+	if s.turnLock == nil {
+		return nil
+	}
+	select {
+	case s.turnLock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *dshSession) releaseTurn() {
+	if s.turnLock == nil {
+		return
+	}
+	select {
+	case <-s.turnLock:
+	default:
+	}
 }
 
 type acpResponse struct {
 	Result json.RawMessage
 	Err    error
-}
-
-type acpUpdate struct {
-	SessionUpdate string `json:"sessionUpdate"`
-	Content       struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
-	Title             string `json:"title"`
-	AvailableCommands []struct {
-		Name        string `json:"name"`
-		Description string `json:"description"`
-		Input       *struct {
-			Hint string `json:"hint"`
-		} `json:"input"`
-	} `json:"availableCommands"`
 }
 
 type acpConfigOption struct {
@@ -86,20 +112,25 @@ func NewDshHarness() *DshHarness {
 	return &DshHarness{binary: envOr("DSH_BIN", "dsh")}
 }
 
+func (h *DshHarness) resolveBinary() (string, bool) {
+	return resolveBinaryFor("DSH_BIN", "dsh", h.binary)
+}
+
+func (h *DshHarness) effectiveBinary() string {
+	if bin, ok := h.resolveBinary(); ok {
+		return bin
+	}
+	if strings.TrimSpace(h.binary) != "" {
+		return h.binary
+	}
+	return envOr("DSH_BIN", "dsh")
+}
+
 func (h *DshHarness) Kind() string  { return "dsh" }
 func (h *DshHarness) Label() string { return "DeepSeek Harness" }
 
 func (h *DshHarness) PermissionCapabilities() PermissionCapabilities {
-	return PermissionCapabilities{
-		Modes: []string{
-			config.PermissionModeAuto,
-			config.PermissionModeEdit,
-			config.PermissionModeAsk,
-			config.PermissionModePlan,
-		},
-		InteractiveApproval: true,
-		SupportsAllowAlways: true,
-	}
+	return acpPermissionCapabilities()
 }
 
 func (h *DshHarness) ListCommands(_ context.Context, bot config.BotConfig) ([]SlashCommand, error) {
@@ -108,12 +139,7 @@ func (h *DshHarness) ListCommands(_ context.Context, bot config.BotConfig) ([]Sl
 		{Name: "clear", Description: "Clear session history", Source: "harness"},
 		{Name: "help", Description: "Show available commands", Source: "harness"},
 	}
-	h.mu.Lock()
-	var cached []SlashCommand
-	if h.botCommands != nil {
-		cached = append([]SlashCommand(nil), h.botCommands[bot.ID]...)
-	}
-	h.mu.Unlock()
+	cached := h.commands.get(bot.ID)
 	return mergeSlashCommands(cached, builtins, scanSharedSkills(bot.Workspace)), nil
 }
 
@@ -128,98 +154,194 @@ func (h *DshHarness) Models(context.Context) ([]string, error) {
 	return []string{"deepseek-account/deepseek-flash", "deepseek-account/deepseek-v4-pro", "deepseek-official/deepseek-v4-flash"}, nil
 }
 
+func (h *DshHarness) ModelDisplayNames(context.Context) map[string]string {
+	return map[string]string{
+		"deepseek-account/deepseek-flash":     "DeepSeek Flash",
+		"deepseek-account/deepseek-v4-pro":    "DeepSeek V4 Pro",
+		"deepseek-official/deepseek-v4-flash": "DeepSeek V4 Flash",
+	}
+}
+
+func (h *DshHarness) effectiveCancelWait() time.Duration {
+	if h.cancelWait > 0 {
+		return h.cancelWait
+	}
+	return 15 * time.Second
+}
+
+func (h *DshHarness) ensureChannelsLocked() (closeCh, reloadCh <-chan struct{}, gen uint64) {
+	if h.closeCh == nil {
+		h.closeCh = make(chan struct{})
+	}
+	if h.reloadCh == nil {
+		h.reloadCh = make(chan struct{})
+	}
+	return h.closeCh, h.reloadCh, h.reloadGen
+}
+
 func (h *DshHarness) Close() {
 	h.mu.Lock()
-	p := h.proc
-	h.proc = nil
+	if !h.closed {
+		h.closed = true
+		if h.closeCh != nil {
+			close(h.closeCh)
+		}
+	}
+	c := h.conn
+	h.conn = nil
+	h.sessionToBot = nil
 	h.mu.Unlock()
-	if p != nil {
-		p.kill()
+	if c != nil {
+		c.proc.kill()
 	}
 }
 
 // Reload terminates the shared dsh ACP process so the next turn picks up updated configs.
 func (h *DshHarness) Reload() {
 	h.mu.Lock()
-	p := h.proc
-	h.proc = nil
-	h.open = make(map[string]*dshSession)
+	h.reloadGen++
+	if h.reloadCh != nil {
+		close(h.reloadCh)
+		h.reloadCh = make(chan struct{})
+	}
+	c := h.conn
+	h.conn = nil
 	h.models = nil
+	h.sessionToBot = nil
 	h.mu.Unlock()
-	if p != nil {
-		p.kill()
+	if c != nil {
+		c.proc.kill()
 	}
 }
 
-// ensure starts the ACP server if needed and returns it.
-func (h *DshHarness) ensure(ctx context.Context) (*lineProc, error) {
+func (h *DshHarness) hasOpenSession(sid string) bool {
+	h.mu.Lock()
+	c := h.conn
+	h.mu.Unlock()
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.open[sid]
+	c.mu.Unlock()
+	return ok
+}
+
+// ensure starts and initializes the ACP server if needed and returns its connection.
+func (h *DshHarness) ensure(ctx context.Context) (*dshConn, error) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, fmt.Errorf("dsh harness closed")
+	}
+	if c := h.conn; c != nil && c.proc.alive() {
+		h.mu.Unlock()
+		return c, nil
+	}
+	h.mu.Unlock()
+
 	h.startMu.Lock()
 	defer h.startMu.Unlock()
+
 	h.mu.Lock()
-	if h.proc != nil && h.proc.alive() {
-		p := h.proc
+	if h.closed {
 		h.mu.Unlock()
-		return p, nil
+		return nil, fmt.Errorf("dsh harness closed")
 	}
-	cmd := exec.Command(h.binary, "--profile", "acp")
-	p, err := startLineProc(cmd)
-	if err != nil {
+	if c := h.conn; c != nil && c.proc.alive() {
 		h.mu.Unlock()
+		return c, nil
+	}
+	closeCh, reloadCh, startGen := h.ensureChannelsLocked()
+	h.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	h.proc = p
-	h.pending = make(map[int]chan acpResponse)
-	h.subs = make(map[string]chan acpUpdate)
-	h.open = make(map[string]*dshSession)
-	h.mu.Unlock()
-	go h.readLoop(p)
 
-	if _, err := h.request(ctx, p, "initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}}); err != nil {
+	cmd := exec.Command(h.effectiveBinary(), "--profile", "acp")
+	cmd.Env = augmentedEnv(nil)
+	p, err := startLineProc(cmd)
+	if err != nil {
+		return nil, err
+	}
+	c := newDshConn(p)
+	go h.readLoop(c)
+
+	initCtx, cancelInit := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-closeCh:
+			cancelInit()
+		case <-reloadCh:
+			cancelInit()
+		case <-initCtx.Done():
+		}
+	}()
+	_, err = c.request(initCtx, "initialize", acpInitializeParams())
+	cancelInit()
+	if err != nil {
 		p.kill()
+		select {
+		case <-closeCh:
+			return nil, fmt.Errorf("dsh harness closed")
+		case <-reloadCh:
+			return nil, fmt.Errorf("dsh harness reloaded during initialize")
+		default:
+		}
 		return nil, fmt.Errorf("dsh acp initialize: %w", err)
 	}
-	return p, nil
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		p.kill()
+		return nil, fmt.Errorf("dsh harness closed")
+	}
+	if h.reloadGen != startGen {
+		h.mu.Unlock()
+		p.kill()
+		return nil, fmt.Errorf("dsh harness reloaded during initialize")
+	}
+	if !p.alive() {
+		h.mu.Unlock()
+		p.kill()
+		return nil, fmt.Errorf("dsh acp exited during initialize: %s", p.exitDetail())
+	}
+	h.conn = c
+	h.mu.Unlock()
+	return c, nil
 }
 
-func (h *DshHarness) readLoop(p *lineProc) {
-	for line := range p.lines {
-		var msg acpMessage
+func (h *DshHarness) readLoop(c *dshConn) {
+	for line := range c.proc.lines {
+		var msg rpcMessage
 		if json.Unmarshal(line, &msg) != nil {
 			continue
 		}
 		switch {
 		case msg.Method == "session/update":
-			var params struct {
-				SessionID string    `json:"sessionId"`
-				Update    acpUpdate `json:"update"`
-			}
-			if json.Unmarshal(msg.Params, &params) != nil {
+			params, ok := parseACPSessionUpdate(msg)
+			if !ok {
 				continue
 			}
 			h.mu.Lock()
-			if params.Update.SessionUpdate == "available_commands_update" {
-				if botID := h.sessionToBot[params.SessionID]; botID != "" {
-					var list []SlashCommand
-					for _, c := range params.Update.AvailableCommands {
-						hint := ""
-						if c.Input != nil {
-							hint = c.Input.Hint
-						}
-						list = append(list, SlashCommand{
-							Name:         c.Name,
-							Description:  c.Description,
-							ArgumentHint: hint,
-							Source:       "harness",
-						})
-					}
-					if h.botCommands == nil {
-						h.botCommands = make(map[string][]SlashCommand)
-					}
-					h.botCommands[botID] = list
+			botID := h.sessionToBot[params.SessionID]
+			h.mu.Unlock()
+			c.mu.Lock()
+			ch := c.subs[params.SessionID]
+			if params.Update.SessionUpdate == "available_commands_update" && botID == "" && params.SessionID != "" {
+				if c.pendingCmds == nil {
+					c.pendingCmds = make(map[string][]SlashCommand)
+				}
+				if len(c.pendingCmds) < 64 {
+					c.pendingCmds[params.SessionID] = parseACPCommands(params.Update.AvailableCommands)
 				}
 			}
-			ch := h.subs[params.SessionID]
-			h.mu.Unlock()
+			c.mu.Unlock()
+			if params.Update.SessionUpdate == "available_commands_update" && botID != "" {
+				h.commands.set(botID, parseACPCommands(params.Update.AvailableCommands))
+			}
 			if ch != nil {
 				select {
 				case ch <- params.Update:
@@ -227,21 +349,21 @@ func (h *DshHarness) readLoop(p *lineProc) {
 				}
 			}
 		case msg.Method == "session/request_permission":
-			go h.answerPermission(p, msg)
+			go h.answerPermission(c, msg)
 		case msg.Method != "":
 			// Unsupported client method (fs, terminal…): refuse.
-			if len(msg.ID) > 0 {
-				_ = p.send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32601, "message": "method not supported"}})
+			if msg.isRequest() {
+				sendRPCMethodNotSupported(c.proc, msg.ID)
 			}
 		default:
 			var id int
 			if json.Unmarshal(msg.ID, &id) != nil {
 				continue
 			}
-			h.mu.Lock()
-			ch := h.pending[id]
-			delete(h.pending, id)
-			h.mu.Unlock()
+			c.mu.Lock()
+			ch := c.pending[id]
+			delete(c.pending, id)
+			c.mu.Unlock()
 			if ch == nil {
 				continue
 			}
@@ -252,128 +374,104 @@ func (h *DshHarness) readLoop(p *lineProc) {
 			ch <- res
 		}
 	}
-	// Process exited: fail every waiter.
-	h.mu.Lock()
-	for id, ch := range h.pending {
-		ch <- acpResponse{Err: fmt.Errorf("dsh exited: %s", p.exitDetail())}
-		delete(h.pending, id)
+	// Process exited: fail every waiter belonging strictly to this connection.
+	exitErr := fmt.Errorf("dsh exited: %s", c.proc.exitDetail())
+	c.mu.Lock()
+	c.closed = true
+	c.exitErr = exitErr
+	for id, ch := range c.pending {
+		ch <- acpResponse{Err: exitErr}
+		delete(c.pending, id)
 	}
-	if h.proc == p {
-		h.proc = nil
+	var closedSIDs []string
+	for sid, s := range c.open {
+		s.cancelAllPerms()
+		closedSIDs = append(closedSIDs, sid)
+	}
+	c.pendingCmds = nil
+	c.mu.Unlock()
+
+	h.mu.Lock()
+	if h.conn == c {
+		h.conn = nil
+		for _, sid := range closedSIDs {
+			delete(h.sessionToBot, sid)
+		}
 	}
 	h.mu.Unlock()
 }
 
-func (s *dshSession) setTurn(ctx context.Context, opts *RunOptions) {
-	s.turnMu.Lock()
-	s.turnCtx = ctx
-	s.turnOpts = opts
-	s.turnMu.Unlock()
-}
-
-func (s *dshSession) cancelAllPerms() {
-	s.permMu.Lock()
-	for id, cancel := range s.activePerms {
-		cancel()
-		delete(s.activePerms, id)
-	}
-	s.permMu.Unlock()
-}
-
-func (h *DshHarness) answerPermission(p *lineProc, msg acpMessage) {
+func (h *DshHarness) answerPermission(c *dshConn, msg rpcMessage) {
 	rawID := append(json.RawMessage(nil), msg.ID...)
 	sessID, req, acpOpts := buildACPPermissionRequest(msg.Params)
 
-	h.mu.Lock()
-	s := h.open[sessID]
-	h.mu.Unlock()
-
-	var (
-		turnCtx  context.Context
-		turnOpts RunOptions
-	)
-	if s != nil {
-		s.turnMu.Lock()
-		turnCtx = s.turnCtx
-		if s.turnOpts != nil {
-			turnOpts = *s.turnOpts
-		}
-		s.turnMu.Unlock()
-	}
-	if turnCtx == nil {
-		turnCtx = context.Background()
-	}
+	c.mu.Lock()
+	s := c.open[sessID]
+	c.mu.Unlock()
 
 	var resp PermissionResponse
 	if s == nil {
 		resp = PermissionResponse{Decision: "reject"}
 	} else {
-		key := strings.TrimSpace(string(rawID))
-		pCtx, pCancel := context.WithCancel(turnCtx)
-		s.permMu.Lock()
-		if s.activePerms == nil {
-			s.activePerms = make(map[string]context.CancelFunc)
-		}
-		if prev, ok := s.activePerms[key]; ok {
-			prev()
-		}
-		s.activePerms[key] = pCancel
-		s.permMu.Unlock()
-
-		resp = ResolveApprovalDecision(pCtx, turnOpts, req)
-		pCancel()
-
-		s.permMu.Lock()
-		delete(s.activePerms, key)
-		s.permMu.Unlock()
+		resp = s.resolvePermission(strings.TrimSpace(string(rawID)), req)
 	}
-
-	outcome := buildACPPermissionOutcome(resp, acpOpts)
-	if p.alive() {
-		_ = p.send(map[string]any{"jsonrpc": "2.0", "id": rawID, "result": map[string]any{"outcome": outcome}})
-	}
+	sendACPPermissionResult(c.proc, rawID, buildACPPermissionOutcome(resp, acpOpts))
 }
 
-func (h *DshHarness) request(ctx context.Context, p *lineProc, method string, params any) (json.RawMessage, error) {
+func (c *dshConn) request(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ch := make(chan acpResponse, 1)
-	h.mu.Lock()
-	h.seq++
-	id := h.seq
-	h.pending[id] = ch
-	h.mu.Unlock()
-	if err := p.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+	c.mu.Lock()
+	if c.closed {
+		err := c.exitErr
+		c.mu.Unlock()
+		if err == nil {
+			err = fmt.Errorf("dsh exited: %s", c.proc.exitDetail())
+		}
+		return nil, err
+	}
+	c.seq++
+	id := c.seq
+	c.pending[id] = ch
+	c.mu.Unlock()
+	if err := sendRPCRequest(c.proc, id, method, params); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return nil, err
 	}
 	select {
 	case res := <-ch:
 		return res.Result, res.Err
 	case <-ctx.Done():
-		h.mu.Lock()
-		delete(h.pending, id)
-		h.mu.Unlock()
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return nil, ctx.Err()
 	}
 }
 
 // openSession resumes the bot's persisted session on this connection, or
 // starts a new one when there is none (or it can no longer be resumed).
-func (h *DshHarness) openSession(ctx context.Context, p *lineProc, opts RunOptions) (string, error) {
+func (h *DshHarness) openSession(ctx context.Context, c *dshConn, opts RunOptions) (string, *dshSession, error) {
 	sid := opts.SessionID
 	if opts.Ephemeral {
 		sid = ""
 	}
-	h.mu.Lock()
-	s := h.open[sid]
-	h.mu.Unlock()
+	c.mu.Lock()
+	s := c.open[sid]
+	c.mu.Unlock()
 	if sid != "" && s != nil {
-		return sid, nil
+		return sid, s, nil
 	}
 	params := map[string]any{"cwd": opts.Bot.Workspace, "mcpServers": acpMCPServers(opts)}
 	var raw json.RawMessage
 	var err error
 	if sid != "" {
 		params["sessionId"] = sid
-		raw, err = h.request(ctx, p, "session/resume", params)
+		raw, err = c.request(ctx, "session/resume", params)
 		if err != nil {
 			log.Printf("[dsh] resume %s for bot %s failed, starting a new session: %v", sid, opts.Bot.ID, err)
 			delete(params, "sessionId")
@@ -381,9 +479,9 @@ func (h *DshHarness) openSession(ctx context.Context, p *lineProc, opts RunOptio
 		}
 	}
 	if sid == "" {
-		raw, err = h.request(ctx, p, "session/new", params)
+		raw, err = c.request(ctx, "session/new", params)
 		if err != nil {
-			return "", fmt.Errorf("dsh session/new: %w", err)
+			return "", nil, fmt.Errorf("dsh session/new: %w", err)
 		}
 	}
 	var res struct {
@@ -394,8 +492,18 @@ func (h *DshHarness) openSession(ctx context.Context, p *lineProc, opts RunOptio
 	if res.SessionID != "" {
 		sid = res.SessionID
 	}
+	s = newDshSession()
+	c.mu.Lock()
+	if existing := c.open[sid]; existing != nil {
+		s = existing
+	} else {
+		c.open[sid] = s
+	}
+	earlyCmds := c.pendingCmds[sid]
+	delete(c.pendingCmds, sid)
+	c.mu.Unlock()
+
 	h.mu.Lock()
-	h.open[sid] = &dshSession{activePerms: make(map[string]context.CancelFunc)}
 	if h.sessionToBot == nil {
 		h.sessionToBot = make(map[string]string)
 	}
@@ -404,18 +512,10 @@ func (h *DshHarness) openSession(ctx context.Context, p *lineProc, opts RunOptio
 		h.models = m
 	}
 	h.mu.Unlock()
-	return sid, nil
-}
-
-func acpMCPServers(opts RunOptions) []any {
-	if len(opts.MCPCommand) == 0 {
-		return []any{}
+	if len(earlyCmds) > 0 {
+		h.commands.set(opts.Bot.ID, earlyCmds)
 	}
-	env := []map[string]string{}
-	for k, v := range opts.MCPEnv {
-		env = append(env, map[string]string{"name": k, "value": v})
-	}
-	return []any{map[string]any{"name": config.MCPServerName, "command": opts.MCPCommand[0], "args": opts.MCPCommand[1:], "env": env}}
+	return sid, s, nil
 }
 
 // acpModels turns dsh's `["provider","model"]` option values into
@@ -444,51 +544,70 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 	bot := opts.Bot
 	ctx, cancel := withTurnTimeout(ctx, bot.TimeoutSec, opts)
 	defer cancel()
-	p, err := h.ensure(ctx)
+	c, err := h.ensure(ctx)
 	if err != nil {
 		return nil, err
 	}
-	sid, err := h.openSession(ctx, p, opts)
+	sid, s, err := h.openSession(ctx, c, opts)
 	if err != nil {
 		return nil, err
+	}
+	if s == nil {
+		return nil, fmt.Errorf("dsh session %q unavailable", sid)
 	}
 	if opts.Ephemeral && sid != "" {
 		defer func(ephemeralSID string) {
+			c.mu.Lock()
+			delete(c.open, ephemeralSID)
+			c.mu.Unlock()
 			h.mu.Lock()
-			delete(h.open, ephemeralSID)
+			delete(h.sessionToBot, ephemeralSID)
 			h.mu.Unlock()
 		}(sid)
 	}
-	partial := &TurnResult{BotID: bot.ID, SessionID: sid}
-
-	h.mu.Lock()
-	s := h.open[sid]
-	h.mu.Unlock()
-	if bot.Model != "" && s.model != bot.Model {
-		provider, id := splitModel(bot.Model)
-		value, _ := json.Marshal([]string{provider, id})
-		if _, err := h.request(ctx, p, "session/set_config_option", map[string]any{"sessionId": sid, "configId": "model", "value": string(value)}); err != nil {
-			return partial, fmt.Errorf("dsh model %q: %w", bot.Model, err)
-		}
-		s.model = bot.Model
+	initProv, initModel := splitProviderModel(bot.Model)
+	if initProv == "" {
+		initProv = "deepseek"
+	}
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: sid,
+		Provider:  initProv,
+		Model:     initModel,
 	}
 
-	s.setTurn(ctx, &opts)
-	defer func() {
-		s.cancelAllPerms()
-		s.setTurn(nil, nil)
-	}()
+	if err := s.acquireTurn(ctx); err != nil {
+		return nil, ctxErr(ctx, bot.ID, bot.TimeoutSec)
+	}
+	defer s.releaseTurn()
 
-	updates := make(chan acpUpdate, 1024)
-	h.mu.Lock()
-	h.subs[sid] = updates
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		if h.subs[sid] == updates {
-			delete(h.subs, sid)
+	s.mu.Lock()
+	curModel := s.model
+	s.mu.Unlock()
+	if bot.Model != "" && curModel != bot.Model {
+		provider, id := splitModel(bot.Model)
+		value, _ := json.Marshal([]string{provider, id})
+		if _, err := c.request(ctx, "session/set_config_option", map[string]any{"sessionId": sid, "configId": "model", "value": string(value)}); err != nil {
+			return partial, fmt.Errorf("dsh model %q: %w", bot.Model, err)
 		}
-		h.mu.Unlock()
+		s.mu.Lock()
+		s.model = bot.Model
+		s.mu.Unlock()
+	}
+
+	s.setTurn(ctx, opts)
+	defer s.clearTurn()
+
+	updates := make(chan acpSessionUpdate, 1024)
+	c.mu.Lock()
+	c.subs[sid] = updates
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.subs[sid] == updates {
+			delete(c.subs, sid)
+		}
+		c.mu.Unlock()
 	}()
 
 	type promptResult struct {
@@ -502,52 +621,77 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 		// Not tied to ctx: an interrupt is session/cancel, and the prompt
 		// still answers (with stopReason "cancelled"). reqCtx is cancelled if
 		// cancelDeadline expires so pending map entries never leak.
-		raw, err := h.request(reqCtx, p, "session/prompt", map[string]any{
+		raw, err := c.request(reqCtx, "session/prompt", map[string]any{
 			"sessionId": sid,
-			"prompt":    []map[string]string{{"type": "text", "text": AppendAttachmentContext(opts.Prompt, opts.Attachments)}},
+			"prompt":    acpPromptBlocks(opts, false),
 		})
 		done <- promptResult{raw, err}
 	}()
 
 	var texts strings.Builder
+	var contextUsed, contextSize int
 	cancelled := false
+	sawToolCall := false
+	seenToolIDs := make(map[string]bool)
+	applyUpdate := func(u acpSessionUpdate, notifyTool bool) {
+		switch u.SessionUpdate {
+		case "usage_update":
+			if u.Used > 0 {
+				contextUsed = u.Used
+			}
+			if u.Size > 0 {
+				contextSize = u.Size
+			}
+		case "agent_message_chunk":
+			if chunk := extractACPChunkText(u.Content); chunk != "" {
+				texts.WriteString(chunk)
+				if opts.OnText != nil {
+					opts.OnText(chunk)
+				}
+			}
+		case "tool_call":
+			sawToolCall = true
+			if u.ToolCallID != "" {
+				if seenToolIDs[u.ToolCallID] {
+					return
+				}
+				seenToolIDs[u.ToolCallID] = true
+			}
+			if notifyTool && opts.OnToolUse != nil {
+				opts.OnToolUse(u.Title)
+			}
+		}
+	}
 	var cancelDeadline <-chan time.Time
 	for {
 		select {
 		case <-ctxDone(ctx, cancelled):
 			cancelled = true
 			s.cancelAllPerms()
-			_ = p.send(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": sid}})
-			cancelDeadline = time.After(15 * time.Second)
+			sendACPCancel(c.proc, sid)
+			cancelDeadline = time.After(h.effectiveCancelWait())
 		case <-cancelDeadline:
 			cancelReq()
+			c.mu.Lock()
+			delete(c.open, sid)
+			c.mu.Unlock()
+			h.mu.Lock()
+			delete(h.sessionToBot, sid)
+			if h.conn == c {
+				h.conn = nil
+			}
+			h.mu.Unlock()
+			c.proc.kill()
 			partial.Text = strings.TrimSpace(texts.String())
 			return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
 		case u := <-updates:
-			switch u.SessionUpdate {
-			case "agent_message_chunk":
-				if u.Content.Type == "text" {
-					texts.WriteString(u.Content.Text)
-					if opts.OnText != nil {
-						opts.OnText(u.Content.Text)
-					}
-				}
-			case "tool_call":
-				if opts.OnToolUse != nil {
-					opts.OnToolUse(u.Title)
-				}
-			}
+			applyUpdate(u, true)
 		case r := <-done:
 			// Drain updates delivered just before the response.
 			for drained := false; !drained; {
 				select {
 				case u := <-updates:
-					if u.SessionUpdate == "agent_message_chunk" && u.Content.Type == "text" {
-						texts.WriteString(u.Content.Text)
-						if opts.OnText != nil && u.Content.Text != "" {
-							opts.OnText(u.Content.Text)
-						}
-					}
+					applyUpdate(u, false)
 				default:
 					drained = true
 				}
@@ -556,10 +700,7 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 				partial.Text = strings.TrimSpace(texts.String())
 				return partial, fmt.Errorf("dsh failed for bot %q: %w", bot.ID, r.err)
 			}
-			var res struct {
-				StopReason string `json:"stopReason"`
-			}
-			_ = json.Unmarshal(r.raw, &res)
+			res := parseACPPromptResult(r.raw)
 			if cancelled || res.StopReason == "cancelled" {
 				partial.Text = strings.TrimSpace(texts.String())
 				return partial, ctxErr(ctx, bot.ID, bot.TimeoutSec)
@@ -568,7 +709,26 @@ func (h *DshHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResult,
 			if res.StopReason == "refusal" && text == "" {
 				return partial, fmt.Errorf("dsh refused the prompt for bot %q", bot.ID)
 			}
-			return finish(partial, text, Usage{}, started), nil
+			usage := res.toUsage(contextUsed, contextSize, sawToolCall)
+			return finish(partial, text, usage, started), nil
 		}
 	}
+}
+
+// CleanupSession removes an isolated session entry from the shared dsh process map.
+func (h *DshHarness) CleanupSession(_ context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	h.mu.Lock()
+	c := h.conn
+	delete(h.sessionToBot, sessionID)
+	h.mu.Unlock()
+	if c != nil {
+		c.mu.Lock()
+		delete(c.open, sessionID)
+		c.mu.Unlock()
+	}
+	return nil
 }

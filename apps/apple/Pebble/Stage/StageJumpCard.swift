@@ -16,7 +16,9 @@ struct StageJumpCard: View {
         switch kind {
         case .files: return hub.t("stageFilesTab")
         case .desktop: return hub.t("stageDesktopTab")
+        case .desktopGrid: return hub.t("stageAllScreens")
         case .task: return hub.t("stageTaskTab")
+        case .ripple: return hub.t("stageRippleTab")
         default:
             let base = StageStateOps.basename(of: ref.path)
             return base.isEmpty ? ref.kind : base
@@ -29,6 +31,7 @@ struct StageJumpCard: View {
         if let path = ref.path, !path.isEmpty { return path }
         if let url = ref.url, !url.isEmpty { return url }
         if let uri = ref.resourceUri, !uri.isEmpty { return uri }
+        if let rid = ref.rippleId, !rid.isEmpty { return rid }
         if let tid = ref.taskId, !tid.isEmpty { return tid }
         if let target = ref.target, !target.isEmpty, target != "local" { return target }
         return hub.t("stageCardSubmitted")

@@ -1,6 +1,7 @@
 package ai.pebble.android.ui.desktop
 
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -45,6 +46,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,8 +58,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -72,19 +72,22 @@ import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.PebbleIcons
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal enum class DesktopStreamMode { WS_HEVC, WS_H264, FRAME_POLLING }
-
-private fun preferredDesktopStreamMode(store: PebbleStore, target: String): DesktopStreamMode = when {
-    !PebbleStore.isLocalDesktopTarget(target) || !store.supports("desktop.ws_h264") -> DesktopStreamMode.FRAME_POLLING
-    !store.supports("desktop.ws_hevc") -> DesktopStreamMode.WS_H264
-    else -> DesktopStreamMode.WS_HEVC
-}
+private fun buildDesktopLadder(store: PebbleStore, target: String): List<DesktopTransportTier> =
+    DesktopV2Protocol.buildFallbackLadder(
+        supportsV2 = store.supports("desktop.v2"),
+        supportsV2Hevc = store.supports("desktop.v2_hevc"),
+        supportsV1H264 = store.supports("desktop.ws_h264"),
+        supportsV1Hevc = store.supports("desktop.ws_hevc"),
+        isLocalTarget = store.isLocalDesktopTarget(target),
+        clientHwHevc = deviceSupportsHevcDecoder(),
+    )
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -122,25 +125,50 @@ fun DesktopScreen(
     var target by remember { mutableStateOf(initialTarget.ifEmpty { "local" }) }
     var streaming by remember { mutableStateOf(true) }
     var preset by remember { mutableStateOf("auto") }
-    var error by remember { mutableStateOf("") }
     var showText by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     var showChatSidebarWide by remember { mutableStateOf(true) }
     var showChatSidebarCompact by remember { mutableStateOf(false) }
     var showHiddenFiles by remember { mutableStateOf(false) }
     var filesRefreshSeq by remember { mutableIntStateOf(0) }
+    var retrySeq by remember { mutableIntStateOf(0) }
 
-    var streamMode by remember { mutableStateOf(preferredDesktopStreamMode(store, target)) }
-    var fallbackBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    val initialLadder = remember { buildDesktopLadder(store, target) }
+    var currentLadder by remember { mutableStateOf(initialLadder) }
+    val fsm = remember { DesktopSessionFsm(initialLadder) }
+    var fsmSnap by remember { mutableStateOf(fsm.snapshot()) }
+    var readyReconnectAttemptId by remember { mutableLongStateOf(0L) }
+
+    fun syncFsm(next: DesktopSessionSnapshot) {
+        fsmSnap = next
+    }
+
+    val controlClient = remember { DesktopControlClient() }
+    val streamCtrl = remember { H264StreamController() }
+
+    var fallbackBitmap by remember { mutableStateOf<ImageBitmap?>(router.desktopStream.cachedFallback(target)?.first) }
     var frameFps by remember { mutableIntStateOf(0) }
-    var streamMeta by remember { mutableStateOf<DesktopStreamMeta?>(null) }
+    var streamMeta by remember { mutableStateOf<DesktopStreamMeta?>(router.desktopStream.cachedFallback(target)?.second) }
     var streamConnected by remember { mutableStateOf(false) }
     var streamFps by remember { mutableIntStateOf(0) }
-    var streamErr by remember { mutableStateOf("") }
-    val streamCtrl = remember { H264StreamController() }
+    var activeCodecLabel by remember { mutableStateOf("") }
+    var legacyInputError by remember { mutableStateOf("") }
 
     var keyMenuOpen by remember { mutableStateOf(false) }
     var settingsMenuOpen by remember { mutableStateOf(false) }
+    val viewerClientId = remember { "android-stage-${java.util.UUID.randomUUID().toString().take(8)}" }
+
+    LaunchedEffect(resolvedBotId) {
+        val bid = resolvedBotId ?: return@LaunchedEffect
+        router.clearUnreadLatestStage(bid)
+        try {
+            store.fetchBotTasks(bid)
+            store.fetchBotRipples(bid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
 
     LaunchedEffect(activeTab?.id, activeTab?.target) {
         if (activeKind == StageKind.DESKTOP) {
@@ -151,19 +179,24 @@ fun DesktopScreen(
         }
     }
 
-    val targets = remember(store.desktopTargets, target) {
+    val targets = remember(store.desktopTargets, target, store.serverInfo, store.clusterStatus) {
         val base = store.desktopTargets.ifEmpty {
             listOf(DesktopTarget(id = "local", name = store.t("localDesktopName"), local = true, supported = true))
         }
         if (target.isNotEmpty() && base.none { it.id == target }) {
-            base + DesktopTarget(id = target, name = target, local = !target.contains(":virtual:") || target.startsWith("virtual:"), supported = true)
+            base + DesktopTarget(
+                id = target,
+                name = target,
+                local = store.isLocalDesktopTarget(target),
+                supported = true,
+            )
         } else {
             base
         }
     }
 
     val activeTakeover = remember(store.takeovers, target) {
-        store.takeovers.firstOrNull { it.target == target } ?: store.takeovers.firstOrNull()
+        store.takeovers.firstOrNull { it.target == target }
     }
 
     val hasBoundTarget = !currentBot?.desktopTarget.isNullOrEmpty()
@@ -178,25 +211,6 @@ fun DesktopScreen(
         if (target != next) target = next
     }
 
-    LaunchedEffect(target) {
-        val next = target.ifEmpty { "local" }
-        streamMode = preferredDesktopStreamMode(store, next)
-        fallbackBitmap = null
-        frameFps = 0
-        streamConnected = false
-        streamErr = ""
-        error = ""
-        if (store.activeDesktopTarget.target != next) {
-            runCatching { store.setActiveDesktopTarget(next) }
-        }
-    }
-
-    LaunchedEffect(store.serverInfo, store.unsupportedCaps, target) {
-        if ((!PebbleStore.isLocalDesktopTarget(target) || !store.supports("desktop.ws_h264")) && streamMode != DesktopStreamMode.FRAME_POLLING) {
-            streamMode = DesktopStreamMode.FRAME_POLLING
-        }
-    }
-
     val lifecycleOwner = LocalLifecycleOwner.current
     var isStarted by remember(lifecycleOwner) {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
@@ -209,32 +223,182 @@ fun DesktopScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
-    LaunchedEffect(target, streaming, activeKind, isStarted, streamMode) {
-        if (activeKind != StageKind.DESKTOP || !isStarted) return@LaunchedEffect
-        delay(80)
-        while (isActive && streaming && activeKind == StageKind.DESKTOP && isStarted) {
-            runCatching { store.fetchDesktopState(target) }.getOrNull()?.let { st ->
-                if (st.status?.screenRecording == "denied") {
-                    streaming = false
-                    error = store.t("deskScreenRecordingDenied")
-                } else if (error == store.t("deskScreenRecordingDenied")) {
-                    error = ""
-                }
-            }
-            val ready = streamConnected || (streamMode == DesktopStreamMode.FRAME_POLLING && fallbackBitmap != null)
-            delay(if (ready) 10_000 else 2000)
+    // Reset FSM & caches cleanly when target or server baseURL changes.
+    LaunchedEffect(target, store.baseURL) {
+        val next = target.ifEmpty { "local" }
+        val ladder = buildDesktopLadder(store, next)
+        currentLadder = ladder
+        val cached = router.desktopStream.cachedFallback(next)
+        fallbackBitmap = cached?.first
+        frameFps = 0
+        streamConnected = false
+        streamFps = 0
+        activeCodecLabel = ""
+        legacyInputError = ""
+        streamMeta = cached?.second
+        readyReconnectAttemptId = 0L
+        if (activeKind == StageKind.DESKTOP && isStarted) {
+            val opened = fsm.resetLadder(ladder, SystemClock.elapsedRealtime())
+            syncFsm(if (streaming) opened else fsm.pause())
+        } else {
+            fsm.resetLadder(ladder, SystemClock.elapsedRealtime())
+            syncFsm(fsm.disconnect())
         }
     }
 
-    LaunchedEffect(target, streaming, activeKind, isStarted, streamMode) {
-        if (activeKind != StageKind.DESKTOP || !streaming || !isStarted || streamMode != DesktopStreamMode.FRAME_POLLING) {
+    // React when serverInfo / capabilities / desktopTargets arrive after initial mount.
+    LaunchedEffect(store.serverInfo, store.unsupportedCaps, store.desktopTargets, store.clusterStatus, target) {
+        val nextLadder = buildDesktopLadder(store, target)
+        if (nextLadder != currentLadder) {
+            currentLadder = nextLadder
+            val cur = fsm.snapshot()
+            val shouldUpgradeOrAdjust = cur.state != DesktopSessionState.Streaming ||
+                cur.tier !in nextLadder ||
+                (!cur.tier.isV2 && nextLadder.firstOrNull()?.isV2 == true)
+            if (shouldUpgradeOrAdjust && activeKind == StageKind.DESKTOP) {
+                val opened = fsm.resetLadder(nextLadder, SystemClock.elapsedRealtime())
+                syncFsm(if (streaming && isStarted) opened else fsm.pause())
+            }
+        }
+    }
+
+    // Synchronize active tab visibility, foreground lifecycle, and user pause/resume with the 9-state FSM.
+    LaunchedEffect(activeKind, isStarted, streaming) {
+        when {
+            activeKind != StageKind.DESKTOP -> {
+                controlClient.sendBlur()
+                if (fsm.currentState != DesktopSessionState.Disconnected) {
+                    syncFsm(fsm.disconnect())
+                }
+            }
+            !isStarted || !streaming -> {
+                controlClient.sendBlur()
+                if (fsm.currentState == DesktopSessionState.Streaming ||
+                    fsm.currentState == DesktopSessionState.Connecting ||
+                    fsm.currentState == DesktopSessionState.WaitingFirstFrame ||
+                    fsm.currentState == DesktopSessionState.Reconnecting ||
+                    fsm.currentState == DesktopSessionState.DegradedPolling
+                ) {
+                    router.desktopStream.sendPause()
+                    syncFsm(fsm.pause())
+                }
+            }
+            else -> {
+                when (fsm.currentState) {
+                    DesktopSessionState.Disconnected -> {
+                        val ladder = buildDesktopLadder(store, target)
+                        currentLadder = ladder
+                        syncFsm(fsm.resetLadder(ladder, SystemClock.elapsedRealtime()))
+                    }
+                    DesktopSessionState.Paused -> {
+                        syncFsm(fsm.resume(SystemClock.elapsedRealtime()))
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    // Reconnect backoff delay & 10s stable streaming backoff reset timers.
+    LaunchedEffect(fsmSnap.state, fsmSnap.attemptId) {
+        when (fsmSnap.state) {
+            DesktopSessionState.Reconnecting -> {
+                val waitMs = fsmSnap.reconnectDelayMs.coerceAtLeast(100L)
+                delay(waitMs)
+                readyReconnectAttemptId = fsmSnap.attemptId
+            }
+            DesktopSessionState.Streaming -> {
+                delay(DesktopV2Protocol.STREAMING_RESET_BACKOFF_MS)
+                syncFsm(fsm.onTickStreamingStable(SystemClock.elapsedRealtime()))
+            }
+            else -> Unit
+        }
+    }
+
+    // Independent decoupled `/api/desktop/v2/control/ws` lifecycle.
+    val useV2Control = store.supports("desktop.v2") && activeKind == StageKind.DESKTOP && isStarted
+    LaunchedEffect(useV2Control, target, store.baseURL, store.authToken) {
+        controlClient.sync(
+            url = store.makeDesktopV2ControlWsUrl(target),
+            token = store.authToken,
+            active = useV2Control,
+        )
+    }
+
+    LaunchedEffect(controlClient.screenRecordingDenied) {
+        if (controlClient.screenRecordingDenied && fsm.currentState != DesktopSessionState.BlockedPermission) {
+            syncFsm(fsm.onPermissionDenied(eventAttemptId = -1L, code = DesktopV2Protocol.ERR_SCREEN_RECORDING_DENIED))
+        }
+    }
+
+    LaunchedEffect(controlClient.displayMetrics) {
+        val metrics = controlClient.displayMetrics ?: return@LaunchedEffect
+        if (streamMeta == null) {
+            metrics.toStreamMeta()?.let { streamMeta = it }
+        }
+    }
+
+    LaunchedEffect(store.isConnected, isStarted, activeKind, target, resolvedBotId, targets) {
+        if (!store.isConnected || !isStarted) return@LaunchedEffect
+        if (activeKind != StageKind.DESKTOP && activeKind != StageKind.DESKTOP_GRID) {
+            store.reportViewerFocus(clientId = viewerClientId, clear = true)
             return@LaunchedEffect
         }
-        var consecErrors = 0
+        while (isActive) {
+            if (activeKind == StageKind.DESKTOP_GRID) {
+                store.reportViewerFocus(
+                    clientId = viewerClientId,
+                    botId = resolvedBotId,
+                    mode = "grid",
+                    targets = targets.map { it.id },
+                )
+            } else {
+                val label = targets.firstOrNull { it.id == target }?.displayName ?: target
+                store.reportViewerFocus(
+                    clientId = viewerClientId,
+                    botId = resolvedBotId,
+                    mode = "single",
+                    target = target,
+                    name = label,
+                )
+            }
+            delay(45_000L)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            controlClient.dispose()
+            store.scope.launch { store.reportViewerFocus(clientId = viewerClientId, clear = true) }
+        }
+    }
+
+    // Background permission & takeover state refresh (helps v1 hubs and takeover banner freshness).
+    LaunchedEffect(target, streaming, activeKind, isStarted, retrySeq) {
+        if (activeKind != StageKind.DESKTOP || !isStarted) return@LaunchedEffect
+        delay(80L)
+        while (isActive && streaming && activeKind == StageKind.DESKTOP && isStarted) {
+            runCatching { store.fetchDesktopState(target) }.getOrNull()?.let { st ->
+                if (st.status?.screenRecording == "denied") {
+                    syncFsm(fsm.onPermissionDenied(eventAttemptId = -1L, code = DesktopV2Protocol.ERR_SCREEN_RECORDING_DENIED))
+                }
+            }
+            val ready = fsmSnap.state == DesktopSessionState.Streaming ||
+                (fsmSnap.state == DesktopSessionState.DegradedPolling && fallbackBitmap != null)
+            delay(if (ready) 10_000L else 2_500L)
+        }
+    }
+
+    // HTTP DegradedPolling loop (10s frame-poll timeout, surfaces Error after 2 consecutive failures).
+    LaunchedEffect(target, activeKind, isStarted, streaming, fsmSnap.state, fsmSnap.attemptId, retrySeq) {
+        if (activeKind != StageKind.DESKTOP || !streaming || !isStarted || fsmSnap.state != DesktopSessionState.DegradedPolling) {
+            return@LaunchedEffect
+        }
+        val pollAttemptId = fsmSnap.attemptId
         var windowFrames = 0
-        var fpsWindowStartMs = System.currentTimeMillis()
-        while (isActive && streaming && activeKind == StageKind.DESKTOP && isStarted && streamMode == DesktopStreamMode.FRAME_POLLING) {
-            val t0 = System.currentTimeMillis()
+        var fpsWindowStartMs = SystemClock.elapsedRealtime()
+        while (isActive && streaming && activeKind == StageKind.DESKTOP && isStarted && fsm.currentState == DesktopSessionState.DegradedPolling) {
+            val t0 = SystemClock.elapsedRealtime()
             var sleepMs = 350L
             runCatching {
                 val fr = store.fetchDesktopFrame(target)
@@ -245,13 +409,13 @@ fun DesktopScreen(
                 }
                 fr to bmp
             }.onSuccess { (fr, bmp) ->
-                if (!isActive || !streaming || activeKind != StageKind.DESKTOP || !isStarted || streamMode != DesktopStreamMode.FRAME_POLLING) {
+                if (!isActive || !streaming || activeKind != StageKind.DESKTOP || !isStarted || fsm.currentState != DesktopSessionState.DegradedPolling) {
                     return@onSuccess
                 }
                 if (bmp != null) {
                     val iw = (fr.imageWidth ?: 0.0).let { if (it > 0) it else bmp.width.toDouble() }
                     val ih = (fr.imageHeight ?: 0.0).let { if (it > 0) it else bmp.height.toDouble() }
-                    streamMeta = DesktopStreamMeta(
+                    val nextMeta = DesktopStreamMeta(
                         imageWidth = iw,
                         imageHeight = ih,
                         logicalX = fr.logicalX ?: 0.0,
@@ -261,39 +425,34 @@ fun DesktopScreen(
                         preset = "frame",
                         bitrateKbps = 0,
                     )
+                    streamMeta = nextMeta
                     fallbackBitmap = bmp
-                    consecErrors = 0
+                    router.desktopStream.cacheFallbackFrame(target, bmp, nextMeta)
+                    syncFsm(fsm.onFrameRendered(pollAttemptId, SystemClock.elapsedRealtime()))
                     windowFrames += 1
-                    val now = System.currentTimeMillis()
+                    val now = SystemClock.elapsedRealtime()
                     val elapsedWin = now - fpsWindowStartMs
                     if (elapsedWin >= 1000L) {
                         frameFps = maxOf(1, (windowFrames * 1000L / elapsedWin).toInt())
                         windowFrames = 0
                         fpsWindowStartMs = now
                     }
-                    if (error.isNotEmpty() && error != store.t("deskScreenRecordingDenied")) error = ""
                 }
-                val elapsed = System.currentTimeMillis() - t0
+                val elapsed = SystemClock.elapsedRealtime() - t0
                 sleepMs = maxOf(120L, 350L - elapsed)
             }.onFailure { err ->
                 if (!isActive) return@onFailure
-                if (err is HubException && err.code == "screen_recording_denied") {
-                    streaming = false
-                    error = store.t("deskScreenRecordingDenied")
-                    return@LaunchedEffect
-                }
-                consecErrors += 1
-                if (fallbackBitmap == null && consecErrors >= 3) {
-                    error = errText(err, store.t("connFailed"))
-                }
+                val code = (err as? HubException)?.code.orEmpty()
+                val msg = errText(err, store.t("connFailed"))
+                syncFsm(fsm.onPollingError(code, msg))
                 sleepMs = 1200L
             }
             delay(sleepMs)
         }
     }
 
-    fun send(body: Map<String, Any?>) {
-        if (streamConnected) {
+    fun sendLegacyInput(body: Map<String, Any?>) {
+        if (streamConnected && !fsmSnap.tier.isV2) {
             streamCtrl.sendInput(body)
             return
         }
@@ -301,7 +460,29 @@ fun DesktopScreen(
         payload["target"] = target
         scope.launch {
             runCatching { store.sendDesktopInput(payload) }
-                .onFailure { error = errText(it, store.t("opFailed")) }
+                .onFailure { legacyInputError = errText(it, store.t("opFailed")) }
+        }
+    }
+
+    fun sendKey(keyName: String) {
+        if (controlClient.connected) {
+            controlClient.sendDiscreteInput(DesktopControlInputEvent(kind = "key", key = keyName))
+        } else {
+            sendLegacyInput(mapOf("kind" to "key", "key" to keyName))
+        }
+    }
+
+    fun sendScrollStep(up: Boolean) {
+        if (controlClient.connected) {
+            controlClient.sendDiscreteInput(
+                DesktopControlInputEvent(
+                    kind = "wheel",
+                    dx = 0.0,
+                    dy = if (up) 120.0 else -120.0,
+                ),
+            )
+        } else {
+            sendLegacyInput(mapOf("kind" to "scroll", "deltaY" to if (up) 8 else -8))
         }
     }
 
@@ -309,12 +490,55 @@ fun DesktopScreen(
         if (draft.isEmpty()) return
         val txt = draft
         draft = ""
-        send(mapOf("kind" to "type", "text" to txt))
+        if (controlClient.connected) {
+            controlClient.sendDiscreteInput(DesktopControlInputEvent(kind = "text", text = txt))
+        } else {
+            sendLegacyInput(mapOf("kind" to "type", "text" to txt))
+        }
     }
 
-    val wsCodec = if (streamMode == DesktopStreamMode.WS_HEVC) "hevc" else "h264"
-    val wsUrl = if (streamMode == DesktopStreamMode.FRAME_POLLING) "" else store.makeDesktopWsUrl(target, codec = wsCodec).orEmpty()
-    val displayErr = error.ifEmpty { if (streamMode == DesktopStreamMode.FRAME_POLLING) "" else streamErr }
+    fun retryDesktopConnect() {
+        legacyInputError = ""
+        fallbackBitmap = null
+        activeCodecLabel = ""
+        readyReconnectAttemptId = 0L
+        streaming = true
+        val ladder = buildDesktopLadder(store, target)
+        currentLadder = ladder
+        syncFsm(fsm.resetLadder(ladder, SystemClock.elapsedRealtime()))
+        retrySeq += 1
+        if (useV2Control && !controlClient.connected) {
+            controlClient.reconnectNow()
+        }
+    }
+
+    val effectiveMeta = streamMeta ?: controlClient.displayMetrics?.toStreamMeta()
+    val videoActive = activeKind == StageKind.DESKTOP &&
+        isStarted &&
+        streaming &&
+        fsmSnap.tier != DesktopTransportTier.DEGRADED_POLLING &&
+        when (fsmSnap.state) {
+            DesktopSessionState.Connecting,
+            DesktopSessionState.WaitingFirstFrame,
+            DesktopSessionState.Streaming,
+            -> true
+            DesktopSessionState.Reconnecting -> readyReconnectAttemptId == fsmSnap.attemptId
+            else -> false
+        }
+
+    // Pass initial preset directly in WS URL (eliminating double encoder restart on connect),
+    // while keeping wsStreamKey preset-independent so live preset changes send `profile` over the open socket.
+    val wsUrl = when {
+        fsmSnap.tier == DesktopTransportTier.DEGRADED_POLLING -> ""
+        fsmSnap.tier.isV2 -> store.makeDesktopV2VideoWsUrl(target, codec = fsmSnap.tier.codecParam, preset = preset).orEmpty()
+        else -> store.makeDesktopWsUrl(target, preset = preset, codec = fsmSnap.tier.codecParam).orEmpty()
+    }
+    val wsStreamKey = "${store.baseURL}|$target|${fsmSnap.tier.wireName}"
+
+    val effectiveWarnCode = controlClient.inputWarningCode.ifEmpty {
+        if (legacyInputError.isNotEmpty()) "legacy_input_error" else ""
+    }
+    val effectiveWarnMsg = controlClient.inputWarningMessage.ifEmpty { legacyInputError }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -337,9 +561,11 @@ fun DesktopScreen(
                             botId = resolvedBotId,
                             compact = true,
                             inDesktopSidebar = true,
-                            onSelectBot = {
-                                chatBotId = it
-                                router.openBot(it)
+                            onSelectBot = { nextId ->
+                                if (nextId != resolvedBotId) {
+                                    chatBotId = nextId
+                                    router.openBot(nextId)
+                                }
                             },
                             onOpenStageRef = { bid, ref ->
                                 router.openStageRef(bid, ref)
@@ -384,13 +610,15 @@ fun DesktopScreen(
                         }
                     },
                     title = {
-                        Text(
-                            text = currentBot?.displayName ?: store.t("stageLatestTab"),
-                            color = p.text,
-                            fontSize = PebbleFont.cardTitle,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        StageBotSwitcher(
+                            store = store,
+                            selectedBotId = resolvedBotId,
+                            onSelectBot = { nextId ->
+                                if (nextId != resolvedBotId) {
+                                    chatBotId = nextId
+                                    router.openBot(nextId)
+                                }
+                            },
                         )
                     },
                     actions = {
@@ -414,7 +642,12 @@ fun DesktopScreen(
                                 }
                             }
                             StageKind.DESKTOP -> {
-                                IconButton(onClick = { streaming = !streaming }, modifier = Modifier.size(36.dp)) {
+                                IconButton(
+                                    onClick = {
+                                        streaming = !streaming
+                                    },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
                                     Icon(
                                         painter = painterResource(if (streaming) PebbleIcons.Pause else PebbleIcons.PlayArrow),
                                         contentDescription = store.t(if (streaming) "pause" else "resume"),
@@ -432,7 +665,7 @@ fun DesktopScreen(
                                         containerColor = p.card,
                                     ) {
                                         DropdownMenuItem(
-                                            text = { Text(store.t("aaInput"), color = p.text) },
+                                            text = { Text(store.t("aaInput"), color = p.text, fontSize = PebbleFont.body) },
                                             trailingIcon = {
                                                 if (showText) Icon(painterResource(PebbleIcons.Check), contentDescription = null, tint = p.text, modifier = Modifier.size(16.dp))
                                             },
@@ -443,29 +676,29 @@ fun DesktopScreen(
                                         )
                                         HorizontalDivider(color = p.s2)
                                         DropdownMenuItem(
-                                            text = { Text(store.t("keyEnter"), color = p.text) },
-                                            onClick = { keyMenuOpen = false; send(mapOf("kind" to "key", "key" to "Return")) },
+                                            text = { Text(store.t("keyEnter"), color = p.text, fontSize = PebbleFont.body) },
+                                            onClick = { keyMenuOpen = false; sendKey("Return") },
                                         )
                                         DropdownMenuItem(
-                                            text = { Text(store.t("keyBackspace"), color = p.text) },
-                                            onClick = { keyMenuOpen = false; send(mapOf("kind" to "key", "key" to "Backspace")) },
+                                            text = { Text(store.t("keyBackspace"), color = p.text, fontSize = PebbleFont.body) },
+                                            onClick = { keyMenuOpen = false; sendKey("Backspace") },
                                         )
                                         DropdownMenuItem(
-                                            text = { Text(store.t("hotkeyEsc"), color = p.text) },
-                                            onClick = { keyMenuOpen = false; send(mapOf("kind" to "key", "key" to "Escape")) },
+                                            text = { Text(store.t("hotkeyEsc"), color = p.text, fontSize = PebbleFont.body) },
+                                            onClick = { keyMenuOpen = false; sendKey("Escape") },
                                         )
                                         DropdownMenuItem(
-                                            text = { Text(store.t("hotkeyTab"), color = p.text) },
-                                            onClick = { keyMenuOpen = false; send(mapOf("kind" to "key", "key" to "Tab")) },
+                                            text = { Text(store.t("hotkeyTab"), color = p.text, fontSize = PebbleFont.body) },
+                                            onClick = { keyMenuOpen = false; sendKey("Tab") },
                                         )
                                         HorizontalDivider(color = p.s2)
                                         DropdownMenuItem(
-                                            text = { Text(store.t("keyScrollUp"), color = p.text) },
-                                            onClick = { keyMenuOpen = false; send(mapOf("kind" to "scroll", "deltaY" to 8)) },
+                                            text = { Text(store.t("keyScrollUp"), color = p.text, fontSize = PebbleFont.body) },
+                                            onClick = { keyMenuOpen = false; sendScrollStep(up = true) },
                                         )
                                         DropdownMenuItem(
-                                            text = { Text(store.t("keyScrollDown"), color = p.text) },
-                                            onClick = { keyMenuOpen = false; send(mapOf("kind" to "scroll", "deltaY" to -8)) },
+                                            text = { Text(store.t("keyScrollDown"), color = p.text, fontSize = PebbleFont.body) },
+                                            onClick = { keyMenuOpen = false; sendScrollStep(up = false) },
                                         )
                                     }
                                 }
@@ -478,15 +711,15 @@ fun DesktopScreen(
                                         onDismissRequest = { settingsMenuOpen = false },
                                         containerColor = p.card,
                                     ) {
-                                        if (streamMode == DesktopStreamMode.FRAME_POLLING && fallbackBitmap != null) {
+                                        if (fsmSnap.tier == DesktopTransportTier.DEGRADED_POLLING && fallbackBitmap != null) {
                                             DropdownMenuItem(
                                                 text = { Text(store.t("deskFrameModeLabel", mapOf("fps" to "$frameFps")), color = p.mute, fontSize = PebbleFont.secondary) },
                                                 enabled = false,
                                                 onClick = {},
                                             )
                                             HorizontalDivider(color = p.s2)
-                                        } else if (streamConnected) {
-                                            val codecLabel = if (streamMode == DesktopStreamMode.WS_HEVC) "HEVC" else "H.264"
+                                        } else if (fsmSnap.state == DesktopSessionState.Streaming) {
+                                            val codecLabel = activeCodecLabel.ifEmpty { fsmSnap.tier.displayCodec }
                                             DropdownMenuItem(
                                                 text = { Text("$codecLabel · $streamFps fps", color = p.mute, fontSize = PebbleFont.secondary) },
                                                 enabled = false,
@@ -503,7 +736,7 @@ fun DesktopScreen(
                                         )
                                         presets.forEach { (id, lbl) ->
                                             DropdownMenuItem(
-                                                text = { Text(lbl, color = p.text) },
+                                                text = { Text(lbl, color = p.text, fontSize = PebbleFont.body) },
                                                 trailingIcon = {
                                                     if (preset == id) Icon(painterResource(PebbleIcons.Check), contentDescription = null, tint = p.text, modifier = Modifier.size(16.dp))
                                                 },
@@ -517,7 +750,7 @@ fun DesktopScreen(
                                             HorizontalDivider(color = p.s2)
                                             targets.forEach { tr ->
                                                 DropdownMenuItem(
-                                                    text = { Text(tr.name ?: tr.id, color = p.text) },
+                                                    text = { Text(tr.name ?: tr.id, color = p.text, fontSize = PebbleFont.body) },
                                                     trailingIcon = {
                                                         if (target == tr.id) Icon(painterResource(PebbleIcons.Check), contentDescription = null, tint = p.text, modifier = Modifier.size(16.dp))
                                                     },
@@ -567,10 +800,7 @@ fun DesktopScreen(
                                 botId = resolvedBotId,
                                 compact = false,
                                 inDesktopSidebar = true,
-                                onSelectBot = {
-                                    chatBotId = it
-                                    router.openBot(it)
-                                },
+                                onSelectBot = null,
                                 onOpenStageRef = { bid, ref ->
                                     router.openStageRef(bid, ref)
                                 },
@@ -609,17 +839,47 @@ fun DesktopScreen(
                                             StageStateOps.filesTab(title = store.t("stageFilesTab")),
                                         )
                                     },
-                                    onOpenDesktop = {
-                                        val preferredTarget = currentBot?.desktopTarget?.takeIf { it.isNotBlank() } ?: target
+                                    onOpenAllScreens = {
                                         router.replaceNewOrOpenStageTab(
                                             stageBotKey,
-                                            StageStateOps.desktopTab(target = preferredTarget, title = store.t("stageDesktopTab")),
+                                            StageStateOps.desktopGridTab(title = store.t("stageAllScreens")),
+                                        )
+                                    },
+                                    onOpenDesktop = { customTarget, customLabel ->
+                                        val preferredTarget = customTarget?.takeIf { it.isNotBlank() }
+                                            ?: currentBot?.desktopTarget?.takeIf { it.isNotBlank() }
+                                            ?: target
+                                        router.replaceNewOrOpenStageTab(
+                                            stageBotKey,
+                                            StageStateOps.desktopTab(
+                                                target = preferredTarget,
+                                                title = customLabel?.takeIf { it.isNotBlank() } ?: store.t("stageDesktopTab"),
+                                            ),
                                         )
                                     },
                                     onOpenTask = { task ->
                                         router.replaceNewOrOpenStageTab(
                                             stageBotKey,
                                             StageStateOps.taskTab(task),
+                                        )
+                                    },
+                                    onOpenRipple = { ripple ->
+                                        router.replaceNewOrOpenStageTab(
+                                            stageBotKey,
+                                            StageStateOps.rippleTab(ripple),
+                                        )
+                                    },
+                                )
+                                StageKind.DESKTOP_GRID -> StageDesktopGridView(
+                                    store = store,
+                                    isActive = activeKind == StageKind.DESKTOP_GRID,
+                                    isStarted = isStarted,
+                                    onFocusTarget = { dest, label ->
+                                        target = dest
+                                        router.openStage(
+                                            botId = stageBotKey,
+                                            tab = StageStateOps.desktopTab(target = dest, title = label),
+                                            replaceNew = false,
                                         )
                                     },
                                 )
@@ -644,7 +904,7 @@ fun DesktopScreen(
                                     refreshTrigger = filesRefreshSeq,
                                     inWideStage = isWide,
                                     onQuotePath = { relPath ->
-                                        store.insertIntoChat("@$relPath ")
+                                        store.insertIntoChat("@$relPath ", botId = resolvedBotId)
                                         if (isWide) showChatSidebarWide = true else showChatSidebarCompact = true
                                     },
                                     onCloseTab = {
@@ -655,22 +915,33 @@ fun DesktopScreen(
                                     store = store,
                                     target = target,
                                     preset = preset,
-                                    streaming = streaming,
-                                    isStarted = isStarted,
-                                    streamMode = streamMode,
+                                    sessionState = fsmSnap.state,
+                                    activeTier = fsmSnap.tier,
+                                    attemptId = fsmSnap.attemptId,
+                                    videoActive = videoActive,
+                                    reconnectGen = retrySeq,
                                     wsUrl = wsUrl,
+                                    wsStreamKey = wsStreamKey,
+                                    desktopStream = router.desktopStream,
                                     fallbackBitmap = fallbackBitmap,
-                                    streamMeta = streamMeta,
+                                    streamMeta = effectiveMeta,
                                     streamConnected = streamConnected,
+                                    controlConnected = controlClient.connected,
+                                    controlWarningCode = effectiveWarnCode,
+                                    controlWarningMessage = effectiveWarnMsg,
+                                    accessibilityDenied = controlClient.accessibilityDenied,
                                     streamCtrl = streamCtrl,
-                                    displayErr = displayErr,
+                                    errorCode = fsmSnap.errorCode,
+                                    errorMessage = fsmSnap.errorMessage,
                                     activeTakeover = activeTakeover,
                                     showText = showText,
                                     draft = draft,
                                     onDraftChange = { draft = it },
                                     onCloseText = { showText = false },
                                     onSendText = ::sendText,
-                                    onSendInput = ::send,
+                                    onSendControlMove = { ev -> controlClient.sendMove(ev) },
+                                    onSendControlEvent = { ev -> controlClient.sendDiscreteInput(ev) },
+                                    onSendLegacyInput = ::sendLegacyInput,
                                     onSwitchBackLocal = {
                                         target = "local"
                                         scope.launch { runCatching { store.setActiveDesktopTarget("local") } }
@@ -678,34 +949,64 @@ fun DesktopScreen(
                                     onResolveTakeover = { id ->
                                         scope.launch { runCatching { store.resolveTakeover(id) } }
                                     },
+                                    onWsOpen = { openAttemptId ->
+                                        syncFsm(fsm.onWsOpen(openAttemptId))
+                                    },
+                                    onFrameRendered = { frameAttemptId, _, codecLabel ->
+                                        if (codecLabel.isNotEmpty()) activeCodecLabel = codecLabel
+                                        syncFsm(fsm.onFrameRendered(frameAttemptId, SystemClock.elapsedRealtime()))
+                                    },
                                     onMeta = { streamMeta = it },
                                     onStreamStatus = { conn, fps ->
                                         streamConnected = conn
                                         streamFps = fps
-                                        if (conn) streamErr = ""
                                     },
-                                    onStreamError = { code, msg ->
-                                        if (code == "screen_recording_denied") {
-                                            streaming = false
-                                            error = store.t("deskScreenRecordingDenied")
-                                        } else if (!streamConnected) {
-                                            streamErr = ""
-                                            streamMode = when (streamMode) {
-                                                DesktopStreamMode.WS_HEVC -> DesktopStreamMode.WS_H264
-                                                DesktopStreamMode.WS_H264 -> DesktopStreamMode.FRAME_POLLING
-                                                DesktopStreamMode.FRAME_POLLING -> DesktopStreamMode.FRAME_POLLING
-                                            }
+                                    onStreamError = { errAttemptId, code, msg, preFirstFrame ->
+                                        val now = SystemClock.elapsedRealtime()
+                                        if (preFirstFrame) {
+                                            syncFsm(fsm.onPreFirstFrameFailure(errAttemptId, code, msg, now))
                                         } else {
-                                            streamErr = msg
+                                            syncFsm(fsm.onStreamingDrop(errAttemptId, code, msg, now))
                                         }
                                     },
-                                    onRetryConnect = {
-                                        error = ""
-                                        streamErr = ""
-                                        fallbackBitmap = null
-                                        streamMode = preferredDesktopStreamMode(store, target)
-                                        streaming = false
+                                    onDecodeError = { errAttemptId, msg ->
+                                        syncFsm(fsm.onDecodeError(errAttemptId, msg, SystemClock.elapsedRealtime()))
+                                    },
+                                    onRetryConnect = ::retryDesktopConnect,
+                                    onResumeStream = {
                                         streaming = true
+                                        syncFsm(fsm.resume(SystemClock.elapsedRealtime()))
+                                    },
+                                    onSwitchCompatMode = {
+                                        streaming = true
+                                        syncFsm(fsm.switchToCompatMode(SystemClock.elapsedRealtime()))
+                                    },
+                                    onWakeTarget = {
+                                        scope.launch {
+                                            runCatching { store.wakeDesktopTarget(target) }
+                                            retryDesktopConnect()
+                                        }
+                                    },
+                                    onOpenPermissionSettings = { permission ->
+                                        scope.launch {
+                                            runCatching {
+                                                store.requestDesktopPermission(target, permission, openSettings = true)
+                                            }
+                                        }
+                                    },
+                                    onDismissControlWarning = {
+                                        legacyInputError = ""
+                                        controlClient.dismissInputWarning()
+                                    },
+                                    onRetryControlPermission = {
+                                        legacyInputError = ""
+                                        controlClient.dismissInputWarning()
+                                        if (useV2Control) {
+                                            controlClient.reconnectNow()
+                                        }
+                                        scope.launch {
+                                            runCatching { store.fetchDesktopPermissions(target) }
+                                        }
                                     },
                                 )
                                 StageKind.TASK -> StageTaskView(
@@ -716,6 +1017,18 @@ fun DesktopScreen(
                                     onOpenDesktop = { dest ->
                                         target = dest
                                         router.openDesktop(dest)
+                                    },
+                                    onOpenRipple = { rid ->
+                                        router.openRippleById(resolvedBotId.orEmpty(), rid)
+                                    },
+                                )
+                                StageKind.RIPPLE -> StageRippleView(
+                                    store = store,
+                                    botId = resolvedBotId.orEmpty(),
+                                    rippleId = activeTab?.rippleId.orEmpty().ifEmpty { activeTab?.id?.removePrefix("ripple:").orEmpty() },
+                                    inWideStage = isWide,
+                                    onOpenTask = { task ->
+                                        router.openTask(botId = resolvedBotId.orEmpty(), task = task, replaceNew = false)
                                     },
                                 )
                                 StageKind.BROWSER, StageKind.ARTIFACT, StageKind.MCP_APP -> {

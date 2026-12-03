@@ -70,11 +70,10 @@ func Connect(ctx context.Context, link string) (dial func(context.Context) (net.
 	client := &tailcat.Client{Server: addr, Logf: logf}
 
 	// Ping gives up after 10s whatever ctx says; the first DERP connect can take longer.
-	for deadline := time.Now().Add(60 * time.Second); ; {
-		if _, err = client.Ping(ctx); err == nil || ctx.Err() != nil || time.Now().After(deadline) {
-			break
-		}
-	}
+	err = waitForPing(ctx, 60*time.Second, 250*time.Millisecond, func(pctx context.Context) error {
+		_, perr := client.Ping(pctx)
+		return perr
+	})
 	if err != nil {
 		_ = client.Close()
 		return nil, nil, fmt.Errorf("tailcat: server unreachable: %w", err)
@@ -82,6 +81,40 @@ func Connect(ctx context.Context, link string) (dial func(context.Context) (net.
 	return func(dctx context.Context) (net.Conn, error) {
 		return client.DialTCPPort(dctx, port)
 	}, client.Close, nil
+}
+
+func waitForPing(ctx context.Context, timeout, retryDelay time.Duration, pingFn func(context.Context) error) error {
+	if retryDelay <= 0 {
+		retryDelay = 250 * time.Millisecond
+	}
+	deadline := time.Now().Add(timeout)
+	var err error
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err = pingFn(ctx); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return err
+		}
+		wait := retryDelay
+		if wait > rem {
+			wait = rem
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // Forward serves localAddr, piping each connection to the bot-hub behind link,

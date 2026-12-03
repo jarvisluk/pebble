@@ -75,6 +75,10 @@ func (s *HTTPServer) routineStatusMap(botID string) map[string]scheduler.Routine
 
 func (s *HTTPServer) handleListRoutines(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot routines are private"})
+		return
+	}
 	list, err := s.hub.ListRoutines(botID)
 	if err != nil {
 		writeHubErr(w, err)
@@ -172,13 +176,21 @@ func (s *HTTPServer) handleRunRoutine(w http.ResponseWriter, r *http.Request) {
 			writeHubErr(w, scheduler.ErrRoutineAlreadyRunning)
 			return
 		}
-		go func() {
-			_, _ = sched.RunNow(context.Background(), botID, routineID)
-		}()
+		if !s.hub.GoBackground(func() {
+			_, _ = sched.RunNow(s.hub.TurnContext(), botID, routineID)
+		}) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": hub.ErrHubClosed.Error()})
+			return
+		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "botId": botID, "routineId": routineID})
 		return
 	}
-	run, err := sched.RunNow(r.Context(), botID, routineID)
+	run, err, disconnected := runDetached(s.hub, r.Context(), s.hub.TurnContext(), func(ctx context.Context) (*state.RoutineRun, error) {
+		return sched.RunNow(ctx, botID, routineID)
+	})
+	if disconnected {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, hub.ErrBotNotFound) || errors.Is(err, hub.ErrRoutineNotFound) || errors.Is(err, scheduler.ErrRoutineAlreadyRunning) {
 			writeHubErr(w, err)
@@ -192,6 +204,10 @@ func (s *HTTPServer) handleRunRoutine(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleListRoutineRuns(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot routine runs are private"})
+		return
+	}
 	q := r.URL.Query()
 	limit := 20
 	if raw := q.Get("limit"); raw != "" {
@@ -244,17 +260,22 @@ func (s *HTTPServer) handleRoutineWebhook(w http.ResponseWriter, r *http.Request
 
 	expectedSecret := strings.TrimSpace(target.WebhookSecret)
 	if expectedSecret == "" {
-		expectedSecret = s.cfg.WebhookSecret
+		expectedSecret = s.webhookSecret()
 	}
-	if expectedSecret != "" {
-		got := r.Header.Get("X-Webhook-Secret")
-		if got == "" {
-			got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		}
-		if subtle.ConstantTimeCompare([]byte(got), []byte(expectedSecret)) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid webhook secret"})
-			return
-		}
+	if expectedSecret == "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "webhook secret must be configured before accepting routine webhook requests",
+			"code":  "webhook_secret_required",
+		})
+		return
+	}
+	got := r.Header.Get("X-Webhook-Secret")
+	if got == "" {
+		got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	if subtle.ConstantTimeCompare([]byte(got), []byte(expectedSecret)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid webhook secret"})
+		return
 	}
 
 	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -277,14 +298,22 @@ func (s *HTTPServer) handleRoutineWebhook(w http.ResponseWriter, r *http.Request
 			writeHubErr(w, scheduler.ErrRoutineAlreadyRunning)
 			return
 		}
-		go func() {
-			_, _ = sched.TriggerWebhook(context.Background(), botID, routineID, payloadText)
-		}()
+		if !s.hub.GoBackground(func() {
+			_, _ = sched.TriggerWebhook(s.hub.TurnContext(), botID, routineID, payloadText)
+		}) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": hub.ErrHubClosed.Error()})
+			return
+		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "botId": botID, "routineId": routineID})
 		return
 	}
 
-	run, err := sched.TriggerWebhook(r.Context(), botID, routineID, payloadText)
+	run, err, disconnected := runDetached(s.hub, r.Context(), s.hub.TurnContext(), func(ctx context.Context) (*state.RoutineRun, error) {
+		return sched.TriggerWebhook(ctx, botID, routineID, payloadText)
+	})
+	if disconnected {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, hub.ErrBotNotFound) || errors.Is(err, hub.ErrRoutineNotFound) || errors.Is(err, scheduler.ErrRoutineAlreadyRunning) {
 			writeHubErr(w, err)

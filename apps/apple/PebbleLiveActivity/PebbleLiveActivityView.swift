@@ -162,13 +162,20 @@ struct PebbleLiveActivityWidget: Widget {
         }
     }
 
+    private static let uriComponentAllowed: CharacterSet = {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-_.!~*'()")
+        return allowed
+    }()
+
     private func deepLinkURL(for context: ActivityViewContext<PebbleActivityAttributes>) -> URL? {
         if context.attributes.kind == "desktop" {
-            let target = (context.attributes.target ?? "local").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "local"
+            let rawTarget = (context.attributes.target ?? "").isEmpty ? "local" : (context.attributes.target ?? "local")
+            let target = rawTarget.addingPercentEncoding(withAllowedCharacters: Self.uriComponentAllowed) ?? "local"
             return URL(string: "pebble://desktop?target=\(target)")
         }
         if let botId = context.attributes.botId, !botId.isEmpty {
-            let encId = botId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? botId
+            let encId = botId.addingPercentEncoding(withAllowedCharacters: Self.uriComponentAllowed) ?? botId
             return URL(string: "pebble://bot/\(encId)")
         }
         return nil

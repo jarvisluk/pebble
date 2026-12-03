@@ -1,12 +1,18 @@
 import type {
   BotTask,
   BotTaskEvent,
+  CacheProbeJob,
+  CacheWindowsResponse,
+  ContextStatsSummary,
   MentionCandidate,
   MessageMedia,
   NodeInfo,
+  Ripple,
+  RipplePost,
   SlashCommandItem,
   SpawnTaskRequest,
   TaskDiffResult,
+  TaskLandResult,
   TaskRollbackResult,
   UpdateStatus,
   WorkspaceFileContent,
@@ -14,6 +20,42 @@ import type {
 } from '../types';
 
 export const CLIENT_PROTOCOL = 2;
+
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Validates an external URL strictly against the https: scheme without
+ * embedded credentials or control characters. Returns the normalized URL
+ * string, or '' if rejected.
+ */
+export function safeHttpsUrl(raw?: string | null): string {
+  const s = (raw ?? '').trim();
+  if (!s || CONTROL_CHARS_RE.test(s) || !/^https:\/\//i.test(s)) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:' || !u.hostname || u.username || u.password) {
+      return '';
+    }
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Appends (or replaces) the explicit `proto=<CLIENT_PROTOCOL>` query parameter
+ * on SSE/WebSocket URLs while preserving existing query parameters and hashes.
+ */
+export function withProtocolQuery(rawUrl: string, protocol: number = CLIENT_PROTOCOL): string {
+  const hashIdx = rawUrl.indexOf('#');
+  const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+  const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : '';
+  const queryIdx = base.indexOf('?');
+  const pathPart = queryIdx >= 0 ? base.slice(0, queryIdx) : base;
+  const params = new URLSearchParams(queryIdx >= 0 ? base.slice(queryIdx + 1) : '');
+  params.set('proto', String(protocol));
+  return `${pathPart}?${params.toString()}${hash}`;
+}
 
 export class APIError extends Error {
   status: number;
@@ -50,6 +92,25 @@ let unauthorizedHandler: (() => void) | null = null;
 
 export function setUnauthorizedHandler(fn: (() => void) | null): void {
   unauthorizedHandler = fn;
+}
+
+export async function checkAuthStatus(): Promise<'ok' | 'unauthorized' | 'error'> {
+  try {
+    const res = await fetch('/api/bots', {
+      method: 'GET',
+      headers: {
+        'X-Pebble-Protocol': String(CLIENT_PROTOCOL),
+        'X-Pebble-Client': 'web',
+      },
+    });
+    if (res.status === 401) {
+      unauthorizedHandler?.();
+      return 'unauthorized';
+    }
+    return res.ok ? 'ok' : 'error';
+  } catch {
+    return 'error';
+  }
 }
 
 export async function api<T = unknown>(
@@ -208,6 +269,19 @@ export async function saveUpdateConfig(patch: {
   return api<UpdateStatus>('/api/update/config', { method: 'PATCH', body: patch });
 }
 
+export async function applyUpdate(opts: {
+  version?: string;
+  channel?: string;
+  proxy?: string;
+  drainTimeoutSec?: number;
+} = {}): Promise<UpdateStatus> {
+  return api<UpdateStatus>('/api/update/apply', { method: 'POST', body: opts });
+}
+
+export async function cancelUpdate(): Promise<UpdateStatus> {
+  return api<UpdateStatus>('/api/update/cancel', { method: 'POST', body: {} });
+}
+
 export async function fetchNodes(): Promise<NodeInfo[]> {
   const data = await api<{ nodes?: NodeInfo[] }>('/api/nodes');
   return data.nodes || [];
@@ -255,10 +329,28 @@ export async function fetchTaskEvents(
   return data.events || [];
 }
 
-export async function sendToTask(taskId: string, message: string): Promise<BotTask> {
+export async function sendToTask(
+  taskId: string,
+  message: string,
+  mediaIds?: string[]
+): Promise<BotTask> {
+  const body: { message: string; mediaIds?: string[] } = { message };
+  if (mediaIds && mediaIds.length > 0) {
+    body.mediaIds = mediaIds;
+  }
   return api<BotTask>(`/api/tasks/${encodeURIComponent(taskId)}/send`, {
     method: 'POST',
-    body: { message },
+    body,
+  });
+}
+
+export async function updateTask(
+  taskId: string,
+  patch: { harness?: string; model?: string; permissionMode?: string }
+): Promise<BotTask> {
+  return api<BotTask>(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
+    body: patch,
   });
 }
 
@@ -277,4 +369,167 @@ export async function rollbackTask(taskId: string, removeWorktree = false): Prom
     method: 'POST',
     body: { removeWorktree },
   });
+}
+
+export async function landTask(taskId: string, removeWorktree = false): Promise<TaskLandResult> {
+  return api<TaskLandResult>(`/api/tasks/${encodeURIComponent(taskId)}/land`, {
+    method: 'POST',
+    body: { removeWorktree },
+  });
+}
+
+export async function fetchBotRipples(
+  botId: string,
+  opts: { status?: string; limit?: number } = {}
+): Promise<Ripple[]> {
+  const qs = new URLSearchParams();
+  if (opts.status) qs.set('status', opts.status);
+  if (opts.limit && opts.limit > 0) qs.set('limit', String(opts.limit));
+  const q = qs.toString();
+  const data = await api<{ ripples?: Ripple[] }>(
+    `/api/bots/${encodeURIComponent(botId)}/ripples${q ? `?${q}` : ''}`
+  );
+  return data.ripples || [];
+}
+
+export async function fetchRipple(rippleId: string): Promise<Ripple> {
+  return api<Ripple>(`/api/ripples/${encodeURIComponent(rippleId)}`);
+}
+
+export async function createRipple(
+  botId: string,
+  req: { title?: string; goal: string; maxTurns?: number }
+): Promise<Ripple> {
+  return api<Ripple>(`/api/bots/${encodeURIComponent(botId)}/ripples`, {
+    method: 'POST',
+    body: req,
+  });
+}
+
+export async function updateRipple(
+  rippleId: string,
+  patch: { title?: string; goal?: string; status?: string; summary?: string; cleanupWorktrees?: boolean }
+): Promise<Ripple> {
+  return api<Ripple>(`/api/ripples/${encodeURIComponent(rippleId)}`, {
+    method: 'PATCH',
+    body: patch,
+  });
+}
+
+export async function addRippleMembers(
+  rippleId: string,
+  req: {
+    alias: string;
+    role?: string;
+    brief: string;
+    harness?: string;
+    model?: string;
+    isolation?: string;
+    forkFrom?: string;
+  }
+): Promise<BotTask[]> {
+  const data = await api<{ members?: BotTask[] }>(
+    `/api/ripples/${encodeURIComponent(rippleId)}/members`,
+    { method: 'POST', body: req }
+  );
+  return data.members || [];
+}
+
+export async function fetchRipplePosts(
+  rippleId: string,
+  opts: { afterSeq?: number; limit?: number; member?: string } = {}
+): Promise<RipplePost[]> {
+  const qs = new URLSearchParams();
+  if (typeof opts.afterSeq === 'number' && opts.afterSeq > 0) qs.set('afterSeq', String(opts.afterSeq));
+  if (opts.limit && opts.limit > 0) qs.set('limit', String(opts.limit));
+  if (opts.member) qs.set('member', opts.member);
+  const q = qs.toString();
+  const data = await api<{ posts?: RipplePost[] }>(
+    `/api/ripples/${encodeURIComponent(rippleId)}/posts${q ? `?${q}` : ''}`
+  );
+  return data.posts || [];
+}
+
+export async function postRippleBoard(
+  rippleId: string,
+  req: { body: string; kind?: string; authorKind?: string; authorAlias?: string; mentions?: string[] }
+): Promise<RipplePost> {
+  return api<RipplePost>(`/api/ripples/${encodeURIComponent(rippleId)}/posts`, {
+    method: 'POST',
+    body: req,
+  });
+}
+
+export async function switchRippleMemberModel(
+  rippleId: string,
+  alias: string,
+  req: { harness?: string; model?: string; reason?: string; resume?: boolean }
+): Promise<BotTask> {
+  return api<BotTask>(
+    `/api/ripples/${encodeURIComponent(rippleId)}/members/${encodeURIComponent(alias)}/model`,
+    { method: 'POST', body: req }
+  );
+}
+
+export async function landRippleMember(
+  rippleId: string,
+  alias: string,
+  removeWorktree = false
+): Promise<TaskLandResult> {
+  return api<TaskLandResult>(
+    `/api/ripples/${encodeURIComponent(rippleId)}/members/${encodeURIComponent(alias)}/land`,
+    { method: 'POST', body: { removeWorktree } }
+  );
+}
+
+export async function retireRippleMember(
+  rippleId: string,
+  alias: string,
+  force = false
+): Promise<BotTask> {
+  return api<BotTask>(
+    `/api/ripples/${encodeURIComponent(rippleId)}/members/${encodeURIComponent(alias)}/retire`,
+    { method: 'POST', body: { force } }
+  );
+}
+
+export async function fetchCacheWindows(): Promise<CacheWindowsResponse> {
+  return api<CacheWindowsResponse>('/api/cache-windows');
+}
+
+export async function startCacheProbe(req: {
+  harness: string;
+  provider?: string;
+  model: string;
+  botId?: string;
+}): Promise<CacheProbeJob> {
+  return api<CacheProbeJob>('/api/cache-windows/probe', {
+    method: 'POST',
+    body: req,
+  });
+}
+
+export async function cancelCacheProbe(profileKey: string): Promise<{ cancelled: boolean }> {
+  return api<{ cancelled: boolean }>('/api/cache-windows/probe/cancel', {
+    method: 'POST',
+    body: { profileKey },
+  });
+}
+
+export async function deleteCacheWindowProfile(profileKey: string): Promise<{ deleted: boolean }> {
+  return api<{ deleted: boolean }>('/api/cache-windows/profile/delete', {
+    method: 'POST',
+    body: { profileKey },
+  });
+}
+
+export async function fetchContextStats(
+  opts: { botId?: string; days?: number; limit?: number } = {}
+): Promise<ContextStatsSummary> {
+  const qs = new URLSearchParams();
+  if (opts.botId) qs.set('botId', opts.botId);
+  if (typeof opts.days === 'number' && opts.days > 0) qs.set('days', String(opts.days));
+  if (typeof opts.limit === 'number' && opts.limit > 0) qs.set('limit', String(opts.limit));
+  const q = qs.toString();
+  return api<ContextStatsSummary>(`/api/context-stats${q ? `?${q}` : ''}`);
 }

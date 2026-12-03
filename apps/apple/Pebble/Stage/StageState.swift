@@ -25,8 +25,12 @@ enum StageStateOps {
             return "doc.text"
         case .desktop:
             return "display"
+        case .desktopGrid:
+            return "square.grid.2x2"
         case .task:
             return "terminal"
+        case .ripple:
+            return "point.3.connected.trianglepath.dotted"
         case .browser:
             return "globe"
         case .artifact:
@@ -48,12 +52,14 @@ enum StageStateOps {
         )
     }
 
-    static func filesTab(title: String) -> StageTab {
-        StageTab(
+    static func filesTab(title: String, path: String? = nil) -> StageTab {
+        let clean = (path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return StageTab(
             id: "files",
             kind: .files,
             rawKind: StageKind.files.rawValue,
             title: title,
+            path: clean.isEmpty ? nil : clean,
             closable: true
         )
     }
@@ -69,6 +75,16 @@ enum StageStateOps {
             title: resolvedTitle.isEmpty ? (base.isEmpty ? clean : base) : resolvedTitle,
             subtitle: clean.isEmpty ? nil : clean,
             path: clean,
+            closable: true
+        )
+    }
+
+    static func desktopGridTab(title: String) -> StageTab {
+        StageTab(
+            id: "desktop_grid",
+            kind: .desktopGrid,
+            rawKind: StageKind.desktopGrid.rawValue,
+            title: title,
             closable: true
         )
     }
@@ -116,6 +132,32 @@ enum StageStateOps {
         )
     }
 
+    static func rippleTab(ripple: Ripple) -> StageTab {
+        StageTab(
+            id: "ripple:\(ripple.id)",
+            kind: .ripple,
+            rawKind: StageKind.ripple.rawValue,
+            title: ripple.displayTitle,
+            subtitle: ripple.status,
+            botId: ripple.botId,
+            rippleId: ripple.id,
+            closable: true
+        )
+    }
+
+    static func rippleTab(rippleId: String, title: String?, botId: String?, defaultTitle: String) -> StageTab {
+        let cleanTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return StageTab(
+            id: "ripple:\(rippleId)",
+            kind: .ripple,
+            rawKind: StageKind.ripple.rawValue,
+            title: cleanTitle.isEmpty ? defaultTitle : cleanTitle,
+            botId: botId,
+            rippleId: rippleId,
+            closable: true
+        )
+    }
+
     static func tab(from ref: StageRef, botId: String? = nil, filesTitle: String, desktopTitle: String, newTabTitle: String) -> StageTab {
         let kind = ref.resolvedKind
         switch kind {
@@ -146,6 +188,9 @@ enum StageStateOps {
                 botId: botId,
                 closable: ref.closable ?? true
             )
+        case .desktopGrid:
+            let rawTitle = (ref.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return desktopGridTab(title: rawTitle.isEmpty ? L.t("stageAllScreens") : rawTitle)
         case .desktop:
             let target = (ref.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let dest = target.isEmpty ? "local" : target
@@ -183,6 +228,25 @@ enum StageStateOps {
                 taskId: resolvedTaskId.isEmpty ? nil : resolvedTaskId,
                 closable: ref.closable ?? true
             )
+        case .ripple:
+            let rawId = (ref.id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedRippleId: String = {
+                if let rid = ref.rippleId?.trimmingCharacters(in: .whitespacesAndNewlines), !rid.isEmpty { return rid }
+                if rawId.hasPrefix("ripple:") { return String(rawId.dropFirst(7)) }
+                return rawId
+            }()
+            let rawTitle = (ref.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawSub = (ref.subtitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return StageTab(
+                id: rawId.isEmpty ? "ripple:\(resolvedRippleId)" : rawId,
+                kind: .ripple,
+                rawKind: ref.kind,
+                title: rawTitle.isEmpty ? (resolvedRippleId.isEmpty ? L.t("stageRippleTab") : resolvedRippleId) : rawTitle,
+                subtitle: rawSub.isEmpty ? nil : rawSub,
+                botId: botId,
+                rippleId: resolvedRippleId.isEmpty ? nil : resolvedRippleId,
+                closable: ref.closable ?? true
+            )
         case .browser, .artifact, .mcpApp:
             let rawTitle = (ref.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let rawSub = (ref.subtitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -214,6 +278,7 @@ enum StageStateOps {
             resourceUri: ev.resourceUri,
             target: ev.target,
             taskId: ev.taskId,
+            rippleId: ev.rippleId,
             closable: ev.closable,
             createdAt: ev.createdAt
         )

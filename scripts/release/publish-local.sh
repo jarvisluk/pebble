@@ -47,8 +47,10 @@ if [ -z "$DIR" ]; then
 fi
 "$ROOT/scripts/release/checksums.sh" "$DIR"
 
-NOTES_FILE="$(mktemp /tmp/pebble-release-notes.XXXXXX.md)"
-trap 'rm -f "$NOTES_FILE"' EXIT
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pebble-release-notes.XXXXXX")"
+chmod 700 "$TMP_DIR"
+trap 'rm -rf "$TMP_DIR"' EXIT
+NOTES_FILE="$TMP_DIR/release-notes.md"
 python3 scripts/version.py changelog --to "$TAG" --version "$VERSION" --no-header > "$NOTES_FILE"
 
 ARGS=("$TAG" --title "$TAG" --notes-file "$NOTES_FILE")
@@ -69,4 +71,8 @@ if gh release view "$TAG" >/dev/null 2>&1; then
   gh release edit "$TAG" --notes-file "$NOTES_FILE"
 else
   gh release create "${ARGS[@]}" "${ASSETS[@]}"
+fi
+
+if [ "$DRAFT" != "1" ]; then
+  "$ROOT/scripts/release/publish-manifest.sh"
 fi

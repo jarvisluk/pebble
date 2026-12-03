@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import type React from 'react';
 import type {
   BotDetail,
@@ -15,6 +15,8 @@ export interface UseHubActionsOpts {
   t: (k: string, vars?: Record<string, string | number>) => string;
   showToast: (msg: string) => void;
   activeBotId: string | null;
+  activeBotIdRef: React.MutableRefObject<string | null>;
+  deskOpenRef: React.MutableRefObject<boolean>;
   viewRef: React.MutableRefObject<'chat' | 'settings'>;
   settingsDirtyRef: React.MutableRefObject<boolean>;
   panelDetailRef: React.MutableRefObject<BotDetail | null>;
@@ -23,6 +25,7 @@ export interface UseHubActionsOpts {
   confirmLeaveSettingsThen: (proceed: () => void, isTabSwitch?: boolean) => void;
   loadMessages: (id: string, initial?: boolean) => Promise<void>;
   loadBotTasks: (id: string) => Promise<void>;
+  loadBotRipples: (id: string) => Promise<void>;
   loadBots: () => Promise<void>;
   refreshApprovals: () => Promise<void>;
   refreshQuestions: () => Promise<void>;
@@ -43,6 +46,8 @@ export function useHubActions(opts: UseHubActionsOpts) {
     t,
     showToast,
     activeBotId,
+    activeBotIdRef,
+    deskOpenRef,
     viewRef,
     settingsDirtyRef,
     panelDetailRef,
@@ -51,6 +56,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
     confirmLeaveSettingsThen,
     loadMessages,
     loadBotTasks,
+    loadBotRipples,
     loadBots,
     refreshApprovals,
     refreshQuestions,
@@ -66,6 +72,9 @@ export function useHubActions(opts: UseHubActionsOpts) {
     setMsgsMap,
   } = opts;
 
+  const panelLoadSeqRef = useRef(0);
+  const localMsgSeqRef = useRef(0);
+
   const selectBot = async (id: string) => {
     const go = async () => {
       setActiveBotId(id);
@@ -75,8 +84,10 @@ export function useHubActions(opts: UseHubActionsOpts) {
       } catch {}
       closeAllOverlays();
       if (viewRef.current === 'settings') setView('chat');
-      await Promise.all([loadMessages(id, true), loadBotTasks(id)]);
-      if (matchMedia('(min-width: 821px)').matches) inputRef.current?.focus();
+      await Promise.all([loadMessages(id, true), loadBotTasks(id), loadBotRipples(id)]);
+      if (!deskOpenRef.current && activeBotIdRef.current === id && matchMedia('(min-width: 821px)').matches) {
+        inputRef.current?.focus();
+      }
     };
     if (viewRef.current === 'settings' && settingsDirtyRef.current) {
       confirmLeaveSettingsThen(() => void go(), false);
@@ -88,11 +99,14 @@ export function useHubActions(opts: UseHubActionsOpts) {
   const openPanel = async (botId?: string) => {
     const targetId = botId || activeBotId;
     if (!targetId) return;
+    const seq = ++panelLoadSeqRef.current;
     try {
       const d = await api<BotDetail>(`/api/bots/${encodeURIComponent(targetId)}`);
+      if (panelLoadSeqRef.current !== seq) return;
       setPanelDetail(d);
       setPanelOpen(true);
     } catch (e) {
+      if (panelLoadSeqRef.current !== seq) return;
       if (e instanceof Error && e.message !== 'unauthorized') showToast(e.message);
     }
   };
@@ -131,19 +145,28 @@ export function useHubActions(opts: UseHubActionsOpts) {
     }
   };
 
-  const handleChangePermissionMode = async (botId: string, mode: PermissionMode) => {
+  const handleUpdateBotRuntime = async (
+    botId: string,
+    patch: { harness?: string; model?: string; permissionMode?: PermissionMode }
+  ): Promise<boolean> => {
     try {
       const st = await api<BotStatus>(`/api/bots/${encodeURIComponent(botId)}`, {
         method: 'PATCH',
-        body: { permissionMode: mode },
+        body: patch,
       });
       setBots((prev) => prev.map((b) => (b.id === st.id ? { ...b, ...st } : b)));
       if (panelDetailRef.current?.id === st.id) {
-        setPanelDetail((prev) => (prev ? { ...prev, permissionMode: st.permissionMode } : prev));
+        setPanelDetail((prev) => (prev ? { ...prev, ...st } : prev));
       }
+      return true;
     } catch (e) {
       if (e instanceof Error && e.message !== 'unauthorized') showToast(e.message);
+      return false;
     }
+  };
+
+  const handleChangePermissionMode = async (botId: string, mode: PermissionMode) => {
+    await handleUpdateBotRuntime(botId, { permissionMode: mode });
   };
 
   const handleReplyQuestion = async (id: string, answers: Record<string, unknown>, cancelled: boolean) => {
@@ -160,11 +183,12 @@ export function useHubActions(opts: UseHubActionsOpts) {
   };
 
   const handleSendMessage = useCallback(
-    async (text: string, mediaIds?: string[]) => {
-      if (!activeBotId) return;
+    async (text: string, mediaIds?: string[]): Promise<boolean> => {
+      if (!activeBotId) return false;
       const pushLocal = (from: string, msgText: string) => {
+        const seq = ++localMsgSeqRef.current;
         const msg: ChatMessage = {
-          id: `${from}_${Date.now()}`,
+          id: `${from}_${Date.now()}_${seq}`,
           botId: activeBotId,
           role: 'system',
           from,
@@ -174,7 +198,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
         setMsgsMap((prev) => ({ ...prev, [activeBotId]: [...(prev[activeBotId] || []), msg] }));
       };
       try {
-        const body: Record<string, unknown> = { message: text, source: 'web' };
+        const body: Record<string, unknown> = { message: text, source: 'web', async: true };
         if (mediaIds && mediaIds.length > 0) {
           body.mediaIds = mediaIds;
         }
@@ -186,6 +210,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
           pushLocal('command', data.text);
         }
         if (text === '/reset' || text === '/mode' || /^\/mode\s+/.test(text)) void loadBots();
+        return true;
       } catch (e) {
         if (
           e instanceof Error &&
@@ -194,6 +219,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
         ) {
           pushLocal('error', e.message);
         }
+        return false;
       }
     },
     [activeBotId, loadBots]
@@ -217,6 +243,7 @@ export function useHubActions(opts: UseHubActionsOpts) {
     openPanel,
     handleResolveTakeover,
     handleReplyApproval,
+    handleUpdateBotRuntime,
     handleChangePermissionMode,
     handleReplyQuestion,
     handleSendMessage,

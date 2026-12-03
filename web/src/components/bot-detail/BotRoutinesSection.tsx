@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import type { ConfirmOptions, ResolvedLang, RoutineItem } from '../../types';
 import { api } from '../../lib/api';
+import { normalizePermissionMode } from '../../lib/composerModel';
 import { translate } from '../../lib/i18n';
 import { formatStamp } from '../../lib/theme';
 
@@ -404,7 +405,12 @@ export const BotRoutinesSection: React.FC<BotRoutinesSectionProps> = ({
           const meta = [
             trig,
             delivLbl,
-            rt.permissionMode ? t(`permMode_${rt.permissionMode}`) : '',
+            rt.permissionMode
+              ? (() => {
+                  const mode = normalizePermissionMode(rt.permissionMode);
+                  return mode ? t(`permMode_${mode}`) : rt.permissionMode;
+                })()
+              : '',
             rt.webhookUrl ? t('rtWebhookPushTag') : '',
             rt.model,
             nextTxt,

@@ -3,6 +3,7 @@ package harness
 import (
 	"bot-hub/internal/config"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,8 @@ type CodexHarness struct {
 	pool               procPool[*codexAppProc]
 	probeMu            sync.Mutex
 	appServerSupported map[string]bool
+	probeTimeout       time.Duration // 0 = 3s default
+	initTimeout        time.Duration // 0 = 15s default
 }
 
 func NewCodexHarness() *CodexHarness {
@@ -29,17 +32,18 @@ func NewCodexHarness() *CodexHarness {
 	}
 }
 
+func (h *CodexHarness) resolveBinary() (string, bool) {
+	return resolveBinaryFor("CODEX_BIN", "codex", h.binary)
+}
+
 func (h *CodexHarness) effectiveBinary() string {
-	bin := strings.TrimSpace(h.binary)
-	if bin == "" {
-		bin = envOr("CODEX_BIN", "codex")
+	if bin, ok := h.resolveBinary(); ok {
+		return bin
 	}
-	if bin == "codex" {
-		if resolved, ok := findBinary("codex"); ok {
-			return resolved
-		}
+	if strings.TrimSpace(h.binary) != "" {
+		return h.binary
 	}
-	return bin
+	return envOr("CODEX_BIN", "codex")
 }
 
 func (h *CodexHarness) Kind() string { return "codex" }
@@ -50,7 +54,6 @@ func (h *CodexHarness) PermissionCapabilities() PermissionCapabilities {
 	return PermissionCapabilities{
 		Modes: []string{
 			config.PermissionModeAuto,
-			config.PermissionModeEdit,
 			config.PermissionModeAsk,
 			config.PermissionModePlan,
 		},
@@ -61,6 +64,15 @@ func (h *CodexHarness) PermissionCapabilities() PermissionCapabilities {
 
 func (h *CodexHarness) Models(context.Context) ([]string, error) {
 	return []string{"gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "o3"}, nil
+}
+
+func (h *CodexHarness) ModelDisplayNames(context.Context) map[string]string {
+	return map[string]string{
+		"gpt-5.4":       "GPT-5.4",
+		"gpt-5.3-codex": "GPT-5.3 Codex",
+		"gpt-5.2-codex": "GPT-5.2 Codex",
+		"o3":            "o3",
+	}
 }
 
 func (h *CodexHarness) Close() {
@@ -115,24 +127,60 @@ func (h *CodexHarness) ListAgents(_ context.Context, bot config.BotConfig) ([]Ag
 	return mergeAgents(local), nil
 }
 
-func (h *CodexHarness) supportsAppServer(bin string) bool {
+func (h *CodexHarness) effectiveProbeTimeout() time.Duration {
+	if h.probeTimeout > 0 {
+		return h.probeTimeout
+	}
+	return 3 * time.Second
+}
+
+func (h *CodexHarness) effectiveInitTimeout() time.Duration {
+	if h.initTimeout > 0 {
+		return h.initTimeout
+	}
+	return 15 * time.Second
+}
+
+func (h *CodexHarness) supportsAppServer(ctx context.Context, bin string) (bool, error) {
 	h.probeMu.Lock()
 	if h.appServerSupported != nil {
 		if ok, cached := h.appServerSupported[bin]; cached {
 			h.probeMu.Unlock()
-			return ok
+			return ok, nil
 		}
 	}
 	h.probeMu.Unlock()
 
-	pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(pctx, bin, "app-server", "--help").CombinedOutput()
-	text := string(out)
-	supported := err == nil && (strings.Contains(text, "--stdio") || strings.Contains(text, "Usage: codex app-server"))
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
+	pctx, cancel := context.WithTimeout(ctx, h.effectiveProbeTimeout())
+	defer cancel()
+	probeCmd := exec.CommandContext(pctx, bin, "app-server", "--help")
+	probeCmd.Env = augmentedEnv(nil)
+	out, err := probeCmd.CombinedOutput()
+	if ctx.Err() != nil {
+		// Caller cancelled/timed out: never cache false or fall back to codex exec.
+		return false, ctx.Err()
+	}
+	if pctx.Err() != nil {
+		// Transient probe timeout: do not poison cache or downgrade to non-interactive exec.
+		return true, nil
+	}
+	text := string(out)
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			h.setAppServerSupported(bin, false)
+			return false, nil
+		}
+		// Non-exit exec failure (e.g. transient spawn error): do not poison cache.
+		return false, err
+	}
+	supported := strings.Contains(text, "--stdio") || strings.Contains(text, "Usage: codex app-server")
 	h.setAppServerSupported(bin, supported)
-	return supported
+	return supported, nil
 }
 
 func (h *CodexHarness) setAppServerSupported(bin string, supported bool) {
@@ -144,10 +192,14 @@ func (h *CodexHarness) setAppServerSupported(bin string, supported bool) {
 	h.probeMu.Unlock()
 }
 
+func (h *CodexHarness) isAppServerConfirmed(bin string) bool {
+	h.probeMu.Lock()
+	defer h.probeMu.Unlock()
+	return h.appServerSupported[bin]
+}
+
 func codexPolicies(mode string) (approvalPolicy, sandboxMode, sandboxPolicyType string) {
 	switch mode {
-	case config.PermissionModeEdit:
-		return "on-request", "workspace-write", "workspaceWrite"
 	case config.PermissionModeAsk:
 		return "untrusted", "workspace-write", "workspaceWrite"
 	case config.PermissionModePlan:

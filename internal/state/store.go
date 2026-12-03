@@ -3,6 +3,7 @@ package state
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,23 +13,30 @@ import (
 )
 
 type SessionRecord struct {
-	ID               string  `json:"id,omitempty"`
-	BotID            string  `json:"botId,omitempty"`
-	SessionID        string  `json:"sessionId"`
-	RuntimeSessionID string  `json:"runtimeSessionId,omitempty"`
-	Harness          string  `json:"harness,omitempty"`
-	Model            string  `json:"model,omitempty"`
-	Status           string  `json:"status,omitempty"`
-	Title            string  `json:"title,omitempty"`
-	LastError        string  `json:"lastError,omitempty"`
-	HandoffNote      string  `json:"handoffNote,omitempty"`
-	CreatedAt        string  `json:"createdAt"`
-	LastActiveAt     string  `json:"lastActiveAt"`
-	EndedAt          string  `json:"endedAt,omitempty"`
-	TurnCount        int     `json:"turnCount"`
-	TotalCostUSD     float64 `json:"totalCostUsd"`
-	LastInputTokens  int     `json:"lastInputTokens,omitempty"`
-	MagpieSession    string  `json:"magpieSession,omitempty"`
+	ID                   string  `json:"id,omitempty"`
+	BotID                string  `json:"botId,omitempty"`
+	SessionID            string  `json:"sessionId"`
+	RuntimeSessionID     string  `json:"runtimeSessionId,omitempty"`
+	Harness              string  `json:"harness,omitempty"`
+	Provider             string  `json:"provider,omitempty"`
+	Model                string  `json:"model,omitempty"`
+	Status               string  `json:"status,omitempty"`
+	Title                string  `json:"title,omitempty"`
+	LastError            string  `json:"lastError,omitempty"`
+	HandoffNote          string  `json:"handoffNote,omitempty"`
+	CreatedAt            string  `json:"createdAt"`
+	LastActiveAt         string  `json:"lastActiveAt"`
+	EndedAt              string  `json:"endedAt,omitempty"`
+	TurnCount            int     `json:"turnCount"`
+	TotalCostUSD         float64 `json:"totalCostUsd"`
+	LastInputTokens      int     `json:"lastInputTokens,omitempty"`
+	LastCacheReadTokens  int     `json:"lastCacheReadTokens,omitempty"`
+	LastCacheWriteTokens int     `json:"lastCacheWriteTokens,omitempty"`
+	LastContextTokens       int     `json:"lastContextTokens,omitempty"`
+	LastContextWindowTokens int     `json:"lastContextWindowTokens,omitempty"`
+	ContextWindowTokens     int     `json:"contextWindowTokens,omitempty"`
+	LastCacheTouchAt        string  `json:"lastCacheTouchAt,omitempty"`
+	EffectiveTTLSec      int     `json:"effectiveTtlSec,omitempty"`
 }
 
 type SearchSnippet struct {
@@ -40,23 +48,28 @@ type SearchSnippet struct {
 }
 
 type SessionSummary struct {
-	SessionID        string          `json:"sessionId"`
-	RuntimeSessionID string          `json:"runtimeSessionId,omitempty"`
-	BotID            string          `json:"botId"`
-	Harness          string          `json:"harness,omitempty"`
-	Model            string          `json:"model,omitempty"`
-	Status           string          `json:"status"`
-	Title            string          `json:"title,omitempty"`
-	LastError        string          `json:"lastError,omitempty"`
-	HandoffNote      string          `json:"handoffNote,omitempty"`
-	TurnCount        int             `json:"turnCount"`
-	TotalCostUSD     float64         `json:"totalCostUsd"`
-	LastInputTokens  int             `json:"lastInputTokens,omitempty"`
-	CreatedAt        string          `json:"createdAt"`
-	LastActiveAt     string          `json:"lastActiveAt"`
-	EndedAt          string          `json:"endedAt,omitempty"`
-	MagpieSession    string          `json:"magpieSession,omitempty"`
-	Snippets         []SearchSnippet `json:"snippets,omitempty"`
+	SessionID            string          `json:"sessionId"`
+	RuntimeSessionID     string          `json:"runtimeSessionId,omitempty"`
+	BotID                string          `json:"botId"`
+	Harness              string          `json:"harness,omitempty"`
+	Provider             string          `json:"provider,omitempty"`
+	Model                string          `json:"model,omitempty"`
+	Status               string          `json:"status"`
+	Title                string          `json:"title,omitempty"`
+	LastError            string          `json:"lastError,omitempty"`
+	HandoffNote          string          `json:"handoffNote,omitempty"`
+	TurnCount            int             `json:"turnCount"`
+	TotalCostUSD         float64         `json:"totalCostUsd"`
+	LastInputTokens      int             `json:"lastInputTokens,omitempty"`
+	LastCacheReadTokens  int             `json:"lastCacheReadTokens,omitempty"`
+	LastCacheWriteTokens int             `json:"lastCacheWriteTokens,omitempty"`
+	LastContextTokens       int             `json:"lastContextTokens,omitempty"`
+	LastContextWindowTokens int             `json:"lastContextWindowTokens,omitempty"`
+	LastCacheTouchAt        string          `json:"lastCacheTouchAt,omitempty"`
+	CreatedAt            string          `json:"createdAt"`
+	LastActiveAt         string          `json:"lastActiveAt"`
+	EndedAt              string          `json:"endedAt,omitempty"`
+	Snippets             []SearchSnippet `json:"snippets,omitempty"`
 }
 
 type SessionListOptions struct {
@@ -90,10 +103,17 @@ type RecallResult struct {
 type TurnRecordUpdate struct {
 	RuntimeSessionID string
 	Harness          string
+	Provider         string
 	Model            string
 	PromptTitle      string
 	CostUSD          float64
 	InputTokens      int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	ContextTokens       int
+	ContextWindowTokens int
+	ContextUnknown      bool
+	TouchAt          string
 	IncrementTurn    bool
 }
 
@@ -120,6 +140,7 @@ type RoutineRun struct {
 
 type Store struct {
 	db                 *sql.DB
+	readDB             *sql.DB
 	dbPath             string
 	legacySessionsPath string
 	legacyMessagesDir  string
@@ -127,6 +148,9 @@ type Store struct {
 
 	closeMu sync.Mutex
 	closed  bool
+
+	hostIDMu sync.Mutex
+	hostID   string
 }
 
 // NewStore opens the SQLite state store (hub.db next to filePath when a legacy
@@ -158,7 +182,33 @@ func NewStore(filePath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate legacy state: %w", err)
 	}
+	if dbPath != ":memory:" {
+		readDB, err := openSQLiteReadOnly(dbPath)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		s.readDB = readDB
+	}
 	return s, nil
+}
+
+// reader returns the dedicated read-only WAL connection pool for file-backed
+// databases, falling back to the single writer connection for :memory: stores.
+func (s *Store) reader() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
+// ReadDB exposes the read-only SQLite connection pool (or writer handle for :memory:)
+// for derived read-heavy packages such as internal/memory.
+func (s *Store) ReadDB() *sql.DB {
+	return s.reader()
 }
 
 // DBPath returns the path to the underlying SQLite database file.
@@ -166,7 +216,7 @@ func (s *Store) DBPath() string {
 	return s.dbPath
 }
 
-// Close closes the underlying SQLite database handle.
+// Close closes the underlying SQLite database handles.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -177,10 +227,14 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
-	if s.db != nil {
-		return s.db.Close()
+	var readErr, writeErr error
+	if s.readDB != nil {
+		readErr = s.readDB.Close()
 	}
-	return nil
+	if s.db != nil {
+		writeErr = s.db.Close()
+	}
+	return errors.Join(readErr, writeErr)
 }
 
 // Keep unused os/json imports clean if not referenced directly in store.go.

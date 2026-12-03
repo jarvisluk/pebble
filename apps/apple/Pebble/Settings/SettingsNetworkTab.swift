@@ -101,6 +101,7 @@ struct SettingsNetworkTab: View {
     }
 
     var body: some View {
+        DevicesMatrixCard(saved: $saved, error: $error)
         connectionOrManagedSection
         tailcatPairingSection
         hostTailscaleSection
@@ -218,6 +219,10 @@ struct SettingsNetworkTab: View {
             .frame(width: 164, height: 164)
             .padding(10)
             .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(p.s2, lineWidth: 1)
+            )
             Spacer()
         }
         .padding(.vertical, 4)
@@ -504,7 +509,7 @@ struct SettingsNetworkTab: View {
 
             if state == "needs_login", let auth = hub.hostTailscale?.authUrl, !auth.isEmpty {
                 HStack(spacing: 8) {
-                    if let url = URL(string: auth) {
+                    if let url = validatedExternalWebURL(auth) {
                         Button(hub.t("tsOpenLogin")) { openExternalURL(url) }
                             .buttonStyle(HubPrimaryButtonStyle())
                     }
@@ -553,19 +558,40 @@ struct SettingsNetworkTab: View {
             }
 
             DisclosureGroup(hub.t("tsAdvanced"), isExpanded: $tsAdvOpen) {
-                HubFormField(label: hub.t("tsHostname")) {
-                    TextField("", text: $tsHostnameIn, prompt: Text(hub.t("tsHostnamePh")))
-                        .monoInput()
+                VStack(alignment: .leading, spacing: 10) {
+                    HubFormField(label: hub.t("tsHostname")) {
+                        TextField("", text: $tsHostnameIn, prompt: Text(hub.t("tsHostnamePh")))
+                            .monoInput()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                Color.primary.opacity(p.dark ? 0.07 : 0.045),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                    }
+                    HubFormField(label: "Auth Key") {
+                        SecureField("", text: $tsAuthKeyIn, prompt: Text(hub.t("tsAuthKeyPh")))
+                            .monoInput()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                Color.primary.opacity(p.dark ? 0.07 : 0.045),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .disabled(!authEnv.isEmpty)
+                    }
+                    HubFormField(label: "Control URL") {
+                        TextField("", text: $tsControlUrlIn, prompt: Text(hub.t("tsControlUrlPh")))
+                            .monoInput()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                Color.primary.opacity(p.dark ? 0.07 : 0.045),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                    }
                 }
-                HubFormField(label: "Auth Key") {
-                    SecureField("", text: $tsAuthKeyIn, prompt: Text(hub.t("tsAuthKeyPh")))
-                        .monoInput()
-                        .disabled(!authEnv.isEmpty)
-                }
-                HubFormField(label: "Control URL") {
-                    TextField("", text: $tsControlUrlIn, prompt: Text(hub.t("tsControlUrlPh")))
-                        .monoInput()
-                }
+                .padding(.top, 8)
             }
         } header: {
             Text(hub.t("tsHostStatus"))
@@ -608,9 +634,7 @@ struct SettingsNetworkTab: View {
                         Text("\(node.os ?? "")/\(node.arch ?? "")\((node.hostname ?? "").isEmpty ? "" : " · \(node.hostname!)")")
                             .font(.system(size: AppFont.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
-                        if let maxMode = node.maxPermissionMode, !maxMode.isEmpty {
-                            let modeKey = "permMode_\(maxMode)"
-                            let modeLabel = hub.t(modeKey) == modeKey ? maxMode : hub.t(modeKey)
+                        if let modeLabel = hub.permissionModeLabel(node.maxPermissionMode) {
                             Text(hub.t("nodeMaxPermMode", ["mode": modeLabel]))
                                 .font(.system(size: AppFont.caption))
                                 .foregroundStyle(.secondary)

@@ -14,11 +14,18 @@ import (
 	"time"
 )
 
-func (s *HTTPServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *HTTPServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	sts, err := s.hub.Status("")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
+	}
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
+		for i := range sts {
+			if s.hub.IsPrivateFor(sts[i].ID, p.BotID) {
+				sts[i].LatestStage = nil
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bots":   sts,
@@ -50,6 +57,10 @@ func (s *HTTPServer) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleBotDetail(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot details are private"})
+		return
+	}
 	detail, err := s.hub.GetBotDetail(botID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
@@ -60,6 +71,10 @@ func (s *HTTPServer) handleBotDetail(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleBotMessages(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot messages are private"})
+		return
+	}
 	limit := 200
 	if q := r.URL.Query().Get("limit"); q != "" {
 		if n, err := strconv.Atoi(q); err == nil && n > 0 {
@@ -77,6 +92,10 @@ func (s *HTTPServer) handleBotMessages(w http.ResponseWriter, r *http.Request) {
 func (s *HTTPServer) handleBotCollabMessages(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
 	peerID := r.PathValue("peerId")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && (s.hub.IsPrivateFor(botID, p.BotID) || s.hub.IsPrivateFor(peerID, p.BotID)) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot collaboration messages are private"})
+		return
+	}
 	limit := 200
 	if q := r.URL.Query().Get("limit"); q != "" {
 		if n, err := strconv.Atoi(q); err == nil && n > 0 {
@@ -99,6 +118,10 @@ type outboundMessageReq struct {
 
 func (s *HTTPServer) handleOutboundMessage(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && p.BotID != "" && p.BotID != botID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "scoped bot token cannot send outbound messages as another bot"})
+		return
+	}
 	var req outboundMessageReq
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
@@ -107,7 +130,9 @@ func (s *HTTPServer) handleOutboundMessage(w http.ResponseWriter, r *http.Reques
 	msg, err := s.hub.SendOutboundMessage(botID, req.Text, req.Images, req.Files...)
 	if err != nil {
 		status := http.StatusBadRequest
-		if strings.Contains(err.Error(), "not found") {
+		if errors.Is(err, hub.ErrWorkspacePathBlocked) {
+			status = http.StatusForbidden
+		} else if strings.Contains(err.Error(), "not found") {
 			status = http.StatusNotFound
 		}
 		writeJSON(w, status, map[string]any{"error": err.Error()})
@@ -117,12 +142,51 @@ func (s *HTTPServer) handleOutboundMessage(w http.ResponseWriter, r *http.Reques
 }
 
 type messageReq struct {
-	Message   string   `json:"message"`
-	FromBotID string   `json:"fromBotId,omitempty"`
-	Hop       int      `json:"hop,omitempty"`
-	Source    string   `json:"source,omitempty"`
-	MediaIDs  []string `json:"mediaIds,omitempty"`
-	Async     bool     `json:"async,omitempty"`
+	Message    string   `json:"message"`
+	FromBotID  string   `json:"fromBotId,omitempty"`
+	FromTaskID string   `json:"fromTaskId,omitempty"`
+	Hop        int      `json:"hop,omitempty"`
+	Source     string   `json:"source,omitempty"`
+	MediaIDs   []string `json:"mediaIds,omitempty"`
+	Async      bool     `json:"async,omitempty"`
+}
+
+// runDetached runs fn with workCtx (decoupled from the HTTP request context)
+// so a client timeout or disconnect does not abort long-running hub work, while
+// letting the HTTP handler return promptly if reqCtx closes first.
+func runDetached[T any](h *hub.Hub, reqCtx, workCtx context.Context, fn func(context.Context) (T, error)) (res T, err error, disconnected bool) {
+	type result struct {
+		val T
+		err error
+	}
+	done := make(chan result, 1)
+	run := func() {
+		v, e := fn(workCtx)
+		done <- result{val: v, err: e}
+	}
+	if h != nil {
+		if !h.GoBackground(run) {
+			var zero T
+			return zero, hub.ErrHubClosed, false
+		}
+	} else {
+		go run()
+	}
+	select {
+	case out := <-done:
+		return out.val, out.err, false
+	case <-reqCtx.Done():
+		var zero T
+		return zero, nil, true
+	}
+}
+
+func runDetachedWithTimeout[T any](h *hub.Hub, reqCtx, baseCtx context.Context, timeout time.Duration, fn func(context.Context) (T, error)) (T, error, bool) {
+	return runDetached(h, reqCtx, baseCtx, func(ctx context.Context) (T, error) {
+		tctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return fn(tctx)
+	})
 }
 
 func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
@@ -137,18 +201,43 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	callerTaskID := strings.TrimSpace(req.FromTaskID)
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && p.BotID != "" {
+		req.FromBotID = p.BotID
+		if p.TaskID != "" {
+			callerTaskID = p.TaskID
+		}
+	}
+
 	if req.FromBotID != "" {
+		workCtx := s.hub.TurnContext()
+		if callerTaskID != "" {
+			workCtx = hub.WithCallerTaskID(workCtx, callerTaskID)
+		}
 		if req.Async {
-			task, err := s.hub.MessageBotAsync(r.Context(), req.FromBotID, botID, req.Message, req.Hop)
+			task, err := s.hub.MessageBotAsync(workCtx, req.FromBotID, botID, req.Message, req.Hop)
 			if err != nil {
+				if errors.Is(err, hub.ErrHubDraining) {
+					writeHubErr(w, err)
+					return
+				}
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
 			}
 			writeJSON(w, http.StatusAccepted, map[string]any{"async": true, "task": task})
 			return
 		}
-		res, err := s.hub.MessageBot(r.Context(), req.FromBotID, botID, req.Message, req.Hop)
+		res, err, disconnected := runDetached(s.hub, r.Context(), workCtx, func(ctx context.Context) (*harness.TurnResult, error) {
+			return s.hub.MessageBot(ctx, req.FromBotID, botID, req.Message, req.Hop)
+		})
+		if disconnected {
+			return
+		}
 		if err != nil {
+			if errors.Is(err, hub.ErrHubDraining) {
+				writeHubErr(w, err)
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
@@ -160,12 +249,57 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 	if src == "" {
 		src = "web"
 	}
-	res, err := s.hub.HandleInput(r.Context(), botID, req.Message, hub.SendOptions{
+	opts := hub.SendOptions{
 		Source:   src,
 		MediaIDs: req.MediaIDs,
+	}
+	if req.Async {
+		res, msgID, accepted, err := s.hub.HandleInputAsync(botID, req.Message, opts)
+		if err != nil {
+			if errors.Is(err, hub.ErrHubDraining) {
+				writeHubErr(w, err)
+				return
+			}
+			status := http.StatusBadRequest
+			if errors.Is(err, hub.ErrBotNotFound) {
+				status = http.StatusNotFound
+			} else if errors.Is(err, hub.ErrBotQueueFull) {
+				status = http.StatusTooManyRequests
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		if accepted {
+			payload := map[string]any{"async": true, "accepted": true}
+			if msgID != "" {
+				payload["messageId"] = msgID
+			}
+			writeJSON(w, http.StatusAccepted, payload)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+
+	// Detach turn execution from r.Context() so a client timeout, app
+	// backgrounding, or network drop does not kill the running turn and record
+	// a misleading "Stopped" system message. Explicit stops use /interrupt.
+	res, err, disconnected := runDetached(s.hub, r.Context(), s.hub.TurnContext(), func(ctx context.Context) (*harness.TurnResult, error) {
+		return s.hub.HandleInput(ctx, botID, req.Message, opts)
 	})
+	if disconnected {
+		return
+	}
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		if errors.Is(err, hub.ErrHubDraining) {
+			writeHubErr(w, err)
+			return
+		}
+		status := http.StatusBadGateway
+		if errors.Is(err, hub.ErrBotNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -173,6 +307,10 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleBotCommands(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot commands are private"})
+		return
+	}
 	cmds, err := s.hub.ListBotCommands(r.Context(), botID)
 	if err != nil {
 		status := http.StatusInternalServerError
@@ -190,6 +328,10 @@ func (s *HTTPServer) handleBotCommands(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) handleBotMentions(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot workspace mentions are private"})
+		return
+	}
 	q := r.URL.Query().Get("q")
 	limit := 30
 	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
@@ -272,15 +414,21 @@ func (s *HTTPServer) handleInterrupt(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.WebhookSecret != "" {
-		got := r.Header.Get("X-Webhook-Secret")
-		if got == "" {
-			got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		}
-		if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.WebhookSecret)) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid webhook secret"})
-			return
-		}
+	expectedSecret := s.webhookSecret()
+	if expectedSecret == "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "webhook secret must be configured before accepting webhook requests",
+			"code":  "webhook_secret_required",
+		})
+		return
+	}
+	got := r.Header.Get("X-Webhook-Secret")
+	if got == "" {
+		got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	if subtle.ConstantTimeCompare([]byte(got), []byte(expectedSecret)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid webhook secret"})
+		return
 	}
 
 	botID := r.PathValue("id")
@@ -292,9 +440,22 @@ func (s *HTTPServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	pretty, _ := json.MarshalIndent(payload, "", "  ")
 	prompt := fmt.Sprintf("[Webhook Event]\n```json\n%s\n```", string(pretty))
 
-	res, err := s.hub.Send(r.Context(), botID, prompt, hub.SendOptions{Source: "webhook"})
+	res, err, disconnected := runDetached(s.hub, r.Context(), s.hub.TurnContext(), func(ctx context.Context) (*harness.TurnResult, error) {
+		return s.hub.Send(ctx, botID, prompt, hub.SendOptions{Source: "webhook"})
+	})
+	if disconnected {
+		return
+	}
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		if errors.Is(err, hub.ErrHubDraining) {
+			writeHubErr(w, err)
+			return
+		}
+		status := http.StatusBadGateway
+		if errors.Is(err, hub.ErrBotNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

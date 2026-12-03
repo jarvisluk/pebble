@@ -1,6 +1,7 @@
 package ai.pebble.android.ui.desktop
 
 import ai.pebble.android.data.BotTask
+import ai.pebble.android.data.Ripple
 import ai.pebble.android.data.StageKind
 import ai.pebble.android.data.StageOpenEvent
 import ai.pebble.android.data.StageRef
@@ -28,7 +29,9 @@ object StageStateOps {
         StageKind.FILES -> PebbleIcons.Folder
         StageKind.FILE -> PebbleIcons.Description
         StageKind.DESKTOP -> PebbleIcons.DesktopWindows
+        StageKind.DESKTOP_GRID -> PebbleIcons.Devices
         StageKind.TASK -> PebbleIcons.List
+        StageKind.RIPPLE -> PebbleIcons.Hub
         StageKind.BROWSER -> PebbleIcons.Public
         StageKind.ARTIFACT -> PebbleIcons.Code
         StageKind.MCP_APP -> PebbleIcons.Extension
@@ -65,6 +68,14 @@ object StageStateOps {
             closable = true,
         )
     }
+
+    fun desktopGridTab(title: String): StageTab = StageTab(
+        id = "desktop_grid",
+        kind = StageKind.DESKTOP_GRID,
+        rawKind = StageKind.DESKTOP_GRID.raw,
+        title = title,
+        closable = true,
+    )
 
     fun desktopTab(target: String = "local", title: String): StageTab {
         val dest = target.trim().ifEmpty { "local" }
@@ -109,6 +120,30 @@ object StageStateOps {
         )
     }
 
+    fun rippleTab(ripple: Ripple): StageTab = StageTab(
+        id = "ripple:${ripple.id}",
+        kind = StageKind.RIPPLE,
+        rawKind = StageKind.RIPPLE.raw,
+        title = ripple.displayTitle,
+        subtitle = ripple.status,
+        botId = ripple.botId,
+        rippleId = ripple.id,
+        closable = true,
+    )
+
+    fun rippleTab(rippleId: String, title: String?, botId: String?, defaultTitle: String): StageTab {
+        val cleanTitle = title?.trim().orEmpty()
+        return StageTab(
+            id = "ripple:$rippleId",
+            kind = StageKind.RIPPLE,
+            rawKind = StageKind.RIPPLE.raw,
+            title = cleanTitle.ifEmpty { defaultTitle },
+            botId = botId,
+            rippleId = rippleId,
+            closable = true,
+        )
+    }
+
     fun tabFromRef(
         ref: StageRef,
         botId: String? = null,
@@ -143,6 +178,9 @@ object StageStateOps {
                 botId = botId,
                 closable = ref.closable ?: true,
             )
+            StageKind.DESKTOP_GRID -> desktopGridTab(
+                title = rawTitle.ifEmpty { desktopTitle },
+            )
             StageKind.DESKTOP -> {
                 val dest = ref.target?.trim().orEmpty().ifEmpty { "local" }
                 StageTab(
@@ -170,6 +208,22 @@ object StageStateOps {
                     subtitle = rawSub.ifEmpty { null },
                     botId = botId,
                     taskId = tid.ifEmpty { null },
+                    closable = ref.closable ?: true,
+                )
+            }
+            StageKind.RIPPLE -> {
+                val rawId = ref.id?.trim().orEmpty()
+                val rid = ref.rippleId?.trim().orEmpty().ifEmpty {
+                    if (rawId.startsWith("ripple:")) rawId.removePrefix("ripple:") else rawId
+                }
+                StageTab(
+                    id = rawId.ifEmpty { "ripple:$rid" },
+                    kind = StageKind.RIPPLE,
+                    rawKind = ref.kind,
+                    title = rawTitle.ifEmpty { rid.ifEmpty { "Ripple" } },
+                    subtitle = rawSub.ifEmpty { null },
+                    botId = botId,
+                    rippleId = rid.ifEmpty { null },
                     closable = ref.closable ?: true,
                 )
             }
@@ -208,6 +262,7 @@ object StageStateOps {
             resourceUri = ev.resourceUri,
             target = ev.target,
             taskId = ev.taskId,
+            rippleId = ev.rippleId,
             closable = ev.closable,
             createdAt = ev.createdAt,
         )

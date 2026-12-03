@@ -1,0 +1,287 @@
+package pebbleapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"bot-hub/internal/config"
+)
+
+func TestResolveOptionsPrecedence(t *testing.T) {
+	ws := t.TempDir()
+	// Write legacy opencode.json with lower-priority values.
+	ocDoc := `{
+		"mcp": {
+			"servers": {
+				"pebble": {
+					"type": "local",
+					"command": ["/usr/local/bin/pebble", "mcp", "--hub-url", "http://legacy:1111", "--bot-id", "legacy-bot", "--config", "/legacy/bots.json"],
+					"environment": {"PEBBLE_API_TOKEN": "tok-legacy"}
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(ws, "opencode.json"), []byte(ocDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write .pebble/context.json which must take precedence over legacy MCP configs.
+	if err := os.MkdirAll(filepath.Join(ws, config.WorkspaceContextDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctxDoc := `{"version":1,"hubUrl":"http://ctx:2222","botId":"ctx-bot","configPath":"/ctx/bots.json","apiToken":"tok-ctx"}`
+	if err := os.WriteFile(filepath.Join(ws, config.WorkspaceContextDir, config.WorkspaceContextFile), []byte(ctxDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. .pebble/context.json beats legacy opencode.json.
+	t.Setenv("PEBBLE_URL", "")
+	t.Setenv("BOT_HUB_URL", "")
+	t.Setenv("PEBBLE_BOT_ID", "")
+	t.Setenv("BOT_HUB_BOT_ID", "")
+	t.Setenv("PEBBLE_CONFIG", "")
+	t.Setenv("BOT_HUB_CONFIG", "")
+	t.Setenv("PEBBLE_API_TOKEN", "")
+	t.Setenv("BOT_HUB_API_TOKEN", "")
+
+	opts := ResolveOptions(Options{}, ws)
+	if opts.HubURL != "http://ctx:2222" || opts.BotID != "ctx-bot" || opts.ConfigPath != "/ctx/bots.json" || opts.Token != "tok-ctx" {
+		t.Fatalf("expected .pebble/context.json to win over legacy MCP config, got %+v", opts)
+	}
+
+	// 2. PEBBLE_* env beats .pebble/context.json.
+	t.Setenv("PEBBLE_URL", "http://env:3333/")
+	t.Setenv("PEBBLE_BOT_ID", "env-bot")
+	t.Setenv("PEBBLE_API_TOKEN", "tok-env")
+	opts = ResolveOptions(Options{}, ws)
+	if opts.HubURL != "http://env:3333" || opts.BotID != "env-bot" || opts.Token != "tok-env" || opts.ConfigPath != "/ctx/bots.json" {
+		t.Fatalf("expected env to override .pebble/context.json selectively, got %+v", opts)
+	}
+
+	// 3. Explicit flags beat env.
+	opts = ResolveOptions(Options{HubURL: "http://flag:4444/", BotID: "flag-bot", Token: "tok-flag"}, ws)
+	if opts.HubURL != "http://flag:4444" || opts.BotID != "flag-bot" || opts.Token != "tok-flag" {
+		t.Fatalf("expected explicit flags to win over env, got %+v", opts)
+	}
+
+	// 4. Ancestor discovery from subdirectory inside workspace.
+	sub := filepath.Join(ws, "projects", "app")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PEBBLE_URL", "")
+	t.Setenv("PEBBLE_BOT_ID", "")
+	t.Setenv("PEBBLE_API_TOKEN", "")
+	opts = ResolveOptions(Options{}, sub)
+	if opts.HubURL != "http://ctx:2222" || opts.BotID != "ctx-bot" || opts.Token != "tok-ctx" {
+		t.Fatalf("expected ancestor .pebble/context.json discovery from subdir, got %+v", opts)
+	}
+
+	// 5. Fallback to legacy MCP config when .pebble/context.json is absent.
+	legacyOnly := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyOnly, "opencode.json"), []byte(ocDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts = ResolveOptions(Options{}, legacyOnly)
+	if opts.HubURL != "http://legacy:1111" || opts.BotID != "legacy-bot" || opts.Token != "tok-legacy" {
+		t.Fatalf("expected legacy fallback when .pebble/context.json missing, got %+v", opts)
+	}
+}
+
+func TestUnifiedPolicyAllowlistAndCoordinatorApprove(t *testing.T) {
+	t.Parallel()
+	cu := Policy{Role: RoleComputerUse, CoordinatorCanApprove: true, SelfBotID: "assistant"}
+	allowed := map[Capability]bool{}
+	for _, cap := range ComputerUseCapabilities() {
+		allowed[cap] = true
+		if err := cu.Check(cap, string(cap)); err != nil {
+			t.Fatalf("expected computer_use to allow %s, got %v", cap, err)
+		}
+	}
+	if len(allowed) != 3 || !allowed[CapNodeExec] || !allowed[CapNodeFile] || !allowed[CapDesktopTakeover] {
+		t.Fatalf("unexpected ComputerUseCapabilities: %+v", ComputerUseCapabilities())
+	}
+
+	blocked := []Capability{
+		CapBotRead, CapBotMutate, CapBotMessage, CapBotSend,
+		CapSettingsRead, CapSettingsMutate,
+		CapSessionRead, CapSessionMutate,
+		CapCacheRead, CapCacheMutate,
+		CapRoutineRead, CapRoutineMutate,
+		CapTaskRead, CapTaskMutate, CapTaskApprove,
+		CapMemoryRead, CapMemoryMutate,
+		CapNodeList,
+		CapDesktopRead, CapDesktopTask, CapDesktopAdmin,
+		CapStageOpen, CapUpdate,
+	}
+	for _, cap := range blocked {
+		if err := cu.Check(cap, string(cap)); err == nil {
+			t.Fatalf("expected computer_use to block %s", cap)
+		}
+	}
+
+	// Coordinator approval guard for bot vs admin.
+	botNoApprove := Policy{SelfBotID: "assistant", CoordinatorCanApprove: false}
+	if err := botNoApprove.Check(CapTaskApprove, "task_approve"); err == nil {
+		t.Fatalf("expected bot without PEBBLE_COORDINATOR_CAN_APPROVE=1 to be blocked from CapTaskApprove")
+	}
+	botCanApprove := Policy{SelfBotID: "assistant", CoordinatorCanApprove: true}
+	if err := botCanApprove.Check(CapTaskApprove, "task_approve"); err != nil {
+		t.Fatalf("expected bot with CoordinatorCanApprove=true to be allowed: %v", err)
+	}
+	adminCLI := Policy{SelfBotID: "", CoordinatorCanApprove: false}
+	if err := adminCLI.Check(CapTaskApprove, "task approve"); err != nil {
+		t.Fatalf("expected admin CLI (empty SelfBotID) to be allowed CapTaskApprove: %v", err)
+	}
+}
+
+func TestTypedClientRequestsAndDefenseInDepth(t *testing.T) {
+	t.Parallel()
+	var (
+		gotMsgBody      map[string]any
+		gotStageBody    map[string]any
+		gotTakeoverBody map[string]any
+		gotHistURL      string
+		gotFocusURL     string
+		authRetries     atomic.Int32
+	)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config", "bots.json")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{"http":{"apiToken":"tok-fresh"},"bots":[{"id":"assistant"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-fresh" {
+			authRetries.Add(1)
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/worker/message":
+			gotMsgBody = map[string]any{}
+			_ = json.NewDecoder(r.Body).Decode(&gotMsgBody)
+			_, _ = w.Write([]byte(`{"async":true,"task":{"id":"tsk_async"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/assistant/stage":
+			gotStageBody = map[string]any{}
+			_ = json.NewDecoder(r.Body).Decode(&gotStageBody)
+			_, _ = w.Write([]byte(`{"ok":true,"kind":"file"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/desktop/takeover/request":
+			gotTakeoverBody = map[string]any{}
+			_ = json.NewDecoder(r.Body).Decode(&gotTakeoverBody)
+			_, _ = w.Write([]byte(`{"ok":true,"note":"done"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/bots/assistant/history":
+			gotHistURL = r.URL.String()
+			_, _ = w.Write([]byte(`{"hits":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/desktop/viewer":
+			gotFocusURL = r.URL.String()
+			_, _ = w.Write([]byte(`{"target":"local"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/approvals/apr_1/reply":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	hop := 2
+	canApprove := false
+	client := NewClient(Options{
+		HubURL:                api.URL,
+		BotID:                 "assistant",
+		ConfigPath:            cfgPath,
+		Token:                 "tok-stale",
+		Hop:                   &hop,
+		TaskID:                "tsk_parent",
+		DeviceID:              "mac-mini",
+		CoordinatorCanApprove: &canApprove,
+	})
+
+	if _, err := client.MessageBot(context.Background(), BotMessageRequest{
+		BotID:   "worker",
+		Message: "run tests",
+		Async:   true,
+	}); err != nil {
+		t.Fatalf("MessageBot failed: %v", err)
+	}
+	if authRetries.Load() != 1 {
+		t.Fatalf("expected 1 401 retry before caching fresh token, got %d", authRetries.Load())
+	}
+	if gotMsgBody["async"] != true || gotMsgBody["fromBotId"] != "assistant" || gotMsgBody["hop"] != float64(2) {
+		t.Fatalf("unexpected MessageBot payload: %#v", gotMsgBody)
+	}
+
+	if _, err := client.OpenStage(context.Background(), StageOpenRequest{
+		Kind:     "file",
+		Path:     "README.md",
+		Title:    "Readme",
+		AutoOpen: true,
+	}); err != nil {
+		t.Fatalf("OpenStage failed: %v", err)
+	}
+	if gotStageBody["kind"] != "file" || gotStageBody["path"] != "README.md" || gotStageBody["autoOpen"] != true {
+		t.Fatalf("unexpected OpenStage payload: %#v", gotStageBody)
+	}
+
+	if _, err := client.DesktopTakeover(context.Background(), DesktopTakeoverRequest{
+		Reason:     "scan QR",
+		NodeID:     "local",
+		TimeoutSec: 120,
+	}); err != nil {
+		t.Fatalf("DesktopTakeover failed: %v", err)
+	}
+	if gotTakeoverBody["taskId"] != "tsk_parent" || gotTakeoverBody["deviceId"] != "mac-mini" ||
+		gotTakeoverBody["botId"] != "assistant" || gotTakeoverBody["timeoutSec"] != float64(120) {
+		t.Fatalf("unexpected DesktopTakeover payload: %#v", gotTakeoverBody)
+	}
+
+	if _, err := client.SearchHistory(context.Background(), HistorySearchRequest{Query: "deploy", Limit: 5}); err != nil {
+		t.Fatalf("SearchHistory failed: %v", err)
+	}
+	if !strings.Contains(gotHistURL, "query=deploy") || !strings.Contains(gotHistURL, "callerBotId=assistant") {
+		t.Fatalf("unexpected SearchHistory URL: %q", gotHistURL)
+	}
+
+	if _, err := client.DesktopFocus(context.Background()); err != nil {
+		t.Fatalf("DesktopFocus failed: %v", err)
+	}
+	if gotFocusURL != "/api/desktop/viewer?botId=assistant" {
+		t.Fatalf("unexpected DesktopFocus URL: %q", gotFocusURL)
+	}
+
+	// Defense-in-depth: ApproveTask rejected when CoordinatorCanApprove=false for a bot.
+	if _, err := client.ApproveTask(context.Background(), TaskApproveRequest{ApprovalID: "apr_1", Decision: "allow_once"}); err == nil {
+		t.Fatalf("expected ApproveTask to be rejected without CoordinatorCanApprove")
+	}
+
+	// Defense-in-depth: computer_use client rejects non-allowlisted methods before HTTP call.
+	cuClient := NewClient(Options{
+		HubURL: api.URL,
+		BotID:  "assistant",
+		Token:  "tok-fresh",
+		Role:   RoleComputerUse,
+	})
+	if _, err := cuClient.OpenStage(context.Background(), StageOpenRequest{Kind: "files"}); err == nil {
+		t.Fatalf("expected computer_use to reject OpenStage")
+	}
+	if _, err := cuClient.MessageBot(context.Background(), BotMessageRequest{BotID: "worker", Message: "hi"}); err == nil {
+		t.Fatalf("expected computer_use to reject MessageBot")
+	}
+	if _, err := cuClient.DesktopFocus(context.Background()); err == nil {
+		t.Fatalf("expected computer_use to reject DesktopFocus")
+	}
+	if _, err := cuClient.DesktopTakeover(context.Background(), DesktopTakeoverRequest{Reason: "2fa"}); err != nil {
+		t.Fatalf("expected computer_use to allow DesktopTakeover, got %v", err)
+	}
+}

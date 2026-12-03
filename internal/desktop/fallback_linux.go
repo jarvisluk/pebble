@@ -61,11 +61,11 @@ func captureLinuxFallbackFrame(ctx context.Context, extraEnv []string, windowID 
 	pngPath := filepath.Join(tmpDir, "frame.png")
 	args := []string{"screenshot"}
 	if wid := strings.TrimSpace(windowID); wid != "" {
-		args = append(args, "--window-id", wid)
+		args = append(args, "--window-id="+wid)
 	} else {
 		args = append(args, "--screen", "0")
 	}
-	args = append(args, pngPath)
+	args = append(args, "--", pngPath)
 
 	if _, err := runAgentDesktop(ctx, extraEnv, args...); err != nil {
 		return nil, fmt.Errorf("agent-desktop screenshot failed: %w", err)
@@ -153,9 +153,9 @@ func focusLinuxFallbackWindow(ctx context.Context, extraEnv []string, app, windo
 	}
 	args := []string{"focus-window"}
 	if wid != "" {
-		args = append(args, "--window-id", wid)
+		args = append(args, "--window-id="+wid)
 	} else {
-		args = append(args, "--app", app)
+		args = append(args, "--app="+app)
 	}
 	_, err := runAgentDesktop(ctx, extraEnv, args...)
 	return err
@@ -178,25 +178,33 @@ func injectLinuxFallbackInput(ctx context.Context, extraEnv []string, ev Unified
 		return err
 	case "click", "down":
 		btn := strings.ToLower(strings.TrimSpace(ev.Button))
-		if btn == "" {
+		switch btn {
+		case "", "left":
 			btn = "left"
+		case "right", "middle":
+		default:
+			return fmt.Errorf("unsupported mouse button %q", ev.Button)
 		}
-		_, err := runAgentDesktop(ctx, extraEnv, "--headed", "mouse-click", xyArg, "--button", btn, "--count", "1")
+		_, err := runAgentDesktop(ctx, extraEnv, "--headed", "mouse-click", xyArg, "--button="+btn, "--count", "1")
 		return err
 	case "double_click":
-		_, err := runAgentDesktop(ctx, extraEnv, "--headed", "mouse-click", xyArg, "--button", "left", "--count", "2")
+		_, err := runAgentDesktop(ctx, extraEnv, "--headed", "mouse-click", xyArg, "--button=left", "--count", "2")
 		return err
 	case "right_click":
-		_, err := runAgentDesktop(ctx, extraEnv, "--headed", "mouse-click", xyArg, "--button", "right", "--count", "1")
+		_, err := runAgentDesktop(ctx, extraEnv, "--headed", "mouse-click", xyArg, "--button=right", "--count", "1")
 		return err
 	case "up":
 		return nil
 	case "wheel", "scroll":
+		dx := ev.DX
+		if dx == 0 && ev.DeltaX != 0 {
+			dx = -ev.DeltaX * 24
+		}
 		dy := ev.DY
 		if dy == 0 {
 			dy = ev.DeltaY
 		}
-		dxLines := int(math.Round(ev.DX / 40))
+		dxLines := int(math.Round(dx / 40))
 		dyLines := int(math.Round(-dy / 40))
 		if dxLines == 0 && dyLines == 0 {
 			if dy > 0 {
@@ -218,17 +226,17 @@ func injectLinuxFallbackInput(ctx context.Context, extraEnv []string, ev Unified
 		if txt == "" {
 			return nil
 		}
-		if _, err := runAgentDesktop(ctx, extraEnv, "clipboard-set", txt); err != nil {
+		if _, err := runAgentDesktop(ctx, extraEnv, "clipboard-set", "--", txt); err != nil {
 			return err
 		}
-		_, err := runAgentDesktop(ctx, extraEnv, "--headed", "press", "ctrl+v")
+		_, err := runAgentDesktop(ctx, extraEnv, "--headed", "press", "--", "ctrl+v")
 		return err
 	case "key", "keydown":
 		combo := buildLinuxKeyCombo(ev)
 		if combo == "" {
 			return nil
 		}
-		_, err := runAgentDesktop(ctx, extraEnv, "--headed", "press", combo)
+		_, err := runAgentDesktop(ctx, extraEnv, "--headed", "press", "--", combo)
 		return err
 	case "keyup":
 		return nil

@@ -74,16 +74,18 @@ if [ "$MODE" = "archive" ]; then
   exit 0
 fi
 
-TMP_PLIST=""
+TMP_DIR=""
 cleanup() {
-  if [ -n "$TMP_PLIST" ] && [ -f "$TMP_PLIST" ]; then
-    rm -f "$TMP_PLIST"
+  if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
   fi
 }
 trap cleanup EXIT
 
 if [ -z "$EXPORT_OPTIONS" ]; then
-  TMP_PLIST="$(mktemp /tmp/pebble-ios-export.XXXXXX.plist)"
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pebble-ios-export.XXXXXX")"
+  chmod 700 "$TMP_DIR"
+  TMP_PLIST="$TMP_DIR/ExportOptions.plist"
   DEST_VAL="export"
   if [ "$MODE" = "upload" ]; then
     DEST_VAL="upload"

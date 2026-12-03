@@ -192,3 +192,149 @@ func TestDetectHarnessAuth(t *testing.T) {
 		t.Fatalf("grok auth with auth.json = %q, want ready", st)
 	}
 }
+
+func TestDetectHarnessAuthClaudeLoggedInFalse(t *testing.T) {
+	origLookPath := lookPathFunc
+	origAuthCheck := runAuthCheckFunc
+	t.Cleanup(func() {
+		lookPathFunc = origLookPath
+		runAuthCheckFunc = origAuthCheck
+	})
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	lookPathFunc = func(bin string) (string, error) {
+		return "/usr/local/bin/" + bin, nil
+	}
+
+	cases := []struct {
+		name string
+		out  string
+		want string
+	}{
+		{name: "pretty JSON false", out: `{"loggedIn": false}`, want: "needs_login"},
+		{name: "compact JSON false", out: `{"loggedIn":false}`, want: "needs_login"},
+		{name: "extra whitespace JSON false", out: `{ "loggedIn" : false, "authMethod": "none" }`, want: "needs_login"},
+		{name: "prefixed text false", out: `Status: {"loggedIn": false}`, want: "needs_login"},
+		{name: "plain text not logged in", out: "Not logged in", want: "needs_login"},
+		{name: "JSON true", out: `{"loggedIn": true}`, want: "ready"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runAuthCheckFunc = func(context.Context, string, ...string) (int, string, error) {
+				return 0, tc.out, nil
+			}
+			got, _ := DetectHarnessAuth(context.Background(), "claude")
+			if got != tc.want {
+				t.Fatalf("DetectHarnessAuth(claude) for %q = %q, want %q", tc.out, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectHarnessAuthCachedTimeoutDoesNotCacheNeedsLogin(t *testing.T) {
+	origLookPath := lookPathFunc
+	origAuthCheck := runAuthCheckFunc
+	t.Cleanup(func() {
+		lookPathFunc = origLookPath
+		runAuthCheckFunc = origAuthCheck
+		InvalidateAuthCache()
+	})
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("CODEX_HOME", "")
+	InvalidateAuthCache()
+
+	lookPathFunc = func(bin string) (string, error) {
+		return "/usr/local/bin/" + bin, nil
+	}
+
+	calls := 0
+	runAuthCheckFunc = func(context.Context, string, ...string) (int, string, error) {
+		calls++
+		if calls == 1 {
+			return -1, "", context.DeadlineExceeded
+		}
+		if calls == 2 {
+			return -1, "", context.Canceled
+		}
+		return 0, `{"loggedIn":true}`, nil
+	}
+
+	// 1. Transient timeout returns "unknown" (never "needs_login") and must not be cached.
+	st, _ := DetectHarnessAuthCached(context.Background(), "claude")
+	if st != "unknown" {
+		t.Fatalf("first DetectHarnessAuthCached on timeout = %q, want unknown", st)
+	}
+
+	// 2. Transient cancel also returns "unknown" and must not be cached.
+	st, _ = DetectHarnessAuthCached(context.Background(), "claude")
+	if st != "unknown" {
+		t.Fatalf("second DetectHarnessAuthCached on cancel = %q, want unknown", st)
+	}
+
+	// 3. Subsequent call immediately probes again and observes "ready" (and caches it).
+	st, _ = DetectHarnessAuthCached(context.Background(), "claude")
+	if st != "ready" {
+		t.Fatalf("third DetectHarnessAuthCached after recovery = %q, want ready", st)
+	}
+	if calls != 3 {
+		t.Fatalf("expected 3 probes (timeout & cancel uncached), got %d", calls)
+	}
+	// 4. Ready result IS cached (no extra probe).
+	st, _ = DetectHarnessAuthCached(context.Background(), "claude")
+	if st != "ready" || calls != 3 {
+		t.Fatalf("expected cached ready without extra probe, got st=%q calls=%d", st, calls)
+	}
+}
+
+func TestDetectHarnessHonorsBinAndConfigDirEnvOverrides(t *testing.T) {
+	origLookPath := lookPathFunc
+	origAuthCheck := runAuthCheckFunc
+	t.Cleanup(func() {
+		lookPathFunc = origLookPath
+		runAuthCheckFunc = origAuthCheck
+	})
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	customBin := filepath.Join(fakeHome, "custom-claude")
+	if err := os.WriteFile(customBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_BIN", customBin)
+	lookPathFunc = func(string) (string, error) {
+		return "", errors.New("not found")
+	}
+	if ok, p := DetectHarness("claude"); !ok || p != customBin {
+		t.Fatalf("DetectHarness(claude) with CLAUDE_BIN = (%v, %q), want (true, %q)", ok, p, customBin)
+	}
+
+	// CODEX_HOME override is honored for auth.json detection.
+	customCodexHome := filepath.Join(fakeHome, "alt-codex")
+	if err := os.MkdirAll(customCodexHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customCodexHome, "auth.json"), []byte(`{"token":"ok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", customCodexHome)
+	lookPathFunc = func(bin string) (string, error) {
+		return "/usr/local/bin/" + bin, nil
+	}
+	runAuthCheckFunc = func(context.Context, string, ...string) (int, string, error) {
+		return 1, "not logged in", errors.New("exit 1")
+	}
+	if st, _ := DetectHarnessAuth(context.Background(), "codex"); st != "ready" {
+		t.Fatalf("DetectHarnessAuth(codex) with CODEX_HOME = %q, want ready", st)
+	}
+}

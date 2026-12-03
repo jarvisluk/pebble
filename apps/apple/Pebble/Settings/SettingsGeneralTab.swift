@@ -3,7 +3,6 @@ import SwiftUI
 struct SettingsGeneralTab: View {
     @Environment(HubStore.self) private var hub
     @Environment(\.palette) private var p
-    @Environment(\.openURL) private var openURL
 
     @State private var notesExpanded = false
 
@@ -41,53 +40,55 @@ struct SettingsGeneralTab: View {
 
     private var notificationsSection: some View {
         let pm = PushManager.shared
-        #if os(iOS)
-        let granted = pm.authStatus == .authorized || pm.authStatus == .provisional || pm.authStatus == .ephemeral
-        #else
-        let granted = pm.authStatus == .authorized || pm.authStatus == .provisional
-        #endif
+        let granted = pm.isAuthorized
         return Section(hub.t(platformNotificationSectionTitleKey)) {
-            HStack {
-                Text(hub.t("pushSystemPerm"))
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { granted },
-                    set: { next in
-                        if next {
-                            if pm.authStatus == .denied {
-                                if let u = platformNotificationSettingsURL { openURL(u) }
-                            } else {
-                                Task { await pm.requestPermissionAndRegister() }
-                            }
+            Toggle(hub.t("pushSystemPerm"), isOn: Binding(
+                get: { granted },
+                set: { next in
+                    if next {
+                        if pm.authStatus == .denied {
+                            if let u = platformNotificationSettingsURL { openSystemSettingsURL(u) }
                         } else {
-                            if let u = platformNotificationSettingsURL { openURL(u) }
+                            Task { await pm.requestPermissionAndRegister() }
                         }
+                    } else {
+                        if let u = platformNotificationSettingsURL { openSystemSettingsURL(u) }
                     }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .tint(p.sageInk)
-                .controlSize(platformSwitchControlSize)
-                .accessibilityLabel(hub.t("pushSystemPerm"))
-            }
+                }
+            ))
+            .tint(p.sageInk)
             .task { await pm.refreshAuthorizationStatus() }
             PlatformNotificationExtrasRows()
         }
     }
 
+    @ViewBuilder
     private var updateSection: some View {
         let st = hub.updateStatus
+        let isApplying = st?.isApplying ?? false
         let checking = hub.updateChecking || st?.state == "checking"
         let hasUpdate = hub.effectiveHasUpdate
+        let canSelfUpdate = hub.supports("update.apply") && (st?.selfUpdateSupported ?? false)
         let latest = st?.latest
         let checkedStr = formattedCheckedAt(st?.checkedAt)
         let autoCheck = st?.config.autoCheck ?? true
         let interval = st?.config.interval ?? "6h"
         let channel = st?.config.channel ?? "stable"
 
-        return Section(hub.t("updateSection")) {
+        Section {
             HStack(spacing: 8) {
-                if hasUpdate, let latest {
+                if isApplying, let st {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(updateApplyingText(st))
+                            .font(.system(size: AppFont.secondary))
+                            .foregroundStyle(p.text)
+                        if (st.state == "draining" || st.state == "waiting_idle"), let drain = st.drain, drain.pendingInputs > 0 {
+                            Text(hub.t("updateDrainingPendingInputs", ["count": drain.pendingInputs]))
+                                .font(.system(size: AppFont.caption))
+                                .foregroundStyle(p.text2)
+                        }
+                    }
+                } else if hasUpdate, let latest {
                     let verLabel = latest.tag.isEmpty ? "v\(latest.version)" : latest.tag
                     Tag(text: hub.t("updateAvailableTag", ["version": verLabel]), bg: p.sage, fg: p.sageInk)
                 } else if st?.state == "error" {
@@ -96,28 +97,57 @@ struct SettingsGeneralTab: View {
                         .foregroundStyle(p.danger)
                 } else {
                     Text(checkedStr.isEmpty ? hub.t("updateNeverChecked") : hub.t("updateUpToDate"))
-                        .font(.system(size: AppFont.secondary))
+                        .font(.system(size: AppFont.body))
                         .foregroundStyle(p.text2)
                 }
                 Spacer()
-                if checking {
+                if isApplying {
+                    if st?.state == "restarting" {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Button(hub.t("updateCancelBtn")) {
+                                Task { await hub.cancelUpdate() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                } else if checking {
                     ProgressView().controlSize(.small)
                 } else {
                     Button(hub.t("updateCheckBtn")) {
                         Task { await hub.checkForUpdates() }
                     }
+                    .buttonStyle(.borderless)
                     .font(.system(size: AppFont.secondary, weight: .semibold))
+                    .foregroundStyle(p.text)
                 }
             }
 
-            if !checkedStr.isEmpty {
-                LabeledContent(hub.t("updateLastChecked", ["time": ""]).trimmingCharacters(in: .whitespaces), value: checkedStr)
+            if !isApplying && hasUpdate && canSelfUpdate {
+                Button {
+                    Task { await hub.applyUpdate() }
+                } label: {
+                    Label(hub.t("updateApplyBtn"), systemImage: "arrow.down.circle")
+                        .foregroundStyle(p.card)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(p.accent)
             }
 
-            if hasUpdate, let latest, let url = URL(string: latest.url) {
+            if hasUpdate, let latest, let url = validatedExternalWebURL(latest.url) {
                 Link(destination: url) {
-                    Label(hub.t("updateViewRelease"), systemImage: "arrow.up.right.square")
-                        .foregroundStyle(p.text)
+                    HStack {
+                        Text(hub.t("updateViewRelease"))
+                            .foregroundStyle(p.text)
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: AppFont.caption, weight: .semibold))
+                            .foregroundStyle(p.mute)
+                    }
+                    .contentShape(Rectangle())
                 }
             }
 
@@ -128,24 +158,29 @@ struct SettingsGeneralTab: View {
                         .foregroundStyle(p.text2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
-                        .padding(.top, 4)
+                        .padding(.top, 6)
                 }
             }
+        } header: {
+            Text(hub.t("updateSection"))
+        } footer: {
+            if !checkedStr.isEmpty {
+                Text(hub.t("updateLastChecked", ["time": checkedStr]))
+            }
+        }
+        .task {
+            if hub.updateStatus == nil {
+                await hub.refreshUpdateStatus()
+            }
+        }
 
-            if st != nil {
-                HStack {
-                    Text(hub.t("updateAutoCheck"))
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { autoCheck },
-                        set: { next in Task { await hub.saveUpdateConfig(autoCheck: next) } }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .tint(p.sageInk)
-                    .controlSize(platformSwitchControlSize)
-                    .accessibilityLabel(hub.t("updateAutoCheck"))
-                }
+        if st != nil {
+            Section {
+                Toggle(hub.t("updateAutoCheck"), isOn: Binding(
+                    get: { autoCheck },
+                    set: { next in Task { await hub.saveUpdateConfig(autoCheck: next) } }
+                ))
+                .tint(p.sageInk)
 
                 if autoCheck {
                     HubMenuPicker(
@@ -176,10 +211,35 @@ struct SettingsGeneralTab: View {
                 )
             }
         }
-        .task {
-            if hub.updateStatus == nil {
-                await hub.refreshUpdateStatus()
+    }
+
+    private func updateApplyingText(_ st: UpdateStatus) -> String {
+        let ver: String
+        if let tv = st.targetVersion, !tv.isEmpty {
+            ver = "v\(tv)"
+        } else if let latest = st.latest {
+            ver = latest.tag.isEmpty ? "v\(latest.version)" : latest.tag
+        } else {
+            ver = ""
+        }
+        switch st.state {
+        case "downloading":
+            return hub.t("updateDownloading", ["version": ver, "progress": st.progress ?? 0])
+        case "verifying":
+            return hub.t("updateVerifying", ["version": ver])
+        case "waiting_idle":
+            let sec = max(st.drain?.idleSeconds ?? 0, 1)
+            let active = max(st.drain?.total ?? 0, 0)
+            if active > 0 {
+                return hub.t("updateWaitingIdleBusy", ["count": active, "seconds": sec])
             }
+            return hub.t("updateWaitingIdle", ["seconds": sec])
+        case "draining":
+            return hub.t("updateDraining", ["count": max(st.drain?.total ?? 0, 0)])
+        case "restarting":
+            return hub.t("updateRestarting")
+        default:
+            return ""
         }
     }
 
@@ -187,6 +247,15 @@ struct SettingsGeneralTab: View {
         switch st?.errorCode {
         case "rate_limited": return hub.t("updateErrRateLimited")
         case "network_error": return hub.t("updateErrNetwork")
+        case "self_update_unsupported": return hub.t("updateErrUnsupported")
+        case "not_writable": return hub.t("updateErrNotWritable")
+        case "asset_not_found": return hub.t("updateErrAssetNotFound")
+        case "checksum_mismatch": return hub.t("updateErrChecksum")
+        case "verify_failed": return hub.t("updateErrVerify")
+        case "drain_timeout": return hub.t("updateErrDrainTimeout")
+        case "apply_failed": return hub.t("updateErrApply")
+        case "local_update_forbidden": return hub.t("updateErrLocalForbidden")
+        case "invalid_local_artifact": return hub.t("updateErrInvalidLocal")
         default:
             let msg = st?.error ?? ""
             return msg.isEmpty ? hub.t("updateErrGeneric") : msg
@@ -206,17 +275,24 @@ struct SettingsGeneralTab: View {
     }
 
     private var aboutSection: some View {
-        Section(hub.t("aboutSection")) {
+        Section {
             LabeledContent(hub.t("appVersionLbl"), value: platformAppVersionString)
             LabeledContent(hub.t("serverVersionLbl"), value: hub.serverInfo?.version ?? "—")
-            Text(hub.t("openSourceDesc"))
-                .font(.system(size: AppFont.secondary))
-                .foregroundStyle(p.text2)
             Link(destination: URL(string: "https://github.com/jarvisluk/pebble")!) {
-                Label(hub.t("openSourceLinkBtn"), systemImage: "star")
-                    .foregroundStyle(p.text)
+                HStack {
+                    Text(hub.t("openSourceLinkBtn"))
+                        .foregroundStyle(p.text)
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: AppFont.caption, weight: .semibold))
+                        .foregroundStyle(p.mute)
+                }
+                .contentShape(Rectangle())
             }
-            .foregroundStyle(p.text)
+        } header: {
+            Text(hub.t("aboutSection"))
+        } footer: {
+            Text(hub.t("openSourceDesc"))
         }
     }
 }

@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -23,24 +22,79 @@ import (
 // external server) and drives sessions over its HTTP API, receiving output
 // from a single shared SSE event stream.
 type OpenCodeHarness struct {
-	binary      string
-	external    string
-	dbPath      string
-	httpClient  *http.Client
-	modelsCache ttlCache[[]string]
+	binary        string
+	external      string
+	dbPath        string
+	httpClient    *http.Client
+	modelsCache   ttlCache[[]string]
+	killGrace     time.Duration // 0 = 2s default SIGTERM->SIGKILL grace
+	interruptWait time.Duration // 0 = 500ms default wait for interrupted SSE ack
 
-	mu       sync.Mutex
-	baseURL  string
-	password string
-	cmd      *exec.Cmd
-	stopEv   context.CancelFunc
-	closed   bool
+	startMu   sync.Mutex // serializes shared server startup outside h.mu
+	mu        sync.Mutex
+	server    *ocServer
+	isolated  map[*ocServer]struct{}
+	reloadGen uint64
+	reloadCh  chan struct{}
+	closed    bool
+	closeCh   chan struct{}
 
-	subsMu sync.Mutex
-	subs   map[string]chan ocEvent
+	subsMu           sync.Mutex
+	pendingInterrupt map[string]time.Time
 
 	applied      sync.Map // sessionID -> model last applied
 	appliedAgent sync.Map // sessionID -> agent last applied
+}
+
+type ocSub struct {
+	events chan ocEvent
+	resync chan struct{} // buffered(1), signaled when events drop for this session
+}
+
+type ocServer struct {
+	baseURL  string
+	password string
+	cmd      *exec.Cmd
+	exited   chan struct{} // closed when cmd.Wait() returns (nil for external server)
+	stopEv   context.CancelFunc
+	down     chan struct{}
+	downOnce sync.Once
+	tempDir  string // isolated temp dir cleaned up on isolated server teardown
+
+	resyncMu sync.Mutex
+	resyncCh chan struct{}
+
+	subsMu sync.Mutex
+	subs   map[string]*ocSub
+}
+
+func (s *ocServer) markDown() {
+	s.downOnce.Do(func() {
+		close(s.down)
+	})
+}
+
+func (s *ocServer) isDown() bool {
+	select {
+	case <-s.down:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *ocServer) resyncChan() <-chan struct{} {
+	s.resyncMu.Lock()
+	ch := s.resyncCh
+	s.resyncMu.Unlock()
+	return ch
+}
+
+func (s *ocServer) notifyResync() {
+	s.resyncMu.Lock()
+	close(s.resyncCh)
+	s.resyncCh = make(chan struct{})
+	s.resyncMu.Unlock()
 }
 
 type ocEvent struct {
@@ -76,12 +130,15 @@ func NewOpenCodeHarnessWithDB(externalURL, dbPath string) *OpenCodeHarness {
 		binary = "opencode"
 	}
 	return &OpenCodeHarness{
-		binary:      binary,
-		external:    strings.TrimRight(externalURL, "/"),
-		dbPath:      strings.TrimSpace(dbPath),
-		httpClient:  &http.Client{Timeout: 60 * time.Second},
-		modelsCache: ttlCache[[]string]{ttl: time.Minute},
-		subs:        make(map[string]chan ocEvent),
+		binary:           binary,
+		external:         strings.TrimRight(externalURL, "/"),
+		dbPath:           strings.TrimSpace(dbPath),
+		httpClient:       &http.Client{Timeout: 60 * time.Second},
+		modelsCache:      ttlCache[[]string]{ttl: time.Minute},
+		isolated:         make(map[*ocServer]struct{}),
+		reloadCh:         make(chan struct{}),
+		closeCh:          make(chan struct{}),
+		pendingInterrupt: make(map[string]time.Time),
 	}
 }
 
@@ -113,21 +170,127 @@ func (h *OpenCodeHarness) effectiveDBPath() string {
 
 // opencodeEnv builds child-process environment variables with OPENCODE_DB
 // pinned to Pebble's isolated database path (unless explicitly overridden in
-// the caller's environment), preserving host auth/config files under XDG dirs.
+// extra or the caller's environment), while stripping inherited Pebble master
+// tokens/config paths so opencode serve never leaks admin credentials.
 func (h *OpenCodeHarness) opencodeEnv(extra map[string]string) []string {
 	merged := make(map[string]string, len(extra)+2)
 	for k, v := range extra {
 		merged[k] = v
 	}
-	if strings.TrimSpace(os.Getenv("OPENCODE_DB")) == "" {
+	if _, ok := merged["OPENCODE_DB"]; !ok && strings.TrimSpace(os.Getenv("OPENCODE_DB")) == "" {
 		dbPath := h.effectiveDBPath()
 		_ = os.MkdirAll(filepath.Dir(dbPath), 0o755)
 		merged["OPENCODE_DB"] = dbPath
 	}
-	if strings.TrimSpace(os.Getenv("OPENCODE_DISABLE_CHANNEL_DB")) == "" {
+	if _, ok := merged["OPENCODE_DISABLE_CHANNEL_DB"]; !ok && strings.TrimSpace(os.Getenv("OPENCODE_DISABLE_CHANNEL_DB")) == "" {
 		merged["OPENCODE_DISABLE_CHANNEL_DB"] = "1"
 	}
-	return augmentedEnv(merged)
+	base := augmentedEnv(nil)
+	filtered := make([]string, 0, len(base)+len(merged))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		switch k {
+		case "PEBBLE_API_TOKEN", "BOT_HUB_API_TOKEN", "PEBBLE_CONFIG", "BOT_HUB_CONFIG",
+			"OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT":
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	for k, v := range merged {
+		filtered = setEnvVar(filtered, k, v)
+	}
+	return filtered
+}
+
+func (h *OpenCodeHarness) requiresStrictIsolation(opts RunOptions) bool {
+	if opts.isTextOnly() {
+		return true
+	}
+	if opts.mcpRole() != "" || strings.TrimSpace(opts.ExtraEnv["PEBBLE_TASK_ID"]) != "" {
+		return true
+	}
+	return false
+}
+
+func (h *OpenCodeHarness) needsIsolatedServer(opts RunOptions) bool {
+	if h.requiresStrictIsolation(opts) {
+		return true
+	}
+	if h.external != "" {
+		return false
+	}
+	return opts.Ephemeral || opts.NoPool
+}
+
+// buildIsolatedOpenCodeConfig writes a temporary 0600 opencode.json inside a
+// 0700 temp dir without touching the bot workspace's shared opencode.json.
+func buildIsolatedOpenCodeConfig(opts RunOptions) (tmpDir, cfgPath string, cfgJSON []byte, err error) {
+	tmpDir, err = os.MkdirTemp("", "pebble-oc-iso-*")
+	if err != nil {
+		return "", "", nil, fmt.Errorf("create isolated opencode dir: %w", err)
+	}
+	if chmodErr := os.Chmod(tmpDir, 0o700); chmodErr != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", "", nil, chmodErr
+	}
+
+	doc := map[string]any{
+		"$schema": "https://opencode.ai/config.json",
+	}
+	textOnly := opts.isTextOnly()
+	isComputerUse := opts.isComputerUseRole()
+	if !textOnly && opts.Bot.Workspace != "" && !isComputerUse {
+		if raw, rerr := os.ReadFile(filepath.Join(opts.Bot.Workspace, "opencode.json")); rerr == nil && len(raw) > 0 {
+			_ = json.Unmarshal(raw, &doc)
+		}
+	}
+
+	mcpMap, _ := doc["mcp"].(map[string]any)
+	if mcpMap == nil {
+		mcpMap = map[string]any{}
+	}
+	delete(mcpMap, config.LegacyMCPServerName)
+	delete(mcpMap, config.MCPServerName)
+
+	servers := map[string]any{}
+	if !textOnly && !isComputerUse {
+		if existing, ok := mcpMap["servers"].(map[string]any); ok {
+			for k, v := range existing {
+				if k == config.MCPServerName || k == config.LegacyMCPServerName {
+					continue
+				}
+				servers[k] = v
+			}
+		}
+	}
+	if !textOnly && len(opts.MCPCommand) > 0 {
+		srvCfg := map[string]any{
+			"type":    "local",
+			"command": opts.MCPCommand,
+		}
+		if len(opts.MCPEnv) > 0 {
+			envCopy := make(map[string]string, len(opts.MCPEnv))
+			for k, v := range opts.MCPEnv {
+				envCopy[k] = v
+			}
+			srvCfg["environment"] = envCopy
+		}
+		servers[config.MCPServerName] = srvCfg
+	}
+	mcpMap["servers"] = servers
+	doc["mcp"] = mcpMap
+
+	cfgJSON, err = json.Marshal(doc)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", "", nil, err
+	}
+	cfgPath = filepath.Join(tmpDir, "opencode.json")
+	if err := os.WriteFile(cfgPath, append(append([]byte(nil), cfgJSON...), '\n'), 0o600); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", "", nil, err
+	}
+	return tmpDir, cfgPath, cfgJSON, nil
 }
 
 func (h *OpenCodeHarness) apiClient(base, pw string) *ocAPI {
@@ -142,7 +305,6 @@ func (h *OpenCodeHarness) PermissionCapabilities() PermissionCapabilities {
 	return PermissionCapabilities{
 		Modes: []string{
 			config.PermissionModeAuto,
-			config.PermissionModeEdit,
 			config.PermissionModeAsk,
 			config.PermissionModePlan,
 		},
@@ -155,23 +317,75 @@ func (h *OpenCodeHarness) resolveBinary() (string, bool) {
 	return resolveBinaryFor("OPENCODE_BIN", "opencode", h.binary)
 }
 
-// ensure returns a ready server (started on first use) with its event stream connected.
-func (h *OpenCodeHarness) ensure(ctx context.Context) (string, string, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return "", "", errors.New("opencode harness closed")
+func (h *OpenCodeHarness) effectiveKillGrace() time.Duration {
+	if h.killGrace > 0 {
+		return h.killGrace
 	}
-	if h.baseURL != "" {
-		return h.baseURL, h.password, nil
+	return 2 * time.Second
+}
+
+func (h *OpenCodeHarness) effectiveInterruptWait() time.Duration {
+	if h.interruptWait > 0 {
+		return h.interruptWait
+	}
+	return 500 * time.Millisecond
+}
+
+func (h *OpenCodeHarness) ensureChannelsLocked() (closeCh, reloadCh <-chan struct{}, gen uint64) {
+	if h.closeCh == nil {
+		h.closeCh = make(chan struct{})
+	}
+	if h.reloadCh == nil {
+		h.reloadCh = make(chan struct{})
+	}
+	return h.closeCh, h.reloadCh, h.reloadGen
+}
+
+// ensure returns a ready server (started on first use) with its event stream connected.
+func (h *OpenCodeHarness) ensure(ctx context.Context) (*ocServer, error) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, errors.New("opencode harness closed")
+	}
+	if h.server != nil {
+		srv := h.server
+		h.mu.Unlock()
+		return srv, nil
+	}
+	h.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	h.startMu.Lock()
+	defer h.startMu.Unlock()
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, errors.New("opencode harness closed")
+	}
+	if h.server != nil {
+		srv := h.server
+		h.mu.Unlock()
+		return srv, nil
+	}
+	closeCh, reloadCh, startGen := h.ensureChannelsLocked()
+	h.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	base, pw := h.external, os.Getenv("OPENCODE_SERVER_PASSWORD")
 	var cmd *exec.Cmd
+	var exited chan struct{}
 	if base == "" {
 		port, err := freePort()
 		if err != nil {
-			return "", "", err
+			return nil, err
 		}
 		pw = randHex(16)
 		base = fmt.Sprintf("http://127.0.0.1:%d", port)
@@ -182,14 +396,30 @@ func (h *OpenCodeHarness) ensure(ctx context.Context) (string, string, error) {
 		cmd = exec.Command(bin, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprint(port))
 		cmd.Env = h.opencodeEnv(map[string]string{"OPENCODE_SERVER_PASSWORD": pw})
 		// Own process group so Close also stops the MCP servers it spawns.
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		configureProcessGroup(cmd)
 		if err := cmd.Start(); err != nil {
-			return "", "", fmt.Errorf("start opencode serve: %w", err)
+			return nil, fmt.Errorf("start opencode serve: %w", err)
 		}
+		exited = make(chan struct{})
+	}
+
+	srv := &ocServer{
+		baseURL:  base,
+		password: pw,
+		cmd:      cmd,
+		exited:   exited,
+		down:     make(chan struct{}),
+		resyncCh: make(chan struct{}),
+		subs:     make(map[string]*ocSub),
+	}
+
+	if cmd != nil {
 		go func() {
 			err := cmd.Wait()
+			close(exited)
+			srv.markDown()
 			h.mu.Lock()
-			if h.cmd == cmd {
+			if h.server == srv {
 				log.Printf("[opencode] server exited: %v", err)
 				h.resetLocked()
 			}
@@ -197,62 +427,334 @@ func (h *OpenCodeHarness) ensure(ctx context.Context) (string, string, error) {
 		}()
 	}
 
-	if err := waitHealthy(ctx, base, pw); err != nil {
-		if cmd != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	cleanupFailedStart := func() {
+		if srv.stopEv != nil {
+			srv.stopEv()
 		}
-		return "", "", err
+		srv.markDown()
+		if cmd != nil {
+			terminateProcessGroup(cmd, exited, 0)
+		}
 	}
 
-	evCtx, cancel := context.WithCancel(context.Background())
+	healthCtx, cancelHealth := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-srv.down:
+			cancelHealth()
+		case <-closeCh:
+			cancelHealth()
+		case <-reloadCh:
+			cancelHealth()
+		case <-healthCtx.Done():
+		}
+	}()
+	err := waitHealthy(healthCtx, base, pw)
+	cancelHealth()
+	if err != nil {
+		cleanupFailedStart()
+		select {
+		case <-closeCh:
+			return nil, errors.New("opencode harness closed")
+		case <-reloadCh:
+			return nil, errors.New("opencode harness reloaded during startup")
+		default:
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if cmd != nil && srv.isDown() {
+			return nil, errors.New("opencode server exited before becoming healthy")
+		}
+		return nil, err
+	}
+
+	evCtx, cancelEv := context.WithCancel(context.Background())
+	srv.stopEv = cancelEv
 	ready := make(chan struct{})
-	go h.eventLoop(evCtx, base, pw, ready)
+	go h.eventLoop(evCtx, srv, ready)
+
+	sseTimer := time.NewTimer(15 * time.Second)
+	defer sseTimer.Stop()
 	select {
 	case <-ready:
-	case <-time.After(15 * time.Second):
-		cancel()
-		if cmd != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return "", "", errors.New("opencode event stream did not connect")
+	case <-ctx.Done():
+		cleanupFailedStart()
+		return nil, ctx.Err()
+	case <-closeCh:
+		cleanupFailedStart()
+		return nil, errors.New("opencode harness closed")
+	case <-reloadCh:
+		cleanupFailedStart()
+		return nil, errors.New("opencode harness reloaded during startup")
+	case <-srv.down:
+		cleanupFailedStart()
+		return nil, errors.New("opencode server exited before event stream connected")
+	case <-sseTimer.C:
+		cleanupFailedStart()
+		return nil, errors.New("opencode event stream did not connect")
 	}
 
-	h.baseURL, h.password, h.cmd, h.stopEv = base, pw, cmd, cancel
+	h.mu.Lock()
+	if h.closed || h.reloadGen != startGen || srv.isDown() {
+		wasClosed := h.closed
+		wasReloaded := h.reloadGen != startGen
+		h.mu.Unlock()
+		cleanupFailedStart()
+		if wasClosed {
+			return nil, errors.New("opencode harness closed")
+		}
+		if wasReloaded {
+			return nil, errors.New("opencode harness reloaded during startup")
+		}
+		return nil, errors.New("opencode server exited during startup")
+	}
+	h.server = srv
+	h.mu.Unlock()
 	if cmd != nil {
 		log.Printf("[opencode] server ready at %s (pid %d)", base, cmd.Process.Pid)
 	}
-	return base, pw, nil
+	return srv, nil
+}
+
+// startIsolatedServer spawns a short-lived dedicated `opencode serve` for an
+// isolated/worker/computer_use/probe turn with per-turn env and isolated temp
+// opencode.json, without touching the workspace's opencode.json or sharing the
+// main opencode serve instance.
+func (h *OpenCodeHarness) startIsolatedServer(ctx context.Context, opts RunOptions) (*ocServer, func(), error) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, nil, errors.New("opencode harness closed")
+	}
+	if h.closeCh == nil {
+		h.closeCh = make(chan struct{})
+	}
+	closeCh := h.closeCh
+	h.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	bin, ok := h.resolveBinary()
+	if !ok {
+		if h.external != "" {
+			return nil, nil, errors.New("opencode external server cannot enforce isolated role/task/probe/text-only mode without a local opencode binary")
+		}
+		bin = h.binary
+	}
+
+	tmpDir, cfgPath, cfgJSON, err := buildIsolatedOpenCodeConfig(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	port, err := freePort()
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, nil, err
+	}
+	pw := randHex(16)
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+
+	extra := make(map[string]string, len(opts.Bot.Env)+len(opts.MCPEnv)+len(opts.ExtraEnv)+4)
+	for k, v := range opts.Bot.Env {
+		extra[k] = v
+	}
+	for k, v := range opts.MCPEnv {
+		extra[k] = v
+	}
+	for k, v := range opts.ExtraEnv {
+		extra[k] = v
+	}
+	extra["OPENCODE_SERVER_PASSWORD"] = pw
+	extra["OPENCODE_CONFIG"] = cfgPath
+	extra["OPENCODE_CONFIG_CONTENT"] = string(cfgJSON)
+	if opts.Ephemeral || opts.isTextOnly() {
+		extra["OPENCODE_DB"] = filepath.Join(tmpDir, "opencode.db")
+	}
+
+	cmd := exec.Command(bin, "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprint(port))
+	if opts.Bot.Workspace != "" {
+		cmd.Dir = opts.Bot.Workspace
+	}
+	cmd.Env = h.opencodeEnv(extra)
+	configureProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, nil, fmt.Errorf("start isolated opencode serve: %w", err)
+	}
+	exited := make(chan struct{})
+
+	srv := &ocServer{
+		baseURL:  base,
+		password: pw,
+		cmd:      cmd,
+		exited:   exited,
+		down:     make(chan struct{}),
+		tempDir:  tmpDir,
+		resyncCh: make(chan struct{}),
+		subs:     make(map[string]*ocSub),
+	}
+
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+		srv.markDown()
+		h.mu.Lock()
+		delete(h.isolated, srv)
+		h.mu.Unlock()
+	}()
+
+	cleanupServer := func(grace time.Duration) {
+		h.mu.Lock()
+		delete(h.isolated, srv)
+		h.mu.Unlock()
+		if srv.stopEv != nil {
+			srv.stopEv()
+		}
+		srv.markDown()
+		terminateProcessGroup(cmd, exited, grace)
+		if srv.tempDir != "" {
+			_ = os.RemoveAll(srv.tempDir)
+		}
+	}
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		cleanupServer(0)
+		return nil, nil, errors.New("opencode harness closed")
+	}
+	if h.isolated == nil {
+		h.isolated = make(map[*ocServer]struct{})
+	}
+	h.isolated[srv] = struct{}{}
+	h.mu.Unlock()
+
+	healthCtx, cancelHealth := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-srv.down:
+			cancelHealth()
+		case <-closeCh:
+			cancelHealth()
+		case <-healthCtx.Done():
+		}
+	}()
+	err = waitHealthy(healthCtx, base, pw)
+	cancelHealth()
+	if err != nil {
+		cleanupServer(0)
+		select {
+		case <-closeCh:
+			return nil, nil, errors.New("opencode harness closed")
+		default:
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if srv.isDown() {
+			return nil, nil, errors.New("isolated opencode server exited before becoming healthy")
+		}
+		return nil, nil, err
+	}
+
+	evCtx, cancelEv := context.WithCancel(context.Background())
+	srv.stopEv = cancelEv
+	ready := make(chan struct{})
+	go h.eventLoop(evCtx, srv, ready)
+
+	sseTimer := time.NewTimer(15 * time.Second)
+	defer sseTimer.Stop()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		cleanupServer(0)
+		return nil, nil, ctx.Err()
+	case <-closeCh:
+		cleanupServer(0)
+		return nil, nil, errors.New("opencode harness closed")
+	case <-srv.down:
+		cleanupServer(0)
+		return nil, nil, errors.New("isolated opencode server exited before event stream connected")
+	case <-sseTimer.C:
+		cleanupServer(0)
+		return nil, nil, errors.New("isolated opencode event stream did not connect")
+	}
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			cleanupServer(h.effectiveKillGrace())
+		})
+	}
+	return srv, release, nil
 }
 
 func (h *OpenCodeHarness) resetLocked() {
-	if h.stopEv != nil {
-		h.stopEv()
+	if h.server != nil {
+		if h.server.stopEv != nil {
+			h.server.stopEv()
+		}
+		h.server.markDown()
+		h.server = nil
 	}
-	h.baseURL, h.password, h.cmd, h.stopEv = "", "", nil, nil
 }
 
 func (h *OpenCodeHarness) Close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.closed = true
-	if h.cmd != nil {
-		_ = syscall.Kill(-h.cmd.Process.Pid, syscall.SIGTERM)
+	if !h.closed {
+		h.closed = true
+		if h.closeCh != nil {
+			close(h.closeCh)
+		}
 	}
+	srv := h.server
 	h.resetLocked()
+	var iso []*ocServer
+	for s := range h.isolated {
+		if s.stopEv != nil {
+			s.stopEv()
+		}
+		s.markDown()
+		iso = append(iso, s)
+		delete(h.isolated, s)
+	}
+	h.mu.Unlock()
+	grace := h.effectiveKillGrace()
+	if srv != nil && srv.cmd != nil {
+		terminateProcessGroup(srv.cmd, srv.exited, grace)
+	}
+	for _, s := range iso {
+		if s.cmd != nil {
+			terminateProcessGroup(s.cmd, s.exited, grace)
+		}
+		if s.tempDir != "" {
+			_ = os.RemoveAll(s.tempDir)
+		}
+	}
 }
 
 // Reload terminates the idle opencode serve process (keeping the harness open)
 // so subsequent turns restart it with updated CLI/provider configs.
 func (h *OpenCodeHarness) Reload() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return
 	}
-	if h.cmd != nil && h.cmd.Process != nil {
-		_ = syscall.Kill(-h.cmd.Process.Pid, syscall.SIGTERM)
+	h.reloadGen++
+	if h.reloadCh != nil {
+		close(h.reloadCh)
+		h.reloadCh = make(chan struct{})
 	}
+	srv := h.server
 	h.resetLocked()
+	h.mu.Unlock()
+	if srv != nil && srv.cmd != nil {
+		terminateProcessGroup(srv.cmd, srv.exited, h.effectiveKillGrace())
+	}
 	h.modelsCache.invalidate()
 	h.applied.Range(func(k, _ any) bool {
 		h.applied.Delete(k)
@@ -264,15 +766,16 @@ func (h *OpenCodeHarness) Reload() {
 	})
 }
 
-func (h *OpenCodeHarness) eventLoop(ctx context.Context, base, pw string, ready chan struct{}) {
+func (h *OpenCodeHarness) eventLoop(ctx context.Context, srv *ocServer, ready chan struct{}) {
 	q := url.Values{}
 	for _, t := range ocEventTypes {
 		q.Add("types", t)
 	}
 	var once sync.Once
+	connectedOnce := false
 	for ctx.Err() == nil {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/event?"+q.Encode(), nil)
-		req.SetBasicAuth(serverUser(), pw)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.baseURL+"/api/event?"+q.Encode(), nil)
+		req.SetBasicAuth(serverUser(), srv.password)
 		resp, err := http.DefaultClient.Do(req)
 		if err == nil && resp.StatusCode == http.StatusOK {
 			sc := bufio.NewScanner(resp.Body)
@@ -287,23 +790,34 @@ func (h *OpenCodeHarness) eventLoop(ctx context.Context, base, pw string, ready 
 					continue
 				}
 				if evt.Type == "server.connected" {
+					if connectedOnce {
+						srv.notifyResync()
+					}
+					connectedOnce = true
 					once.Do(func() { close(ready) })
 					continue
 				}
-				h.dispatch(evt)
+				srv.dispatch(evt)
 			}
 		}
 		if resp != nil {
 			resp.Body.Close()
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		if connectedOnce {
+			srv.notifyResync()
+		}
 		select {
 		case <-ctx.Done():
+			return
 		case <-time.After(time.Second):
 		}
 	}
 }
 
-func (h *OpenCodeHarness) dispatch(evt ocEvent) {
+func (s *ocServer) dispatch(evt ocEvent) {
 	var d struct {
 		SessionID string `json:"sessionID"`
 		Form      *struct {
@@ -320,29 +834,67 @@ func (h *OpenCodeHarness) dispatch(evt ocEvent) {
 	if sid == "" {
 		return
 	}
-	h.subsMu.Lock()
-	ch := h.subs[sid]
-	h.subsMu.Unlock()
-	if ch == nil {
+	s.subsMu.Lock()
+	sub := s.subs[sid]
+	s.subsMu.Unlock()
+	if sub == nil {
 		return
 	}
 	select {
-	case ch <- evt:
+	case sub.events <- evt:
 	default:
 		log.Printf("[opencode] dropped %s for %s (consumer lagging)", evt.Type, sid)
+		select {
+		case sub.resync <- struct{}{}:
+		default:
+		}
 	}
 }
 
-func (h *OpenCodeHarness) subscribe(sid string) chan ocEvent {
-	ch := make(chan ocEvent, 1024)
-	h.subsMu.Lock()
-	h.subs[sid] = ch
-	h.subsMu.Unlock()
-	return ch
+func (s *ocServer) subscribe(sid string) *ocSub {
+	sub := &ocSub{
+		events: make(chan ocEvent, 1024),
+		resync: make(chan struct{}, 1),
+	}
+	s.subsMu.Lock()
+	if s.subs == nil {
+		s.subs = make(map[string]*ocSub)
+	}
+	s.subs[sid] = sub
+	s.subsMu.Unlock()
+	return sub
 }
 
-func (h *OpenCodeHarness) unsubscribe(sid string) {
+func (s *ocServer) unsubscribe(sid string, sub *ocSub) {
+	s.subsMu.Lock()
+	if s.subs[sid] == sub {
+		delete(s.subs, sid)
+	}
+	s.subsMu.Unlock()
+}
+
+func (h *OpenCodeHarness) markPendingInterrupt(sid string) {
 	h.subsMu.Lock()
-	delete(h.subs, sid)
+	if h.pendingInterrupt == nil {
+		h.pendingInterrupt = make(map[string]time.Time)
+	}
+	h.pendingInterrupt[sid] = time.Now()
 	h.subsMu.Unlock()
+}
+
+func (h *OpenCodeHarness) clearPendingInterrupt(sid string) {
+	h.subsMu.Lock()
+	delete(h.pendingInterrupt, sid)
+	h.subsMu.Unlock()
+}
+
+func (h *OpenCodeHarness) consumePendingInterrupt(sid string) bool {
+	h.subsMu.Lock()
+	defer h.subsMu.Unlock()
+	ts, ok := h.pendingInterrupt[sid]
+	if !ok {
+		return false
+	}
+	delete(h.pendingInterrupt, sid)
+	return time.Since(ts) <= 10*time.Second
 }

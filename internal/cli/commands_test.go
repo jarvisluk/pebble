@@ -621,13 +621,321 @@ func TestCLITaskCommands(t *testing.T) {
 	if _, errOut, code := run("task", "cancel", "tsk_1"); code != 0 || gotCancelPath != "/api/tasks/tsk_1/cancel" {
 		t.Fatalf("task cancel failed: code=%d path=%q err=%s", code, gotCancelPath, errOut)
 	}
+	// Bot-scoped task approve requires PEBBLE_COORDINATOR_CAN_APPROVE=1.
+	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "")
+	if _, errOut, code := run("task", "approve", "--id", "apr_9", "--decision", "allow_once"); code == 0 || !strings.Contains(errOut, "PEBBLE_COORDINATOR_CAN_APPROVE") {
+		t.Fatalf("expected bot-scoped task approve without PEBBLE_COORDINATOR_CAN_APPROVE=1 to fail, got code=%d err=%s", code, errOut)
+	}
+	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "1")
 	if _, errOut, code := run("task", "approve", "--id", "apr_9", "--decision", "allow_once"); code != 0 || gotApprove["decision"] != "allow_once" || gotApprove["callerBotId"] != "assistant" {
 		t.Fatalf("task approve failed: code=%d payload=%#v err=%s", code, gotApprove, errOut)
+	}
+	// Admin CLI (no bot ID) may approve without PEBBLE_COORDINATOR_CAN_APPROVE=1.
+	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "")
+	{
+		var out, errBuf bytes.Buffer
+		gotApprove = map[string]any{}
+		code := runCommand(context.Background(), []string{"task", "approve", "--hub-url", api.URL, "--id", "apr_9", "--decision", "allow_once"}, ws, &out, &errBuf)
+		if code != 0 || gotApprove["decision"] != "allow_once" {
+			t.Fatalf("admin task approve failed: code=%d payload=%#v err=%s", code, gotApprove, errBuf.String())
+		}
+		if _, hasCaller := gotApprove["callerBotId"]; hasCaller {
+			t.Fatalf("did not expect callerBotId in admin task approve payload: %#v", gotApprove)
+		}
 	}
 	if out, errOut, code := run("task", "diff", "tsk_1"); code != 0 || !strings.Contains(out, "pebble/task-tsk_1") {
 		t.Fatalf("task diff failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 	if out, errOut, code := run("task", "rollback", "--id", "tsk_1", "--remove-worktree"); code != 0 || gotRollback["removeWorktree"] != true || !strings.Contains(out, "rolledBack") {
 		t.Fatalf("task rollback failed: code=%d payload=%#v out=%s err=%s", code, gotRollback, out, errOut)
+	}
+}
+
+func TestCLISessionSearchCacheAndSettingsSessionContext(t *testing.T) {
+	var (
+		gotProbe    map[string]any
+		gotCancel   map[string]any
+		gotDelete   map[string]any
+		gotSettings   map[string]any
+		gotHistURL    string
+		gotStatsURL   string
+	)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/bots/assistant/history":
+			gotHistURL = r.URL.String()
+			_, _ = w.Write([]byte(`{"query":"cache ttl","total":1,"returned":1,"hits":[{"messageId":"m1","excerpt":"cache ttl hit"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/cache-windows":
+			_, _ = w.Write([]byte(`{"profiles":[{"profileKey":"claude::anthropic::claude-sonnet-4-5"}],"activeProbes":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/context-stats":
+			gotStatsURL = r.URL.String()
+			_, _ = w.Write([]byte(`{"days":7,"botId":"coder","totalCacheHitRate":0.8,"cacheHitCount":4,"cacheEvalCount":5,"rotationCount":1,"completedRotationCount":1,"avgFirstTurnContextTokens":12000,"totalSavedTokens":30000,"recentRotations":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/cache-windows/probe":
+			_ = json.NewDecoder(r.Body).Decode(&gotProbe)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"profileKey":"pi::openrouter::claude-sonnet-4-5","phase":"smoke"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/cache-windows/probe/cancel":
+			_ = json.NewDecoder(r.Body).Decode(&gotCancel)
+			_, _ = w.Write([]byte(`{"cancelled":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/cache-windows/profile/delete":
+			_ = json.NewDecoder(r.Body).Decode(&gotDelete)
+			_, _ = w.Write([]byte(`{"deleted":true}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/settings":
+			_ = json.NewDecoder(r.Body).Decode(&gotSettings)
+			_, _ = w.Write([]byte(`{"sessionContext":{"autoRotate":false,"recentMessages":20}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	ws := t.TempDir()
+	run := func(args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		code := runCommand(context.Background(), args, ws, &out, &errBuf)
+		return out.String(), errBuf.String(), code
+	}
+
+	if out, errOut, code := run("session", "search", "cache ttl", "--hub-url", api.URL, "--bot-id", "assistant", "--limit", "5", "--session", "ses_1"); code != 0 || !strings.Contains(out, "cache ttl hit") {
+		t.Fatalf("session search failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if !strings.Contains(gotHistURL, "query=cache+ttl") || !strings.Contains(gotHistURL, "limit=5") || !strings.Contains(gotHistURL, "sessionId=ses_1") {
+		t.Fatalf("unexpected history URL: %q", gotHistURL)
+	}
+
+	if out, errOut, code := run("cache", "list", "--hub-url", api.URL); code != 0 || !strings.Contains(out, "claude::anthropic::claude-sonnet-4-5") {
+		t.Fatalf("cache list failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if out, errOut, code := run("cache", "probe", "--hub-url", api.URL, "--harness", "pi", "--provider", "openrouter", "--model", "claude-sonnet-4-5"); code != 0 || !strings.Contains(out, "smoke") {
+		t.Fatalf("cache probe failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if gotProbe["harness"] != "pi" || gotProbe["provider"] != "openrouter" || gotProbe["model"] != "claude-sonnet-4-5" {
+		t.Fatalf("unexpected probe payload: %#v", gotProbe)
+	}
+	if out, errOut, code := run("cache", "cancel", "pi::openrouter::claude-sonnet-4-5", "--hub-url", api.URL); code != 0 || !strings.Contains(out, "true") || gotCancel["profileKey"] != "pi::openrouter::claude-sonnet-4-5" {
+		t.Fatalf("cache cancel failed: code=%d out=%s err=%s payload=%#v", code, out, errOut, gotCancel)
+	}
+	if out, errOut, code := run("cache", "delete", "pi::openrouter::claude-sonnet-4-5", "--hub-url", api.URL); code != 0 || !strings.Contains(out, "true") || gotDelete["profileKey"] != "pi::openrouter::claude-sonnet-4-5" {
+		t.Fatalf("cache delete failed: code=%d out=%s err=%s payload=%#v", code, out, errOut, gotDelete)
+	}
+
+	if out, errOut, code := run("cache", "stats", "--hub-url", api.URL, "--bot", "coder", "--days", "7", "--limit", "5"); code != 0 || !strings.Contains(out, "totalSavedTokens") {
+		t.Fatalf("cache stats failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if !strings.Contains(gotStatsURL, "botId=coder") || !strings.Contains(gotStatsURL, "days=7") || !strings.Contains(gotStatsURL, "limit=5") {
+		t.Fatalf("unexpected context-stats URL: %q", gotStatsURL)
+	}
+
+	if out, errOut, code := run("settings", "set", "--hub-url", api.URL, "--force", "--auto-rotate=false", "--recent-messages", "20", "--min-rotate-tokens", "30000", "--fallback-ttl-sec", "600", "--show-context-stats=true", "--context-window", "250000", "--auto-compact=true", "--auto-compact-threshold", "80", "--auto-compact-harnesses", "agy,dsh"); code != 0 || !strings.Contains(out, "sessionContext") {
+		t.Fatalf("settings set failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	sc, ok := gotSettings["sessionContext"].(map[string]any)
+	harnesses, _ := sc["autoCompactHarnesses"].([]any)
+	if !ok || sc["autoRotate"] != false || sc["recentMessages"] != float64(20) || sc["minRotateTokens"] != float64(30000) || sc["fallbackTtlSec"] != float64(600) || sc["showContextStats"] != true ||
+		sc["contextWindowTokens"] != float64(250000) || sc["autoCompact"] != true || sc["autoCompactThresholdPct"] != float64(80) || len(harnesses) != 2 || harnesses[0] != "agy" || harnesses[1] != "dsh" {
+		t.Fatalf("unexpected sessionContext payload: %#v", gotSettings)
+	}
+}
+
+func TestCLIStageAsyncTakeoverContextDiscoveryAndComputerUseAllowlist(t *testing.T) {
+	var (
+		gotStage    map[string]any
+		gotAsyncMsg map[string]any
+		gotTakeover map[string]any
+		gotFocus    string
+	)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-ctx" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/assistant/stage":
+			gotStage = map[string]any{}
+			_ = json.NewDecoder(r.Body).Decode(&gotStage)
+			_, _ = w.Write([]byte(`{"ok":true,"kind":"file","path":"report.md"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/worker/message":
+			gotAsyncMsg = map[string]any{}
+			_ = json.NewDecoder(r.Body).Decode(&gotAsyncMsg)
+			_, _ = w.Write([]byte(`{"async":true,"task":{"id":"tsk_async_1","status":"queued"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/desktop/takeover/request":
+			gotTakeover = map[string]any{}
+			_ = json.NewDecoder(r.Body).Decode(&gotTakeover)
+			_, _ = w.Write([]byte(`{"ok":true,"note":"user resumed"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/desktop/viewer":
+			gotFocus = r.URL.String()
+			_, _ = w.Write([]byte(`{"target":"local","active":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/nodes/_default/call":
+			_, _ = w.Write([]byte(`{"nodeId":"mac","ok":true,"exitCode":0,"output":"node-ok"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	// Setup workspace with BOTH legacy opencode.json (wrong token/bot) and .pebble/context.json (authoritative).
+	ws := t.TempDir()
+	legacyOC := `{"mcp":{"servers":{"pebble":{"type":"local","command":["/usr/local/bin/pebble","mcp","--hub-url","http://127.0.0.1:1","--bot-id","wrong"],"environment":{"PEBBLE_API_TOKEN":"tok-wrong"}}}}}`
+	if err := os.WriteFile(filepath.Join(ws, "opencode.json"), []byte(legacyOC), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, ".pebble"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctxJSON, _ := json.Marshal(map[string]any{
+		"version":  1,
+		"hubUrl":   api.URL,
+		"botId":    "assistant",
+		"apiToken": "tok-ctx",
+	})
+	if err := os.WriteFile(filepath.Join(ws, ".pebble", "context.json"), ctxJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(ws, "nested", "repo")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PEBBLE_URL", "")
+	t.Setenv("BOT_HUB_URL", "")
+	t.Setenv("PEBBLE_BOT_ID", "")
+	t.Setenv("BOT_HUB_BOT_ID", "")
+	t.Setenv("PEBBLE_API_TOKEN", "")
+	t.Setenv("BOT_HUB_API_TOKEN", "")
+	t.Setenv("PEBBLE_MCP_ROLE", "")
+	t.Setenv("BOT_HUB_MCP_ROLE", "")
+
+	runIn := func(dir string, args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		code := runCommand(context.Background(), args, dir, &out, &errBuf)
+		return out.String(), errBuf.String(), code
+	}
+
+	// 1. .pebble/context.json overrides legacy opencode.json; test stage open.
+	if out, errOut, code := runIn(ws, "stage", "open", "--kind", "file", "--path", "report.md", "--title", "Report", "--subtitle", "Summary", "--auto-open"); code != 0 || !strings.Contains(out, "report.md") {
+		t.Fatalf("stage open failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if gotStage["kind"] != "file" || gotStage["path"] != "report.md" || gotStage["title"] != "Report" || gotStage["subtitle"] != "Summary" || gotStage["autoOpen"] != true {
+		t.Fatalf("unexpected stage open payload: %#v", gotStage)
+	}
+
+	// 2. Ancestor .pebble/context.json discovery from subdirectory + bot message --async.
+	t.Setenv("PEBBLE_HOP", "1")
+	if out, errOut, code := runIn(subDir, "bot", "message", "--id", "worker", "--message", "bg task", "--async"); code != 0 || !strings.Contains(out, "tsk_async_1") {
+		t.Fatalf("bot message --async from subdir failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if gotAsyncMsg["async"] != true || gotAsyncMsg["fromBotId"] != "assistant" || gotAsyncMsg["hop"] != float64(1) {
+		t.Fatalf("unexpected async bot message payload: %#v", gotAsyncMsg)
+	}
+
+	// 3. desktop focus + desktop takeover propagates PEBBLE_TASK_ID, PEBBLE_DEVICE_ID, and --timeout.
+	if out, errOut, code := runIn(ws, "desktop", "focus"); code != 0 || !strings.Contains(out, `"target": "local"`) || gotFocus != "/api/desktop/viewer?botId=assistant" {
+		t.Fatalf("desktop focus failed: code=%d focus=%q out=%s err=%s", code, gotFocus, out, errOut)
+	}
+	t.Setenv("PEBBLE_TASK_ID", "tsk_cu_7")
+	t.Setenv("PEBBLE_DEVICE_ID", "mac-studio")
+	// Task workers must NOT inherit workspace tokens from disk when PEBBLE_API_TOKEN is unset.
+	if _, _, code := runIn(ws, "desktop", "takeover", "--reason", "2FA code", "--node", "mac-studio"); code == 0 {
+		t.Fatalf("expected task worker without PEBBLE_API_TOKEN to fail auth rather than inheriting workspace token")
+	}
+	t.Setenv("PEBBLE_API_TOKEN", "tok-ctx")
+	if out, errOut, code := runIn(ws, "desktop", "takeover", "--reason", "2FA code", "--node", "mac-studio", "--app", "Safari", "--timeout", "90"); code != 0 || !strings.Contains(out, "user resumed") {
+		t.Fatalf("desktop takeover failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if gotTakeover["taskId"] != "tsk_cu_7" || gotTakeover["deviceId"] != "mac-studio" || gotTakeover["botId"] != "assistant" || gotTakeover["timeoutSec"] != float64(90) {
+		t.Fatalf("unexpected desktop takeover payload: %#v", gotTakeover)
+	}
+
+	// 4. Env overrides .pebble/context.json, and flags override env.
+	t.Setenv("PEBBLE_TASK_ID", "")
+	t.Setenv("PEBBLE_API_TOKEN", "tok-bad-env")
+	if _, _, code := runIn(ws, "desktop", "focus"); code == 0 {
+		t.Fatalf("expected env PEBBLE_API_TOKEN to override .pebble/context.json and fail auth")
+	}
+	if _, errOut, code := runIn(ws, "desktop", "focus", "--token", "tok-ctx"); code != 0 {
+		t.Fatalf("expected --token flag to override env, got code=%d err=%s", code, errOut)
+	}
+
+	// 5. Strict PEBBLE_MCP_ROLE=computer_use allowlist: ONLY node exec, node file, desktop takeover succeed.
+	// Also verify computer_use never inherits workspace tokens when PEBBLE_API_TOKEN is unset.
+	t.Setenv("PEBBLE_MCP_ROLE", "computer_use")
+	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "1")
+	t.Setenv("PEBBLE_API_TOKEN", "")
+	if _, _, code := runIn(ws, "node", "exec", "--command", "uname"); code == 0 {
+		t.Fatalf("expected computer_use worker without PEBBLE_API_TOKEN to fail auth rather than inheriting workspace token")
+	}
+	t.Setenv("PEBBLE_API_TOKEN", "tok-ctx")
+	allowedCases := [][]string{
+		{"node", "exec", "--command", "uname"},
+		{"node", "file", "--op", "read", "--path", "~/a.txt"},
+		{"desktop", "takeover", "--reason", "scan QR"},
+	}
+	for _, tc := range allowedCases {
+		if _, errOut, code := runIn(ws, tc...); code != 0 {
+			t.Fatalf("expected computer_use to allow %v, got code=%d err=%s", tc, code, errOut)
+		}
+	}
+
+	blockedCases := [][]string{
+		{"bot", "list"},
+		{"bot", "get"},
+		{"bot", "message", "--id", "worker", "--message", "hi"},
+		{"bot", "send", "--text", "hi"},
+		{"stage", "open", "--kind", "files"},
+		{"settings", "get"},
+		{"settings", "models"},
+		{"session", "list"},
+		{"session", "recall"},
+		{"session", "rotate"},
+		{"session", "search", "foo"},
+		{"cache", "list"},
+		{"cache", "probe", "--harness", "claude"},
+		{"routine", "list"},
+		{"routine", "run", "--id", "r1"},
+		{"task", "list"},
+		{"task", "spawn", "--prompt", "hi"},
+		{"task", "approve", "--id", "apr_1", "--decision", "allow_once"},
+		{"memory", "search", "--query", "foo"},
+		{"memory", "get", "--id", "mem_1"},
+		{"memory", "status"},
+		{"node", "list"},
+		{"desktop", "targets"},
+		{"desktop", "focus"},
+		{"desktop", "task", "--goal", "open Safari"},
+		{"desktop", "setup", "--node", "local"},
+		{"desktop", "power", "--action", "wake"},
+		{"update", "check"},
+	}
+	for _, tc := range blockedCases {
+		if _, _, code := runIn(ws, tc...); code == 0 {
+			t.Fatalf("expected computer_use role to block %v", tc)
+		}
+	}
+}
+
+func TestParseMCPServerOptionsDefaultsAndFlags(t *testing.T) {
+	opts, err := parseMCPServerOptions(nil, "/tmp/ws", nil)
+	if err != nil {
+		t.Fatalf("parseMCPServerOptions(nil) failed: %v", err)
+	}
+	if opts.HubURL != "" || opts.SelfBotID != "" || opts.ConfigPath != "" || opts.Token != "" || opts.Toolset != "" || opts.Cwd != "/tmp/ws" {
+		t.Fatalf("expected empty flag defaults and preserved cwd, got %+v", opts)
+	}
+
+	opts, err = parseMCPServerOptions([]string{
+		"--hub-url", "http://127.0.0.1:4567",
+		"--bot-id", "coder",
+		"--config", "/etc/bots.json",
+		"--token", "tok-1",
+		"--toolset", "full",
+	}, "/tmp/ws", nil)
+	if err != nil {
+		t.Fatalf("parseMCPServerOptions(flags) failed: %v", err)
+	}
+	if opts.HubURL != "http://127.0.0.1:4567" || opts.SelfBotID != "coder" || opts.ConfigPath != "/etc/bots.json" ||
+		opts.Token != "tok-1" || opts.Toolset != "full" || opts.Cwd != "/tmp/ws" {
+		t.Fatalf("unexpected parsed MCP server options: %+v", opts)
 	}
 }

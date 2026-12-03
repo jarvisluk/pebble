@@ -6,7 +6,6 @@ import (
 	"bot-hub/internal/hub"
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -21,9 +20,11 @@ type settingsBody struct {
 	DefaultModelsPatch    map[string]string `json:"defaultModelsPatch,omitempty"`
 	DesktopHarness        *string           `json:"desktopHarness,omitempty"`
 	DesktopModel          *string           `json:"desktopModel,omitempty"`
-	SharedUserMD          *string                `json:"sharedUserMd,omitempty"`
-	OnboardingCompleted   *bool                  `json:"onboardingCompleted,omitempty"`
-	Memory                *hub.MemoryConfigPatch `json:"memory,omitempty"`
+	SharedUserMD          *string                      `json:"sharedUserMd,omitempty"`
+	OnboardingCompleted   *bool                        `json:"onboardingCompleted,omitempty"`
+	Memory                *hub.MemoryConfigPatch       `json:"memory,omitempty"`
+	SessionContext        *config.SessionContextConfig `json:"sessionContext,omitempty"`
+	ShowContextStats      *bool                        `json:"showContextStats,omitempty"`
 }
 
 // DesktopResetFunc is registered by the native desktop host (bot-hub-desktop)
@@ -39,11 +40,7 @@ func (s *HTTPServer) handleDesktopReset(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "desktop host unavailable"})
 		return
 	}
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+	if !isLoopbackDirectRequest(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "loopback only"})
 		return
 	}
@@ -68,6 +65,7 @@ func (s *HTTPServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	completed := s.hub.OnboardingCompleted()
 	hasConversation := s.hub.HasAnyConversation()
+	sessionCtx := s.hub.SessionContextConfig()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"desktopHarness":        deskHarness,
 		"desktopModel":          deskModel,
@@ -77,6 +75,8 @@ func (s *HTTPServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 		"defaultModels":         defaultModels,
 		"sharedUserMd":          s.hub.SharedUserMD(),
 		"memory":                s.hub.MemoryConfig(),
+		"sessionContext":        sessionCtx,
+		"showContextStats":      sessionCtx.ShouldShowContextStats(),
 		"harnesses":             harnesses,
 		"canResetDesktopMode":   DesktopResetFunc != nil,
 		"onboarding": map[string]any{
@@ -199,6 +199,21 @@ func (s *HTTPServer) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Memory != nil {
 		if err := s.hub.ValidateMemoryConfigPatch(*body.Memory); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	if body.ShowContextStats != nil {
+		if body.SessionContext == nil {
+			body.SessionContext = &config.SessionContextConfig{}
+		}
+		if body.SessionContext.ShowContextStats == nil {
+			v := *body.ShowContextStats
+			body.SessionContext.ShowContextStats = &v
+		}
+	}
+	if body.SessionContext != nil {
+		if err := config.ValidateSessionContextConfig(body.SessionContext); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
@@ -326,6 +341,12 @@ func (s *HTTPServer) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if body.SessionContext != nil {
+		if err := s.hub.SetSessionContextConfig(body.SessionContext); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
 	s.handleSettings(w, r)
 }
 
@@ -380,7 +401,8 @@ func (s *HTTPServer) handleHarnessLoginStatus(w http.ResponseWriter, r *http.Req
 func (s *HTTPServer) handleModels(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	models, err := s.hub.Models(ctx, r.URL.Query().Get("harness"))
+	kind := r.URL.Query().Get("harness")
+	models, err := s.hub.Models(ctx, kind)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -388,5 +410,9 @@ func (s *HTTPServer) handleModels(w http.ResponseWriter, r *http.Request) {
 	if models == nil {
 		models = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+	resp := map[string]any{"models": models}
+	if names := s.hub.ModelDisplayNames(ctx, kind); len(names) > 0 {
+		resp["modelNames"] = names
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

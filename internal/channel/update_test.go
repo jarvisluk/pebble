@@ -2,11 +2,15 @@ package channel
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"bot-hub/internal/config"
 	"bot-hub/internal/protocol"
@@ -14,6 +18,7 @@ import (
 )
 
 func TestUpdateRoutesAndCapability(t *testing.T) {
+	t.Parallel()
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -113,5 +118,144 @@ func TestUpdateRoutesAndCapability(t *testing.T) {
 	_ = json.Unmarshal(cfgRec.Body.Bytes(), &st3)
 	if st3.Config.AutoCheck || st3.Config.Interval != "24h" || st3.Config.Channel != update.ChannelPrerelease {
 		t.Fatalf("unexpected updated config: %+v", st3.Config)
+	}
+}
+
+func TestUpdateApplyAndCancelHTTPRoutes(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	targetBin := tmp + "/pebble"
+	// Not creating fake archive yet; first test unsupported install target returns 501.
+	mgrUnsupported := update.NewManager(update.Options{
+		StateDir:       tmp + "/s1",
+		CurrentVersion: "0.1.0",
+	})
+	s1 := NewHTTPServer(nil, config.HTTPConfig{Host: "127.0.0.1", APIToken: "tok-1"})
+	s1.SetUpdater(mgrUnsupported)
+	defer s1.Shutdown(t.Context())
+
+	req := httptest.NewRequest(http.MethodPost, "/api/update/apply", bytes.NewBufferString(`{}`))
+	req.Host = "127.0.0.1:3789"
+	req.Header.Set("Authorization", "Bearer tok-1")
+	rec := httptest.NewRecorder()
+	s1.srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 for dev_build apply, got %d %s", rec.Code, rec.Body.String())
+	}
+	var errPayload map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &errPayload)
+	if errPayload["code"] != update.ErrCodeSelfUpdateUnsupported {
+		t.Fatalf("expected error code %q, got %+v", update.ErrCodeSelfUpdateUnsupported, errPayload)
+	}
+
+	// Verify /api/meta advertises update.apply capability.
+	metaReq := httptest.NewRequest(http.MethodGet, "/api/meta", nil)
+	metaReq.Host = "127.0.0.1:3789"
+	metaReq.Header.Set("Authorization", "Bearer tok-1")
+	metaRec := httptest.NewRecorder()
+	s1.srv.Handler.ServeHTTP(metaRec, metaReq)
+	var info protocol.ServerInfo
+	_ = json.Unmarshal(metaRec.Body.Bytes(), &info)
+	if !slices.Contains(info.Capabilities, protocol.CapUpdateApply) {
+		t.Fatalf("expected capability %q in %v", protocol.CapUpdateApply, info.Capabilities)
+	}
+
+	// Verify POST /api/update/cancel is idempotent when idle.
+	cancelReq := httptest.NewRequest(http.MethodPost, "/api/update/cancel", bytes.NewBufferString(`{}`))
+	cancelReq.Host = "127.0.0.1:3789"
+	cancelReq.Header.Set("Authorization", "Bearer tok-1")
+	cancelRec := httptest.NewRecorder()
+	s1.srv.Handler.ServeHTTP(cancelRec, cancelReq)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on idle cancel, got %d %s", cancelRec.Code, cancelRec.Body.String())
+	}
+	_ = targetBin
+}
+
+func TestUpdateApplyLocalPathLoopbackGuardAndIdleWait(t *testing.T) {
+	tmp := t.TempDir()
+	targetBin := filepath.Join(tmp, "pebble")
+	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\necho '{\"version\":\"0.4.5\",\"commit\":\"old000\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localBuild := filepath.Join(tmp, "staged-pebble")
+	if err := os.WriteFile(localBuild, []byte("#!/bin/sh\necho '{\"version\":\"0.4.5\",\"commit\":\"new999\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := update.NewManager(update.Options{
+		StateDir:          filepath.Join(tmp, "state"),
+		CurrentVersion:    "0.4.5",
+		InstallTargetPath: targetBin,
+		Drain: &update.DrainHooks{
+			WaitIdle: func(ctx context.Context, _ time.Duration, _ func(update.DrainStatus)) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			BeginDrain: func(string) update.DrainStatus { return update.DrainStatus{} },
+		},
+	})
+	s := NewHTTPServer(nil, config.HTTPConfig{Host: "127.0.0.1", APIToken: "tok-1"})
+	s.SetUpdater(mgr)
+	defer s.Shutdown(t.Context())
+
+	bodyJSON, _ := json.Marshal(map[string]any{
+		"localPath":   localBuild,
+		"idleSeconds": 30,
+	})
+
+	// 1. Non-loopback RemoteAddr MUST be rejected with 403 local_update_forbidden.
+	remoteReq := httptest.NewRequest(http.MethodPost, "/api/update/apply", bytes.NewReader(bodyJSON))
+	remoteReq.Host = "127.0.0.1:3789"
+	remoteReq.RemoteAddr = "192.0.2.10:55555"
+	remoteReq.Header.Set("Authorization", "Bearer tok-1")
+	remoteRec := httptest.NewRecorder()
+	s.srv.Handler.ServeHTTP(remoteRec, remoteReq)
+	if remoteRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-loopback localPath, got %d %s", remoteRec.Code, remoteRec.Body.String())
+	}
+	var errPayload map[string]any
+	_ = json.Unmarshal(remoteRec.Body.Bytes(), &errPayload)
+	if errPayload["code"] != update.ErrCodeLocalUpdateForbidden {
+		t.Fatalf("expected code %q, got %+v", update.ErrCodeLocalUpdateForbidden, errPayload)
+	}
+
+	// 2. X-Forwarded-For spoofed request MUST also be rejected with 403.
+	fwdReq := httptest.NewRequest(http.MethodPost, "/api/update/apply", bytes.NewReader(bodyJSON))
+	fwdReq.Host = "127.0.0.1:3789"
+	fwdReq.RemoteAddr = "127.0.0.1:55555"
+	fwdReq.Header.Set("X-Forwarded-For", "203.0.113.5")
+	fwdReq.Header.Set("Authorization", "Bearer tok-1")
+	fwdRec := httptest.NewRecorder()
+	s.srv.Handler.ServeHTTP(fwdRec, fwdReq)
+	if fwdRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for forwarded localPath, got %d %s", fwdRec.Code, fwdRec.Body.String())
+	}
+
+	// 3. Direct loopback request succeeds with 202 Accepted and waiting_idle state.
+	localReq := httptest.NewRequest(http.MethodPost, "/api/update/apply", bytes.NewReader(bodyJSON))
+	localReq.Host = "127.0.0.1:3789"
+	localReq.RemoteAddr = "127.0.0.1:55555"
+	localReq.Header.Set("Authorization", "Bearer tok-1")
+	localRec := httptest.NewRecorder()
+	s.srv.Handler.ServeHTTP(localRec, localReq)
+	if localRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for loopback localPath apply, got %d %s", localRec.Code, localRec.Body.String())
+	}
+	var st update.Status
+	_ = json.Unmarshal(localRec.Body.Bytes(), &st)
+	if st.State != update.StateWaitingIdle || !st.LocalSource || st.TargetVersion != "0.4.5+new999" || st.Drain == nil || st.Drain.IdleSeconds != 30 {
+		t.Fatalf("unexpected waiting_idle status: %+v", st)
+	}
+
+	// 4. Cancel cleans up cleanly.
+	cancelReq := httptest.NewRequest(http.MethodPost, "/api/update/cancel", bytes.NewBufferString(`{}`))
+	cancelReq.Host = "127.0.0.1:3789"
+	cancelReq.RemoteAddr = "127.0.0.1:55555"
+	cancelReq.Header.Set("Authorization", "Bearer tok-1")
+	cancelRec := httptest.NewRecorder()
+	s.srv.Handler.ServeHTTP(cancelRec, cancelReq)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on cancel, got %d %s", cancelRec.Code, cancelRec.Body.String())
 	}
 }

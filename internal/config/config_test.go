@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -158,14 +159,30 @@ func TestPlatformInstructionsAndOpenCodeSync(t *testing.T) {
 		t.Fatalf("expected _shared/PEBBLE.md: %v", err)
 	}
 	if !strings.Contains(string(pebbleMD), "recall_session") ||
+		!strings.Contains(string(pebbleMD), "search_history(") ||
 		!strings.Contains(string(pebbleMD), "recall_memory") || !strings.Contains(string(pebbleMD), "read_memory") ||
-		!strings.Contains(string(pebbleMD), "save_memory") || !strings.Contains(string(pebbleMD), "forget_memory") ||
-		!strings.Contains(string(pebbleMD), "pebble memory") || !strings.Contains(string(pebbleMD), "Magpie Coexistence Boundary") ||
+		!strings.Contains(string(pebbleMD), "save_memory") || !strings.Contains(string(pebbleMD), "open_stage") ||
+		!strings.Contains(string(pebbleMD), "pebble memory") || !strings.Contains(string(pebbleMD), "External Memory Boundary") ||
+		strings.Contains(strings.ToLower(string(pebbleMD)), "magpie") ||
 		!strings.Contains(string(pebbleMD), "agent-desktop") || !strings.Contains(string(pebbleMD), "agent-browser") ||
 		!strings.Contains(string(pebbleMD), "request_takeover") || !strings.Contains(string(pebbleMD), "pebble bot") ||
+		!strings.Contains(string(pebbleMD), "pebble stage") || !strings.Contains(string(pebbleMD), "pebble task") ||
+		!strings.Contains(string(pebbleMD), "pebble cache") || !strings.Contains(string(pebbleMD), ".pebble/context.json") ||
 		!strings.Contains(string(pebbleMD), "pebble settings") || !strings.Contains(string(pebbleMD), "pebble-setup") ||
 		!strings.Contains(string(pebbleMD), "update") || strings.Contains(string(pebbleMD), "node_desktop") {
 		t.Fatalf("unexpected PEBBLE.md content:\n%s", pebbleMD)
+	}
+	ctxPath := filepath.Join(cfg.Bots[0].Workspace, WorkspaceContextDir, WorkspaceContextFile)
+	ctxInfo, err := os.Stat(ctxPath)
+	if err != nil {
+		t.Fatalf("expected .pebble/context.json: %v", err)
+	}
+	if runtime.GOOS != "windows" && ctxInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on .pebble/context.json, got %o", ctxInfo.Mode().Perm())
+	}
+	wsCtx, ok := ReadWorkspaceContext(cfg.Bots[0].Workspace)
+	if !ok || wsCtx.Version != WorkspaceContextVersion || wsCtx.BotID != "ops" || wsCtx.HubURL != "http://127.0.0.1:3789" {
+		t.Fatalf("unexpected workspace context: ok=%v ctx=%+v", ok, wsCtx)
 	}
 	for _, dir := range []string{
 		filepath.Join(cfg.SharedDir, "memory", "items"),
@@ -232,17 +249,22 @@ func TestEnsureStarterConfig(t *testing.T) {
 
 func TestScheduleConfigNormalizationAndValidation(t *testing.T) {
 	t.Setenv("TEST_ROUTINE_MODEL", "openai/gpt-4o-mini")
+	t.Setenv("TEST_API_SECRET", "top-secret-token")
 
 	root := t.TempDir()
 	cfg := &HubConfig{ProjectRoot: root}
 	bot := BotConfig{
-		ID: "assistant",
+		ID:    "assistant",
+		Model: "${TEST_API_SECRET}",
+		Env:   map[string]string{"LEAK": "${TEST_API_SECRET}"},
 		Schedules: []ScheduleConfig{
 			{
-				Name:    "Morning Brief",
-				DailyAt: "09:00",
-				Prompt:  "summarize todo",
-				Model:   "${TEST_ROUTINE_MODEL}",
+				Name:          "Morning Brief",
+				DailyAt:       "09:00",
+				Prompt:        "summarize todo",
+				Model:         "${TEST_ROUTINE_MODEL}",
+				WebhookSecret: "${TEST_API_SECRET}",
+				WebhookURL:    "https://example.com/${TEST_API_SECRET}",
 			},
 			{
 				Name:         "晨间简报",
@@ -258,13 +280,23 @@ func TestScheduleConfigNormalizationAndValidation(t *testing.T) {
 			},
 		},
 	}
+	// Exported NormalizeBot / NormalizeSchedules are used on API-submitted payloads and MUST NOT expand ${VAR}.
 	NormalizeBot(&bot, cfg)
 
+	if bot.Model != "${TEST_API_SECRET}" {
+		t.Fatalf("NormalizeBot must not expand bot.Model env var, got %q", bot.Model)
+	}
+	if bot.Env["LEAK"] != "${TEST_API_SECRET}" {
+		t.Fatalf("NormalizeBot must not expand bot.Env env var, got %q", bot.Env["LEAK"])
+	}
 	if bot.Schedules[0].ID != "morning-brief" {
 		t.Fatalf("expected slugified ID morning-brief, got %q", bot.Schedules[0].ID)
 	}
-	if bot.Schedules[0].Model != "openai/gpt-4o-mini" {
-		t.Fatalf("expected expanded Model, got %q", bot.Schedules[0].Model)
+	if bot.Schedules[0].Model != "${TEST_ROUTINE_MODEL}" {
+		t.Fatalf("NormalizeSchedules must not expand Model, got %q", bot.Schedules[0].Model)
+	}
+	if bot.Schedules[0].WebhookSecret != "${TEST_API_SECRET}" || bot.Schedules[0].WebhookURL != "https://example.com/${TEST_API_SECRET}" {
+		t.Fatalf("NormalizeSchedules must not expand WebhookSecret/WebhookURL, got %q / %q", bot.Schedules[0].WebhookSecret, bot.Schedules[0].WebhookURL)
 	}
 	if bot.Schedules[0].MainDelivery != RoutineDeliveryReceipt {
 		t.Fatalf("expected default MainDelivery receipt, got %q", bot.Schedules[0].MainDelivery)
@@ -276,6 +308,24 @@ func TestScheduleConfigNormalizationAndValidation(t *testing.T) {
 		if err := s.Validate(); err != nil {
 			t.Fatalf("schedule %d unexpectedly invalid: %v", i, err)
 		}
+	}
+
+	// Loading from local config/bots.json on disk still expands ${VAR} references.
+	cfgDir := filepath.Join(root, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	diskCfg := `{"bots":[{"id":"assistant","schedules":[{"name":"Morning Brief","dailyAt":"09:00","prompt":"hi","model":"${TEST_ROUTINE_MODEL}"}]}]}`
+	cfgPath := filepath.Join(cfgDir, "bots.json")
+	if err := os.WriteFile(cfgPath, []byte(diskCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, err := Load(root, cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Bots[0].Schedules[0].Model != "openai/gpt-4o-mini" {
+		t.Fatalf("Load should expand disk schedule Model, got %q", loaded.Bots[0].Schedules[0].Model)
 	}
 
 	invalid := []ScheduleConfig{
@@ -486,7 +536,8 @@ func TestPermissionModeValidationAndCompatibility(t *testing.T) {
 	}{
 		{"", ""},
 		{" AUTO ", "auto"},
-		{"Edit", "edit"},
+		{"Edit", "ask"},
+		{"edit", "ask"},
 		{"ASK", "ask"},
 		{"plan", "plan"},
 	} {
@@ -513,8 +564,11 @@ func TestPermissionModeValidationAndCompatibility(t *testing.T) {
 	if (BotConfig{AutoApprove: &falseVal, PermissionMode: PermissionModePlan}).EffectivePermissionMode() != PermissionModePlan {
 		t.Fatal("explicit permissionMode must override legacy autoApprove")
 	}
-	if (BotConfig{PermissionMode: PermissionModeEdit}).ShouldAutoApprove() {
-		t.Fatal("edit mode must not return ShouldAutoApprove() == true")
+	if got := (BotConfig{PermissionMode: "edit"}).EffectivePermissionMode(); got != PermissionModeAsk {
+		t.Fatalf("legacy edit EffectivePermissionMode = %q, want ask", got)
+	}
+	if (BotConfig{PermissionMode: "edit"}).ShouldAutoApprove() {
+		t.Fatal("legacy edit mode must not return ShouldAutoApprove() == true")
 	}
 
 	if _, err := NormalizeRoutinePermissionMode("ask"); err == nil {
@@ -538,8 +592,11 @@ func TestPermissionModeValidationAndCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfgPerm.Bots[0].EffectivePermissionMode() != PermissionModeEdit {
-		t.Fatalf("bot a should inherit defaultPermissionMode=edit, got %q", cfgPerm.Bots[0].EffectivePermissionMode())
+	if cfgPerm.DefaultPermissionMode != PermissionModeAsk {
+		t.Fatalf("legacy defaultPermissionMode=edit should normalize to ask, got %q", cfgPerm.DefaultPermissionMode)
+	}
+	if cfgPerm.Bots[0].EffectivePermissionMode() != PermissionModeAsk {
+		t.Fatalf("bot a should inherit normalized defaultPermissionMode=ask, got %q", cfgPerm.Bots[0].EffectivePermissionMode())
 	}
 	if cfgPerm.Bots[1].EffectivePermissionMode() != PermissionModeAsk {
 		t.Fatalf("bot b with legacy autoApprove=false should resolve to ask, got %q", cfgPerm.Bots[1].EffectivePermissionMode())
@@ -694,8 +751,30 @@ func TestLegacyMigrationLookupEnvAndResolveBinary(t *testing.T) {
 	if _, hasLegacy := ocDoc.MCP.Servers["bot-hub"]; hasLegacy {
 		t.Fatalf("expected legacy bot-hub key deleted from opencode.json:\n%s", ocRaw)
 	}
-	if ocDoc.MCP.Servers["pebble"].Environment["PEBBLE_API_TOKEN"] != "tok-mig" {
-		t.Fatalf("expected pebble server with PEBBLE_API_TOKEN in opencode.json:\n%s", ocRaw)
+	if _, hasPebble := ocDoc.MCP.Servers["pebble"]; !hasPebble {
+		t.Fatalf("expected pebble server in opencode.json:\n%s", ocRaw)
+	}
+	if gotTok := ocDoc.MCP.Servers["pebble"].Environment["PEBBLE_API_TOKEN"]; gotTok != "" {
+		t.Fatalf("opencode.json must NOT contain master apiToken on config.Load, got %q:\n%s", gotTok, ocRaw)
+	}
+	wsCtx, ok := ReadWorkspaceContext(ws)
+	if !ok || wsCtx.BotID != "ops" || wsCtx.APIToken != "" {
+		t.Fatalf("expected .pebble/context.json without master apiToken, got ok=%v ctx=%+v", ok, wsCtx)
+	}
+	// Hub-issued bot-scoped pbl_s_ token IS accepted by EnsureOpenCodeMCPConfig, while raw master tokens are rejected.
+	if err := EnsureOpenCodeMCPConfig(&BotConfig{ID: "ops", Workspace: ws}, &HubConfig{ProjectRoot: root, HTTP: HTTPConfig{Host: "127.0.0.1", Port: 3789, APIToken: "tok-mig"}}, "tok-mig"); err != nil {
+		t.Fatal(err)
+	}
+	ocRawMasterAttempt, _ := os.ReadFile(filepath.Join(ws, "opencode.json"))
+	if strings.Contains(string(ocRawMasterAttempt), "tok-mig") {
+		t.Fatalf("EnsureOpenCodeMCPConfig must refuse non-scoped master token:\n%s", ocRawMasterAttempt)
+	}
+	if err := EnsureOpenCodeMCPConfig(&BotConfig{ID: "ops", Workspace: ws}, &HubConfig{ProjectRoot: root, HTTP: HTTPConfig{Host: "127.0.0.1", Port: 3789, APIToken: "tok-mig"}}, ScopedTokenPrefix+"botscoped123"); err != nil {
+		t.Fatal(err)
+	}
+	ocRawScoped, _ := os.ReadFile(filepath.Join(ws, "opencode.json"))
+	if !strings.Contains(string(ocRawScoped), ScopedTokenPrefix+"botscoped123") || strings.Contains(string(ocRawScoped), "tok-mig") {
+		t.Fatalf("expected hub-issued scoped token in opencode.json without master token:\n%s", ocRawScoped)
 	}
 	if _, hasCustom := ocDoc.MCP.Servers["custom"]; !hasCustom {
 		t.Fatalf("expected custom server preserved in opencode.json:\n%s", ocRaw)
@@ -741,8 +820,8 @@ func TestDeviceTokensAndNodeConfigLoad(t *testing.T) {
 	if len(cfg.HTTP.DeviceTokens) != 1 || cfg.HTTP.DeviceTokens[0].Token != "expanded-dev-tok" {
 		t.Fatalf("unexpected deviceTokens: %+v", cfg.HTTP.DeviceTokens)
 	}
-	if cfg.Node == nil || cfg.Node.MaxPermissionMode != PermissionModeEdit {
-		t.Fatalf("unexpected node config: %+v", cfg.Node)
+	if cfg.Node == nil || cfg.Node.MaxPermissionMode != PermissionModeAsk {
+		t.Fatalf("unexpected node config (expected legacy EDIT -> ask): %+v", cfg.Node)
 	}
 	wantPath := filepath.Join(root, "repos", "app")
 	if len(cfg.Node.Workspaces) != 1 || cfg.Node.Workspaces[0].Path != wantPath {

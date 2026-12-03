@@ -153,7 +153,7 @@ internal fun ChatMessageList(
             start = if (inDesktopSidebar) 12.dp else if (compact) 10.dp else 16.dp,
             end = if (inDesktopSidebar) 12.dp else if (compact) 10.dp else 16.dp,
             top = 12.dp,
-            bottom = 86.dp,
+            bottom = 112.dp,
         ),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -263,7 +263,7 @@ internal fun ChatMessageList(
             }
         }
 
-        if (bot?.isBusy == true) {
+        if (bot?.isBusy == true || bot?.compacting == true) {
             item(key = "busy_indicator") {
                 Row(
                     modifier = Modifier
@@ -283,7 +283,11 @@ internal fun ChatMessageList(
                     )
                     val tool = store.tools[botId].orEmpty()
                     Text(
-                        text = if (tool.isNotEmpty()) store.t("callingTool", mapOf("tool" to tool)) else store.t("processing"),
+                        text = when {
+                            bot.compacting -> store.t("ctxCompactingStatus")
+                            tool.isNotEmpty() -> store.t("callingTool", mapOf("tool" to tool))
+                            else -> store.t("processing")
+                        },
                         color = p.busy,
                         fontSize = PebbleFont.body,
                     )

@@ -26,11 +26,14 @@ struct SettingsMemoryTab: View {
     @State var memStatus: MemoryStatusResp?
     @State var cfgCoexistence = "auto"
     @State var cfgDisableClaudeAuto = false
-    @State var cfgDreamEnabled = true
+    @State var cfgDreamEnabled = false
     @State var cfgDreamDailyAt = "03:00"
     @State var cfgDreamModel = ""
     @State var cfgDreamMinMsgs = ""
-    @State var cfgEmbedEnabled = false
+    @State var cfgEmbedMode = "off"
+    @State var cfgEmbedLocalModel = "embeddinggemma-300m"
+    @State var cfgEmbedIdleSec = "300"
+    @State var cfgEmbedMirrorUrl = ""
     @State var cfgEmbedBaseUrl = ""
     @State var cfgEmbedApiKey = ""
     @State var cfgEmbedApiKeyTouched = false
@@ -38,6 +41,7 @@ struct SettingsMemoryTab: View {
     @State var cfgTouched = false
     @State var cfgSaving = false
     @State var embedExpanded = false
+    @State var advExpanded = false
 
     // Memory items browser
     @State var mem: MemoryList?
@@ -84,11 +88,15 @@ struct SettingsMemoryTab: View {
     }
 
     var effectiveMagpie: MemoryMagpieStatus? {
-        memStatus?.magpie ?? mem?.magpie
+        memStatus?.magpie
     }
 
     var effectiveSemantic: MemorySemanticStatus? {
         memStatus?.semantic ?? mem?.semantic
+    }
+
+    var effectiveLocalEmbed: LocalEmbedStatus? {
+        hub.localEmbedStatus ?? memStatus?.localEmbed ?? effectiveSemantic?.local
     }
 
     private var candidateCount: Int {
@@ -120,9 +128,7 @@ struct SettingsMemoryTab: View {
                 registerHandlers()
             }
             .onDisappear {
-                router.settingsDirty = false
-                router.settingsSaveAction = nil
-                router.settingsDiscardAction = nil
+                router.clearSettingsHandlers(for: .memory)
             }
             .onChange(of: hub.settings?.sharedUserMd) { _, _ in
                 syncUserMd()
@@ -130,8 +136,33 @@ struct SettingsMemoryTab: View {
             .onChange(of: hub.settings?.memory) { _, _ in
                 syncMemoryConfig()
             }
+            .onChange(of: cfgEmbedMode) { _, mode in
+                if mode == "local" && effectiveLocalEmbed == nil && hub.isConnected {
+                    Task { _ = try? await hub.fetchLocalEmbedStatus() }
+                }
+            }
+            .onChange(of: effectiveLocalEmbed?.install?.active == true) { wasInstalling, nowInstalling in
+                if nowInstalling {
+                    embedExpanded = true
+                }
+                if wasInstalling && !nowInstalling {
+                    let installErr = (effectiveLocalEmbed?.install?.error ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if installErr.isEmpty {
+                        Task {
+                            _ = try? await hub.loadSettings()
+                            await reloadAll()
+                            syncLocalEmbedPostInstall()
+                        }
+                    }
+                }
+            }
             .onChange(of: anyDirty) { _, dirty in
-                router.settingsDirty = dirty
+                if dirty {
+                    registerHandlers()
+                } else {
+                    router.updateSettingsDirty(for: .memory, dirty: false)
+                }
             }
     }
 
@@ -336,7 +367,7 @@ struct SettingsMemoryTab: View {
                 .padding(.top, 8)
             }
         } header: {
-            Text(hub.t("magpieGlobalMem"))
+            Text(hub.t("memItemsTitle"))
         }
     }
 
@@ -374,22 +405,25 @@ struct SettingsMemoryTab: View {
     }
 
     private func registerHandlers() {
-        router.settingsDirty = anyDirty
-        router.settingsSaveAction = {
-            var ok = true
-            if userMdDirty { ok = await saveSharedUserMd() && ok }
-            if indexDirty { ok = await saveGlobalIndex() && ok }
-            if cfgTouched { ok = await saveMemorySettings() && ok }
-            return ok
-        }
-        router.settingsDiscardAction = {
-            userMdTouched = false
-            userMd = hub.settings?.sharedUserMd ?? ""
-            indexTouched = false
-            indexDraft = indexDoc?.content ?? ""
-            cfgTouched = false
-            syncMemoryConfig()
-        }
+        router.registerSettingsHandlers(
+            for: .memory,
+            dirty: anyDirty,
+            save: {
+                var ok = true
+                if ok && userMdDirty { ok = await saveSharedUserMd() }
+                if ok && indexDirty { ok = await saveGlobalIndex() }
+                if ok && cfgTouched { ok = await saveMemorySettings() }
+                return ok
+            },
+            discard: {
+                userMdTouched = false
+                userMd = hub.settings?.sharedUserMd ?? ""
+                indexTouched = false
+                indexDraft = indexDoc?.content ?? ""
+                cfgTouched = false
+                syncMemoryConfig()
+            }
+        )
     }
 
     func reloadAll() async {
@@ -402,6 +436,9 @@ struct SettingsMemoryTab: View {
     func loadStatus() async {
         if let st = try? await hub.fetchMemoryStatus() {
             memStatus = st
+            if st.localEmbed == nil && st.semantic?.local == nil {
+                _ = try? await hub.fetchLocalEmbedStatus()
+            }
             syncMemoryConfig()
         }
     }

@@ -111,7 +111,7 @@ function renderMathHtml(expr: string, displayMode: boolean, depth = 0): string {
       }
       if (i + 1 < n && !/[a-zA-Z]/.test(expr[i + 1])) {
         const sym = expr[i + 1];
-        out += escHtml(LATEX_SYMBOLS[sym] ?? sym);
+        out += escHtml(Object.hasOwn(LATEX_SYMBOLS, sym) ? LATEX_SYMBOLS[sym] : sym);
         i += 2;
         continue;
       }
@@ -164,7 +164,7 @@ function renderMathHtml(expr: string, displayMode: boolean, depth = 0): string {
         out += `<span class="md-math-rm">${escHtml(r1.arg)}</span>`;
         continue;
       }
-      if (cmd in LATEX_ACCENTS) {
+      if (Object.hasOwn(LATEX_ACCENTS, cmd)) {
         const r1 = readLatexArg(expr, i);
         i = r1.next;
         const inner = renderMathHtml(r1.arg, false, depth + 1);
@@ -184,7 +184,7 @@ function renderMathHtml(expr: string, displayMode: boolean, depth = 0): string {
         out += `<span class="md-math-rm">${escHtml(cmd)}</span>`;
         continue;
       }
-      if (cmd in LATEX_SYMBOLS) {
+      if (Object.hasOwn(LATEX_SYMBOLS, cmd)) {
         out += escHtml(LATEX_SYMBOLS[cmd]);
       } else {
         out += `<span class="md-math-rm">${escHtml(cmd)}</span>`;

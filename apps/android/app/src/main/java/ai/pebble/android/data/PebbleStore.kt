@@ -1,6 +1,7 @@
 package ai.pebble.android.data
 
 import android.content.Context
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -9,18 +10,24 @@ import androidx.compose.runtime.setValue
 import ai.pebble.android.i18n.L
 import ai.pebble.android.notify.BotActivityService
 import ai.pebble.android.notify.NotificationHelper
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 
 class PebbleStore(context: Context) {
     internal val appContext = context.applicationContext
     internal val prefs = appContext.getSharedPreferences("pebble_prefs", Context.MODE_PRIVATE)
     private val secureStore = SecureStore(appContext)
-    internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, err ->
+        runCatching { Log.e("PebbleStore", "Unhandled coroutine exception", err) }
+    }
+    internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + scopeExceptionHandler)
     internal val stream = EventStream()
     internal val mediaCache = LinkedHashMap<String, ByteArray>(64, 0.75f, true)
     internal var mediaCacheBytes = 0L
@@ -52,6 +59,8 @@ class PebbleStore(context: Context) {
         internal set
     var activeServerId by mutableStateOf<String?>(prefs.getString("pebble.activeServer", null))
         internal set
+    var ephemeralServer by mutableStateOf<ServerProfile?>(null)
+        internal set
     var connState by mutableStateOf(ConnState.IDLE)
         internal set
     var connError by mutableStateOf("")
@@ -78,7 +87,18 @@ class PebbleStore(context: Context) {
     val tools = mutableStateMapOf<String, String>()
     var settings by mutableStateOf<SettingsData?>(null)
         internal set
+    var cacheWindowProfiles by mutableStateOf<List<CacheWindowProfile>>(emptyList())
+        internal set
+    var activeCacheProbes by mutableStateOf<List<CacheProbeJob>>(emptyList())
+        internal set
+    var lastCacheProbeEvent by mutableStateOf<CacheProbeJob?>(null)
+        internal set
+    var contextStats by mutableStateOf<ContextStatsSummary?>(null)
+        internal set
+    var localEmbedStatus by mutableStateOf<LocalEmbedStatus?>(null)
+        internal set
     val models = mutableStateMapOf<String, List<String>>()
+    val modelNames = mutableStateMapOf<String, Map<String, String>>()
     var modelsGeneration by mutableIntStateOf(0)
         internal set
     var nodes by mutableStateOf<List<NodeInfo>>(emptyList())
@@ -99,6 +119,10 @@ class PebbleStore(context: Context) {
         internal set
     var desktopTargets by mutableStateOf<List<DesktopTarget>>(emptyList())
         internal set
+    var clusterStatus by mutableStateOf<ClusterStatus?>(null)
+        internal set
+    var syncConflicts by mutableStateOf<List<SyncConflictDetail>>(emptyList())
+        internal set
     var activeDesktopTarget by mutableStateOf(ActiveDesktopTarget(target = "local"))
         internal set
     var serverInfo by mutableStateOf<ServerInfo?>(null)
@@ -118,19 +142,16 @@ class PebbleStore(context: Context) {
     val taskEvents = mutableStateMapOf<String, List<BotTaskEvent>>()
     val taskTools = mutableStateMapOf<String, String>()
     val taskStreamText = mutableStateMapOf<String, String>()
+    val ripples = mutableStateMapOf<String, List<Ripple>>()
+    val ripplePosts = mutableStateMapOf<String, List<RipplePost>>()
+    val rippleEventSeq = mutableStateMapOf<String, Int>()
     var pendingStageOpen by mutableStateOf<StageOpenEvent?>(null)
         internal set
     var pendingChatInsert by mutableStateOf<PendingChatInsert?>(null)
         internal set
 
-    fun supports(cap: String): Boolean {
-        if (cap in unsupportedCaps) return false
-        val info = serverInfo
-        if (info != null) {
-            return info.capabilities?.contains(cap) == true
-        }
-        return true
-    }
+    fun supports(cap: String): Boolean =
+        Companion.supportsCapability(cap, serverInfo = serverInfo, unsupportedCaps = unsupportedCaps)
 
     fun markUnsupported(cap: String) {
         if (cap !in unsupportedCaps) {
@@ -174,14 +195,64 @@ class PebbleStore(context: Context) {
         val ver = updateStatus?.latest?.version.orEmpty()
         if (ver.isEmpty()) return
         dismissedUpdateVersion = ver
-        prefs.edit().putString("pebble.dismissedUpdate", ver).apply()
+        if (!isEphemeralSession) {
+            prefs.edit().putString("pebble.dismissedUpdate", ver).apply()
+        }
     }
+
+    val effectiveSelfHostId: String
+        get() = serverInfo?.hostId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: clusterStatus?.selfHostId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: clusterStatus?.activeHostId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: ""
+
+    fun isLocalDesktopTarget(target: String): Boolean =
+        Companion.isLocalDesktopTarget(
+            target = target,
+            selfHostId = effectiveSelfHostId,
+            targets = desktopTargets,
+        )
 
     companion object {
         fun isSemVerNewer(candidate: String, current: String): Boolean = isSemVerNewerImpl(candidate, current)
 
-        fun isLocalDesktopTarget(target: String): Boolean =
-            target.isEmpty() || target == "local" || target.startsWith("virtual:") || target.startsWith("local:virtual:")
+        fun supportsCapability(
+            cap: String,
+            serverInfo: ServerInfo?,
+            unsupportedCaps: Set<String> = emptySet(),
+        ): Boolean {
+            if (cap in unsupportedCaps) return false
+            if (serverInfo != null) {
+                return serverInfo.capabilities?.contains(cap) == true
+            }
+            if (cap == "desktop.v2" || cap.startsWith("desktop.v2_")) {
+                return false
+            }
+            return true
+        }
+
+        fun isLocalDesktopTarget(
+            target: String,
+            selfHostId: String? = null,
+            targets: List<DesktopTarget> = emptyList(),
+        ): Boolean {
+            val trimmed = target.trim()
+            if (trimmed.isEmpty() || trimmed == "local" || trimmed.startsWith("virtual:") || trimmed.startsWith("local:virtual:")) {
+                return true
+            }
+            val matched = targets.firstOrNull { it.id == trimmed }
+            if (matched?.local != null) {
+                return matched.local
+            }
+            val hostId = selfHostId?.trim().orEmpty()
+            if (hostId.isNotEmpty()) {
+                val canonicalHost = "host:$hostId"
+                if (trimmed == canonicalHost || trimmed.startsWith("$canonicalHost:virtual:")) {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
     // UI Callback for opening external URLs (Tailscale auth)
@@ -194,7 +265,12 @@ class PebbleStore(context: Context) {
     internal val activeBusyBots = mutableSetOf<String>()
     internal val activeTakeoverIds = mutableSetOf<String>()
     internal val activeApprovalIds = mutableSetOf<String>()
+    internal val pendingNotificationInterrupts = LinkedHashSet<String>()
+    internal var initialConnectJob: Job? = null
     internal val modelLoadJobs = mutableMapOf<String, Deferred<List<String>>>()
+    internal val messageLoadSeq = mutableMapOf<String, Int>()
+    internal val taskLoadSeq = mutableMapOf<String, Int>()
+    internal val rippleLoadSeq = mutableMapOf<String, Int>()
 
     init {
         L.lang = resolvedLang
@@ -206,12 +282,14 @@ class PebbleStore(context: Context) {
         activeServerId = target?.id
         if (tsBound) {
             scope.launch {
-                PebbleTunnel.tailscaleStart(appContext, controlUrl = tsControlUrl)
-                refreshMobileTailscale(includePeers = true)
+                runCatching {
+                    PebbleTunnel.tailscaleStart(appContext, controlUrl = tsControlUrl)
+                    refreshMobileTailscale(includePeers = true)
+                }
             }
         }
         if (target != null) {
-            scope.launch { connectProfile(target) }
+            initialConnectJob = scope.launch { connectProfile(target) }
         }
     }
 
@@ -224,8 +302,11 @@ class PebbleStore(context: Context) {
         return L.t(key, vars)
     }
 
+    val isEphemeralSession: Boolean
+        get() = ephemeralServer != null
+
     val activeServer: ServerProfile?
-        get() = servers.firstOrNull { it.id == activeServerId }
+        get() = resolveActiveServer(ephemeralServer, servers, activeServerId)
 
     val api: ApiClient
         get() = ApiClient(baseURL, authToken)
@@ -233,14 +314,45 @@ class PebbleStore(context: Context) {
     val isConnected: Boolean
         get() = connState == ConnState.CONNECTED
 
-    fun updateThemePref(value: String) {
-        themePref = value
-        prefs.edit().putString("pebble.theme", value).apply()
+    val showContextStatsInChat: Boolean
+        get() = settings?.sessionContext?.showContextStats == true
+
+    fun showContextStatsInChatFor(botId: String?, override: SessionContextConfig? = null): Boolean {
+        override?.showContextStats?.let { return it }
+        if (botId != null) {
+            bots.firstOrNull { it.id == botId }?.sessionContext?.showContextStats?.let { return it }
+        }
+        return showContextStatsInChat
     }
 
-    fun updateLangPref(value: String) {
+    fun effectiveFallbackTtlSecFor(botId: String?, override: SessionContextConfig? = null): Int {
+        override?.fallbackTtlSec?.takeIf { it > 0 }?.let { return it }
+        if (botId != null) {
+            bots.firstOrNull { it.id == botId }?.sessionContext?.fallbackTtlSec?.takeIf { it > 0 }?.let { return it }
+        }
+        return settings?.sessionContext?.fallbackTtlSec?.takeIf { it > 0 } ?: 300
+    }
+
+    fun effectiveContextWindowTokensFor(botId: String?, override: SessionContextConfig? = null): Int {
+        override?.contextWindowTokens?.takeIf { it > 0 }?.let { return it }
+        if (botId != null) {
+            bots.firstOrNull { it.id == botId }?.sessionContext?.contextWindowTokens?.takeIf { it > 0 }?.let { return it }
+        }
+        return settings?.sessionContext?.contextWindowTokens?.takeIf { it > 0 } ?: DEFAULT_CONTEXT_WINDOW_TOKENS
+    }
+
+    fun updateThemePref(value: String, persist: Boolean = !isEphemeralSession) {
+        themePref = value
+        if (persist) {
+            prefs.edit().putString("pebble.theme", value).apply()
+        }
+    }
+
+    fun updateLangPref(value: String, persist: Boolean = !isEphemeralSession) {
         langPref = value
-        prefs.edit().putString("pebble.lang", value).apply()
+        if (persist) {
+            prefs.edit().putString("pebble.lang", value).apply()
+        }
         L.lang = resolvedLang
         langRevision += 1
         NotificationHelper.ensureChannels(appContext)
@@ -248,7 +360,9 @@ class PebbleStore(context: Context) {
 
     fun markUnboxPermsDone() {
         unboxPermsDone = true
-        prefs.edit().putBoolean("pebble.unboxPermsDone", true).apply()
+        if (!isEphemeralSession) {
+            prefs.edit().putBoolean("pebble.unboxPermsDone", true).apply()
+        }
     }
 
     fun updateSortMode(mode: BotSortMode) {
@@ -278,6 +392,7 @@ class PebbleStore(context: Context) {
     }
 
     internal fun persistServers() {
+        if (isEphemeralSession) return
         secureStore.write("servers", HubJson.encodeToString(servers))
         prefs.edit().putString("pebble.activeServer", activeServerId).apply()
     }
@@ -295,10 +410,85 @@ class PebbleStore(context: Context) {
         }
     }
 
+    fun onActivityResumed() {
+        inForeground = true
+        BotActivityService.stop(appContext)
+    }
+
+    fun prepareBackgroundServiceForPause() {
+        val busyNames = bots.filter { it.isBusy }.map { it.displayName }
+        if (isConnected && busyNames.isNotEmpty()) {
+            BotActivityService.start(appContext, busyNames)
+        }
+    }
+
+    internal fun clearActiveNotificationsAndService() {
+        val botIds = (activeBusyBots + bots.map { it.id }).toSet()
+        NotificationHelper.cancelAllActiveNotifications(
+            context = appContext,
+            botIds = botIds,
+            takeoverIds = activeTakeoverIds.toList(),
+            approvalIds = activeApprovalIds.toList(),
+        )
+        activeBusyBots.clear()
+        botSteps.clear()
+        activeTakeoverIds.clear()
+        activeApprovalIds.clear()
+        pendingNotificationInterrupts.clear()
+        BotActivityService.stop(appContext)
+    }
+
+    suspend fun interruptBotWhenReady(botId: String, timeoutMs: Long = 8_000L) {
+        val trimmed = botId.trim()
+        if (trimmed.isEmpty()) return
+        if (isConnected && baseURL.isNotEmpty()) {
+            pendingNotificationInterrupts.remove(trimmed)
+            runCatching { interruptBot(trimmed) }
+            return
+        }
+        pendingNotificationInterrupts.add(trimmed)
+        val server = activeServer
+        if (server == null) {
+            pendingNotificationInterrupts.remove(trimmed)
+            return
+        }
+        val activeJob = initialConnectJob
+        val jobToAwait = when {
+            activeJob != null && activeJob.isActive -> activeJob
+            connState != ConnState.UNAUTHORIZED -> {
+                scope.launch { connectProfile(server) }.also { initialConnectJob = it }
+            }
+            else -> null
+        }
+        if (jobToAwait != null) {
+            withTimeoutOrNull(timeoutMs) { jobToAwait.join() }
+        }
+        if (isConnected && baseURL.isNotEmpty() && pendingNotificationInterrupts.remove(trimmed)) {
+            runCatching { interruptBot(trimmed) }
+        }
+    }
+
+    internal fun drainPendingNotificationInterrupts() {
+        if (!isConnected || baseURL.isEmpty() || pendingNotificationInterrupts.isEmpty()) return
+        val queued = pendingNotificationInterrupts.toList()
+        pendingNotificationInterrupts.clear()
+        for (botId in queued) {
+            scope.launch {
+                runCatching { interruptBot(botId) }
+            }
+        }
+    }
+
     fun setActiveChat(botId: String?) {
         activeChat = botId
         if (botId != null) {
             unread.remove(botId)
+        }
+    }
+
+    fun clearActiveChatIf(botId: String) {
+        if (activeChat == botId) {
+            activeChat = null
         }
     }
 
@@ -319,16 +509,38 @@ class PebbleStore(context: Context) {
             taskTools.remove(t.id)
             taskStreamText.remove(t.id)
         }
+        ripples.remove(id)?.forEach { r ->
+            ripplePosts.remove(r.id)
+            rippleEventSeq.remove(r.id)
+        }
     }
 
     internal fun pushIncoming(botId: String, msg: ChatMessage) {
         val list = msgs[botId].orEmpty()
         if (list.any { it.id == msg.id }) return
-        msgs[botId] = list + msg
-        if (msg.role != "system") {
-            last[botId] = msg
-            if (activeChat != botId) {
-                unread[botId] = (unread[botId] ?: 0) + 1
+        val sid = msg.sessionId
+        val next = if (msg.role == "context_rotation" && !sid.isNullOrEmpty() && (msg.turn ?: 0) == 0) {
+            val insertAt = list.indexOfFirst { it.sessionId == sid && it.role != "context_rotation" }
+            if (insertAt >= 0) {
+                list.toMutableList().apply { add(insertAt, msg) }
+            } else {
+                list + msg
+            }
+        } else {
+            list + msg
+        }
+        msgs[botId] = next
+        if (msg.role != "system" && msg.role != "context_rotation") {
+            val suppressed = shouldSuppressAgentReplyPreview(
+                incoming = msg,
+                currentLast = last[botId],
+                history = list,
+            )
+            if (!suppressed) {
+                last[botId] = msg
+                if (activeChat != botId) {
+                    unread[botId] = (unread[botId] ?: 0) + 1
+                }
             }
         }
     }
@@ -365,7 +577,13 @@ class PebbleStore(context: Context) {
         token: String,
         standbyAddress: String? = null,
         standbyToken: String? = null,
-    ) = addAndConnectServerImpl(label, address, token, standbyAddress, standbyToken)
+        ephemeral: Boolean = false,
+    ) = addAndConnectServerImpl(label, address, token, standbyAddress, standbyToken, ephemeral)
+    suspend fun connectEphemeralServer(
+        address: String,
+        token: String = "",
+        label: String = "",
+    ) = connectEphemeralServerImpl(label, address, token)
     suspend fun selectServer(id: String) = selectServerImpl(id)
     suspend fun removeServer(id: String) = removeServerImpl(id)
     suspend fun reconnect() = reconnectImpl()
@@ -408,6 +626,18 @@ class PebbleStore(context: Context) {
     suspend fun reindexMemory(): MemoryReindexResp = reindexMemoryImpl()
     suspend fun importMagpieMemory(mode: String, botId: String? = null): MemoryImportResp = importMagpieMemoryImpl(mode, botId)
     suspend fun saveMemoryConfig(memory: Map<String, Any?>): SettingsData = saveMemoryConfigImpl(memory)
+    suspend fun fetchLocalEmbedStatus(): LocalEmbedStatus = fetchLocalEmbedStatusImpl()
+    suspend fun installLocalEmbed(
+        modelId: String,
+        mirrorUrl: String = "",
+        activate: Boolean = true,
+    ): LocalEmbedStatus = installLocalEmbedImpl(modelId, mirrorUrl, activate)
+    suspend fun cancelLocalEmbedInstall(): LocalEmbedActionResp = cancelLocalEmbedInstallImpl()
+    suspend fun uninstallLocalEmbed(
+        modelId: String,
+        removeRuntime: Boolean = false,
+    ): LocalEmbedStatus = uninstallLocalEmbedImpl(modelId, removeRuntime)
+    suspend fun stopLocalEmbedServer(): LocalEmbedActionResp = stopLocalEmbedServerImpl()
     suspend fun fetchRoutines(botId: String) : List<RoutineItem> = fetchRoutinesImpl(botId)
     suspend fun createRoutine(botId: String, body: Map<String, Any?>) = createRoutineImpl(botId, body)
     suspend fun updateRoutine(botId: String, rid: String, body: Map<String, Any?>) = updateRoutineImpl(botId, rid, body)
@@ -435,23 +665,93 @@ class PebbleStore(context: Context) {
     ): BotTask = spawnBotTaskImpl(botId, title, prompt, kind, deviceId, harness, model, permissionMode, workdir, delivery)
     suspend fun fetchTaskEvents(taskId: String, afterSeq: Long = 0L, limit: Int = 200): List<BotTaskEvent> =
         fetchTaskEventsImpl(taskId, afterSeq, limit)
-    suspend fun sendToTask(taskId: String, message: String): BotTask = sendToTaskImpl(taskId, message)
+    suspend fun sendToTask(taskId: String, message: String, mediaIds: List<String> = emptyList()): BotTask =
+        sendToTaskImpl(taskId, message, mediaIds)
+    suspend fun updateTask(taskId: String, patch: Map<String, Any?>): BotTask =
+        updateTaskImpl(taskId, patch)
     suspend fun cancelTask(taskId: String): BotTask = cancelTaskImpl(taskId)
     suspend fun fetchTaskDiff(taskId: String): TaskDiffResult = fetchTaskDiffImpl(taskId)
     suspend fun rollbackTask(taskId: String, removeWorktree: Boolean = false): TaskRollbackResult =
         rollbackTaskImpl(taskId, removeWorktree)
+    suspend fun landTask(taskId: String, removeWorktree: Boolean = false): TaskLandResult =
+        landTaskImpl(taskId, removeWorktree)
+    fun upsertRipple(ripple: Ripple) = upsertRippleImpl(ripple)
+    suspend fun fetchBotRipples(botId: String, status: String? = null, limit: Int = 30): List<Ripple> =
+        fetchBotRipplesImpl(botId, status, limit)
+    suspend fun fetchRipple(rippleId: String): Ripple = fetchRippleImpl(rippleId)
+    suspend fun updateRipple(rippleId: String, title: String? = null, status: String? = null): Ripple =
+        updateRippleImpl(rippleId, title, status)
+    suspend fun addRippleMembers(rippleId: String, body: Map<String, Any?>): List<BotTask> =
+        addRippleMembersImpl(rippleId, body)
+    suspend fun fetchRipplePosts(rippleId: String, afterSeq: Long = 0L, limit: Int = 300): List<RipplePost> =
+        fetchRipplePostsImpl(rippleId, afterSeq, limit)
+    suspend fun postRippleBoard(
+        rippleId: String,
+        body: String,
+        authorKind: String = "user",
+        authorAlias: String = "user",
+    ): RipplePost = postRippleBoardImpl(rippleId, body, authorKind, authorAlias)
+    suspend fun switchRippleMemberModel(
+        rippleId: String,
+        alias: String,
+        harness: String? = null,
+        model: String? = null,
+        reason: String? = null,
+    ): BotTask = switchRippleMemberModelImpl(rippleId, alias, harness, model, reason)
+    suspend fun landRippleMember(rippleId: String, alias: String, removeWorktree: Boolean = false): TaskLandResult =
+        landRippleMemberImpl(rippleId, alias, removeWorktree)
+    suspend fun retireRippleMember(rippleId: String, alias: String, force: Boolean = false): BotTask =
+        retireRippleMemberImpl(rippleId, alias, force)
 
     suspend fun loadSettings(fresh: Boolean = false) : SettingsData = loadSettingsImpl(fresh)
     suspend fun loadModels(harness: String, force: Boolean = false) : List<String> = loadModelsImpl(harness, force)
     fun resetModelsCache() = resetModelsCacheImpl()
     suspend fun saveModelsSettings(
         changed: Boolean,
-        defaultHarness: String,
+        defaultHarness: String? = null,
         defaultPermissionMode: String? = null,
-        defaultModel: String,
+        defaultModel: String? = null,
         defaultModelsPatch: Map<String, String>? = null,
+        sessionContext: Map<String, Any?>? = null,
         botUpdates: List<Triple<String, String, String>>,
-    ) = saveModelsSettingsImpl(changed, defaultHarness, defaultPermissionMode, defaultModel, defaultModelsPatch, botUpdates)
+    ) = saveModelsSettingsImpl(changed, defaultHarness, defaultPermissionMode, defaultModel, defaultModelsPatch, sessionContext, botUpdates)
+    suspend fun saveSessionContext(
+        autoRotate: Boolean,
+        recentMessages: Int,
+        minRotateTokens: Int,
+        seedMaxChars: Int,
+        fallbackTtlSec: Int,
+        showContextStats: Boolean = false,
+        contextWindowTokens: Int = DEFAULT_CONTEXT_WINDOW_TOKENS,
+        autoCompact: Boolean = false,
+        autoCompactThresholdPct: Int = DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+        autoCompactHarnesses: List<String> = listOf("agy"),
+    ) = saveSessionContextImpl(
+        autoRotate = autoRotate,
+        recentMessages = recentMessages,
+        minRotateTokens = minRotateTokens,
+        seedMaxChars = seedMaxChars,
+        fallbackTtlSec = fallbackTtlSec,
+        showContextStats = showContextStats,
+        contextWindowTokens = contextWindowTokens,
+        autoCompact = autoCompact,
+        autoCompactThresholdPct = autoCompactThresholdPct,
+        autoCompactHarnesses = autoCompactHarnesses,
+    )
+    suspend fun loadContextStats(
+        botId: String? = null,
+        days: Int = 30,
+        limit: Int = 20,
+    ): ContextStatsSummary = loadContextStatsImpl(botId, days, limit)
+    suspend fun loadCacheWindows(): CacheWindowsResponse = loadCacheWindowsImpl()
+    suspend fun startCacheProbe(
+        harness: String,
+        model: String,
+        provider: String? = null,
+        botId: String? = null,
+    ): CacheProbeJob = startCacheProbeImpl(harness, model, provider, botId)
+    suspend fun cancelCacheProbe(profileKey: String): Boolean = cancelCacheProbeImpl(profileKey)
+    suspend fun deleteCacheProfile(profileKey: String): Boolean = deleteCacheProfileImpl(profileKey)
     suspend fun saveSharedUserMd(content: String) = saveSharedUserMdImpl(content)
     suspend fun startHarnessInstall(harness: String) : SetupTaskStatus = startHarnessInstallImpl(harness)
     suspend fun getHarnessInstallStatus(harness: String) : SetupTaskStatus = getHarnessInstallStatusImpl(harness)
@@ -463,16 +763,36 @@ class PebbleStore(context: Context) {
     suspend fun refreshTailcat() = refreshTailcatImpl()
     suspend fun revealTailcatToken() : String = revealTailcatTokenImpl()
     suspend fun setTailcat(body: Map<String, Any?>) : TailcatStatus = setTailcatImpl(body)
-    suspend fun fetchTailcatQR() : ByteArray = api.rawBytes("/api/tailcat/qr.png")
+    suspend fun fetchTailcatQR(): ByteArray = fetchTailcatQRImpl()
 
-    suspend fun refreshHostTailscale() = fetchTailcatQRImpl()
-    suspend fun setHostTailscale(body: Map<String, Any?>) : HostTailscaleStatus = setHostTailscaleImpl(body)
-    suspend fun fetchHostTailscaleQR() : ByteArray = api.rawBytes("/api/tailscale/qr.png")
+    suspend fun refreshHostTailscale() = refreshHostTailscaleImpl()
+    suspend fun setHostTailscale(body: Map<String, Any?>): HostTailscaleStatus = setHostTailscaleImpl(body)
+    suspend fun fetchHostTailscaleQR(): ByteArray = fetchHostTailscaleQRImpl()
 
-    suspend fun refreshMobileTailscale(includePeers: Boolean = true) = fetchHostTailscaleQRImpl()
+    suspend fun refreshMobileTailscale(includePeers: Boolean = true) = refreshMobileTailscaleImpl(includePeers)
     suspend fun bindTailscale(authKey: String = "", controlUrl: String = "") = bindTailscaleImpl(authKey, controlUrl)
     suspend fun logoutTailscale() = logoutTailscaleImpl()
     suspend fun refreshDesktopTargets() : List<DesktopTarget> = refreshDesktopTargetsImpl()
+    suspend fun fetchDesktopDirectory(): TargetsResp = fetchDesktopDirectoryImpl()
+    suspend fun wakeDesktopTarget(target: String) = wakeDesktopTargetImpl(target)
+    suspend fun reportViewerFocus(
+        clientId: String,
+        botId: String? = null,
+        mode: String = "single",
+        target: String? = null,
+        targets: List<String>? = null,
+        name: String? = null,
+        clear: Boolean = false,
+    ) = reportViewerFocusImpl(clientId, botId, mode, target, targets, name, clear)
+    fun makeDesktopGridWsUrl(): String? = makeDesktopGridWsUrlImpl()
+    suspend fun fetchClusterStatus(): ClusterStatus = fetchClusterStatusImpl()
+    suspend fun refreshClusterStatus(): ClusterStatus = fetchClusterStatusImpl()
+    suspend fun reorderClusterHosts(hostIds: List<String>) = reorderClusterHostsImpl(hostIds)
+    suspend fun removeClusterHost(hostId: String, confirmLocalAuth: Boolean) = removeClusterHostImpl(hostId, confirmLocalAuth)
+    suspend fun syncClusterNow() = syncClusterNowImpl()
+    suspend fun fetchSyncConflicts(diff: Boolean = true): List<SyncConflictDetail> = fetchSyncConflictsImpl(diff)
+    suspend fun refreshSyncConflicts(diff: Boolean = true): List<SyncConflictDetail> = fetchSyncConflictsImpl(diff)
+    suspend fun resolveSyncConflict(id: String, action: String) = resolveSyncConflictImpl(id, action)
     suspend fun setActiveDesktopTarget(target: String) = setActiveDesktopTargetImpl(target)
     suspend fun fetchDesktopState(target: String) : DesktopState = fetchDesktopStateImpl(target)
     suspend fun fetchDesktopPermissions(target: String) : DesktopPermissionsResp = fetchDesktopPermissionsImpl(target)
@@ -483,12 +803,16 @@ class PebbleStore(context: Context) {
     ) : DesktopPermissionRequestResp = requestDesktopPermissionImpl(target, permission, openSettings)
     suspend fun fetchDesktopFrame(target: String) : DesktopFrame = fetchDesktopFrameImpl(target)
     fun makeDesktopWsUrl(target: String, preset: String? = null, codec: String = "hevc") : String? = makeDesktopWsUrlImpl(target, preset, codec)
+    fun makeDesktopV2VideoWsUrl(target: String, codec: String = "auto", preset: String? = null) : String? =
+        makeDesktopV2VideoWsUrlImpl(target, codec, preset)
+    fun makeDesktopV2ControlWsUrl(target: String) : String? = makeDesktopV2ControlWsUrlImpl(target)
     suspend fun sendDesktopInput(body: Map<String, Any?>) = sendDesktopInputImpl(body)
     suspend fun resolveTakeover(id: String) = resolveTakeoverImpl(id)
     suspend fun replyQuestion(id: String, answers: Map<String, Any?>, cancelled: Boolean) = replyQuestionImpl(id, answers, cancelled)
     fun harnessInfo(id: String?) : HarnessInfo? = harnessInfoImpl(id)
     fun supportedPermissionModes(harnessId: String?) : List<String> = supportedPermissionModesImpl(harnessId)
     fun clampPermissionMode(raw: String?, harnessId: String?) : String = clampPermissionModeImpl(raw, harnessId)
+    fun permissionModeLabel(raw: String?) : String? = permissionModeLabelImpl(raw)
     suspend fun replyApproval(id: String, decision: String, optionId: String? = null, reason: String? = null) = replyApprovalImpl(id, decision, optionId, reason)
     suspend fun listWorkspaceFiles(
         botId: String,
@@ -498,10 +822,13 @@ class PebbleStore(context: Context) {
     suspend fun readWorkspaceFile(botId: String, path: String): WorkspaceFileContent = readWorkspaceFileImpl(botId, path)
     suspend fun workspaceFileImageURL(botId: String, path: String) : String = workspaceFileImageURLImpl(botId, path)
     suspend fun downloadWorkspaceFileToTemp(botId: String, path: String, fileName: String) : java.io.File = downloadWorkspaceFileToTempImpl(botId, path, fileName)
-    fun insertIntoChat(text: String) = insertIntoChatImpl(text)
+    fun insertIntoChat(text: String, botId: String? = null) = insertIntoChatImpl(text, botId)
+    fun consumePendingChatInsert(seq: Int) = consumePendingChatInsertImpl(seq)
     fun consumePendingStageOpen() = consumePendingStageOpenImpl()
     suspend fun refreshUpdateStatus() = refreshUpdateStatusImpl()
     suspend fun checkForUpdates() = checkForUpdatesImpl()
+    suspend fun applyUpdate() = applyUpdateImpl()
+    suspend fun cancelUpdate() = cancelUpdateImpl()
     suspend fun saveUpdateConfig(
         autoCheck: Boolean? = null,
         interval: String? = null,

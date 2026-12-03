@@ -67,18 +67,16 @@ func (a *Agent) execShell(ctx context.Context, raw json.RawMessage) Result {
 			extraEnvMap[k] = v
 		}
 	}
-	if bid := strings.TrimSpace(args.BrowserProfileBotID); bid != "" && validNodeIDRe.MatchString(bid) && a.homeDir != "" {
-		if extraEnvMap["AGENT_BROWSER_PROFILE"] == "" {
-			dir := filepath.Join(a.homeDir, ".pebble", "browsers", bid)
-			if _, err := os.Stat(dir); err != nil {
-				legacyDir := filepath.Join(a.homeDir, ".bot-hub", "browsers", bid)
-				if info, lerr := os.Stat(legacyDir); lerr == nil && info.IsDir() {
-					dir = legacyDir
-				}
+	if bid := strings.TrimSpace(args.BrowserProfileBotID); IsValidNodeID(bid) && a.homeDir != "" {
+		dir := filepath.Join(a.homeDir, ".pebble", "browsers", bid)
+		if _, err := os.Stat(dir); err != nil {
+			legacyDir := filepath.Join(a.homeDir, ".bot-hub", "browsers", bid)
+			if info, lerr := os.Stat(legacyDir); lerr == nil && info.IsDir() {
+				dir = legacyDir
 			}
-			if os.MkdirAll(dir, 0o700) == nil {
-				extraEnvMap["AGENT_BROWSER_PROFILE"] = dir
-			}
+		}
+		if os.MkdirAll(dir, 0o700) == nil {
+			extraEnvMap["AGENT_BROWSER_PROFILE"] = dir
 		}
 	}
 	if len(extraEnvMap) > 0 {

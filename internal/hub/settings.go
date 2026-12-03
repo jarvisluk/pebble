@@ -109,12 +109,25 @@ func (h *Hub) SetDefaultModels(defaultModel string, perHarness map[string]string
 		}
 	}
 	h.lanesMu.Lock()
+	prevDefault := h.cfg.DefaultModel
+	prevModels := h.cfg.DefaultModels
 	if h.cfg.ConfigPath != "" {
 		err := config.UpdateRaw(h.cfg, func(raw *config.HubConfig) error {
-			raw.DefaultModel = defaultModel
-			raw.DefaultModels = clean
+			if !(defaultModel == prevDefault && config.ContainsEnvRef(raw.DefaultModel)) {
+				raw.DefaultModel = defaultModel
+			}
 			if len(clean) == 0 {
 				raw.DefaultModels = nil
+			} else {
+				merged := make(map[string]string, len(clean))
+				for k, v := range clean {
+					if raw.DefaultModels != nil && v == prevModels[k] && config.ContainsEnvRef(raw.DefaultModels[k]) {
+						merged[k] = raw.DefaultModels[k]
+					} else {
+						merged[k] = v
+					}
+				}
+				raw.DefaultModels = merged
 			}
 			return nil
 		})
@@ -125,7 +138,7 @@ func (h *Hub) SetDefaultModels(defaultModel string, perHarness map[string]string
 	}
 	h.cfg.DefaultModel = defaultModel
 	h.cfg.DefaultModels = clean
-	var changedStatuses []BotStatus
+	var changedSnaps []botLaneSnapshot
 	for i := range h.cfg.Bots {
 		b := &h.cfg.Bots[i]
 		if b.ModelInherited {
@@ -134,13 +147,15 @@ func (h *Hub) SetDefaultModels(defaultModel string, perHarness map[string]string
 			if lane := h.lanes[b.ID]; lane != nil {
 				lane.bot.Model = b.Model
 				if b.Model != prevModel {
-					changedStatuses = append(changedStatuses, h.statusOfLocked(lane))
+					changedSnaps = append(changedSnaps, h.snapshotLaneLocked(lane))
 				}
 			}
 		}
 	}
 	h.lanesMu.Unlock()
-	for _, st := range changedStatuses {
+	for _, snap := range changedSnaps {
+		h.InvalidateBotStatusCache(snap.bot.ID)
+		st := h.buildBotStatus(snap)
 		h.broadcast(Event{Type: "bot_status", BotID: st.ID, Payload: st})
 	}
 	return nil
@@ -264,5 +279,65 @@ func (h *Hub) SetDesktopWorker(harnessKind, model string) error {
 	}
 	h.cfg.DesktopHarness = harnessKind
 	h.cfg.DesktopModel = model
+	return nil
+}
+
+// SessionContextConfig returns the resolved hub-wide session context rotation
+// and seeding configuration with effective defaults filled in.
+func (h *Hub) SessionContextConfig() *config.SessionContextConfig {
+	h.lanesMu.RLock()
+	sc := h.cfg.SessionContext
+	h.lanesMu.RUnlock()
+
+	autoRotate := sc.IsAutoRotate()
+	recent := sc.EffectiveRecentMessages()
+	showStats := sc.ShouldShowContextStats()
+	autoCompact := sc.IsAutoCompact()
+	return &config.SessionContextConfig{
+		AutoRotate:              &autoRotate,
+		RecentMessages:          &recent,
+		MinRotateTokens:         sc.EffectiveMinRotateTokens(),
+		SeedMaxChars:            sc.EffectiveSeedMaxChars(),
+		FallbackTTLSec:          sc.EffectiveFallbackTTLSec(),
+		ShowContextStats:        &showStats,
+		ContextWindowTokens:     sc.EffectiveContextWindowTokens(),
+		AutoCompact:             &autoCompact,
+		AutoCompactThresholdPct: sc.EffectiveAutoCompactThresholdPct(),
+		AutoCompactHarnesses:    sc.EffectiveAutoCompactHarnesses(),
+	}
+}
+
+// SetSessionContextConfig validates, merges, and persists hub-wide session context settings.
+func (h *Hub) SetSessionContextConfig(patch *config.SessionContextConfig) error {
+	if patch == nil {
+		return nil
+	}
+	if err := config.ValidateSessionContextConfig(patch); err != nil {
+		return err
+	}
+	h.lanesMu.Lock()
+
+	merged := h.cfg.SessionContext.Merge(patch)
+	if h.cfg.ConfigPath != "" {
+		if err := config.UpdateRaw(h.cfg, func(raw *config.HubConfig) error {
+			raw.SessionContext = raw.SessionContext.Merge(patch)
+			return nil
+		}); err != nil {
+			h.lanesMu.Unlock()
+			return fmt.Errorf("save config: %w", err)
+		}
+	}
+	h.cfg.SessionContext = merged
+	snaps := make([]botLaneSnapshot, 0, len(h.order))
+	for _, id := range h.order {
+		if lane := h.lanes[id]; lane != nil {
+			snaps = append(snaps, h.snapshotLaneLocked(lane))
+		}
+	}
+	h.lanesMu.Unlock()
+	for _, snap := range snaps {
+		st := h.buildBotStatus(snap)
+		h.broadcast(Event{Type: "bot_status", BotID: st.ID, Payload: st})
+	}
 	return nil
 }

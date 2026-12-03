@@ -9,6 +9,7 @@ struct SettingsSidebarView: View {
 
     var body: some View {
         if compact {
+            let rowFill = p.dark ? Color(hex: "#1c1c1e") : p.card
             List {
                 ForEach(SettingsGroup.allCases) { group in
                     Section {
@@ -16,16 +17,22 @@ struct SettingsSidebarView: View {
                             NavigationLink(value: tab) {
                                 tabLabel(tab)
                             }
-                            .listRowBackground(p.card)
+                            .listRowBackground(rowFill)
                         }
                     } header: {
                         Text(hub.t(group.titleKey))
-                            .font(.system(size: AppFont.caption, weight: .medium))
+                            .font(.system(size: AppFont.secondary, weight: .semibold))
                             .foregroundStyle(p.mute)
                     }
                 }
             }
             .navigationDestination(for: SettingsTab.self) { tab in
+                SettingsView(tab: tab)
+            }
+            .navigationDestination(item: Binding(
+                get: { compact && router.inSettings ? router.settingsTab : nil },
+                set: { router.settingsTab = $0 }
+            )) { tab in
                 SettingsView(tab: tab)
             }
             .hubColumnList(compact: true, page: p.page)
@@ -69,7 +76,7 @@ struct SettingsSidebarView: View {
                 .padding(.top, 4)
                 .padding(.bottom, 12)
             }
-            .safeAreaInset(edge: .top, spacing: 0) {
+            .hubSafeAreaBar(edge: .top) {
                 HStack {
                     Button {
                         router.requestExitSettings()
@@ -81,6 +88,7 @@ struct SettingsSidebarView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(router.settingsSaving)
                     .help(hub.t("backToChat"))
                     Spacer()
                     Text(hub.t("settings"))

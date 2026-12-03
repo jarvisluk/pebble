@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  ConfirmOptions,
+  LocalEmbedStatusEvent,
   MemoryResponse,
   MemoryStatus,
   MemoryStatusFilter,
@@ -21,9 +23,12 @@ import { MemorySettingsCard } from '../memory/MemorySettingsCard';
 interface MemoryTabProps {
   active: boolean;
   settings: SettingsData | null;
+  localEmbedEvent: LocalEmbedStatusEvent | null;
   lang: ResolvedLang;
   onToast: (msg: string) => void;
+  onConfirm: (opts: ConfirmOptions) => void;
   onSettingsUpdated: (s: SettingsData) => void;
+  onReloadSettings: (fresh?: boolean) => Promise<SettingsData>;
   onDirtyChange: (dirty: boolean) => void;
   saveRef: React.MutableRefObject<(() => Promise<boolean>) | null>;
   resetRef: React.MutableRefObject<(() => void) | null>;
@@ -40,9 +45,12 @@ const STATUS_TABS: readonly [MemoryStatusFilter, string][] = [
 export const MemoryTab: React.FC<MemoryTabProps> = ({
   active,
   settings,
+  localEmbedEvent,
   lang,
   onToast,
+  onConfirm,
   onSettingsUpdated,
+  onReloadSettings,
   onDirtyChange,
   saveRef,
   resetRef,
@@ -109,7 +117,10 @@ export const MemoryTab: React.FC<MemoryTabProps> = ({
       onToast(translate(lang, 'saved'));
       return true;
     } catch (e) {
-      if (e instanceof Error && e.message !== 'unauthorized') setUserMdErr(e.message);
+      if (e instanceof Error && e.message !== 'unauthorized') {
+        setUserMdErr(e.message);
+        onToast(e.message);
+      }
       return false;
     } finally {
       setUserMdSaving(false);
@@ -118,11 +129,11 @@ export const MemoryTab: React.FC<MemoryTabProps> = ({
 
   const saveAllDirty = useCallback(async (): Promise<boolean> => {
     let ok = true;
-    if (userMdDirty) {
-      ok = (await saveUserMd()) && ok;
+    if (ok && userMdDirty) {
+      ok = await saveUserMd();
     }
-    if (memConfigDirty && memConfigSaveRef.current) {
-      ok = (await memConfigSaveRef.current()) && ok;
+    if (ok && memConfigDirty && memConfigSaveRef.current) {
+      ok = await memConfigSaveRef.current();
     }
     return ok;
   }, [userMdDirty, memConfigDirty, saveUserMd]);
@@ -259,8 +270,8 @@ export const MemoryTab: React.FC<MemoryTabProps> = ({
       <section className="set-card" id="sMemCard">
         <div className="set-card-hd">
           <div>
-            <h2>{t('magpieGlobalMem')}</h2>
-            <span className="set-card-desc">{t('magpieGlobalMemDesc')}</span>
+            <h2>{t('pebbleMemTitle')}</h2>
+            <span className="set-card-desc">{t('pebbleMemDesc')}</span>
           </div>
           <div className="mem-card-hd-acts">
             {semanticInfo?.active && (
@@ -440,12 +451,15 @@ export const MemoryTab: React.FC<MemoryTabProps> = ({
       </section>
 
       <MemorySettingsCard
+        active={active}
         settings={settings}
         memStatus={memStatusData}
-        magpieInfo={memData?.magpie}
+        localEmbedEvent={localEmbedEvent}
         lang={lang}
         onToast={onToast}
+        onConfirm={onConfirm}
         onSettingsUpdated={onSettingsUpdated}
+        onReloadSettings={onReloadSettings}
         onRefreshAll={refreshAll}
         onConfigDirtyChange={setMemConfigDirty}
         saveConfigRef={memConfigSaveRef}

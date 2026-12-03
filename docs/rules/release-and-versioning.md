@@ -71,7 +71,7 @@ make release-prepare BUMP=build
 
 `prepare.sh` 会自动完成：工作区洁净检查 → `version.py check` → 更新 `version.json` 与所有目标文件 → 基于 Conventional Commits 更新 `CHANGELOG.md` → 创建 `chore(release): vX.Y.Z` 提交 → 创建附注 tag `vX.Y.Z`。
 
-确认无误后推送分支与 tag，即可触发 `.github/workflows/release.yml` 自动构建并发布 GitHub Release：
+确认无误后推送分支与 tag，即可触发 `.github/workflows/release.yml` 自动构建并发布 GitHub Release，同时将静态更新清单 `update.json` 推送到独立 orphan 分支 `update-manifest`（供客户端免 API 限流检查更新；在 GitHub UI 中将草稿发布、编辑或删除 Release 时也会由 `.github/workflows/update-manifest.yml` 自动同步）：
 
 ```bash
 git push origin main v0.2.0
@@ -81,13 +81,11 @@ git push origin main v0.2.0
 
 | 产物 | 生成入口 | 说明 |
 |---|---|---|
-| `pebble_<ver>_linux_amd64.tar.gz`<br>`pebble_<ver>_linux_arm64.tar.gz`<br>`pebble_<ver>_darwin_arm64.tar.gz`<br>`pebble_<ver>_darwin_amd64.tar.gz` | `make release-cli` | 独立 `pebble` CLI / Server（内嵌 Web UI，支持 `pebble version [--json]`） |
+| `pebble_<ver>_linux_amd64.tar.gz`<br>`pebble_<ver>_linux_arm64.tar.gz`<br>`pebble_<ver>_darwin_arm64.tar.gz`<br>`pebble_<ver>_darwin_amd64.tar.gz`<br>`pebble_<ver>_windows_amd64.zip`<br>`pebble_<ver>_windows_arm64.zip` | `make release-cli` | 独立 `pebble` CLI / Server（内嵌 Web UI，支持 `pebble version [--json]`） |
 | `Pebble_<ver>_macos_<arch>.dmg`<br>`Pebble_<ver>_macos_<arch>.zip` | `make release-macos` | macOS 原生 `Pebble.app`（内置 `pebble` sidecar、`agent-desktop`、`agent-browser`） |
 | `Pebble_<ver>_android.apk` | `make release-android` | Android Release APK（含 `libbothub.so` 隧道库与单测门禁） |
 | `SHA256SUMS.txt` | `make release-checksums` | 全量发布产物 SHA-256 校验清单 |
 | `Pebble-iOS-<ver>.xcarchive` | `make release-ios` | 仅本地 Xcode Archive / TestFlight 分发（不向 GitHub Release 传未签名 IPA） |
-
-> 注：`windows/amd64` 独立 CLI 暂未纳入默认发布矩阵，因当前 `internal/harness` 仍依赖 Unix 进程组系统调用（`Setpgid` / `syscall.Kill`）。待进程管理层跨平台抽象完成后，可在 `PLATFORMS` 中补充 `windows/amd64`。
 
 ### 4.3 本地兜底发布 & iOS TestFlight
 

@@ -1,4 +1,4 @@
-import { hashStr, normalizeBotAvatar } from './theme';
+import { hashStr, normalizeBotAvatar } from './theme.ts';
 
 const PEBBLE_VARIANT_SEEDS: Record<string, string> = {
   'pebble-1': 'pebble-v6',
@@ -156,15 +156,17 @@ export function pebbleFrame(
   P: PebbleParams,
   t: number,
   busy: boolean,
-  g: PebbleGaze = { k: 0, gx: 0, gy: 0, eye: 1 }
+  g: PebbleGaze = { k: 0, gx: 0, gy: 0, eye: 1 },
+  subBot = false
 ): PebbleFrameData {
   const breathe = 1 + 0.018 * Math.sin(t * P.breath * Math.PI * (busy ? 2.6 : 1));
   const bobY = Math.sin(t * 1.2 + P.bob) * (busy ? 1.2 : 0.6);
   const asym = 0.35; // amp=0.5, preset.asym=0.35 -> 0.5 * 2 * 0.35
+  const scale = subBot ? 0.84 : 1;
 
   let V: Array<[number, number]> = P.verts.map((v, i) => {
     const a = P.rot0 + (i / P.n) * Math.PI * 2 + v.d * asym * 0.5;
-    const rr = (CIRC[P.n] ?? 49) * (1 + (v.s - 1) * asym) * breathe;
+    const rr = (CIRC[P.n] ?? 49) * scale * (1 + (v.s - 1) * asym) * breathe;
     return [Math.cos(a) * rr * P.sx, (Math.sin(a) * rr) / P.sx];
   });
   const xs = V.map((v) => v[0]);
@@ -173,7 +175,7 @@ export function pebbleFrame(
   const oy = 50 + bobY - (Math.min(...ys) + Math.max(...ys)) / 2;
   V = V.map((v) => [v[0] + ox, v[1] + oy]);
 
-  const c = Math.min(0.5, P.corner); // round=0.5 -> *(0.5 + 0.5) = 1
+  const c = Math.min(0.5, subBot ? Math.max(0.4, P.corner) : P.corner); // round=0.5 -> *(0.5 + 0.5) = 1
 
   const bp = ((t + P.blinkOff) % P.blinkEvery) / P.blinkEvery;
   const blink = bp > 0.965 ? Math.max(0.12, Math.abs(Math.cos(((bp - 0.965) / 0.035) * Math.PI))) : 1;
@@ -201,15 +203,15 @@ export function pebbleFrame(
     ly = lerp(a[1], b[1], e);
   }
 
-  lx = lerp(lx, g.gx, g.k);
-  ly = lerp(ly, g.gy, g.k);
+  lx = lerp(lx, g.gx, g.k) * (subBot ? 0.85 : 1);
+  ly = lerp(ly, g.gy, g.k) * (subBot ? 0.85 : 1);
 
-  const w = 5;
-  const h = 9.5 * Math.max(0.12, blink * (g.eye ?? 1)) * (1 + 0.08 * g.k);
-  const gap = 19;
-  const lean = -P.side * 14 * (1 - g.k);
+  const w = subBot ? 4.4 : 5;
+  const h = (subBot ? 7.6 : 9.5) * Math.max(0.12, blink * (g.eye ?? 1)) * (1 + 0.08 * g.k);
+  const gap = subBot ? 17.6 : 19;
+  const lean = -P.side * (subBot ? 10 : 14) * (1 - g.k);
   const ex = 50 + lx;
-  const ey = 47 + bobY + ly;
+  const ey = (subBot ? 48.5 : 47) + bobY + ly;
 
   const mkEye = (cx: number): PebbleEyeRect => ({
     x: cx - w,
@@ -241,6 +243,7 @@ interface LiveEntry {
   params: PebbleParams;
   color: string;
   busy: boolean;
+  subBot: boolean;
   g: PebbleGaze;
 }
 
@@ -272,7 +275,9 @@ function isDocumentHidden(): boolean {
 }
 
 function hitZone(el: HTMLElement, x: number, y: number): boolean {
-  const zone = (el.closest('.item, .chat-hd, .empty, .av') || el) as HTMLElement;
+  const zone = (
+    el.closest('.item, .sub-item, .chat-hd, .subchat-hd, .ripple-member-row, .empty, .av') || el
+  ) as HTMLElement;
   const z = zone.getBoundingClientRect();
   return x >= z.left && x <= z.right && y >= z.top && y <= z.bottom;
 }
@@ -396,7 +401,7 @@ function applyEye(el: SVGRectElement, eye: PebbleEyeRect): void {
 function drawEntry(a: LiveEntry, t: number): void {
   const fx = fxOf(a.key);
   a.g.eye = fx ? fx.eye : 1;
-  const f = pebbleFrame(a.params, t, a.busy, a.g);
+  const f = pebbleFrame(a.params, t, a.busy, a.g, a.subBot);
   if (fx) {
     a.fxGroup.setAttribute(
       'transform',
@@ -408,6 +413,36 @@ function drawEntry(a: LiveEntry, t: number): void {
   a.bodyGroup.setAttribute('transform', `rotate(${f.bodyRotDeg.toFixed(1)} 50 50)`);
   a.pathEl.setAttribute('d', f.pathD);
   a.pathEl.setAttribute('fill', a.color);
+  if (a.subBot) {
+    a.pathEl.setAttribute('fill-opacity', a.busy ? '0.22' : '0.15');
+    a.pathEl.setAttribute('stroke', a.color);
+    a.pathEl.setAttribute('stroke-opacity', a.busy ? '1' : '0.88');
+    a.pathEl.setAttribute('stroke-width', '8');
+    a.pathEl.setAttribute('stroke-linecap', 'round');
+    a.pathEl.setAttribute('stroke-linejoin', 'round');
+    if (a.busy) {
+      a.pathEl.removeAttribute('stroke-dasharray');
+    } else {
+      a.pathEl.setAttribute('stroke-dasharray', '17 11');
+    }
+    const eyeOpacity = a.busy ? '1' : '0.9';
+    a.eyeL.setAttribute('fill', a.color);
+    a.eyeL.setAttribute('fill-opacity', eyeOpacity);
+    a.eyeR.setAttribute('fill', a.color);
+    a.eyeR.setAttribute('fill-opacity', eyeOpacity);
+  } else {
+    a.pathEl.removeAttribute('fill-opacity');
+    a.pathEl.removeAttribute('stroke');
+    a.pathEl.removeAttribute('stroke-opacity');
+    a.pathEl.removeAttribute('stroke-width');
+    a.pathEl.removeAttribute('stroke-linecap');
+    a.pathEl.removeAttribute('stroke-linejoin');
+    a.pathEl.removeAttribute('stroke-dasharray');
+    a.eyeL.setAttribute('fill', 'var(--eye)');
+    a.eyeL.removeAttribute('fill-opacity');
+    a.eyeR.setAttribute('fill', 'var(--eye)');
+    a.eyeR.removeAttribute('fill-opacity');
+  }
   applyEye(a.eyeL, f.eyes[0]);
   applyEye(a.eyeR, f.eyes[1]);
 }
@@ -484,7 +519,7 @@ let seqCounter = 0;
 
 export function registerPebbleAvatar(
   entry: Omit<LiveEntry, 'key' | 'g'>
-): { update: (params: PebbleParams, color: string, busy: boolean) => void; destroy: () => void } {
+): { update: (params: PebbleParams, color: string, busy: boolean, subBot?: boolean) => void; destroy: () => void } {
   bindGlobalListeners();
   const key = `${entry.el.dataset.botId || '?'}|${++seqCounter}`;
   const full: LiveEntry = {
@@ -497,11 +532,12 @@ export function registerPebbleAvatar(
   ensureTick();
 
   return {
-    update(params: PebbleParams, color: string, busy: boolean) {
+    update(params: PebbleParams, color: string, busy: boolean, subBot = false) {
       const wasBusy = full.busy;
       full.params = params;
       full.color = color;
       full.busy = busy;
+      full.subBot = subBot;
       drawEntry(full, !isReducedMotion() && busy ? clock : 0);
       if (!wasBusy && busy) ensureTick();
     },

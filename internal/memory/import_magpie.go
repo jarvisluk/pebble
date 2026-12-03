@@ -145,11 +145,10 @@ func (s *Store) ImportFromMagpie(ctx context.Context, opts ImportOpts) (*ImportR
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", name, dirErr))
 			continue
 		}
-		shortSuffix := strings.TrimPrefix(detID, "imp_")
-		if len(shortSuffix) > 12 {
-			shortSuffix = shortSuffix[:12]
-		}
-		fileName := fmt.Sprintf("%s-%s.md", Slugify(title), shortSuffix)
+		// Use an 8-hex hash of the full original ID so CJK titles (which slugify to "note")
+		// with shared prefixes (e.g. m_20261201_0001 vs m_20261201_0002) never collide on filename.
+		fileHash := sha256Hex([]byte(origID))[:8]
+		fileName := fmt.Sprintf("%s-%s.md", Slugify(title), fileHash)
 		absPath := filepath.Join(targetDir, "items", fileName)
 		relPath, _ := filepath.Rel(s.workspacesDir, absPath)
 		relPath = filepath.ToSlash(relPath)
@@ -182,6 +181,9 @@ func (s *Store) ImportFromMagpie(ctx context.Context, opts ImportOpts) (*ImportR
 
 	if len(res.BotCounts) == 0 {
 		res.BotCounts = nil
+	}
+	if !opts.DryRun && res.Imported > 0 && s.magpieCache != nil {
+		s.magpieCache.invalidate()
 	}
 	return res, nil
 }

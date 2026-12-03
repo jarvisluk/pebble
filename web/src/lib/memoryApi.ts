@@ -1,4 +1,5 @@
 import type {
+  LocalEmbedStatus,
   MemoryDreamResponse,
   MemoryImportResponse,
   MemoryIndexDoc,
@@ -10,7 +11,7 @@ import type {
   MemoryStatusFilter,
   MemoryReindexResponse,
 } from '../types';
-import { api } from './api';
+import { api } from './api.ts';
 
 export const MEMORY_KINDS: readonly [MemoryKind, string][] = [
   ['fact', 'kindFact'],
@@ -171,4 +172,64 @@ export async function importFromMagpie(body: {
     method: 'POST',
     body,
   });
+}
+
+export async function fetchLocalEmbedStatus(): Promise<LocalEmbedStatus> {
+  return api<LocalEmbedStatus>('/api/memory/local-embed');
+}
+
+export async function installLocalEmbed(body: {
+  modelId: string;
+  mirrorUrl?: string;
+  activate?: boolean;
+}): Promise<LocalEmbedStatus> {
+  const payload: { modelId: string; mirrorUrl?: string; activate: boolean } = {
+    modelId: body.modelId,
+    activate: body.activate ?? true,
+  };
+  if (body.mirrorUrl?.trim()) {
+    payload.mirrorUrl = body.mirrorUrl.trim();
+  }
+  return api<LocalEmbedStatus>('/api/memory/local-embed/install', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export async function cancelLocalEmbedInstall(): Promise<{
+  ok?: boolean;
+  cancelled?: boolean;
+  status: LocalEmbedStatus;
+}> {
+  return api<{ ok?: boolean; cancelled?: boolean; status: LocalEmbedStatus }>(
+    '/api/memory/local-embed/cancel',
+    {
+      method: 'POST',
+      body: {},
+    }
+  );
+}
+
+export async function uninstallLocalEmbed(body: {
+  modelId?: string;
+  removeRuntime?: boolean;
+}): Promise<LocalEmbedStatus> {
+  return api<LocalEmbedStatus>('/api/memory/local-embed/uninstall', {
+    method: 'POST',
+    body,
+  });
+}
+
+export async function stopLocalEmbedServer(): Promise<{
+  ok?: boolean;
+  stopped?: boolean;
+  status: LocalEmbedStatus;
+}> {
+  return api<{ ok?: boolean; stopped?: boolean; status: LocalEmbedStatus }>(
+    '/api/memory/local-embed/stop',
+    {
+      method: 'POST',
+      body: {},
+    }
+  );
 }

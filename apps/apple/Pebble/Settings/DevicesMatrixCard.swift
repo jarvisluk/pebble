@@ -1,0 +1,521 @@
+import SwiftUI
+
+struct DevicesMatrixCard: View {
+    @Environment(HubStore.self) private var hub
+    @Environment(Router.self) private var router
+    @Environment(\.palette) private var p
+    @Environment(\.hubCompact) private var compact
+
+    @Binding var saved: String
+    @Binding var error: String
+
+    @State private var status: ClusterStatus?
+    @State private var conflicts: [SyncConflictDetail] = []
+    @State private var selectedHost: ClusterHostView?
+    @State private var selectedNode: ClusterNodeView?
+    @State private var showConflictsSheet = false
+    @State private var busy = false
+
+    var body: some View {
+        Section {
+            if let st = status {
+                VStack(alignment: .leading, spacing: 12) {
+                    headerRow(st)
+                    stateNoteView(st)
+                    topologyView(st)
+                    mobileRowView(st)
+                }
+                .padding(.vertical, 4)
+            }
+        } header: {
+            Text(hub.t("devicesCardTitle"))
+        }
+        .task(id: "\(hub.isConnected)|\(hub.baseURL)|\(hub.activeServerId ?? "")|\(hub.authToken)") {
+            if !hub.isConnected {
+                status = nil
+                conflicts = []
+                return
+            }
+            await refresh()
+        }
+        .sheet(item: $selectedHost) { host in
+            hostDetailSheet(host)
+        }
+        .sheet(item: $selectedNode) { node in
+            nodeDetailSheet(node)
+        }
+        .sheet(isPresented: $showConflictsSheet) {
+            conflictsSheet
+        }
+    }
+
+    @ViewBuilder
+    private func headerRow(_ st: ClusterStatus) -> some View {
+        if st.hosts.count > 1 {
+            HStack {
+                Spacer()
+                Button(hub.t("devicesSyncNow")) {
+                    Task { await syncNow() }
+                }
+                .font(.system(size: AppFont.caption, weight: .semibold))
+                .foregroundStyle(p.text)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(p.s1, in: Capsule())
+                .buttonStyle(.plain)
+                .disabled(busy)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func stateNoteView(_ st: ClusterStatus) -> some View {
+        let unresolved = conflicts.filter { $0.status != "resolved" }
+        if st.offline == true || !unresolved.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                if st.offline == true {
+                    HStack(spacing: 8) {
+                        Circle().fill(p.busy).frame(width: 7, height: 7)
+                        Text(hub.t("devicesRunningOffline"))
+                            .font(.system(size: AppFont.secondary))
+                            .foregroundStyle(p.text)
+                    }
+                }
+                if !unresolved.isEmpty {
+                    HStack(spacing: 8) {
+                        Circle().fill(p.busy).frame(width: 7, height: 7)
+                        Text(hub.t("devicesConflictBanner", ["n": "\(unresolved.count)"]))
+                            .font(.system(size: AppFont.secondary))
+                            .foregroundStyle(p.text)
+                        Spacer(minLength: 6)
+                        Button(hub.t("devicesViewConflict")) {
+                            showConflictsSheet = true
+                        }
+                        .font(.system(size: AppFont.caption, weight: .semibold))
+                        .foregroundStyle(p.text)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(p.card, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(10)
+            .background(p.s1, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private func topologyView(_ st: ClusterStatus) -> some View {
+        if compact {
+            VStack(alignment: .leading, spacing: 14) {
+                hostsColumn(st)
+                nodesColumn(st)
+            }
+        } else {
+            ZStack {
+                if !st.nodes.isEmpty {
+                    bezierOverlay(st)
+                }
+                HStack(alignment: .top, spacing: 36) {
+                    hostsColumn(st)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    nodesColumn(st)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private func bezierOverlay(_ st: ClusterStatus) -> some View {
+        Canvas { ctx, size in
+            let activeIdx = st.hosts.firstIndex { $0.hostId == st.activeHostId } ?? 0
+            let rowH: CGFloat = 54
+            let headerH: CGFloat = 22
+            let x0 = size.width * 0.5 - 18
+            let x1 = size.width * 0.5 + 18
+            let y0 = headerH + CGFloat(activeIdx) * (rowH + 8) + rowH * 0.5
+            let k = max(14, (x1 - x0) * 0.5)
+
+            for (i, n) in st.nodes.enumerated() {
+                let y1 = headerH + CGFloat(i) * (rowH + 8) + rowH * 0.5
+                var path = Path()
+                path.move(to: CGPoint(x: x0, y: y0))
+                path.addCurve(
+                    to: CGPoint(x: x1, y: y1),
+                    control1: CGPoint(x: x0 + k, y: y0),
+                    control2: CGPoint(x: x1 - k, y: y1)
+                )
+                let style = n.online
+                    ? StrokeStyle(lineWidth: (n.activeBots?.isEmpty == false) ? 2 : 1.5, lineCap: .round)
+                    : StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [4, 4])
+                let strokeColor = (n.activeBots?.first?.color).map { Color(hex: $0) } ?? p.s3
+                ctx.stroke(path, with: .color(strokeColor), style: style)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func hostsColumn(_ st: ClusterStatus) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(hub.t("devicesBotHosts"))
+                .font(.system(size: AppFont.caption, weight: .semibold))
+                .foregroundStyle(p.mute)
+
+            ForEach(Array(st.hosts.enumerated()), id: \.element.id) { idx, host in
+                let isActive = host.hostId == st.activeHostId
+                HStack(spacing: 8) {
+                    Button {
+                        selectedHost = host
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text("#\(host.rank)")
+                                .font(.system(size: AppFont.caption, weight: .bold, design: .monospaced))
+                                .foregroundStyle(isActive ? p.text : p.mute)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(host.name)
+                                    .font(.system(size: AppFont.body, weight: .semibold))
+                                    .foregroundStyle(p.text)
+                                    .lineLimit(1)
+                                Text(!host.online ? hub.t("devicesOfflineHost") : (isActive ? hub.t("devicesActiveHost") : hub.t("devicesStandbyHost")))
+                                    .font(.system(size: AppFont.caption))
+                                    .foregroundStyle(p.mute)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            if isActive {
+                                Circle().fill(p.sageInk).frame(width: 7, height: 7)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if !compact && st.hosts.count > 1 {
+                        HStack(spacing: 2) {
+                            Button {
+                                Task { await moveHost(host.hostId, delta: -1) }
+                            } label: {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: AppFont.caption))
+                                    .frame(width: 24, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(busy || idx == 0)
+
+                            Button {
+                                Task { await moveHost(host.hostId, delta: 1) }
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: AppFont.caption))
+                                    .frame(width: 24, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(busy || idx == st.hosts.count - 1)
+                        }
+                        .foregroundStyle(p.text2)
+                        .padding(.trailing, 6)
+                    }
+                }
+                .background(host.online ? p.s1 : Color.clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(host.online ? Color.clear : p.s2, lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    private func nodesColumn(_ st: ClusterStatus) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(hub.t("devicesOtherNodes"))
+                .font(.system(size: AppFont.caption, weight: .semibold))
+                .foregroundStyle(p.mute)
+
+            if st.nodes.isEmpty {
+                Text(hub.t("devicesNoOtherNodes"))
+                    .font(.system(size: AppFont.secondary))
+                    .foregroundStyle(p.mute)
+                    .frame(maxWidth: .infinity)
+                    .padding(12)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(p.s2, style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    )
+            } else {
+                ForEach(st.nodes) { node in
+                    Button {
+                        selectedNode = node
+                    } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(node.displayName)
+                                    .font(.system(size: AppFont.body, weight: .semibold))
+                                    .foregroundStyle(p.text)
+                                    .lineLimit(1)
+                                Text(node.online ? ([node.os, node.arch].compactMap { $0 }.joined(separator: " · ")) : hub.t("devicesOfflineHost"))
+                                    .font(.system(size: AppFont.caption))
+                                    .foregroundStyle(p.mute)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(node.online ? p.s1 : Color.clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(node.online ? Color.clear : p.s2, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func mobileRowView(_ st: ClusterStatus) -> some View {
+        if !st.mobileClients.isEmpty {
+            let activeName = st.hosts.first(where: { $0.hostId == st.activeHostId })?.name ?? st.activeHostId
+            Divider()
+            HStack(spacing: 8) {
+                Text(hub.t("devicesMobileEntries"))
+                    .font(.system(size: AppFont.caption, weight: .semibold))
+                    .foregroundStyle(p.mute)
+                ForEach(st.mobileClients.prefix(4)) { m in
+                    Text(m.name)
+                        .font(.system(size: AppFont.caption))
+                        .foregroundStyle(p.text2)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(p.s1, in: Capsule())
+                }
+                Spacer(minLength: 4)
+                Text(hub.t("devicesConnectedTo", ["host": activeName]))
+                    .font(.system(size: AppFont.caption))
+                    .foregroundStyle(p.mute)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func hostDetailSheet(_ host: ClusterHostView) -> some View {
+        HubSheetScaffold(title: host.name, onClose: { selectedHost = nil }) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(hub.t("devicesRoleAndPriority"))
+                            .font(.system(size: AppFont.caption, weight: .semibold))
+                            .foregroundStyle(p.mute)
+                        Text(hub.t("devicesPriorityRank", ["rank": "\(host.rank)"]))
+                            .font(.system(size: AppFont.body))
+                            .foregroundStyle(p.text)
+                    }
+
+                    if let st = status, st.hosts.count > 1,
+                       let idx = st.hosts.firstIndex(where: { $0.hostId == host.hostId })
+                    {
+                        HStack(spacing: 8) {
+                            Button(hub.t("devicesMoveUp")) {
+                                Task { await moveHost(host.hostId, delta: -1) }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(busy || idx == 0)
+
+                            Button(hub.t("devicesMoveDown")) {
+                                Task { await moveHost(host.hostId, delta: 1) }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(busy || idx == st.hosts.count - 1)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button(hub.t("devicesOpenDesktop")) {
+                            let target = host.isSelf ? "local" : "host:\(host.hostId)"
+                            selectedHost = nil
+                            router.openDesktop(target)
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        if !host.isSelf {
+                            Button(hub.t("devicesRemoveHost"), role: .destructive) {
+                                Task { await authenticateAndRemoveHost(host) }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(busy)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+        }
+    }
+
+    private func nodeDetailSheet(_ node: ClusterNodeView) -> some View {
+        HubSheetScaffold(title: node.displayName, onClose: { selectedNode = nil }) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let perms = node.permissions, !perms.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(hub.t("devicesPermissions"))
+                                .font(.system(size: AppFont.caption, weight: .semibold))
+                                .foregroundStyle(p.mute)
+                            HStack(spacing: 6) {
+                                ForEach(perms, id: \.self) { perm in
+                                    Text(perm)
+                                        .font(.system(size: AppFont.caption))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(p.s1, in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                    if node.online && (node.permissions ?? []).contains("desktop") {
+                        Button(hub.t("devicesOpenDesktop")) {
+                            selectedNode = nil
+                            router.openDesktop(node.id)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(16)
+            }
+        }
+    }
+
+    private var conflictsSheet: some View {
+        HubSheetScaffold(title: hub.t("devicesConflictTitle"), onClose: { showConflictsSheet = false }) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(conflicts.filter { $0.status != "resolved" }) { c in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(c.path)
+                                .font(.system(size: AppFont.secondary, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(p.text)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(hub.t("devicesConflictLocal"))
+                                        .font(.system(size: AppFont.caption, weight: .semibold))
+                                        .foregroundStyle(p.text2)
+                                    Spacer()
+                                    Button(hub.t("devicesKeepLocal")) {
+                                        Task { await resolveConflict(c.conflictId, action: "keep_local") }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                Text(c.localPreview ?? "—")
+                                    .font(.system(size: AppFont.caption, design: .monospaced))
+                                    .foregroundStyle(p.text)
+                                    .lineLimit(6)
+                            }
+                            .padding(10)
+                            .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(hub.t("devicesConflictRemote", ["host": c.remoteHost ?? "peer"]))
+                                        .font(.system(size: AppFont.caption, weight: .semibold))
+                                        .foregroundStyle(p.text2)
+                                    Spacer()
+                                    Button(hub.t("devicesKeepConflict")) {
+                                        Task { await resolveConflict(c.conflictId, action: "keep_conflict") }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                Text(c.conflictPreview ?? "—")
+                                    .font(.system(size: AppFont.caption, design: .monospaced))
+                                    .foregroundStyle(p.text)
+                                    .lineLimit(6)
+                            }
+                            .padding(10)
+                            .background(p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            Button(hub.t("devicesKeepBoth")) {
+                                Task { await resolveConflict(c.conflictId, action: "keep_both") }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Divider()
+                    }
+                }
+                .padding(16)
+            }
+        }
+    }
+
+    private func refresh() async {
+        guard hub.isConnected else { return }
+        if let st = try? await hub.fetchClusterStatus() {
+            status = st
+        }
+        if let list = try? await hub.fetchSyncConflicts(diff: true) {
+            conflicts = list
+        }
+    }
+
+    private func moveHost(_ hostId: String, delta: Int) async {
+        guard let st = status else { return }
+        var ids = st.hosts.map(\.hostId)
+        guard let idx = ids.firstIndex(of: hostId) else { return }
+        let nextIdx = idx + delta
+        guard nextIdx >= 0, nextIdx < ids.count else { return }
+        ids.swapAt(idx, nextIdx)
+        busy = true
+        defer { busy = false }
+        do {
+            try await hub.reorderClusterHosts(ids)
+            await refresh()
+            saved = hub.t("devicesReordered")
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func authenticateAndRemoveHost(_ host: ClusterHostView) async {
+        let ok = await platformAuthenticateLocal(reason: hub.t("devicesRemoveAuthReason"))
+        guard ok else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await hub.removeClusterHost(host.hostId, confirmLocalAuth: true)
+            selectedHost = nil
+            await refresh()
+            saved = hub.t("devicesRemoved")
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func syncNow() async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await hub.syncClusterNow()
+            await refresh()
+            saved = hub.t("devicesSyncDone")
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func resolveConflict(_ id: String, action: String) async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await hub.resolveSyncConflict(id: id, action: action)
+            await refresh()
+            saved = hub.t("devicesConflictResolved")
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}

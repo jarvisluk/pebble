@@ -8,7 +8,6 @@
 
 - 对 Apple 原生客户端（`apps/apple`）或 Android 原生客户端（`apps/android`）的页面结构、顶栏/按钮样式、导航入口、设置页或字号/间距变更，**严禁单端提交**，必须在同一次任务中对照另一端同步更新。
 - 原生端必须同时覆盖**手机窄屏**（iPhone / Android 手机竖屏）与**平板宽屏**（iPad / Android 平板横屏）两种布局，只按视口尺寸 / `horizontalSizeClass` 分支，不按设备类型硬编码分支。
-- `apps/mobile` 为历史 Expo/React Native 归档目录，**不纳入**多端同步范围。
 
 ## 2. 6 档字号规范
 
@@ -20,13 +19,22 @@
   - Apple 端统一使用 `AppFont`（定义于 `apps/apple/Pebble/Platform.swift`）
   - Android 端统一使用 `PebbleFont`（定义于 `apps/android/app/src/main/java/ai/pebble/android/ui/theme/Theme.kt`）
 
-## 3. Apple 三端单源与原语白名单
+## 3. 原生写法优先、Apple 三端单源与原语白名单
 
-- `apps/apple/Pebble/` 业务视图（`BotListView`、`BotDetailView`、`CreateBotView`、`DevicesView`、`SettingsView`、`ConnectView` 等）**禁止出现 UI 级 `#if os(macOS)` / `#if os(iOS)`**，只允许按 `hubCompact` 分支；操作系统能力差异收口到 `Platform.swift` 与专用能力文件。
+- **原生控件与原生态弹层优先**：
+  - 优先复用各平台系统原生控件、原生顶栏按钮、原生表单与原生弹层语义，不手写自定义容器、假顶栏或假按钮替代原生能力（仅 `DESIGN.md` 第 10 节明确列出的自绘组件例外）。
+  - **Apple 端**：
+    - 锚定行内触发元素的轻详情弹窗优先用原生 `.popover`（iPadOS / macOS 自动以原生气泡弹窗锚定呈现，iOS 窄屏自动适配为原生 Sheet）；
+    - 表单与结构化详情内容优先使用 `Form { Section { ... } }.hubForm()` 与 `LabeledContent`，不手写裸 `ScrollView` 拼凑假表单；
+    - 顶栏、工具栏与弹窗操作按钮优先走系统 `.toolbar`（`ToolbarItem`，自动获得 iOS / iPadOS 26 原生 Liquid Glass 按钮形态）或系统 `.buttonStyle(.bordered)` / `.buttonStyle(.borderedProminent)`，禁止用 `.buttonStyle(.plain)` + 手绘 `Capsule` 背景伪造原生按钮；
+    - 弹窗/Sheet/Popover 外壳在业务视图中统一调用 `HubSheetScaffold`（由 `HubPrimitives.swift` 内部在 iOS/iPadOS 收口为原生 `NavigationStack` + `.toolbar`，在 macOS 收口为顶栏 + 原生 `.bordered` / `.borderedProminent` 胶囊按钮）；
+    - 除确有半屏抽屉需求的窄屏场景外，禁止给跨端 `.sheet` 强加 `.presentationDetents([.medium, ...])` 导致 iPad 出现异常半高浮卡。
+  - **Android 端**：确认与轻详情弹窗优先使用 Material 3 原生 `AlertDialog`，长表单/多步面板使用 `ModalBottomSheet`，操作按钮复用原生 `TextButton` / `Button` / `FilledTonalButton`，禁止用 `Surface` + `clickable` 手绘假按钮。
+- `apps/apple/Pebble/` 业务视图（`BotListView`、`BotDetailView`、`CreateBotView`、`DevicesView`、`SettingsView`、`ConnectView` 等）**禁止出现 UI 级 `#if os(macOS)` / `#if os(iOS)`**，只允许按 `hubCompact` 分支；操作系统能力差异收口到 `Platform.swift`、`HubPrimitives.swift` 等专用原语文件。
 - 禁止在业务视图中裸用跨端渲染分裂的系统容器：
   - 系统默认 `Form`
   - 宽屏 `!compact` 侧栏 `List(.sidebar)`
-  - 承载 `.sheet` / `.inspector` 外壳的 `NavigationStack` + `.toolbar`
+  - 直接在业务视图中裸写承载 `.sheet` / `.inspector` 外壳的 `NavigationStack` + `.toolbar`（统一收口在 `HubSheetScaffold` 原语内）
 - 必须统一复用 `apps/apple/Pebble/Theme.swift`、`HubPrimitives.swift`、`HubForm.swift` 原语：
   - `HubFormStyle`
   - `HubSheetScaffold`
@@ -38,9 +46,15 @@
 
 ## 4. 提交前静态门禁
 
-涉及原生客户端视图改动时，提交前必须执行静态 grep 核查，确认以下各项全部通过：
+涉及原生客户端视图改动时，提交前直接运行自动化静态门禁（无需手写 grep）：
+
+```bash
+make check-native && make check-i18n
+```
+
+`make check-native`（由 `internal/nativecheck` 驱动）自动强制核查以下 4 项规范：
 
 1. Apple 业务视图（`BotListView.swift`、`BotDetailView.swift`、`CreateBotView.swift`、`DevicesView.swift`、`SettingsView.swift`、`ConnectView.swift` 等）中 UI 级 `#if os(...)` = `0`；
 2. `!compact` 宽屏侧栏无 `.listStyle(.sidebar)`；
-3. `.sheet` / `.inspector` 外壳无 `NavigationStack` / `SheetToolbar` 残留；
-4. 业务视图内无散落硬编码字号（Apple 统一走 `AppFont`，Android 统一走 `PebbleFont`）。
+3. 业务视图的 `.sheet` / `.inspector` / `.popover` 外壳无裸写 `SheetToolbar` 或 `.buttonStyle(.plain)` 假胶囊顶栏按钮（统一复用 `HubSheetScaffold`）；
+4. 业务视图内无散落硬编码字号（Apple 统一走 `AppFont`，Android 统一走 `PebbleFont`；确需例外的图标尺寸需标注 `nativecheck:allow`）。

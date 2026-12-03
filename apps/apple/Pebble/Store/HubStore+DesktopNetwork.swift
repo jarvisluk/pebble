@@ -78,7 +78,7 @@ extension HubStore {
         var st = await Tunnel.tailscaleStart(controlUrl: ctrl, authKey: key)
         mobileTailscale = st
         var openedAuth = ""
-        if st.state == "needs_login", let auth = st.authUrl, !auth.isEmpty, let u = URL(string: auth) {
+        if st.state == "needs_login", let auth = st.authUrl, !auth.isEmpty, let u = validatedExternalWebURL(auth) {
             openedAuth = auth
             openExternalURL(u)
         }
@@ -87,7 +87,7 @@ extension HubStore {
             try? await Task.sleep(for: .milliseconds(1500))
             st = await Tunnel.tailscaleStatus(includePeers: true)
             mobileTailscale = st
-            if st.state == "needs_login", let auth = st.authUrl, !auth.isEmpty, auth != openedAuth, let u = URL(string: auth) {
+            if st.state == "needs_login", let auth = st.authUrl, !auth.isEmpty, auth != openedAuth, let u = validatedExternalWebURL(auth) {
                 openedAuth = auth
                 openExternalURL(u)
             }
@@ -112,6 +112,9 @@ extension HubStore {
     func refreshDesktopTargets() async throws -> [DesktopTarget] {
         let d: TargetsResp = try await callAPI("/api/desktop/targets")
         desktopTargets = d.targets ?? []
+        if let activeHost = d.clusterActiveHostId {
+            clusterActiveHostId = activeHost
+        }
         if let at = d.activeTarget {
             activeDesktopTarget = at
         }
@@ -142,7 +145,10 @@ extension HubStore {
     }
 
     func fetchDesktopFrame(_ target: String) async throws -> DesktopFrame {
-        try await callAPI("/api/desktop/frame?target=\(enc(target))&windowId=&maxDim=1280&quality=72")
+        try await callAPI(
+            "/api/desktop/frame?target=\(enc(target))&windowId=&maxDim=1280&quality=72",
+            timeout: TimeInterval(DesktopSessionTiming.framePollTimeoutMs) / 1000.0
+        )
     }
 
     func makeDesktopWSRequest(target: String, preset: String? = nil, codec: String = "hevc") -> URLRequest? {
@@ -166,6 +172,118 @@ extension HubStore {
         return req
     }
 
+    func makeDesktopV2VideoWSRequest(target: String, preset: String? = "auto", codec: String = "hevc") -> URLRequest? {
+        guard !baseURL.isEmpty, var comps = URLComponents(string: baseURL) else { return nil }
+        comps.scheme = (comps.scheme?.lowercased() == "https") ? "wss" : "ws"
+        comps.path = "/api/desktop/v2/video/ws"
+        var q = [
+            URLQueryItem(name: "target", value: target),
+            URLQueryItem(name: "codec", value: codec.isEmpty ? "auto" : codec),
+        ]
+        let cleanPreset = (preset ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanPreset.isEmpty {
+            q.append(URLQueryItem(name: "preset", value: cleanPreset))
+        }
+        comps.queryItems = q
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        APIClient.attachClientHeaders(&req)
+        if !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    func makeDesktopV2ControlWSRequest(target: String) -> URLRequest? {
+        guard !baseURL.isEmpty, var comps = URLComponents(string: baseURL) else { return nil }
+        comps.scheme = (comps.scheme?.lowercased() == "https") ? "wss" : "ws"
+        comps.path = "/api/desktop/v2/control/ws"
+        comps.queryItems = [URLQueryItem(name: "target", value: target)]
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        APIClient.attachClientHeaders(&req)
+        if !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    func makeDesktopGridWSRequest() -> URLRequest? {
+        guard !baseURL.isEmpty, var comps = URLComponents(string: baseURL) else { return nil }
+        comps.scheme = (comps.scheme?.lowercased() == "https") ? "wss" : "ws"
+        comps.path = "/api/desktop/grid/ws"
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        APIClient.attachClientHeaders(&req)
+        if !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    func fetchDesktopDirectory() async throws -> TargetsResp {
+        let d: TargetsResp = try await callAPI("/api/desktop/targets")
+        desktopTargets = d.targets ?? []
+        if let activeHost = d.clusterActiveHostId { clusterActiveHostId = activeHost }
+        if let at = d.activeTarget { activeDesktopTarget = at }
+        takeovers = d.takeovers ?? []
+        return d
+    }
+
+    func wakeDesktopTarget(_ target: String) async throws {
+        _ = try await rawAPI("/api/desktop/power", method: "POST", body: ["target": target, "action": "wake"])
+    }
+
+    func reportViewerFocus(
+        clientId: String,
+        botId: String? = nil,
+        mode: String = "single",
+        target: String? = nil,
+        targets: [String]? = nil,
+        name: String? = nil,
+        clear: Bool = false
+    ) async {
+        guard isConnected else { return }
+        var body: [String: Any] = ["clientId": clientId]
+        if clear {
+            body["clear"] = true
+        } else {
+            body["mode"] = mode
+            if let botId, !botId.isEmpty { body["botId"] = botId }
+            if let target, !target.isEmpty { body["target"] = target }
+            if let targets, !targets.isEmpty { body["targets"] = targets }
+            if let name, !name.isEmpty { body["name"] = name }
+        }
+        _ = try? await rawAPI("/api/desktop/viewer", method: "POST", body: body)
+    }
+
+    func fetchClusterStatus() async throws -> ClusterStatus {
+        try await callAPI("/api/cluster/status")
+    }
+
+    func reorderClusterHosts(_ hostIds: [String]) async throws {
+        _ = try await rawAPI("/api/cluster/hosts/reorder", method: "POST", body: ["hostIds": hostIds])
+    }
+
+    func removeClusterHost(_ hostId: String, confirmLocalAuth: Bool) async throws {
+        _ = try await rawAPI("/api/cluster/hosts/remove", method: "POST",
+                             body: ["hostId": hostId, "confirmLocalAuth": confirmLocalAuth])
+    }
+
+    func syncClusterNow() async throws {
+        _ = try await rawAPI("/api/sync/now", method: "POST", timeout: 120)
+    }
+
+    func fetchSyncConflicts(diff: Bool = true) async throws -> [SyncConflictDetail] {
+        let q = diff ? "?diff=1" : ""
+        let r: SyncConflictsResp = try await callAPI("/api/sync/conflicts\(q)")
+        return r.items ?? []
+    }
+
+    func resolveSyncConflict(id: String, action: String) async throws {
+        _ = try await rawAPI("/api/sync/conflicts/\(enc(id))/resolve", method: "POST", body: ["action": action])
+    }
+
     func sendDesktopInput(_ body: [String: Any]) async throws {
         _ = try await rawAPI("/api/desktop/input", method: "POST", body: body)
     }
@@ -186,7 +304,7 @@ extension HubStore {
         var body: [String: Any] = ["decision": decision]
         if let optionId, !optionId.isEmpty { body["optionId"] = optionId }
         if let reason, !reason.isEmpty { body["reason"] = reason }
-        let r: ApprovalsResp = try await api.call("/api/approvals/\(enc(id))/reply", method: "POST", body: body)
+        let r: ApprovalsResp = try await callAPI("/api/approvals/\(enc(id))/reply", method: "POST", body: body)
         approvals = r.items ?? []
         LiveActivityManager.shared.handleApprovals(approvals, bots: bots)
     }

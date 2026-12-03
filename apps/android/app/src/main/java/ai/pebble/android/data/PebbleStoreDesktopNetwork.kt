@@ -23,6 +23,7 @@ private fun PebbleStore.applyRotatedAPIToken(newTok: String?) {
 }
 
 internal suspend fun PebbleStore.refreshTailcatImpl() {
+    if (baseURL.isBlank()) return
     tailcat = api.call("/api/tailcat")
 }
 
@@ -39,6 +40,7 @@ internal suspend fun PebbleStore.setTailcatImpl(body: Map<String, Any?>): Tailca
 internal suspend fun PebbleStore.fetchTailcatQRImpl(): ByteArray = api.rawBytes("/api/tailcat/qr.png")
 
 internal suspend fun PebbleStore.refreshHostTailscaleImpl() {
+    if (baseURL.isBlank()) return
     hostTailscale = api.call("/api/tailscale")
 }
 
@@ -149,18 +151,111 @@ internal suspend fun PebbleStore.requestDesktopPermissionImpl(
     )
 
 internal suspend fun PebbleStore.fetchDesktopFrameImpl(target: String): DesktopFrame =
-    api.call("/api/desktop/frame?target=${encodeURIComponent(target)}&windowId=&maxDim=1280&quality=72")
+    api.call("/api/desktop/frame?target=${encodeURIComponent(target)}&windowId=&maxDim=1280&quality=72", framePollTimeout = true)
 
-internal fun PebbleStore.makeDesktopWsUrlImpl(target: String, preset: String? = null, codec: String = "hevc"): String? {
+private fun PebbleStore.wsBaseUrl(): String? {
     if (baseURL.isBlank()) return null
-    val wsBase = when {
+    return when {
         baseURL.startsWith("https://", ignoreCase = true) -> "wss://" + baseURL.substring(8)
         baseURL.startsWith("http://", ignoreCase = true) -> "ws://" + baseURL.substring(7)
-        else -> return null
+        else -> null
     }
+}
+
+internal fun PebbleStore.makeDesktopWsUrlImpl(target: String, preset: String? = null, codec: String = "hevc"): String? {
+    val wsBase = wsBaseUrl() ?: return null
     val resolvedCodec = codec.ifBlank { "hevc" }
     val presetPart = if (!preset.isNullOrBlank()) "&preset=${encodeURIComponent(preset)}" else ""
     return "$wsBase/api/desktop/stream/ws?target=${encodeURIComponent(target)}&codec=${encodeURIComponent(resolvedCodec)}$presetPart"
+}
+
+internal fun PebbleStore.makeDesktopV2VideoWsUrlImpl(target: String, codec: String = "auto", preset: String? = null): String? {
+    val wsBase = wsBaseUrl() ?: return null
+    val resolvedCodec = codec.ifBlank { "auto" }
+    val resolvedPreset = preset?.takeIf { it.isNotBlank() } ?: "auto"
+    return "$wsBase/api/desktop/v2/video/ws?target=${encodeURIComponent(target)}&codec=${encodeURIComponent(resolvedCodec)}&preset=${encodeURIComponent(resolvedPreset)}"
+}
+
+internal fun PebbleStore.makeDesktopV2ControlWsUrlImpl(target: String): String? {
+    val wsBase = wsBaseUrl() ?: return null
+    return "$wsBase/api/desktop/v2/control/ws?target=${encodeURIComponent(target)}"
+}
+
+internal fun PebbleStore.makeDesktopGridWsUrlImpl(): String? {
+    val wsBase = wsBaseUrl() ?: return null
+    return "$wsBase/api/desktop/grid/ws"
+}
+
+internal suspend fun PebbleStore.fetchDesktopDirectoryImpl(): TargetsResp {
+    val d = api.call<TargetsResp>("/api/desktop/targets")
+    desktopTargets = d.targets.orEmpty()
+    d.activeTarget?.let { activeDesktopTarget = it }
+    takeovers = d.takeovers.orEmpty()
+    return d
+}
+
+internal suspend fun PebbleStore.wakeDesktopTargetImpl(target: String) {
+    api.rawText("/api/desktop/power", method = "POST", body = mapOf("target" to target, "action" to "wake"))
+}
+
+internal suspend fun PebbleStore.reportViewerFocusImpl(
+    clientId: String,
+    botId: String? = null,
+    mode: String = "single",
+    target: String? = null,
+    targets: List<String>? = null,
+    name: String? = null,
+    clear: Boolean = false,
+) {
+    if (!isConnected) return
+    val body = mutableMapOf<String, Any?>("clientId" to clientId)
+    if (clear) {
+        body["clear"] = true
+    } else {
+        body["mode"] = mode
+        if (!botId.isNullOrBlank()) body["botId"] = botId
+        if (!target.isNullOrBlank()) body["target"] = target
+        if (!targets.isNullOrEmpty()) body["targets"] = targets
+        if (!name.isNullOrBlank()) body["name"] = name
+    }
+    runCatching { api.rawText("/api/desktop/viewer", method = "POST", body = body) }
+}
+
+internal suspend fun PebbleStore.fetchClusterStatusImpl(): ClusterStatus {
+    val st = api.call<ClusterStatus>("/api/cluster/status")
+    clusterStatus = st
+    return st
+}
+
+internal suspend fun PebbleStore.reorderClusterHostsImpl(hostIds: List<String>) {
+    api.rawText("/api/cluster/hosts/reorder", method = "POST", body = mapOf("hostIds" to hostIds))
+}
+
+internal suspend fun PebbleStore.removeClusterHostImpl(hostId: String, confirmLocalAuth: Boolean) {
+    api.rawText(
+        "/api/cluster/hosts/remove",
+        method = "POST",
+        body = mapOf("hostId" to hostId, "confirmLocalAuth" to confirmLocalAuth),
+    )
+}
+
+internal suspend fun PebbleStore.syncClusterNowImpl() {
+    api.rawText("/api/sync/now", method = "POST", longTimeout = true)
+}
+
+internal suspend fun PebbleStore.fetchSyncConflictsImpl(diff: Boolean = true): List<SyncConflictDetail> {
+    val q = if (diff) "?diff=1" else ""
+    val items = api.call<SyncConflictsResp>("/api/sync/conflicts$q").items.orEmpty()
+    syncConflicts = items
+    return items
+}
+
+internal suspend fun PebbleStore.resolveSyncConflictImpl(id: String, action: String) {
+    api.rawText(
+        "/api/sync/conflicts/${encodeURIComponent(id)}/resolve",
+        method = "POST",
+        body = mapOf("action" to action),
+    )
 }
 
 internal suspend fun PebbleStore.sendDesktopInputImpl(body: Map<String, Any?>) {
@@ -190,14 +285,49 @@ internal fun PebbleStore.harnessInfoImpl(id: String?): HarnessInfo? {
     return settings?.harnesses?.firstOrNull { it.id == id }
 }
 
-internal fun PebbleStore.supportedPermissionModesImpl(harnessId: String?): List<String> =
-    harnessInfo(harnessId)?.supportedModes ?: listOf("auto")
+internal val CANONICAL_PERMISSION_MODES: List<String> = listOf("auto", "ask", "plan")
 
-internal fun PebbleStore.clampPermissionModeImpl(raw: String?, harnessId: String?): String {
-    val modes = supportedPermissionModes(harnessId)
-    val cur = raw?.trim().orEmpty()
+internal fun normalizePermissionMode(raw: String?): String {
+    val cur = raw?.trim()?.lowercase().orEmpty()
+    return if (cur == "edit") "ask" else cur
+}
+
+internal fun normalizeSupportedPermissionModes(rawModes: List<String>?): List<String> {
+    if (rawModes.isNullOrEmpty()) return CANONICAL_PERMISSION_MODES
+    val seen = LinkedHashSet<String>()
+    for (raw in rawModes) {
+        val m = normalizePermissionMode(raw)
+        if (m.isNotEmpty()) seen.add(m)
+    }
+    return if (seen.isEmpty()) CANONICAL_PERMISSION_MODES else seen.toList()
+}
+
+internal fun supportedPermissionModesFor(settings: SettingsData?, harnessId: String?): List<String> {
+    if (harnessId.isNullOrEmpty()) return CANONICAL_PERMISSION_MODES
+    val info = settings?.harnesses?.firstOrNull { it.id == harnessId } ?: return CANONICAL_PERMISSION_MODES
+    return info.supportedModes
+}
+
+internal fun clampPermissionModeFor(raw: String?, settings: SettingsData?, harnessId: String?): String {
+    val modes = supportedPermissionModesFor(settings, harnessId)
+    val cur = normalizePermissionMode(raw)
     if (cur.isNotEmpty() && cur in modes) return cur
     return if ("auto" in modes) "auto" else modes.firstOrNull() ?: "auto"
+}
+
+internal fun PebbleStore.supportedPermissionModesImpl(harnessId: String?): List<String> =
+    supportedPermissionModesFor(settings, harnessId)
+
+internal fun PebbleStore.clampPermissionModeImpl(raw: String?, harnessId: String?): String =
+    clampPermissionModeFor(raw, settings, harnessId)
+
+internal fun PebbleStore.permissionModeLabelImpl(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val mode = normalizePermissionMode(trimmed)
+    val key = "permMode_$mode"
+    val localized = t(key)
+    return if (localized == key) trimmed else localized
 }
 
 internal suspend fun PebbleStore.replyApprovalImpl(id: String, decision: String, optionId: String? = null, reason: String? = null) {
@@ -231,9 +361,15 @@ internal suspend fun PebbleStore.workspaceFileImageURLImpl(botId: String, path: 
 internal suspend fun PebbleStore.downloadWorkspaceFileToTempImpl(botId: String, path: String, fileName: String): java.io.File =
     api.downloadWorkspaceFileToTemp(appContext.cacheDir, botId, path, fileName)
 
-internal fun PebbleStore.insertIntoChatImpl(text: String) {
+internal fun PebbleStore.insertIntoChatImpl(text: String, botId: String? = null) {
     val nextSeq = (pendingChatInsert?.seq ?: 0) + 1
-    pendingChatInsert = PendingChatInsert(seq = nextSeq, text = text)
+    pendingChatInsert = PendingChatInsert(seq = nextSeq, text = text, botId = botId)
+}
+
+internal fun PebbleStore.consumePendingChatInsertImpl(seq: Int) {
+    if (pendingChatInsert?.seq == seq) {
+        pendingChatInsert = null
+    }
 }
 
 internal fun PebbleStore.consumePendingStageOpenImpl() {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -77,10 +76,6 @@ func ResolveApprovalDecision(ctx context.Context, opts RunOptions, req Permissio
 				Decision: "reject",
 				Reason:   "Plan mode only allows read-only analysis",
 			}
-		}
-	case config.PermissionModeEdit:
-		if IsReadOnlyTool(req.Kind, req.ToolName) || IsWorkspaceEditTool(req.Kind, req.ToolName, opts.Bot.Workspace, req.RawInput) {
-			return PermissionResponse{Decision: "allow_once"}
 		}
 	}
 
@@ -158,7 +153,7 @@ func ClassifyToolKind(toolName string) string {
 		return "network"
 	case n == "read" || n == "read_file" || n == "view_file" || n == "view_file_outline" || n == "view_code_item" ||
 		n == "glob" || n == "grep" || n == "grep_search" || n == "find_by_name" || n == "list_dir" ||
-		n == "ls" || n == "command_status" || n == "read_terminal" || n == "recall_session" ||
+		n == "ls" || n == "command_status" || n == "read_terminal" || n == "recall_session" || n == "search_history" ||
 		n == "todoread" || n == "todo_read":
 		return "read"
 	case n == "write" || n == "write_file" || n == "write_to_file" || n == "edit" || n == "edit_file" ||
@@ -178,46 +173,6 @@ func IsReadOnlyTool(kind, toolName string) bool {
 		kind = ClassifyToolKind(toolName)
 	}
 	return kind == "read"
-}
-
-// IsWorkspaceEditTool reports whether the tool edits files inside workspace.
-func IsWorkspaceEditTool(kind, toolName, workspace string, input map[string]any) bool {
-	if kind == "" {
-		kind = ClassifyToolKind(toolName)
-	}
-	if kind != "write" {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(toolName), "external_directory") {
-		return false
-	}
-	paths := extractInputPaths(input)
-	if len(paths) == 0 || strings.TrimSpace(workspace) == "" {
-		return true
-	}
-	wsAbs, err := filepath.Abs(workspace)
-	if err != nil {
-		return false
-	}
-	for _, p := range paths {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		target := p
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(wsAbs, target)
-		}
-		targetAbs, err := filepath.Abs(target)
-		if err != nil {
-			return false
-		}
-		rel, err := filepath.Rel(wsAbs, targetAbs)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return false
-		}
-	}
-	return true
 }
 
 func extractInputPaths(input map[string]any) []string {

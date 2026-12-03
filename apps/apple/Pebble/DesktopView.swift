@@ -21,15 +21,21 @@ struct DesktopView: View {
 
     @State private var streaming = true
     @State private var streamMode: StageDesktopCanvas.StreamMode = .wsHEVC
+    @State private var sessionState: DesktopSessionState = .disconnected
+    @State private var captureShortcuts = false
     @State private var fallbackImage: PlatformImage?
     @State private var frameFps = 0
     @State private var error = ""
     @State private var showText = false
     @State private var draft = ""
-    @State private var streamCtrl = H264StreamController()
     @State private var showHiddenFiles = false
     @State private var filesRefreshSeq = 0
+    @State private var viewerClientId = "apple-stage-\(UUID().uuidString.prefix(8))"
     @FocusState private var draftFocused: Bool
+
+    private var streamCtrl: H264StreamController {
+        hub.desktopStream.controller
+    }
 
     init(initialTarget: String, initialBotId: String? = nil, onClose: (() -> Void)? = nil) {
         self.initialTarget = initialTarget
@@ -65,7 +71,7 @@ struct DesktopView: View {
             ? [DesktopTarget(id: "local", name: hub.t("localDesktopName"), local: true, supported: true)]
             : hub.desktopTargets
         if !target.isEmpty, !list.contains(where: { $0.id == target }) {
-            list.append(DesktopTarget(id: target, name: target, local: !target.contains(":virtual:") || target.hasPrefix("virtual:"), supported: true))
+            list.append(DesktopTarget(id: target, name: target, local: hub.isLocalDesktopTarget(target), supported: true))
         }
         return list
     }
@@ -74,6 +80,12 @@ struct DesktopView: View {
         withAnimation(Self.chatSidebarAnimation) {
             showChatSidebar = open
         }
+    }
+
+    private func switchBot(_ nextId: String) {
+        guard !nextId.isEmpty, nextId != resolvedBotId else { return }
+        chatBotId = nextId
+        router.openBot(nextId)
     }
 
     var body: some View {
@@ -134,14 +146,16 @@ struct DesktopView: View {
                 didInitSidebar = true
                 showChatSidebar = !compact
             }
-            if router.botStages[resolvedBotId]?.tabs.isEmpty ?? true {
-                let tab = StageStateOps.newTab(title: hub.t("stageNewTab"))
-                router.openStage(botId: resolvedBotId, tab: tab, replaceNew: false)
-            }
+            router.ensureStageTab(botId: resolvedBotId, newTabTitle: hub.t("stageNewTab"))
             if let t = activeTab.target, !t.isEmpty {
                 target = t
             }
             router.clearUnreadLatestStage(botId: resolvedBotId)
+        }
+        .onChange(of: router.desktop?.botId) { _, nextId in
+            if let nextId, !nextId.isEmpty, nextId != chatBotId {
+                chatBotId = nextId
+            }
         }
         .onChange(of: activeTab.id) { _, _ in
             if activeTab.kind == .desktop, let t = activeTab.target, !t.isEmpty, target != t {
@@ -149,16 +163,56 @@ struct DesktopView: View {
             }
         }
         .onChange(of: resolvedBotId) { _, nextBotId in
-            if router.botStages[nextBotId]?.tabs.isEmpty ?? true {
-                let tab = StageStateOps.newTab(title: hub.t("stageNewTab"))
-                router.openStage(botId: nextBotId, tab: tab, replaceNew: false)
+            router.ensureStageTab(botId: nextBotId, newTabTitle: hub.t("stageNewTab"))
+            if activeTab.kind == .desktop, let t = activeTab.target, !t.isEmpty, target != t {
+                target = t
             }
             router.clearUnreadLatestStage(botId: nextBotId)
+        }
+        .task(id: resolvedBotId) {
+            guard !resolvedBotId.isEmpty else { return }
+            if let taskList = try? await hub.fetchBotTasks(resolvedBotId) {
+                router.syncStageMetadata(botId: resolvedBotId, tasks: taskList, ripples: hub.ripples[resolvedBotId] ?? [])
+            }
+            if let rippleList = try? await hub.fetchBotRipples(resolvedBotId) {
+                router.syncStageMetadata(botId: resolvedBotId, tasks: hub.tasks[resolvedBotId] ?? [], ripples: rippleList)
+            }
         }
         .onChange(of: hub.supports("stage.files")) { _, canFiles in
             if !canFiles {
                 router.stripFileTabs(newTabTitle: hub.t("stageNewTab"))
             }
+        }
+        .task(id: "\(hub.isConnected)-\(activeTab.kind.rawValue)-\(target)-\(resolvedBotId)") {
+            guard hub.isConnected else { return }
+            guard activeTab.kind == .desktop || activeTab.kind == .desktopGrid else {
+                await hub.reportViewerFocus(clientId: viewerClientId, clear: true)
+                return
+            }
+            while !Task.isCancelled {
+                if activeTab.kind == .desktopGrid {
+                    await hub.reportViewerFocus(
+                        clientId: viewerClientId,
+                        botId: resolvedBotId,
+                        mode: "grid",
+                        targets: hub.desktopTargets.map(\.id)
+                    )
+                } else {
+                    let label = hub.desktopTargets.first(where: { $0.id == target })?.name ?? target
+                    await hub.reportViewerFocus(
+                        clientId: viewerClientId,
+                        botId: resolvedBotId,
+                        mode: "single",
+                        target: target,
+                        name: label
+                    )
+                }
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+            }
+        }
+        .onDisappear {
+            let cid = viewerClientId
+            Task { await hub.reportViewerFocus(clientId: cid, clear: true) }
         }
     }
 
@@ -170,11 +224,13 @@ struct DesktopView: View {
                     isActive: activeTab.kind == .desktop,
                     resolvedBotId: resolvedBotId,
                     inWideStage: isWide,
+                    captureShortcuts: captureShortcuts,
                     target: $target,
                     streaming: $streaming,
                     showText: $showText,
                     draft: $draft,
                     streamMode: $streamMode,
+                    sessionState: $sessionState,
                     fallbackImage: $fallbackImage,
                     frameFps: $frameFps,
                     error: $error,
@@ -185,7 +241,17 @@ struct DesktopView: View {
                 .allowsHitTesting(activeTab.kind == .desktop)
             }
 
-            if activeTab.kind == .new {
+            if activeTab.kind == .desktopGrid {
+                StageDesktopGridView(
+                    isActive: activeTab.kind == .desktopGrid,
+                    inWideStage: isWide,
+                    onOpenScreen: { dest, label in
+                        target = dest
+                        let tab = StageStateOps.desktopTab(target: dest, title: label)
+                        router.openStage(botId: resolvedBotId, tab: tab, replaceNew: false)
+                    }
+                )
+            } else if activeTab.kind == .new {
                 StageNewTabView(
                     botId: resolvedBotId,
                     canUseFiles: hub.supports("stage.files"),
@@ -194,16 +260,24 @@ struct DesktopView: View {
                         let tab = StageStateOps.filesTab(title: hub.t("stageFilesTab"))
                         router.openStage(botId: resolvedBotId, tab: tab, replaceNew: true)
                     },
-                    onOpenDesktop: {
+                    onOpenAllScreens: {
+                        let tab = StageStateOps.desktopGridTab(title: hub.t("stageAllScreens"))
+                        router.openStage(botId: resolvedBotId, tab: tab, replaceNew: true)
+                    },
+                    onOpenDesktop: { explicitTarget, label in
                         let botTarget = hub.bots.first(where: { $0.id == resolvedBotId })?.desktopTarget
-                        let dest = (botTarget?.isEmpty == false ? botTarget! : nil)
+                        let dest = explicitTarget
+                            ?? (botTarget?.isEmpty == false ? botTarget! : nil)
                             ?? (hub.activeDesktopTarget.target.isEmpty ? "local" : hub.activeDesktopTarget.target)
                         target = dest
-                        let tab = StageStateOps.desktopTab(target: dest, title: hub.t("stageDesktopTab"))
+                        let tab = StageStateOps.desktopTab(target: dest, title: label ?? hub.t("stageDesktopTab"))
                         router.openStage(botId: resolvedBotId, tab: tab, replaceNew: true)
                     },
                     onOpenTask: { task in
                         router.openTask(botId: resolvedBotId, task: task, replaceNew: true)
+                    },
+                    onOpenRipple: { ripple in
+                        router.openRipple(botId: resolvedBotId, ripple: ripple, replaceNew: true)
                     }
                 )
             } else if activeTab.kind == .files, hub.supports("stage.files") {
@@ -218,13 +292,14 @@ struct DesktopView: View {
                         router.openStage(botId: resolvedBotId, tab: tab, replaceNew: false)
                     }
                 )
+                .id("files:\(resolvedBotId):\(activeTab.id)")
             } else if activeTab.kind == .file, hub.supports("stage.files") {
                 StageFilePreviewView(
                     botId: resolvedBotId,
                     filePath: activeTab.path ?? "",
                     inWideStage: isWide,
                     onQuotePath: { relPath in
-                        hub.insertIntoChat("@\(relPath) ")
+                        hub.insertIntoChat("@\(relPath) ", botId: resolvedBotId)
                         if isWide {
                             setChatSidebar(true)
                         } else {
@@ -232,6 +307,7 @@ struct DesktopView: View {
                         }
                     }
                 )
+                .id("file:\(resolvedBotId):\(activeTab.id)")
             } else if activeTab.kind == .task {
                 let tid = activeTab.taskId ?? (activeTab.id.hasPrefix("task:") ? String(activeTab.id.dropFirst(5)) : activeTab.id)
                 StageTaskView(
@@ -239,6 +315,15 @@ struct DesktopView: View {
                     taskId: tid,
                     inWideStage: isWide
                 )
+                .id("task:\(resolvedBotId):\(tid)")
+            } else if activeTab.kind == .ripple {
+                let rid = activeTab.rippleId ?? (activeTab.id.hasPrefix("ripple:") ? String(activeTab.id.dropFirst(7)) : activeTab.id)
+                StageRippleView(
+                    botId: resolvedBotId,
+                    rippleId: rid,
+                    inWideStage: isWide
+                )
+                .id("ripple:\(resolvedBotId):\(rid)")
             } else if activeTab.kind != .desktop {
                 ContentUnavailableView(
                     activeTab.title,
@@ -279,6 +364,12 @@ struct DesktopView: View {
             }
             .help(hub.t("deskChatSidebar"))
             .accessibilityLabel(hub.t("deskChatSidebar"))
+        } third: {
+            if !resolvedBotId.isEmpty {
+                StageBotSwitcher(selectedBotId: resolvedBotId) { nextId in
+                    switchBot(nextId)
+                }
+            }
         }
 
         ToolbarItemGroup(placement: .hubTrailing) {
@@ -313,14 +404,20 @@ struct DesktopView: View {
                     )) {
                         Label(hub.t("aaInput"), systemImage: "keyboard")
                     }
+                    if platformSupportsCaptureShortcuts {
+                        Toggle(isOn: $captureShortcuts) {
+                            Label(hub.t("deskCaptureShortcuts"), systemImage: "command")
+                        }
+                    }
                     Divider()
-                    Button(hub.t("keyEnter")) { sendDesktop(["kind": "key", "key": "Return"]) }
-                    Button(hub.t("keyBackspace")) { sendDesktop(["kind": "key", "key": "Backspace"]) }
-                    Button("Esc") { sendDesktop(["kind": "key", "key": "Escape"]) }
-                    Button("Tab") { sendDesktop(["kind": "key", "key": "Tab"]) }
+                    Button(hub.t("keyEnter")) { sendDesktop(["kind": "key", "key": "Return", "code": "Enter"]) }
+                    Button(hub.t("keyBackspace")) { sendDesktop(["kind": "key", "key": "Backspace", "code": "Backspace"]) }
+                    Button("Delete") { sendDesktop(["kind": "key", "key": "Delete", "code": "Delete"]) }
+                    Button("Esc") { sendDesktop(["kind": "key", "key": "Escape", "code": "Escape"]) }
+                    Button("Tab") { sendDesktop(["kind": "key", "key": "Tab", "code": "Tab"]) }
                     Divider()
-                    Button(hub.t("keyScrollUp")) { sendDesktop(["kind": "scroll", "deltaY": 8]) }
-                    Button(hub.t("keyScrollDown")) { sendDesktop(["kind": "scroll", "deltaY": -8]) }
+                    Button(hub.t("keyScrollUp")) { sendDesktop(["kind": "wheel", "dx": 0, "dy": 8]) }
+                    Button(hub.t("keyScrollDown")) { sendDesktop(["kind": "wheel", "dx": 0, "dy": -8]) }
                 } label: {
                     Label(hub.t("aaInput"), systemImage: "keyboard").labelStyle(.iconOnly)
                 }
@@ -333,14 +430,22 @@ struct DesktopView: View {
                         }
                         Divider()
                     }
-                    if streamMode == .framePolling && fallbackImage != nil {
+                    if sessionState == .degradedPolling && fallbackImage != nil {
                         Section {
                             Text(hub.t("deskFrameModeLabel", ["fps": "\(frameFps)"]))
                         }
-                    } else if streamCtrl.connected {
-                        let codecLabel = streamCtrl.meta?.codec == "hevc" ? "HEVC" : "H.264"
+                    } else if sessionState == .streaming {
+                        let codecLabel: String = switch streamCtrl.meta?.codec {
+                        case "hevc": "HEVC"
+                        case "jpeg": "JPEG"
+                        default: "H.264"
+                        }
                         Section {
                             Text("\(codecLabel) · \(streamCtrl.fps) fps")
+                        }
+                    } else if let stateKey = DesktopV2ErrorMapper.stateI18nKey(for: sessionState) {
+                        Section {
+                            Text(hub.t(stateKey))
                         }
                     }
                     if targets.count > 1 {
@@ -359,8 +464,17 @@ struct DesktopView: View {
     }
 
     private func sendDesktop(_ body: [String: Any]) {
-        if streamCtrl.connected {
+        if hub.desktopStream.controlClient.sendInput(body) {
+            return
+        }
+        if streamCtrl.connected && !streamCtrl.isV2Mode {
             streamCtrl.sendInput(body)
+            return
+        }
+        let kind = (body["kind"] as? String) ?? ""
+        guard kind != "move",
+              sessionState == .degradedPolling,
+              fallbackImage != nil else {
             return
         }
         var b = body
@@ -377,8 +491,7 @@ struct DesktopView: View {
                 botId: resolvedBotId,
                 inDesktopSidebar: true,
                 onSelectBot: { nextId in
-                    chatBotId = nextId
-                    router.openBot(nextId)
+                    switchBot(nextId)
                 },
                 onCloseSidebar: closable ? {
                     if isWide {

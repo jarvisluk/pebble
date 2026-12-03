@@ -250,14 +250,21 @@ func NormalizeBrowserMode(v string) (string, error) {
 }
 
 // NormalizePermissionMode validates and normalizes a permission mode.
-// Empty string is preserved (meaning inherit / default).
+// Empty string is preserved (meaning inherit / default). Legacy "edit" is
+// normalized to "ask" for backward compatibility.
 func NormalizePermissionMode(v string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(v))
 	switch s {
-	case "", PermissionModeAuto, PermissionModeEdit, PermissionModeAsk, PermissionModePlan:
-		return s, nil
+	case "":
+		return "", nil
+	case PermissionModeAuto:
+		return PermissionModeAuto, nil
+	case PermissionModeAsk, "edit":
+		return PermissionModeAsk, nil
+	case PermissionModePlan:
+		return PermissionModePlan, nil
 	default:
-		return "", fmt.Errorf("invalid permissionMode %q (expected auto, edit, ask, or plan)", v)
+		return "", fmt.Errorf("invalid permissionMode %q (expected auto, ask, or plan)", v)
 	}
 }
 
@@ -310,6 +317,25 @@ func ValidateMemoryConfig(m *MemoryConfig) error {
 		}
 	}
 	if m.Embedding != nil {
+		if p := strings.ToLower(strings.TrimSpace(m.Embedding.Provider)); p != "" && p != MemoryEmbedProviderCustom && p != MemoryEmbedProviderLocal {
+			return fmt.Errorf("invalid memory embedding provider %q (expected custom or local)", m.Embedding.Provider)
+		}
+		if lm := strings.ToLower(strings.TrimSpace(m.Embedding.LocalModel)); lm != "" {
+			switch lm {
+			case "embeddinggemma-300m", "qwen3-embedding-0.6b":
+			default:
+				return fmt.Errorf("invalid memory embedding localModel %q (expected embeddinggemma-300m or qwen3-embedding-0.6b)", m.Embedding.LocalModel)
+			}
+		}
+		if m.Embedding.IdleTimeoutSec < 0 || m.Embedding.IdleTimeoutSec > MaxMemoryEmbedIdleSec {
+			return fmt.Errorf("memory embedding idleTimeoutSec must be between 0 and %d", MaxMemoryEmbedIdleSec)
+		}
+		if mirror := strings.TrimSpace(m.Embedding.MirrorURL); mirror != "" && !ContainsEnvRef(mirror) {
+			u, err := url.ParseRequestURI(mirror)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("invalid memory embedding mirrorUrl %q (expected http:// or https:// URL)", m.Embedding.MirrorURL)
+			}
+		}
 		if base := strings.TrimSpace(m.Embedding.BaseURL); base != "" && !ContainsEnvRef(base) {
 			u, err := url.ParseRequestURI(base)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -325,7 +351,53 @@ func ValidateMemoryConfig(m *MemoryConfig) error {
 	return nil
 }
 
+// ValidateSessionContextConfig checks SessionContextConfig bounds.
+func ValidateSessionContextConfig(sc *SessionContextConfig) error {
+	if sc == nil {
+		return nil
+	}
+	if sc.RecentMessages != nil && (*sc.RecentMessages < 0 || *sc.RecentMessages > MaxSessionRecentMessages) {
+		return fmt.Errorf("sessionContext recentMessages must be between 0 and %d", MaxSessionRecentMessages)
+	}
+	if sc.MinRotateTokens < 0 || sc.MinRotateTokens > MaxSessionMinRotateTokens {
+		return fmt.Errorf("sessionContext minRotateTokens must be between 0 and %d", MaxSessionMinRotateTokens)
+	}
+	if sc.SeedMaxChars < 0 || sc.SeedMaxChars > MaxSessionSeedMaxChars {
+		return fmt.Errorf("sessionContext seedMaxChars must be between 0 and %d", MaxSessionSeedMaxChars)
+	}
+	if sc.FallbackTTLSec < 0 || sc.FallbackTTLSec > MaxSessionFallbackTTLSec {
+		return fmt.Errorf("sessionContext fallbackTtlSec must be between 0 and %d", MaxSessionFallbackTTLSec)
+	}
+	if sc.ContextWindowTokens < 0 || (sc.ContextWindowTokens > 0 && (sc.ContextWindowTokens < MinSessionContextWindowTokens || sc.ContextWindowTokens > MaxSessionContextWindowTokens)) {
+		return fmt.Errorf("sessionContext contextWindowTokens must be 0 or between %d and %d", MinSessionContextWindowTokens, MaxSessionContextWindowTokens)
+	}
+	if sc.AutoCompactThresholdPct < 0 || (sc.AutoCompactThresholdPct > 0 && (sc.AutoCompactThresholdPct < MinSessionAutoCompactThreshold || sc.AutoCompactThresholdPct > MaxSessionAutoCompactThreshold)) {
+		return fmt.Errorf("sessionContext autoCompactThresholdPct must be 0 or between %d and %d", MinSessionAutoCompactThreshold, MaxSessionAutoCompactThreshold)
+	}
+	for _, h := range sc.AutoCompactHarnesses {
+		norm := strings.ToLower(strings.TrimSpace(h))
+		if norm == "" {
+			continue
+		}
+		if len(norm) > 64 {
+			return fmt.Errorf("sessionContext autoCompactHarnesses entry %q is too long", h)
+		}
+		for _, r := range norm {
+			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+				return fmt.Errorf("sessionContext autoCompactHarnesses entry %q contains invalid characters", h)
+			}
+		}
+	}
+	return nil
+}
+
+// NormalizeBot fills defaults and validates normalized bot fields without
+// expanding ${VAR} references from untrusted API-submitted input.
 func NormalizeBot(b *BotConfig, cfg *HubConfig) {
+	normalizeBot(b, cfg, false)
+}
+
+func normalizeBot(b *BotConfig, cfg *HubConfig, expand bool) {
 	if b.Name == "" {
 		b.Name = b.ID
 	}
@@ -352,7 +424,11 @@ func NormalizeBot(b *BotConfig, cfg *HubConfig) {
 	if b.Harness == "" {
 		b.Harness = cfg.EffectiveDefaultHarness()
 	}
-	b.Model = expandEnv(b.Model)
+	if expand {
+		b.Model = strings.TrimSpace(expandEnv(b.Model))
+	} else {
+		b.Model = strings.TrimSpace(b.Model)
+	}
 	b.ModelInherited = b.Model == ""
 	if b.ModelInherited {
 		b.Model = cfg.DefaultModelFor(b.Harness)
@@ -365,15 +441,21 @@ func NormalizeBot(b *BotConfig, cfg *HubConfig) {
 	}
 	b.Workspace = absFrom(cfg.ProjectRoot, b.Workspace)
 
-	for k, v := range b.Env {
-		b.Env[k] = expandEnv(v)
+	if expand {
+		for k, v := range b.Env {
+			b.Env[k] = expandEnv(v)
+		}
 	}
-	b.Schedules = NormalizeSchedules(b.Schedules)
+	b.Schedules = normalizeSchedules(b.Schedules, expand)
 }
 
-// NormalizeSchedules expands environment references and normalizes IDs and
-// delivery modes across a bot's schedules, preserving unique IDs.
+// NormalizeSchedules normalizes IDs and delivery modes across a bot's schedules,
+// preserving unique IDs without expanding ${VAR} references on API input.
 func NormalizeSchedules(in []ScheduleConfig) []ScheduleConfig {
+	return normalizeSchedules(in, false)
+}
+
+func normalizeSchedules(in []ScheduleConfig, expand bool) []ScheduleConfig {
 	if len(in) == 0 {
 		return nil
 	}
@@ -383,9 +465,15 @@ func NormalizeSchedules(in []ScheduleConfig) []ScheduleConfig {
 		sc.Name = strings.TrimSpace(sc.Name)
 		sc.DailyAt = strings.TrimSpace(sc.DailyAt)
 		sc.Cron = strings.TrimSpace(sc.Cron)
-		sc.WebhookSecret = strings.TrimSpace(expandEnv(sc.WebhookSecret))
-		sc.WebhookURL = strings.TrimSpace(expandEnv(sc.WebhookURL))
-		sc.Model = strings.TrimSpace(expandEnv(sc.Model))
+		if expand {
+			sc.WebhookSecret = strings.TrimSpace(expandEnv(sc.WebhookSecret))
+			sc.WebhookURL = strings.TrimSpace(expandEnv(sc.WebhookURL))
+			sc.Model = strings.TrimSpace(expandEnv(sc.Model))
+		} else {
+			sc.WebhookSecret = strings.TrimSpace(sc.WebhookSecret)
+			sc.WebhookURL = strings.TrimSpace(sc.WebhookURL)
+			sc.Model = strings.TrimSpace(sc.Model)
+		}
 		sc.MainDelivery = sc.EffectiveMainDelivery()
 		if rpm, err := NormalizeRoutinePermissionMode(sc.PermissionMode); err == nil {
 			sc.PermissionMode = rpm

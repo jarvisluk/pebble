@@ -6,15 +6,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
-	"strconv"
 	"strings"
+
+	"bot-hub/internal/pebbleapi"
 )
 
 func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: pebble memory <search|list|get|save|forget|status|dream|reindex|import-magpie> [flags]")
+		return errors.New("usage: pebble memory <search|list|get|save|forget|status|dream|reindex|import-magpie|embed> [flags]")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -42,53 +41,18 @@ func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr
 			qStr = strings.TrimSpace(strings.Join(fs.Args(), " "))
 		}
 		c := resolveClient(co, cwd)
-		q := url.Values{}
-		sc := strings.TrimSpace(*scope)
-		targetBot := strings.TrimSpace(*botID)
-		if sc == "" && targetBot == "" {
-			sc = "all"
-		}
-		if sc == "bot" && targetBot == "" {
-			targetBot = c.SelfBotID()
-		}
-		if sc != "" {
-			q.Set("scope", sc)
-		}
-		if targetBot != "" {
-			q.Set("botId", targetBot)
-		}
-		if c.SelfBotID() != "" {
-			q.Set("callerBotId", c.SelfBotID())
-		}
-		if qStr != "" {
-			q.Set("query", qStr)
-		}
-		if strings.TrimSpace(*kind) != "" {
-			q.Set("kind", strings.TrimSpace(*kind))
-		}
-		if flat := flattenTagFlags(tags); len(flat) > 0 {
-			q.Set("tags", strings.Join(flat, ","))
-		}
-		if strings.TrimSpace(*status) != "" {
-			q.Set("status", strings.TrimSpace(*status))
-		}
-		if *includeSessions {
-			q.Set("includeSessions", "1")
-		}
-		if *includeDaily {
-			q.Set("includeDaily", "1")
-		}
-		if *compact {
-			q.Set("compact", "1")
-		}
-		if *limit > 0 {
-			q.Set("limit", strconv.Itoa(*limit))
-		}
-		path := "/api/memory"
-		if enc := q.Encode(); enc != "" {
-			path += "?" + enc
-		}
-		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
+		body, err := c.SearchMemory(ctx, pebbleapi.MemorySearchRequest{
+			Query:           qStr,
+			Scope:           *scope,
+			BotID:           *botID,
+			Kind:            *kind,
+			Tags:            flattenTagFlags(tags),
+			Status:          *status,
+			IncludeSessions: *includeSessions,
+			IncludeDaily:    *includeDaily,
+			Compact:         *compact,
+			Limit:           *limit,
+		})
 		if err != nil {
 			return err
 		}
@@ -110,51 +74,27 @@ func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr
 		if itemID == "" && filePath == "" && fs.NArg() > 0 {
 			itemID = strings.TrimSpace(fs.Arg(0))
 		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapMemoryRead, "memory get"); err != nil {
+			return err
+		}
 		if itemID == "" && filePath == "" {
 			return errors.New("--id or --path is required")
 		}
-		c := resolveClient(co, cwd)
-		seg := itemID
-		if seg == "" {
-			seg = "_"
-		}
-		q := url.Values{}
-		if filePath != "" {
-			q.Set("path", filePath)
-		}
-		if strings.TrimSpace(*scope) != "" {
-			q.Set("scope", strings.TrimSpace(*scope))
-		}
-		targetBot := strings.TrimSpace(*botID)
-		if targetBot == "" && itemID == "" && c.SelfBotID() != "" {
-			targetBot = c.SelfBotID()
-		}
-		if targetBot != "" {
-			q.Set("botId", targetBot)
-		}
-		if c.SelfBotID() != "" {
-			q.Set("callerBotId", c.SelfBotID())
-		}
-		if *startLine > 0 {
-			q.Set("startLine", strconv.Itoa(*startLine))
-		}
-		if *endLine > 0 {
-			q.Set("endLine", strconv.Itoa(*endLine))
-		}
-		apiPath := "/api/memory/" + url.PathEscape(seg)
-		if enc := q.Encode(); enc != "" {
-			apiPath += "?" + enc
-		}
-		body, err := c.DoJSON(ctx, http.MethodGet, apiPath, nil)
+		body, err := c.ReadMemory(ctx, pebbleapi.MemoryReadRequest{
+			ID:        itemID,
+			Path:      filePath,
+			Scope:     *scope,
+			BotID:     *botID,
+			StartLine: *startLine,
+			EndLine:   *endLine,
+		})
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "save":
-		if err := rejectComputerUseRole("memory save"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("memory save", stderr, &co)
 		id := fs.String("id", "", "existing memory ID to update")
 		scope := fs.String("scope", "", "scope: bot (default when bot known) or global")
@@ -176,6 +116,10 @@ func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapMemoryMutate, "memory save"); err != nil {
+			return err
+		}
 		setFlags := map[string]bool{}
 		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
@@ -191,83 +135,44 @@ func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr
 			return errors.New("--text or --text-file is required")
 		}
 
-		c := resolveClient(co, cwd)
-		sc := strings.TrimSpace(*scope)
-		targetBot := strings.TrimSpace(*botID)
-		if sc == "" {
-			if targetBot != "" || c.SelfBotID() != "" {
-				sc = "bot"
-			} else {
-				sc = "global"
-			}
-		}
-		if !strings.EqualFold(sc, "global") && targetBot == "" {
-			targetBot = c.SelfBotID()
-		}
-
-		payload := map[string]any{
-			"scope":        sc,
-			"text":         bodyText,
-			"sourceAuthor": "agent",
-		}
-		if c.SelfBotID() != "" {
-			payload["callerBotId"] = c.SelfBotID()
-		}
-		if targetBot != "" && !strings.EqualFold(sc, "global") {
-			payload["botId"] = targetBot
-		}
-		if strings.TrimSpace(*id) != "" {
-			payload["id"] = strings.TrimSpace(*id)
-		}
-		if strings.TrimSpace(*kind) != "" {
-			payload["kind"] = strings.TrimSpace(*kind)
-		}
-		if strings.TrimSpace(*title) != "" {
-			payload["title"] = strings.TrimSpace(*title)
-		}
-		if strings.TrimSpace(*why) != "" {
-			payload["why"] = strings.TrimSpace(*why)
-		}
-		if flat := flattenTagFlags(tags); len(flat) > 0 {
-			payload["tags"] = flat
-		}
+		var pinPtr *bool
 		if setFlags["pin"] {
-			payload["pin"] = *pin
+			v := *pin
+			pinPtr = &v
 		}
-		if strings.TrimSpace(*status) != "" {
-			payload["status"] = strings.TrimSpace(*status)
-		}
-		if strings.TrimSpace(*validFrom) != "" {
-			payload["validFrom"] = strings.TrimSpace(*validFrom)
-		}
-		if strings.TrimSpace(*validUntil) != "" {
-			payload["validUntil"] = strings.TrimSpace(*validUntil)
-		}
-		if strings.TrimSpace(*supersedes) != "" {
-			payload["supersedes"] = strings.TrimSpace(*supersedes)
-		}
-		if *daily {
-			payload["daily"] = true
-		}
-		if strings.TrimSpace(*date) != "" {
-			payload["date"] = strings.TrimSpace(*date)
-		}
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/memory", payload)
+		body, err := c.SaveMemory(ctx, pebbleapi.MemorySaveRequest{
+			ID:         *id,
+			Scope:      *scope,
+			BotID:      *botID,
+			Kind:       *kind,
+			Title:      *title,
+			Text:       bodyText,
+			Why:        *why,
+			Tags:       flattenTagFlags(tags),
+			Pin:        pinPtr,
+			Status:     *status,
+			ValidFrom:  *validFrom,
+			ValidUntil: *validUntil,
+			Supersedes: *supersedes,
+			Daily:      *daily,
+			Date:       *date,
+		})
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "forget":
-		if err := rejectComputerUseRole("memory forget"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("memory forget", stderr, &co)
 		id := fs.String("id", "", "memory item ID")
 		reason := fs.String("reason", "", "optional retirement reason")
 		hard := fs.Bool("hard", false, "permanently delete instead of soft-archiving")
 		dismiss := fs.Bool("dismiss", false, "record dismissal fingerprint so Dream will not re-add")
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapMemoryMutate, "memory forget"); err != nil {
 			return err
 		}
 		itemID := strings.TrimSpace(*id)
@@ -277,25 +182,12 @@ func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr
 		if itemID == "" {
 			return errors.New("--id is required")
 		}
-		c := resolveClient(co, cwd)
-		q := url.Values{}
-		if c.SelfBotID() != "" {
-			q.Set("callerBotId", c.SelfBotID())
-		}
-		if strings.TrimSpace(*reason) != "" {
-			q.Set("reason", strings.TrimSpace(*reason))
-		}
-		if *hard {
-			q.Set("hard", "1")
-		}
-		if *dismiss {
-			q.Set("dismiss", "1")
-		}
-		apiPath := "/api/memory/" + url.PathEscape(itemID)
-		if enc := q.Encode(); enc != "" {
-			apiPath += "?" + enc
-		}
-		body, err := c.DoJSON(ctx, http.MethodDelete, apiPath, nil)
+		body, err := c.ForgetMemory(ctx, pebbleapi.MemoryForgetRequest{
+			ID:         itemID,
+			Reason:     *reason,
+			HardDelete: *hard,
+			Dismiss:    *dismiss,
+		})
 		if err != nil {
 			return err
 		}
@@ -308,27 +200,13 @@ func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr
 			return err
 		}
 		c := resolveClient(co, cwd)
-		q := url.Values{}
-		if b := strings.TrimSpace(*botID); b != "" {
-			q.Set("botId", b)
-		}
-		if c.SelfBotID() != "" {
-			q.Set("callerBotId", c.SelfBotID())
-		}
-		path := "/api/memory/status"
-		if enc := q.Encode(); enc != "" {
-			path += "?" + enc
-		}
-		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
+		body, err := c.MemoryStatus(ctx, *botID)
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "dream":
-		if err := rejectComputerUseRole("memory dream"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("memory dream", stderr, &co)
 		botID := fs.String("bot", "", "optional single bot ID (omit for all bots)")
 		force := fs.Bool("force", true, "run even if below minNewMessages threshold")
@@ -336,37 +214,28 @@ func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr
 			return err
 		}
 		c := resolveClient(co, cwd)
-		payload := map[string]any{
-			"force": *force,
-		}
-		if b := strings.TrimSpace(*botID); b != "" {
-			payload["botId"] = b
-		}
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/memory/dream", payload)
+		body, err := c.MemoryDream(ctx, pebbleapi.MemoryDreamRequest{
+			BotID: *botID,
+			Force: *force,
+		})
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "reindex":
-		if err := rejectComputerUseRole("memory reindex"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("memory reindex", stderr, &co)
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
 		c := resolveClient(co, cwd)
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/memory/reindex", map[string]any{})
+		body, err := c.MemoryReindex(ctx)
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "import-magpie":
-		if err := rejectComputerUseRole("memory import-magpie"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("memory import-magpie", stderr, &co)
 		mode := fs.String("mode", "bots_only", "import mode: bots_only or all")
 		botID := fs.String("bot", "", "optional single bot ID filter")
@@ -375,21 +244,96 @@ func runMemoryCmd(ctx context.Context, args []string, cwd string, stdout, stderr
 			return err
 		}
 		c := resolveClient(co, cwd)
-		payload := map[string]any{
-			"mode":   strings.TrimSpace(*mode),
-			"dryRun": *dryRun,
-		}
-		if b := strings.TrimSpace(*botID); b != "" {
-			payload["botId"] = b
-		}
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/memory/import/magpie", payload)
+		body, err := c.MemoryImportMagpie(ctx, pebbleapi.MemoryImportMagpieRequest{
+			Mode:   *mode,
+			BotID:  *botID,
+			DryRun: *dryRun,
+		})
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
+	case "embed":
+		if len(rest) == 0 {
+			return errors.New("usage: pebble memory embed <status|install|cancel|uninstall|stop> [flags]")
+		}
+		sub := strings.ToLower(strings.TrimSpace(rest[0]))
+		subArgs := rest[1:]
+		switch sub {
+		case "status":
+			fs := newSubFlagSet("memory embed status", stderr, &co)
+			if err := fs.Parse(subArgs); err != nil {
+				return err
+			}
+			c := resolveClient(co, cwd)
+			body, err := c.MemoryLocalEmbedStatus(ctx)
+			if err != nil {
+				return err
+			}
+			return writeJSONOut(stdout, body)
+		case "install":
+			fs := newSubFlagSet("memory embed install", stderr, &co)
+			modelID := fs.String("model", "embeddinggemma-300m", "local GGUF model preset (embeddinggemma-300m or qwen3-embedding-0.6b)")
+			mirrorURL := fs.String("mirror", "", "optional HuggingFace mirror URL")
+			activate := fs.Bool("activate", true, "enable and index with this model once installed")
+			if err := fs.Parse(subArgs); err != nil {
+				return err
+			}
+			c := resolveClient(co, cwd)
+			body, err := c.MemoryLocalEmbedInstall(ctx, pebbleapi.MemoryLocalEmbedInstallRequest{
+				ModelID:   *modelID,
+				MirrorURL: *mirrorURL,
+				Activate:  *activate,
+			})
+			if err != nil {
+				return err
+			}
+			return writeJSONOut(stdout, body)
+		case "cancel":
+			fs := newSubFlagSet("memory embed cancel", stderr, &co)
+			if err := fs.Parse(subArgs); err != nil {
+				return err
+			}
+			c := resolveClient(co, cwd)
+			body, err := c.MemoryLocalEmbedCancel(ctx)
+			if err != nil {
+				return err
+			}
+			return writeJSONOut(stdout, body)
+		case "uninstall":
+			fs := newSubFlagSet("memory embed uninstall", stderr, &co)
+			modelID := fs.String("model", "", "local GGUF model preset ID to remove")
+			removeRuntime := fs.Bool("remove-runtime", false, "also remove the managed llama-server runtime")
+			if err := fs.Parse(subArgs); err != nil {
+				return err
+			}
+			c := resolveClient(co, cwd)
+			body, err := c.MemoryLocalEmbedUninstall(ctx, pebbleapi.MemoryLocalEmbedUninstallRequest{
+				ModelID:       *modelID,
+				RemoveRuntime: *removeRuntime,
+			})
+			if err != nil {
+				return err
+			}
+			return writeJSONOut(stdout, body)
+		case "stop":
+			fs := newSubFlagSet("memory embed stop", stderr, &co)
+			if err := fs.Parse(subArgs); err != nil {
+				return err
+			}
+			c := resolveClient(co, cwd)
+			body, err := c.MemoryLocalEmbedStop(ctx)
+			if err != nil {
+				return err
+			}
+			return writeJSONOut(stdout, body)
+		default:
+			return fmt.Errorf("unknown memory embed action %q (expected status|install|cancel|uninstall|stop)", sub)
+		}
+
 	default:
-		return fmt.Errorf("unknown memory action %q (expected search|list|get|save|forget|status|dream|reindex|import-magpie)", action)
+		return fmt.Errorf("unknown memory action %q (expected search|list|get|save|forget|status|dream|reindex|import-magpie|embed)", action)
 	}
 }
 

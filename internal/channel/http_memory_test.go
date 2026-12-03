@@ -199,4 +199,22 @@ func TestHTTPMemoryEndpointsAndSettingsRedaction(t *testing.T) {
 	if delRec.Code != http.StatusOK || !strings.Contains(delRec.Body.String(), `"dismissed":true`) {
 		t.Fatalf("DELETE /api/memory/{id} failed: %d %s", delRec.Code, delRec.Body.String())
 	}
+
+	// 9. Local embedding status, validation, cancel, and stop routes.
+	leRec := do(http.MethodGet, "/api/memory/local-embed", "")
+	if leRec.Code != http.StatusOK || !strings.Contains(leRec.Body.String(), "embeddinggemma-300m") || !strings.Contains(leRec.Body.String(), "qwen3-embedding-0.6b") {
+		t.Fatalf("GET /api/memory/local-embed unexpected: %d %s", leRec.Code, leRec.Body.String())
+	}
+	badInstall := do(http.MethodPost, "/api/memory/local-embed/install", `{"modelId":"no-such-model"}`)
+	if badInstall.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown local embed model, got %d %s", badInstall.Code, badInstall.Body.String())
+	}
+	stopRec := do(http.MethodPost, "/api/memory/local-embed/stop", `{}`)
+	if stopRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/memory/local-embed/stop failed: %d %s", stopRec.Code, stopRec.Body.String())
+	}
+	cancelRec := do(http.MethodPost, "/api/memory/local-embed/cancel", `{}`)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/memory/local-embed/cancel failed: %d %s", cancelRec.Code, cancelRec.Body.String())
+	}
 }

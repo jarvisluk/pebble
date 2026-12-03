@@ -15,17 +15,40 @@ const (
 	RoutineFailoverPrimaryOnly = "primary_only"
 	RoutineFailoverManual      = "manual"
 
+	RoutineOfflineDefer    = "defer"
+	RoutineOfflineRunLocal = "run_local"
+
 	PermissionModeAuto = "auto"
-	PermissionModeEdit = "edit"
 	PermissionModeAsk  = "ask"
 	PermissionModePlan = "plan"
 
 	MemoryCoexistenceAuto     = "auto"
 	MemoryCoexistenceIsolated = "isolated"
 
+	MemoryEmbedProviderCustom = "custom"
+	MemoryEmbedProviderLocal  = "local"
+
 	DefaultMemorySnapshotMaxChars = 12000
 	DefaultMemoryDreamDailyAt     = "03:30"
 	DefaultMemoryDreamMinMessages = 4
+	DefaultMemoryEmbedLocalModel  = "embeddinggemma-300m"
+	DefaultMemoryEmbedIdleSec     = 300
+	MaxMemoryEmbedIdleSec         = 3600
+
+	DefaultSessionRecentMessages       = 16
+	MaxSessionRecentMessages           = 100
+	DefaultSessionMinRotateTokens      = 24000
+	MaxSessionMinRotateTokens          = 2000000
+	DefaultSessionSeedMaxChars         = 28000
+	MaxSessionSeedMaxChars             = 200000
+	DefaultSessionFallbackTTLSec       = 300
+	MaxSessionFallbackTTLSec           = 86400
+	DefaultSessionContextWindowTokens  = 300000
+	MinSessionContextWindowTokens      = 16000
+	MaxSessionContextWindowTokens      = 4000000
+	DefaultSessionAutoCompactThreshold = 75
+	MinSessionAutoCompactThreshold     = 50
+	MaxSessionAutoCompactThreshold     = 95
 )
 
 type ScheduleConfig struct {
@@ -41,6 +64,8 @@ type ScheduleConfig struct {
 	Model          string `json:"model,omitempty"`
 	MainDelivery   string `json:"mainDelivery,omitempty"`   // "receipt" (default) | "notify" | "none"
 	FailoverPolicy string `json:"failoverPolicy,omitempty"` // "auto" (default) | "primary_only" | "manual"
+	OfflinePolicy  string `json:"offlinePolicy,omitempty"`  // "defer" (default) | "run_local"
+	Timezone       string `json:"timezone,omitempty"`       // optional IANA timezone
 	PermissionMode string `json:"permissionMode,omitempty"` // "" (follow bot) | "auto" | "plan"
 	Enabled        *bool  `json:"enabled,omitempty"`
 }
@@ -85,6 +110,16 @@ func (s ScheduleConfig) EffectiveFailoverPolicy() string {
 	}
 }
 
+// EffectiveOfflinePolicy returns the normalized offline policy ("defer" default, or "run_local").
+func (s ScheduleConfig) EffectiveOfflinePolicy() string {
+	switch strings.ToLower(strings.TrimSpace(s.OfflinePolicy)) {
+	case RoutineOfflineRunLocal:
+		return RoutineOfflineRunLocal
+	default:
+		return RoutineOfflineDefer
+	}
+}
+
 type BotConfig struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
@@ -99,14 +134,25 @@ type BotConfig struct {
 	ModelInherited  bool              `json:"-"`
 	Agent           string            `json:"agent,omitempty"`
 	AutoApprove     *bool             `json:"autoApprove,omitempty"`    // legacy fallback: false -> "ask"
-	PermissionMode  string            `json:"permissionMode,omitempty"` // "auto" (default) | "edit" | "ask" | "plan"
+	PermissionMode  string            `json:"permissionMode,omitempty"` // "auto" (default) | "ask" | "plan" (legacy "edit" -> "ask")
 	TimeoutSec      int               `json:"timeoutSec,omitempty"`     // default: 300
 	PrivateSessions bool              `json:"privateSessions,omitempty"`
-	DesktopTarget         string            `json:"desktopTarget,omitempty"`
-	BrowserMode           string            `json:"browserMode,omitempty"` // "" | "auto" | "isolated" | "attach"
-	CoordinatorCanApprove *bool             `json:"coordinatorCanApprove,omitempty"`
-	Env                   map[string]string `json:"env,omitempty"`
-	Schedules             []ScheduleConfig  `json:"schedules,omitempty"`
+	DesktopTarget         string                `json:"desktopTarget,omitempty"`
+	BrowserMode           string                `json:"browserMode,omitempty"` // "" | "auto" | "isolated" | "attach"
+	CoordinatorCanApprove *bool                 `json:"coordinatorCanApprove,omitempty"`
+	SessionContext        *SessionContextConfig `json:"sessionContext,omitempty"`
+	Env                   map[string]string     `json:"env,omitempty"`
+	Schedules             []ScheduleConfig      `json:"schedules,omitempty"`
+}
+
+// EffectiveSessionContext resolves the bot's session rotation and seeding config
+// by merging any per-bot overrides over the hub-level defaults.
+func (b BotConfig) EffectiveSessionContext(hubCfg *HubConfig) *SessionContextConfig {
+	var base *SessionContextConfig
+	if hubCfg != nil {
+		base = hubCfg.SessionContext
+	}
+	return base.Merge(b.SessionContext)
 }
 
 // CanCoordinatorApprove reports whether the bot may approve/reject its own worker tasks' permission prompts.
@@ -120,7 +166,7 @@ func (b BotConfig) CanCoordinatorApprove(hubCfg *HubConfig) bool {
 	return false
 }
 
-// EffectivePermissionMode returns the normalized permission mode ("auto", "edit", "ask", or "plan").
+// EffectivePermissionMode returns the normalized permission mode ("auto", "ask", or "plan"; legacy "edit" maps to "ask").
 func (b BotConfig) EffectivePermissionMode() string {
 	if pm, err := NormalizePermissionMode(b.PermissionMode); err == nil && pm != "" {
 		return pm
@@ -138,6 +184,7 @@ func (b BotConfig) ShouldAutoApprove() bool {
 // DeviceTokenConfig defines a scoped per-device bearer credential for remote nodes.
 type DeviceTokenConfig struct {
 	ID        string   `json:"id"`
+	NodeID    string   `json:"nodeId,omitempty"`
 	Name      string   `json:"name,omitempty"`
 	Token     string   `json:"token,omitempty"`
 	TokenHash string   `json:"tokenHash,omitempty"`
@@ -227,6 +274,21 @@ type DesktopConfig struct {
 	IdleFreezeMinutes     int    `json:"idleFreezeMinutes,omitempty"`     // default 5; <0 disables auto-freeze
 	IdleStopMinutes       int    `json:"idleStopMinutes,omitempty"`       // default 30; <0 disables auto-stop
 	StopOnlyWhenNoWindows *bool  `json:"stopOnlyWhenNoWindows,omitempty"` // default true
+	AllowPeerView         *bool  `json:"allowPeerView,omitempty"`         // local-only ceiling, default true
+	AllowPeerControl      *bool  `json:"allowPeerControl,omitempty"`      // local-only ceiling, default true
+}
+
+// ShouldAllowPeerView reports whether cluster peer hosts may view this machine's screen (default true).
+func (d DesktopConfig) ShouldAllowPeerView() bool {
+	return d.AllowPeerView == nil || *d.AllowPeerView
+}
+
+// ShouldAllowPeerControl reports whether cluster peer hosts may inject mouse/keyboard input (default true).
+func (d DesktopConfig) ShouldAllowPeerControl() bool {
+	if !d.ShouldAllowPeerView() {
+		return false
+	}
+	return d.AllowPeerControl == nil || *d.AllowPeerControl
 }
 
 func (d DesktopConfig) EffectiveMode() string {
@@ -327,12 +389,20 @@ type SyncPeerConfig struct {
 type SyncConfig struct {
 	Role               string            `json:"role,omitempty"`     // "primary" (default) | "standby"
 	Priority           int               `json:"priority,omitempty"` // default: primary=10, standby=20
+	ClusterName        string            `json:"clusterName,omitempty"`
+	AutoSync           *bool             `json:"autoSync,omitempty"` // default true when peers exist
+	IntervalSec        int               `json:"intervalSec,omitempty"`
+	DebounceMs         int               `json:"debounceMs,omitempty"`
 	PeerURL            string            `json:"peerUrl,omitempty"`
 	PeerToken          string            `json:"peerToken,omitempty"`
 	Peers              []SyncPeerConfig  `json:"peers,omitempty"`
 	FailoverTimeoutSec int               `json:"failoverTimeoutSec,omitempty"` // default: 90
 	Git                *SyncGitConfig    `json:"git,omitempty"`
 	WebDAV             *SyncWebDAVConfig `json:"webdav,omitempty"`
+}
+
+func (s *SyncConfig) AutoSyncEnabled() bool {
+	return s == nil || s.AutoSync == nil || *s.AutoSync
 }
 
 func (s *SyncConfig) EffectivePriority() int {
@@ -437,17 +507,21 @@ func (p PushConfig) IsEnabled() bool {
 }
 
 type MemoryDreamConfig struct {
-	Enabled        *bool  `json:"enabled,omitempty"`        // default: true
+	Enabled        *bool  `json:"enabled,omitempty"`        // default: false
 	DailyAt        string `json:"dailyAt,omitempty"`        // default: "03:30"
 	Model          string `json:"model,omitempty"`          // optional override model
 	MinNewMessages int    `json:"minNewMessages,omitempty"` // default: 4
 }
 
 type MemoryEmbedConfig struct {
-	Enabled bool   `json:"enabled"`
-	BaseURL string `json:"baseUrl,omitempty"`
-	APIKey  string `json:"apiKey,omitempty"`
-	Model   string `json:"model,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	Provider       string `json:"provider,omitempty"`       // "" / "custom" | "local"
+	LocalModel     string `json:"localModel,omitempty"`     // "embeddinggemma-300m" | "qwen3-embedding-0.6b"
+	IdleTimeoutSec int    `json:"idleTimeoutSec,omitempty"` // default: 300 (auto-unload llama-server)
+	MirrorURL      string `json:"mirrorUrl,omitempty"`      // optional HuggingFace mirror override
+	BaseURL        string `json:"baseUrl,omitempty"`
+	APIKey         string `json:"apiKey,omitempty"`
+	Model          string `json:"model,omitempty"`
 }
 
 type MemoryConfig struct {
@@ -485,7 +559,7 @@ func (m *MemoryConfig) DreamEnabled() bool {
 	if !m.IsEnabled() {
 		return false
 	}
-	return m == nil || m.Dream == nil || m.Dream.Enabled == nil || *m.Dream.Enabled
+	return m != nil && m.Dream != nil && m.Dream.Enabled != nil && *m.Dream.Enabled
 }
 
 func (m *MemoryConfig) EffectiveDreamDailyAt() string {
@@ -513,14 +587,222 @@ func (m *MemoryConfig) EffectiveDreamMinNewMessages() int {
 
 func (m *MemoryConfig) EffectiveEmbedding() MemoryEmbedConfig {
 	if m == nil || m.Embedding == nil {
-		return MemoryEmbedConfig{}
+		return MemoryEmbedConfig{
+			Provider:       MemoryEmbedProviderCustom,
+			LocalModel:     DefaultMemoryEmbedLocalModel,
+			IdleTimeoutSec: DefaultMemoryEmbedIdleSec,
+		}
+	}
+	provider := strings.ToLower(strings.TrimSpace(m.Embedding.Provider))
+	if provider != MemoryEmbedProviderLocal {
+		provider = MemoryEmbedProviderCustom
+	}
+	localModel := strings.ToLower(strings.TrimSpace(m.Embedding.LocalModel))
+	if localModel == "" {
+		localModel = DefaultMemoryEmbedLocalModel
+	}
+	idleSec := m.Embedding.IdleTimeoutSec
+	if idleSec <= 0 {
+		idleSec = DefaultMemoryEmbedIdleSec
 	}
 	return MemoryEmbedConfig{
-		Enabled: m.Embedding.Enabled,
-		BaseURL: strings.TrimSpace(m.Embedding.BaseURL),
-		APIKey:  strings.TrimSpace(m.Embedding.APIKey),
-		Model:   strings.TrimSpace(m.Embedding.Model),
+		Enabled:        m.Embedding.Enabled,
+		Provider:       provider,
+		LocalModel:     localModel,
+		IdleTimeoutSec: idleSec,
+		MirrorURL:      strings.TrimSpace(m.Embedding.MirrorURL),
+		BaseURL:        strings.TrimSpace(m.Embedding.BaseURL),
+		APIKey:         strings.TrimSpace(m.Embedding.APIKey),
+		Model:          strings.TrimSpace(m.Embedding.Model),
 	}
+}
+
+type SessionContextConfig struct {
+	AutoRotate              *bool    `json:"autoRotate,omitempty"`              // default: false
+	RecentMessages          *int     `json:"recentMessages,omitempty"`          // default: 16, clamped 0..100
+	MinRotateTokens         int      `json:"minRotateTokens,omitempty"`         // default: 24000
+	SeedMaxChars            int      `json:"seedMaxChars,omitempty"`            // default: 28000
+	FallbackTTLSec          int      `json:"fallbackTtlSec,omitempty"`          // default: 300
+	ShowContextStats        *bool    `json:"showContextStats,omitempty"`        // default: false
+	ContextWindowTokens     int      `json:"contextWindowTokens,omitempty"`     // default: 300000 (300K)
+	AutoCompact             *bool    `json:"autoCompact,omitempty"`             // default: false
+	AutoCompactThresholdPct int      `json:"autoCompactThresholdPct,omitempty"` // default: 75 (50..95)
+	AutoCompactHarnesses    []string `json:"autoCompactHarnesses,omitzero"`     // default: ["agy"]
+}
+
+func (s *SessionContextConfig) IsAutoRotate() bool {
+	return s != nil && s.AutoRotate != nil && *s.AutoRotate
+}
+
+func (s *SessionContextConfig) ShouldShowContextStats() bool {
+	return s != nil && s.ShowContextStats != nil && *s.ShowContextStats
+}
+
+func (s *SessionContextConfig) HasExplicitContextWindow() bool {
+	return s != nil && s.ContextWindowTokens > 0
+}
+
+func (s *SessionContextConfig) EffectiveContextWindowTokens() int {
+	if s == nil || s.ContextWindowTokens <= 0 {
+		return DefaultSessionContextWindowTokens
+	}
+	return s.ContextWindowTokens
+}
+
+func (s *SessionContextConfig) IsAutoCompact() bool {
+	return s != nil && s.AutoCompact != nil && *s.AutoCompact
+}
+
+func (s *SessionContextConfig) EffectiveAutoCompactThresholdPct() int {
+	if s == nil || s.AutoCompactThresholdPct <= 0 {
+		return DefaultSessionAutoCompactThreshold
+	}
+	if s.AutoCompactThresholdPct < MinSessionAutoCompactThreshold {
+		return MinSessionAutoCompactThreshold
+	}
+	if s.AutoCompactThresholdPct > MaxSessionAutoCompactThreshold {
+		return MaxSessionAutoCompactThreshold
+	}
+	return s.AutoCompactThresholdPct
+}
+
+// EffectiveAutoCompactHarnesses returns the normalized list of harness kinds
+// eligible for hub-side post-turn /compact queuing. Nil defaults to ["agy"];
+// an explicit empty slice disables all harnesses.
+func (s *SessionContextConfig) EffectiveAutoCompactHarnesses() []string {
+	if s == nil || s.AutoCompactHarnesses == nil {
+		return []string{"agy"}
+	}
+	seen := make(map[string]bool, len(s.AutoCompactHarnesses))
+	out := make([]string, 0, len(s.AutoCompactHarnesses))
+	for _, h := range s.AutoCompactHarnesses {
+		norm := strings.ToLower(strings.TrimSpace(h))
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
+func (s *SessionContextConfig) ShouldAutoCompactHarness(harnessKind string) bool {
+	if !s.IsAutoCompact() {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimSpace(harnessKind))
+	if norm == "" {
+		return false
+	}
+	for _, h := range s.EffectiveAutoCompactHarnesses() {
+		if h == norm {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *SessionContextConfig) EffectiveRecentMessages() int {
+	if s == nil || s.RecentMessages == nil {
+		return DefaultSessionRecentMessages
+	}
+	n := *s.RecentMessages
+	if n < 0 {
+		return 0
+	}
+	if n > MaxSessionRecentMessages {
+		return MaxSessionRecentMessages
+	}
+	return n
+}
+
+func (s *SessionContextConfig) EffectiveMinRotateTokens() int {
+	if s == nil || s.MinRotateTokens <= 0 {
+		return DefaultSessionMinRotateTokens
+	}
+	return s.MinRotateTokens
+}
+
+func (s *SessionContextConfig) EffectiveSeedMaxChars() int {
+	if s == nil || s.SeedMaxChars <= 0 {
+		return DefaultSessionSeedMaxChars
+	}
+	return s.SeedMaxChars
+}
+
+func (s *SessionContextConfig) EffectiveFallbackTTLSec() int {
+	if s == nil || s.FallbackTTLSec <= 0 {
+		return DefaultSessionFallbackTTLSec
+	}
+	return s.FallbackTTLSec
+}
+
+// Merge returns a cloned SessionContextConfig combining s (base) with override.
+func (s *SessionContextConfig) Merge(override *SessionContextConfig) *SessionContextConfig {
+	out := &SessionContextConfig{}
+	if s != nil {
+		*out = *s
+		if s.AutoRotate != nil {
+			v := *s.AutoRotate
+			out.AutoRotate = &v
+		}
+		if s.RecentMessages != nil {
+			v := *s.RecentMessages
+			out.RecentMessages = &v
+		}
+		if s.ShowContextStats != nil {
+			v := *s.ShowContextStats
+			out.ShowContextStats = &v
+		}
+		if s.AutoCompact != nil {
+			v := *s.AutoCompact
+			out.AutoCompact = &v
+		}
+		if s.AutoCompactHarnesses != nil {
+			cloned := make([]string, len(s.AutoCompactHarnesses))
+			copy(cloned, s.AutoCompactHarnesses)
+			out.AutoCompactHarnesses = cloned
+		}
+	}
+	if override != nil {
+		if override.AutoRotate != nil {
+			v := *override.AutoRotate
+			out.AutoRotate = &v
+		}
+		if override.RecentMessages != nil {
+			v := *override.RecentMessages
+			out.RecentMessages = &v
+		}
+		if override.MinRotateTokens > 0 {
+			out.MinRotateTokens = override.MinRotateTokens
+		}
+		if override.SeedMaxChars > 0 {
+			out.SeedMaxChars = override.SeedMaxChars
+		}
+		if override.FallbackTTLSec > 0 {
+			out.FallbackTTLSec = override.FallbackTTLSec
+		}
+		if override.ShowContextStats != nil {
+			v := *override.ShowContextStats
+			out.ShowContextStats = &v
+		}
+		if override.ContextWindowTokens > 0 {
+			out.ContextWindowTokens = override.ContextWindowTokens
+		}
+		if override.AutoCompact != nil {
+			v := *override.AutoCompact
+			out.AutoCompact = &v
+		}
+		if override.AutoCompactThresholdPct > 0 {
+			out.AutoCompactThresholdPct = override.AutoCompactThresholdPct
+		}
+		if override.AutoCompactHarnesses != nil {
+			cloned := make([]string, len(override.AutoCompactHarnesses))
+			copy(cloned, override.AutoCompactHarnesses)
+			out.AutoCompactHarnesses = cloned
+		}
+	}
+	return out
 }
 
 type HubConfig struct {
@@ -532,22 +814,23 @@ type HubConfig struct {
 	CoordinatorCanApprove *bool  `json:"coordinatorCanApprove,omitempty"`
 	// DefaultModel applies to opencode and pi bots (they share provider/model
 	// IDs); DefaultModels overrides it per harness.
-	DefaultModel        string            `json:"defaultModel,omitempty"`
-	DefaultModels       map[string]string `json:"defaultModels,omitempty"`
-	OnboardingCompleted bool              `json:"onboardingCompleted,omitempty"`
-	DesktopHarness      string            `json:"desktopHarness,omitempty"`
-	DesktopModel        string            `json:"desktopModel,omitempty"`
-	Desktop           DesktopConfig `json:"desktop,omitempty"`
-	OpenCodeServerURL string        `json:"opencodeServerUrl,omitempty"`
-	SharedDir         string        `json:"sharedDir,omitempty"`
-	StateFile         string        `json:"stateFile,omitempty"`
-	MessagesDir       string        `json:"messagesDir,omitempty"`
-	HTTP              HTTPConfig    `json:"http,omitempty"`
-	Node              *NodeConfig   `json:"node,omitempty"`
-	Sync              *SyncConfig   `json:"sync,omitempty"`
-	Push              PushConfig    `json:"push,omitempty"`
-	Memory            *MemoryConfig `json:"memory,omitempty"`
-	Bots              []BotConfig   `json:"bots"`
+	DefaultModel        string                `json:"defaultModel,omitempty"`
+	DefaultModels       map[string]string     `json:"defaultModels,omitempty"`
+	OnboardingCompleted bool                  `json:"onboardingCompleted,omitempty"`
+	DesktopHarness      string                `json:"desktopHarness,omitempty"`
+	DesktopModel        string                `json:"desktopModel,omitempty"`
+	Desktop             DesktopConfig         `json:"desktop,omitempty"`
+	OpenCodeServerURL   string                `json:"opencodeServerUrl,omitempty"`
+	SharedDir           string                `json:"sharedDir,omitempty"`
+	StateFile           string                `json:"stateFile,omitempty"`
+	MessagesDir         string                `json:"messagesDir,omitempty"`
+	HTTP                HTTPConfig            `json:"http,omitempty"`
+	Node                *NodeConfig           `json:"node,omitempty"`
+	Sync                *SyncConfig           `json:"sync,omitempty"`
+	Push                PushConfig            `json:"push,omitempty"`
+	Memory              *MemoryConfig         `json:"memory,omitempty"`
+	SessionContext      *SessionContextConfig `json:"sessionContext,omitempty"`
+	Bots                []BotConfig           `json:"bots"`
 }
 
 // EffectiveBrowserMode returns "isolated", "attach", or "auto".

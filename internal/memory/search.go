@@ -3,16 +3,26 @@ package memory
 import (
 	"context"
 	"math"
+	"sort"
 	"strings"
 )
 
 type searchCandidate struct {
+	docID       string
 	item        Item
+	hydrated    bool
 	docType     string
+	kind        string
+	pin         bool
+	createdAt   string
+	updatedAt   string
 	lexScore    float64
 	vecScore    float64
+	bestChunkID string
 	bestChunk   string
 	vec         []float32
+	vecNorm     float64
+	ngrams      map[string]struct{}
 	accessCount int
 	finalScore  float64
 }
@@ -29,7 +39,7 @@ func (s *Store) Search(ctx context.Context, opts SearchOpts) (*ListResponse, err
 			Items:     []Item{},
 		}, nil
 	}
-	if _, err := s.SyncFromDisk(ctx); err != nil {
+	if err := s.ensureSynced(ctx); err != nil {
 		return nil, err
 	}
 
@@ -50,7 +60,6 @@ func (s *Store) Search(ctx context.Context, opts SearchOpts) (*ListResponse, err
 	if err != nil {
 		return nil, err
 	}
-	magpie := s.DetectMagpieMemory(ctx)
 	semantic := s.semanticStatus(ctx)
 
 	query := strings.TrimSpace(opts.Query)
@@ -63,7 +72,6 @@ func (s *Store) Search(ctx context.Context, opts SearchOpts) (*ListResponse, err
 			Backend:   BackendPebble,
 			Installed: true,
 			Available: true,
-			Magpie:    &magpie,
 			Semantic:  semantic,
 			Counts:    counts,
 			Items:     items,
@@ -76,11 +84,15 @@ func (s *Store) Search(ctx context.Context, opts SearchOpts) (*ListResponse, err
 	}
 
 	ranked := s.rankAndRerank(ctx, candidates, vecActive, opts.Limit)
+	s.hydrateRankedCandidates(ctx, ranked)
 
 	// Record SQLite-only access stats for retrieved memory items (never written to Markdown).
 	hitIDs := make([]string, 0, len(ranked))
 	items := make([]Item, 0, len(ranked))
 	for _, c := range ranked {
+		if !c.hydrated {
+			continue
+		}
 		it := c.item
 		it.Score = math.Round(c.finalScore*10000) / 10000
 		it.Snippet = buildSnippet(firstNonEmpty(c.bestChunk, it.Text), query, 240)
@@ -114,7 +126,6 @@ func (s *Store) Search(ctx context.Context, opts SearchOpts) (*ListResponse, err
 		Backend:   BackendPebble,
 		Installed: true,
 		Available: true,
-		Magpie:    &magpie,
 		Semantic:  semantic,
 		Counts:    counts,
 		Items:     items,
@@ -131,7 +142,7 @@ func (s *Store) browseDocs(ctx context.Context, opts SearchOpts) ([]Item, error)
 		LIMIT ?
 	`
 	args = append(args, opts.Limit)
-	rows, err := s.db.QueryContext(ctx, sqlStr, args...)
+	rows, err := s.readerDB().QueryContext(ctx, sqlStr, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -161,26 +172,27 @@ func (s *Store) browseDocs(ctx context.Context, opts SearchOpts) ([]Item, error)
 func (s *Store) retrieveCandidates(ctx context.Context, opts SearchOpts, query string) (map[string]*searchCandidate, bool, string) {
 	where, baseArgs := buildDocFilterSQL("d", opts)
 	filterClause := strings.Join(where, " AND ")
-	cands := map[string]*searchCandidate{}
+	cands := make(map[string]*searchCandidate, 64)
 
-	upsert := func(it Item, docType, chunkText string, lexScore float64) {
-		if !matchesAllTags(it.Tags, opts.Tags) {
-			return
-		}
-		if cur, ok := cands[it.ID]; ok {
+	upsert := func(docID, docType, kind string, pin bool, createdAt, updatedAt, chunkID string, lexScore float64) {
+		if cur, ok := cands[docID]; ok {
 			if lexScore > cur.lexScore {
 				cur.lexScore = lexScore
-				if chunkText != "" {
-					cur.bestChunk = chunkText
+				if chunkID != "" {
+					cur.bestChunkID = chunkID
 				}
 			}
 			return
 		}
-		cands[it.ID] = &searchCandidate{
-			item:      it,
-			docType:   docType,
-			lexScore:  lexScore,
-			bestChunk: chunkText,
+		cands[docID] = &searchCandidate{
+			docID:       docID,
+			docType:     docType,
+			kind:        kind,
+			pin:         pin,
+			createdAt:   createdAt,
+			updatedAt:   updatedAt,
+			lexScore:    lexScore,
+			bestChunkID: chunkID,
 		}
 	}
 
@@ -214,8 +226,7 @@ func (s *Store) retrieveCandidates(ctx context.Context, opts SearchOpts, query s
 		if err != nil {
 			vecErr = err.Error()
 		} else if len(qVec) > 0 {
-			_, _ = s.SyncEmbeddings(ctx)
-			vecActive = s.runVectorScan(ctx, embedClient.Model(), qVec, filterClause, baseArgs, opts.Tags, cands)
+			vecActive = s.runVectorScan(ctx, embedClient.Model(), qVec, opts, cands)
 		}
 	}
 
@@ -227,15 +238,15 @@ func (s *Store) runFTSSearch(
 	ftsTable, matchExpr, filterClause string,
 	baseArgs []any,
 	limit int,
-	upsert func(Item, string, string, float64),
+	upsert func(docID, docType, kind string, pin bool, createdAt, updatedAt, chunkID string, lexScore float64),
 ) int {
 	sqlStr := `
-		SELECT ` + prefixColumns(docSelectCols, "d.") + `, c.text, bm25(` + ftsTable + `, 0.0, 0.0, 2.0, 1.5, 1.0)
+		SELECT f.doc_id, f.chunk_id, d.doc_type, d.kind, d.pin, d.created_at, d.updated_at,
+		       bm25(` + ftsTable + `, 0.0, 0.0, 2.0, 1.5, 1.0) AS score
 		FROM ` + ftsTable + ` f
-		JOIN memory_chunks c ON c.chunk_id = f.chunk_id
 		JOIN memory_docs d ON d.doc_id = f.doc_id
 		WHERE ` + ftsTable + ` MATCH ? AND ` + filterClause + `
-		ORDER BY bm25(` + ftsTable + `, 0.0, 0.0, 2.0, 1.5, 1.0) ASC
+		ORDER BY score ASC
 		LIMIT ?
 	`
 	args := make([]any, 0, len(baseArgs)+2)
@@ -243,7 +254,7 @@ func (s *Store) runFTSSearch(
 	args = append(args, baseArgs...)
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, sqlStr, args...)
+	rows, err := s.readerDB().QueryContext(ctx, sqlStr, args...)
 	if err != nil {
 		return 0
 	}
@@ -252,29 +263,21 @@ func (s *Store) runFTSSearch(
 	hits := 0
 	for rows.Next() {
 		var (
-			it        Item
-			docType   string
-			tagsJSON  string
-			pinInt    int
-			chunkText string
-			rawBM25   float64
+			docID, chunkID, docType, kind string
+			pinInt                        int
+			createdAt, updatedAt          string
+			rawBM25                       float64
 		)
 		if rows.Scan(
-			&it.ID, &it.Path, &it.Scope, &it.BotID, &docType, &it.Kind, &it.Title,
-			&it.Text, &it.Why, &tagsJSON, &it.Status, &pinInt, &it.Confidence,
-			&it.ValidFrom, &it.ValidUntil, &it.SupersededBy, &it.SourceSession,
-			&it.SourceAuthor, &it.CreatedAt, &it.UpdatedAt, &chunkText, &rawBM25,
+			&docID, &chunkID, &docType, &kind, &pinInt, &createdAt, &updatedAt, &rawBM25,
 		) != nil {
 			continue
 		}
-		it.Pin = pinInt != 0
-		it.Tags = decodeTagsJSON(tagsJSON)
-		it.Origin = docTypeToOrigin(docType)
 		score := math.Max(0.05, -rawBM25)
 		if ftsTable == "memory_fts_tri" {
 			score *= 0.92
 		}
-		upsert(it, docType, chunkText, score)
+		upsert(docID, docType, kind, pinInt != 0, createdAt, updatedAt, chunkID, score)
 		hits++
 	}
 	return hits
@@ -285,7 +288,7 @@ func (s *Store) runLikeSearch(
 	query, filterClause string,
 	baseArgs []any,
 	limit int,
-	upsert func(Item, string, string, float64),
+	upsert func(docID, docType, kind string, pin bool, createdAt, updatedAt, chunkID string, lexScore float64),
 ) {
 	tokens := extractSearchTokens(query)
 	if len(tokens) == 0 {
@@ -302,109 +305,341 @@ func (s *Store) runLikeSearch(
 	args = append(args, limit)
 
 	sqlStr := `
-		SELECT ` + prefixColumns(docSelectCols, "d.") + `
+		SELECT d.doc_id, d.doc_type, d.kind, d.title, d.pin, d.created_at, d.updated_at
 		FROM memory_docs d
 		WHERE ` + filterClause + ` AND (` + strings.Join(conds, " AND ") + `)
 		ORDER BY d.updated_at DESC
 		LIMIT ?
 	`
-	rows, err := s.db.QueryContext(ctx, sqlStr, args...)
+	rows, err := s.readerDB().QueryContext(ctx, sqlStr, args...)
 	if err != nil {
 		return
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		it, docType, err := itemFromDocRow(rows)
-		if err != nil {
+		var (
+			docID, docType, kind, title string
+			pinInt                      int
+			createdAt, updatedAt        string
+		)
+		if rows.Scan(&docID, &docType, &kind, &title, &pinInt, &createdAt, &updatedAt) != nil {
 			continue
 		}
 		score := 0.8
-		lowTitle := strings.ToLower(it.Title)
+		lowTitle := strings.ToLower(title)
 		for _, tok := range tokens {
 			if strings.Contains(lowTitle, strings.ToLower(tok)) {
 				score += 0.6
 			}
 		}
-		upsert(it, docType, it.Text, score)
+		upsert(docID, docType, kind, pinInt != 0, createdAt, updatedAt, "", score)
 	}
+}
+
+type docFilterMatcher struct {
+	includeDaily bool
+	scope        string
+	botID        string
+	excludedBots map[string]struct{}
+	kind         string
+	allStatus    bool
+	singleStatus string
+	multiStatus  []string
+	reqTags      []string
+}
+
+func newDocFilterMatcher(opts SearchOpts) docFilterMatcher {
+	m := docFilterMatcher{
+		includeDaily: opts.IncludeDaily,
+		scope:        opts.Scope,
+		botID:        opts.BotID,
+	}
+	if len(opts.ExcludedBotIDs) > 0 {
+		m.excludedBots = make(map[string]struct{}, len(opts.ExcludedBotIDs))
+		for _, id := range opts.ExcludedBotIDs {
+			m.excludedBots[id] = struct{}{}
+		}
+	}
+	if k := strings.TrimSpace(opts.Kind); k != "" {
+		m.kind = NormalizeKind(k)
+	}
+	st := strings.ToLower(strings.TrimSpace(opts.Status))
+	if st == "" {
+		st = StatusActive
+	}
+	if st == "all" {
+		m.allStatus = true
+	} else {
+		parts := strings.Split(st, ",")
+		if len(parts) == 1 {
+			m.singleStatus = NormalizeStatus(parts[0])
+		} else {
+			for _, p := range parts {
+				if trimmed := strings.TrimSpace(p); trimmed != "" {
+					m.multiStatus = append(m.multiStatus, NormalizeStatus(trimmed))
+				}
+			}
+			if len(m.multiStatus) == 0 {
+				m.allStatus = true
+			}
+		}
+	}
+	if len(opts.Tags) > 0 {
+		for _, raw := range opts.Tags {
+			if nt := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "#")); nt != "" {
+				m.reqTags = append(m.reqTags, nt)
+			}
+		}
+	}
+	return m
+}
+
+func (m *docFilterMatcher) matches(doc *cachedDocMeta) bool {
+	if m.includeDaily {
+		if doc.docType != DocTypeItem && doc.docType != DocTypeDaily {
+			return false
+		}
+	} else if doc.docType != DocTypeItem {
+		return false
+	}
+
+	switch m.scope {
+	case ScopeGlobal:
+		if doc.scope != ScopeGlobal {
+			return false
+		}
+	case ScopeBot:
+		if doc.scope != ScopeBot {
+			return false
+		}
+		if m.botID != "" && m.botID != "*" && doc.botID != m.botID {
+			return false
+		}
+	case ScopeAll:
+		if m.botID != "" && m.botID != "*" {
+			if doc.scope != ScopeGlobal && (doc.scope != ScopeBot || doc.botID != m.botID) {
+				return false
+			}
+		}
+	}
+
+	if len(m.excludedBots) > 0 && doc.scope != ScopeGlobal {
+		if _, excluded := m.excludedBots[doc.botID]; excluded {
+			return false
+		}
+	}
+	if m.kind != "" && doc.kind != m.kind {
+		return false
+	}
+	if !m.allStatus {
+		if m.singleStatus != "" {
+			if doc.status != m.singleStatus {
+				return false
+			}
+		} else {
+			matched := false
+			for _, st := range m.multiStatus {
+				if doc.status == st {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+	}
+	for _, want := range m.reqTags {
+		found := false
+		for _, have := range doc.tags {
+			if have == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) runVectorScan(
 	ctx context.Context,
 	model string,
 	queryVec []float32,
-	filterClause string,
-	baseArgs []any,
-	reqTags []string,
+	opts SearchOpts,
 	cands map[string]*searchCandidate,
 ) bool {
 	if strings.TrimSpace(model) == "" {
 		return false
 	}
-	args := make([]any, 0, len(baseArgs)+1)
-	args = append(args, model)
-	args = append(args, baseArgs...)
-
-	sqlStr := `
-		SELECT ` + prefixColumns(docSelectCols, "d.") + `, c.text, e.vec
-		FROM memory_embeddings e
-		JOIN memory_chunks c ON c.chunk_id = e.chunk_id
-		JOIN memory_docs d ON d.doc_id = c.doc_id
-		WHERE e.model = ? AND ` + filterClause + `
-	`
-	rows, err := s.db.QueryContext(ctx, sqlStr, args...)
-	if err != nil {
+	snap, err := s.getOrLoadVecCache(ctx, model)
+	if err != nil || snap == nil {
 		return false
 	}
-	defer rows.Close()
+	if snap.hasPending && !s.embedInFlight.Load() {
+		s.triggerEmbedBackfill()
+	}
+	if len(snap.docs) == 0 {
+		return false
+	}
 
+	qLen := len(queryVec)
+	qNorm := vecNorm(queryVec)
+	matcher := newDocFilterMatcher(opts)
+
+	type vecOnlyHit struct {
+		doc     *cachedDocMeta
+		chunkID string
+		sim     float64
+		vec     []float32
+		norm    float64
+	}
+	vecOnly := make([]vecOnlyHit, 0, min(len(snap.docs), max(opts.Limit*4, 60)))
 	scanned := false
-	for rows.Next() {
-		var (
-			it        Item
-			docType   string
-			tagsJSON  string
-			pinInt    int
-			chunkText string
-			vecBlob   []byte
-		)
-		if rows.Scan(
-			&it.ID, &it.Path, &it.Scope, &it.BotID, &docType, &it.Kind, &it.Title,
-			&it.Text, &it.Why, &tagsJSON, &it.Status, &pinInt, &it.Confidence,
-			&it.ValidFrom, &it.ValidUntil, &it.SupersededBy, &it.SourceSession,
-			&it.SourceAuthor, &it.CreatedAt, &it.UpdatedAt, &chunkText, &vecBlob,
-		) != nil {
+	for i := range snap.docs {
+		doc := &snap.docs[i]
+		if !matcher.matches(doc) {
 			continue
 		}
-		it.Pin = pinInt != 0
-		it.Tags = decodeTagsJSON(tagsJSON)
-		if !matchesAllTags(it.Tags, reqTags) {
+		bestSim := 0.0
+		bestIdx := -1
+		for j := doc.chunkStart; j < doc.chunkEnd; j++ {
+			ch := &snap.chunks[j]
+			if len(ch.vec) != qLen {
+				continue
+			}
+			scanned = true
+			sim := cosineSimilarityWithNorms(queryVec, qNorm, ch.vec, ch.norm)
+			if sim >= 0.15 && sim > bestSim {
+				bestSim = sim
+				bestIdx = j
+			}
+		}
+		if bestIdx < 0 {
 			continue
 		}
-		it.Origin = docTypeToOrigin(docType)
-		vec := DecodeFloat32s(vecBlob)
-		if len(vec) != len(queryVec) {
-			continue
-		}
-		scanned = true
-		sim := CosineSimilarity(queryVec, vec)
-		if sim < 0.15 {
-			continue
-		}
-		if cur, ok := cands[it.ID]; ok {
-			if sim > cur.vecScore {
-				cur.vecScore = sim
-				cur.vec = vec
-				if cur.bestChunk == "" {
-					cur.bestChunk = chunkText
+		bestChunk := &snap.chunks[bestIdx]
+		if cur, ok := cands[doc.docID]; ok {
+			if bestSim > cur.vecScore {
+				cur.vecScore = bestSim
+				cur.vec = bestChunk.vec
+				cur.vecNorm = bestChunk.norm
+				if cur.bestChunkID == "" {
+					cur.bestChunkID = bestChunk.chunkID
 				}
 			}
 		} else {
-			cands[it.ID] = &searchCandidate{
-				item: it, docType: docType, vecScore: sim, bestChunk: chunkText, vec: vec,
+			vecOnly = append(vecOnly, vecOnlyHit{
+				doc:     doc,
+				chunkID: bestChunk.chunkID,
+				sim:     bestSim,
+				vec:     bestChunk.vec,
+				norm:    bestChunk.norm,
+			})
+		}
+	}
+
+	if len(vecOnly) > 0 {
+		topK := max(opts.Limit*4, 60)
+		if len(vecOnly) > topK {
+			sort.Slice(vecOnly, func(i, j int) bool {
+				if vecOnly[i].sim != vecOnly[j].sim {
+					return vecOnly[i].sim > vecOnly[j].sim
+				}
+				return vecOnly[i].doc.docID < vecOnly[j].doc.docID
+			})
+			vecOnly = vecOnly[:topK]
+		}
+		for _, h := range vecOnly {
+			cands[h.doc.docID] = &searchCandidate{
+				docID:       h.doc.docID,
+				docType:     h.doc.docType,
+				kind:        h.doc.kind,
+				pin:         h.doc.pin,
+				createdAt:   h.doc.createdAt,
+				updatedAt:   h.doc.updatedAt,
+				vecScore:    h.sim,
+				bestChunkID: h.chunkID,
+				vec:         h.vec,
+				vecNorm:     h.norm,
 			}
 		}
 	}
 	return scanned
+}
+
+// hydrateRankedCandidates loads full memory_docs fields and winning chunk text
+// in two small batched queries ONLY for the final ranked top-K results.
+func (s *Store) hydrateRankedCandidates(ctx context.Context, ranked []*searchCandidate) {
+	rdb := s.readerDB()
+	if rdb == nil || len(ranked) == 0 {
+		return
+	}
+	byDoc := make(map[string]*searchCandidate, len(ranked))
+	docPH := make([]string, 0, len(ranked))
+	docArgs := make([]any, 0, len(ranked))
+	chunkCands := make(map[string][]*searchCandidate)
+	for _, c := range ranked {
+		if c == nil || c.docID == "" {
+			continue
+		}
+		if _, dup := byDoc[c.docID]; !dup {
+			byDoc[c.docID] = c
+			docPH = append(docPH, "?")
+			docArgs = append(docArgs, c.docID)
+		}
+		if c.bestChunkID != "" && c.bestChunk == "" {
+			chunkCands[c.bestChunkID] = append(chunkCands[c.bestChunkID], c)
+		}
+	}
+	if len(docArgs) > 0 {
+		rows, err := rdb.QueryContext(ctx, `
+			SELECT `+docSelectCols+`
+			FROM memory_docs
+			WHERE doc_id IN (`+strings.Join(docPH, ",")+`)
+		`, docArgs...)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				it, docType, scanErr := itemFromDocRow(rows)
+				if scanErr != nil {
+					continue
+				}
+				if c, ok := byDoc[it.ID]; ok {
+					c.item = it
+					c.docType = docType
+					c.hydrated = true
+				}
+			}
+		}
+	}
+	if len(chunkCands) > 0 {
+		chPH := make([]string, 0, len(chunkCands))
+		chArgs := make([]any, 0, len(chunkCands))
+		for cid := range chunkCands {
+			chPH = append(chPH, "?")
+			chArgs = append(chArgs, cid)
+		}
+		rows, err := rdb.QueryContext(ctx, `
+			SELECT chunk_id, text
+			FROM memory_chunks
+			WHERE chunk_id IN (`+strings.Join(chPH, ",")+`)
+		`, chArgs...)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var cid, text string
+				if rows.Scan(&cid, &text) == nil {
+					for _, c := range chunkCands[cid] {
+						if c.bestChunk == "" {
+							c.bestChunk = text
+						}
+					}
+				}
+			}
+		}
+	}
 }

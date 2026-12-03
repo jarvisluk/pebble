@@ -19,25 +19,38 @@ import (
 // stream-json over stdin/stdout. The process is restarted (resuming the
 // session) when the model changes, the session is reset, or it dies.
 type ClaudeHarness struct {
-	binary   string
-	mu       sync.Mutex
-	pool     procPool[*claudeProc]
-	cmdCache map[string][]SlashCommand
+	binary        string
+	mu            sync.Mutex
+	pool          procPool[*claudeProc]
+	cmdCache      map[string][]SlashCommand
+	probeSessions map[string]string // sessionID -> probe workspace dir (only populated for ProbeMode)
 }
 
 type claudeProc struct {
 	*lineProc
+	binary         string
+	workspace      string
 	model          string
 	sessionID      string
 	permissionMode string
 	hasPromptTool  bool
 }
 
+type claudeUsage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+	CacheRead    int `json:"cache_read_input_tokens"`
+	CacheWrite   int `json:"cache_creation_input_tokens"`
+}
+
 type claudeEvent struct {
-	Type          string   `json:"type"`
-	Subtype       string   `json:"subtype"`
-	SessionID     string   `json:"session_id"`
-	SlashCommands []string `json:"slash_commands"`
+	Type            string   `json:"type"`
+	Subtype         string   `json:"subtype"`
+	SessionID       string   `json:"session_id"`
+	Model           string   `json:"model"`
+	ParentToolUseID string   `json:"parent_tool_use_id"`
+	IsSidechain     bool     `json:"isSidechain"`
+	SlashCommands   []string `json:"slash_commands"`
 	Skills        []string `json:"skills"`
 	RequestID     string   `json:"request_id"`
 	Request       *struct {
@@ -49,20 +62,20 @@ type claudeEvent struct {
 		BlockedPath           string         `json:"blocked_path"`
 	} `json:"request"`
 	Message *struct {
+		ID      string `json:"id"`
+		Model   string `json:"model"`
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 			Name string `json:"name"`
 		} `json:"content"`
+		Usage *claudeUsage `json:"usage"`
 	} `json:"message"`
-	Result    string  `json:"result"`
-	IsError   bool    `json:"is_error"`
-	TotalCost float64 `json:"total_cost_usd"`
-	Usage     *struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-		CacheRead    int `json:"cache_read_input_tokens"`
-	} `json:"usage"`
+	Result     string         `json:"result"`
+	IsError    bool           `json:"is_error"`
+	TotalCost  float64        `json:"total_cost_usd"`
+	ModelUsage map[string]any `json:"modelUsage"`
+	Usage      *claudeUsage   `json:"usage"`
 }
 
 func NewClaudeHarness() *ClaudeHarness {
@@ -86,7 +99,6 @@ func (h *ClaudeHarness) PermissionCapabilities() PermissionCapabilities {
 	return PermissionCapabilities{
 		Modes: []string{
 			config.PermissionModeAuto,
-			config.PermissionModeEdit,
 			config.PermissionModeAsk,
 			config.PermissionModePlan,
 		},
@@ -97,8 +109,6 @@ func (h *ClaudeHarness) PermissionCapabilities() PermissionCapabilities {
 
 func claudeCLIPermMode(mode string) string {
 	switch mode {
-	case config.PermissionModeEdit:
-		return "acceptEdits"
 	case config.PermissionModeAsk:
 		return "default"
 	case config.PermissionModePlan:
@@ -112,6 +122,14 @@ func claudeCLIPermMode(mode string) string {
 // (e.g. one routed through a gateway) can also be typed in.
 func (h *ClaudeHarness) Models(context.Context) ([]string, error) {
 	return []string{"sonnet", "opus", "haiku"}, nil
+}
+
+func (h *ClaudeHarness) ModelDisplayNames(context.Context) map[string]string {
+	return map[string]string{
+		"sonnet": "Claude Sonnet",
+		"opus":   "Claude Opus",
+		"haiku":  "Claude Haiku",
+	}
 }
 
 func (h *ClaudeHarness) ListCommands(_ context.Context, bot config.BotConfig) ([]SlashCommand, error) {
@@ -182,40 +200,96 @@ func (h *ClaudeHarness) Reload() {
 	h.pool.clear()
 }
 
+func (h *ClaudeHarness) resolveBinary() (string, bool) {
+	return resolveBinaryFor("CLAUDE_BIN", "claude", h.binary)
+}
+
+func (h *ClaudeHarness) effectiveBinary() string {
+	if bin, ok := h.resolveBinary(); ok {
+		return bin
+	}
+	if strings.TrimSpace(h.binary) != "" {
+		return h.binary
+	}
+	return envOr("CLAUDE_BIN", "claude")
+}
+
 func (h *ClaudeHarness) proc(opts RunOptions) (*claudeProc, func(), error) {
 	bot := opts.Bot
+	bin := h.effectiveBinary()
 	mode := EffectivePermissionMode(opts)
-	needPromptTool := mode != config.PermissionModeAuto
+	needPromptTool := mode != config.PermissionModeAuto && !opts.isTextOnly()
 	return h.pool.acquire(
 		bot.ID,
 		func(p *claudeProc) bool {
-			return p.model == bot.Model &&
+			return p.binary == bin &&
+				p.workspace == bot.Workspace &&
+				p.model == bot.Model &&
+				opts.SessionID != "" &&
 				p.sessionID == opts.SessionID &&
 				p.permissionMode == mode &&
 				p.hasPromptTool == needPromptTool
 		},
 		func() (*claudeProc, error) {
-			return h.startProc(opts, false)
+			return h.startProc(bin, opts, false)
 		},
 	)
 }
 
-func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc, error) {
+// CleanupSession removes temporary session JSONL artifacts for isolated probe sessions.
+// Only sessions explicitly recorded under ProbeMode (in pebble-cache-probe-* temp dirs)
+// are eligible, so user workspaces are never touched.
+func (h *ClaudeHarness) CleanupSession(_ context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	h.mu.Lock()
+	workDir := ""
+	if h.probeSessions != nil {
+		workDir = h.probeSessions[sessionID]
+		delete(h.probeSessions, sessionID)
+	}
+	h.mu.Unlock()
+	if workDir == "" || !strings.Contains(filepath.Base(workDir), "pebble-cache-probe-") {
+		return nil
+	}
+	cfgDir := claudeConfigDir()
+	if cfgDir == "" {
+		return nil
+	}
+	// Claude Code encodes workspace paths under ~/.claude/projects/<path-with-slashes-replaced-by-dashes>.
+	encoded := strings.NewReplacer("/", "-", "\\", "-", ".", "-").Replace(filepath.Clean(workDir))
+	if encoded == "" {
+		return nil
+	}
+	projDir := filepath.Join(cfgDir, "projects", encoded)
+	_ = os.Remove(filepath.Join(projDir, sessionID+".jsonl"))
+	_ = os.Remove(projDir) // removes only if empty
+	return nil
+}
+
+func (h *ClaudeHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*claudeProc, error) {
 	bot := opts.Bot
 	mode := EffectivePermissionMode(opts)
-	needPromptTool := mode != config.PermissionModeAuto
+	textOnly := opts.isTextOnly()
+	isComputerUse := opts.isComputerUseRole()
+	skipWorkspaceWrites := textOnly || opts.SkipWorkspaceWrites || isComputerUse
+	needPromptTool := mode != config.PermissionModeAuto && !textOnly
 
-	// Claude Code reads CLAUDE.md; bridge _shared/PEBBLE.md and @AGENTS.md
-	// unless the user already customized CLAUDE.md (auto-migrating legacy BOT_HUB.md bridge).
-	claudeMD := filepath.Join(bot.Workspace, "CLAUDE.md")
-	const (
-		wantClaudeMD   = "@_shared/" + config.PlatformInstructionsFilename + "\n@AGENTS.md\n"
-		legacyClaudeMD = "@_shared/" + config.LegacyPlatformInstructionsFilename + "\n@AGENTS.md\n"
-	)
-	if cur, err := os.ReadFile(claudeMD); os.IsNotExist(err) || (err == nil && (string(cur) == "@AGENTS.md\n" || string(cur) == legacyClaudeMD)) {
-		_ = os.WriteFile(claudeMD, []byte(wantClaudeMD), 0o644)
+	if !skipWorkspaceWrites {
+		// Claude Code reads CLAUDE.md; bridge _shared/PEBBLE.md and @AGENTS.md
+		// unless the user already customized CLAUDE.md (auto-migrating legacy BOT_HUB.md bridge).
+		claudeMD := filepath.Join(bot.Workspace, "CLAUDE.md")
+		const (
+			wantClaudeMD   = "@_shared/" + config.PlatformInstructionsFilename + "\n@AGENTS.md\n"
+			legacyClaudeMD = "@_shared/" + config.LegacyPlatformInstructionsFilename + "\n@AGENTS.md\n"
+		)
+		if cur, err := os.ReadFile(claudeMD); os.IsNotExist(err) || (err == nil && (string(cur) == "@AGENTS.md\n" || string(cur) == legacyClaudeMD)) {
+			_ = os.WriteFile(claudeMD, []byte(wantClaudeMD), 0o644)
+		}
+		_ = config.EnsureClaudeWorkspaceSkill(bot.Workspace)
 	}
-	_ = config.EnsureClaudeWorkspaceSkill(bot.Workspace)
 
 	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"}
 	if bot.Model != "" {
@@ -230,19 +304,35 @@ func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc,
 	if needPromptTool {
 		args = append(args, "--permission-prompt-tool", "stdio")
 	}
-	if len(opts.MCPCommand) > 0 {
+	if !textOnly {
+		appendPrompt := strings.TrimSpace(opts.SystemPromptAppend)
+		if appendPrompt == "" && skipWorkspaceWrites && !isComputerUse && strings.TrimSpace(opts.PlatformInstructionsPath) != "" {
+			if raw, err := os.ReadFile(opts.PlatformInstructionsPath); err == nil {
+				appendPrompt = strings.TrimSpace(string(raw))
+			}
+		}
+		if appendPrompt != "" {
+			args = append(args, "--append-system-prompt", appendPrompt)
+		}
+	}
+	if textOnly {
+		// Isolate probe / lightweight text-only turns from user global MCP servers
+		// and built-in tools so they stay minimal and cannot invoke tool calls.
+		args = append(args, "--mcp-config", `{"mcpServers":{}}`, "--strict-mcp-config", "--tools", "")
+	} else if len(opts.MCPCommand) > 0 {
 		mcp, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
 			config.MCPServerName: map[string]any{"command": opts.MCPCommand[0], "args": opts.MCPCommand[1:], "env": opts.MCPEnv},
 		}})
 		args = append(args, "--mcp-config", string(mcp))
 	}
 
-	cmd := exec.Command(h.binary, args...)
+	cmd := exec.Command(bin, args...)
 	cmd.Dir = bot.Workspace
 	// Drop a parent Claude Code session's variables (pebble may run inside
-	// one) so they do not override the bot's own env or Claude CLI config.
+	// one) so they do not override the bot's own env or Claude CLI config,
+	// while preserving augmented PATH entries for GUI/launchd environments.
 	cmd.Env = nil
-	for _, kv := range cmd.Environ() {
+	for _, kv := range augmentedEnv(nil) {
 		if !strings.HasPrefix(kv, "ANTHROPIC_") && !strings.HasPrefix(kv, "CLAUDECODE=") &&
 			!strings.HasPrefix(kv, "CLAUDE_CODE_") && !strings.HasPrefix(kv, "CLAUDE_AGENT_SDK_") {
 			cmd.Env = append(cmd.Env, kv)
@@ -255,6 +345,8 @@ func (h *ClaudeHarness) startProc(opts RunOptions, ephemeral bool) (*claudeProc,
 	}
 	return &claudeProc{
 		lineProc:       lp,
+		binary:         bin,
+		workspace:      bot.Workspace,
 		model:          bot.Model,
 		sessionID:      opts.SessionID,
 		permissionMode: mode,
@@ -273,17 +365,21 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 	defer cancel()
 
 	var (
-		p   *claudeProc
-		err error
+		p        *claudeProc
+		release  func()
+		err      error
+		unpooled = opts.Ephemeral || opts.NoPool
 	)
-	if opts.Ephemeral {
-		p, err = h.startProc(opts, true)
+	if unpooled {
+		bin := h.effectiveBinary()
+		p, release, err = h.pool.acquireUnpooled(func() (*claudeProc, error) {
+			return h.startProc(bin, opts, opts.Ephemeral)
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
-		var release func()
 		p, release, err = h.proc(opts)
 		if err != nil {
 			return nil, err
@@ -291,8 +387,8 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 		defer release()
 	}
 	dropProc := func() {
-		if opts.Ephemeral {
-			p.kill()
+		if unpooled {
+			release()
 		} else {
 			h.drop(bot.ID, p)
 		}
@@ -328,14 +424,23 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 		return nil, fmt.Errorf("claude process: %w", err)
 	}
 
-	partial := &TurnResult{BotID: bot.ID, SessionID: opts.SessionID}
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: opts.SessionID,
+		Provider:  claudeProviderFromEnv(opts.ExtraEnv, bot.Env),
+		Model:     strings.TrimSpace(bot.Model),
+	}
+	var runtimeModel string
 	var texts []string
+	var stepOrder []string
+	stepUsages := make(map[string]StepUsage)
+	sawToolUse := false
 	var permMu sync.Mutex
-	activePerms := make(map[string]context.CancelFunc)
+	activePerms := make(map[string]*activePermEntry)
 	cancelAllPerms := func() {
 		permMu.Lock()
-		for id, c := range activePerms {
-			c()
+		for id, entry := range activePerms {
+			entry.cancel()
 			delete(activePerms, id)
 		}
 		permMu.Unlock()
@@ -365,6 +470,14 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 			if evt.SessionID != "" {
 				partial.SessionID = evt.SessionID
 				p.sessionID = evt.SessionID
+				if opts.ProbeMode && bot.Workspace != "" {
+					h.mu.Lock()
+					if h.probeSessions == nil {
+						h.probeSessions = make(map[string]string)
+					}
+					h.probeSessions[evt.SessionID] = bot.Workspace
+					h.mu.Unlock()
+				}
 			}
 			switch evt.Type {
 			case "control_request":
@@ -406,18 +519,27 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 					Options:  StandardPermissionOptions(true),
 				}
 				pCtx, pCancel := context.WithCancel(ctx)
+				permEntry := &activePermEntry{cancel: pCancel}
 				permMu.Lock()
 				if prev, exists := activePerms[reqID]; exists {
-					prev()
+					prev.cancel()
 				}
-				activePerms[reqID] = pCancel
+				activePerms[reqID] = permEntry
 				permMu.Unlock()
 				go func() {
 					defer pCancel()
 					resp := ResolveApprovalDecision(pCtx, opts, permReq)
 					permMu.Lock()
-					delete(activePerms, reqID)
+					if activePerms[reqID] == permEntry {
+						delete(activePerms, reqID)
+					}
 					permMu.Unlock()
+					// If cancelled by turn end or superseded by a duplicate reqID while
+					// the turn ctx is still active, suppress stale control_response writes
+					// into a live pooled process.
+					if pCtx.Err() != nil && ctx.Err() == nil {
+						return
+					}
 					if !p.alive() {
 						return
 					}
@@ -460,24 +582,55 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 					})
 				}()
 			case "system":
-				if evt.Subtype == "init" && (len(evt.SlashCommands) > 0 || len(evt.Skills) > 0) {
-					var list []SlashCommand
-					for _, name := range evt.SlashCommands {
-						list = append(list, SlashCommand{Name: name, Source: "harness"})
+				if evt.Subtype == "init" {
+					if m := strings.TrimSpace(evt.Model); m != "" {
+						runtimeModel = m
+						partial.Model = m
 					}
-					for _, name := range evt.Skills {
-						list = append(list, SlashCommand{Name: name, Source: "skill"})
+					if len(evt.SlashCommands) > 0 || len(evt.Skills) > 0 {
+						var list []SlashCommand
+						for _, name := range evt.SlashCommands {
+							list = append(list, SlashCommand{Name: name, Source: "harness"})
+						}
+						for _, name := range evt.Skills {
+							list = append(list, SlashCommand{Name: name, Source: "skill"})
+						}
+						h.mu.Lock()
+						if h.cmdCache == nil {
+							h.cmdCache = make(map[string][]SlashCommand)
+						}
+						h.cmdCache[bot.ID] = list
+						h.mu.Unlock()
 					}
-					h.mu.Lock()
-					if h.cmdCache == nil {
-						h.cmdCache = make(map[string][]SlashCommand)
-					}
-					h.cmdCache[bot.ID] = list
-					h.mu.Unlock()
 				}
 			case "assistant":
 				if evt.Message == nil {
 					continue
+				}
+				// Ignore subagent / sidechain assistant events completely so spawned helper
+				// agents (e.g. Haiku subagents inside an Opus session) do not overwrite the
+				// main session model, corrupt FirstStep/LastStep telemetry, or leak text/tool_use.
+				if strings.TrimSpace(evt.ParentToolUseID) != "" || evt.IsSidechain {
+					continue
+				}
+				if m := strings.TrimSpace(evt.Message.Model); m != "" {
+					runtimeModel = m
+					partial.Model = m
+				}
+				if u := evt.Message.Usage; u != nil {
+					key := strings.TrimSpace(evt.Message.ID)
+					if key == "" {
+						key = fmt.Sprintf("__anon_%d", len(stepOrder))
+					}
+					if _, exists := stepUsages[key]; !exists {
+						stepOrder = append(stepOrder, key)
+					}
+					stepUsages[key] = StepUsage{
+						InputTokens:      u.InputTokens,
+						OutputTokens:     u.OutputTokens,
+						CacheReadTokens:  u.CacheRead,
+						CacheWriteTokens: u.CacheWrite,
+					}
 				}
 				for _, c := range evt.Message.Content {
 					switch c.Type {
@@ -489,6 +642,7 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 							}
 						}
 					case "tool_use":
+						sawToolUse = true
 						if opts.OnToolUse != nil {
 							opts.OnToolUse(c.Name)
 						}
@@ -496,18 +650,41 @@ func (h *ClaudeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnResu
 				}
 			case "result":
 				if evt.IsError {
+					cancelAllPerms()
 					partial.Text = strings.Join(texts, "\n")
+					dropProc()
 					return partial, fmt.Errorf("claude failed for bot %q: %s", bot.ID, evt.Result)
+				}
+				if m := strings.TrimSpace(evt.Model); m != "" {
+					runtimeModel = m
+				}
+				if runtimeModel == "" && len(evt.ModelUsage) == 1 {
+					for k := range evt.ModelUsage {
+						if k = strings.TrimSpace(k); k != "" {
+							runtimeModel = k
+						}
+					}
+				}
+				if runtimeModel != "" {
+					partial.Model = runtimeModel
 				}
 				text := strings.TrimSpace(evt.Result)
 				if text == "" {
 					text = strings.Join(texts, "\n")
 				}
 				usage := Usage{CostUSD: evt.TotalCost}
+				for _, id := range stepOrder {
+					su := stepUsages[id]
+					usage.RecordStep(su.InputTokens, su.OutputTokens, su.CacheReadTokens, su.CacheWriteTokens)
+				}
 				if evt.Usage != nil {
 					usage.InputTokens = evt.Usage.InputTokens
 					usage.OutputTokens = evt.Usage.OutputTokens
 					usage.CacheReadTokens = evt.Usage.CacheRead
+					usage.CacheWriteTokens = evt.Usage.CacheWrite
+				}
+				if len(stepOrder) == 0 && sawToolUse {
+					usage.AggregatedOnly = true
 				}
 				return finish(partial, text, usage, started), nil
 			}
@@ -527,6 +704,8 @@ func finish(partial *TurnResult, text string, usage Usage, started time.Time) *T
 	return &TurnResult{
 		BotID:      partial.BotID,
 		SessionID:  partial.SessionID,
+		Provider:   partial.Provider,
+		Model:      partial.Model,
 		Text:       text,
 		DurationMs: dur.Milliseconds(),
 		Duration:   dur,

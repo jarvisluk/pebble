@@ -11,6 +11,19 @@ import type {
   SettingsData,
 } from '../types';
 import { api } from '../lib/api';
+import {
+  ALL_PERMISSION_MODES,
+  clampPermissionMode,
+  resolveHarnessPermissionModes,
+} from '../lib/composerModel';
+import {
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
+  computeCacheThermalState,
+  computeContextFillState,
+  formatDurationSec,
+  formatTokenCount,
+  pickLatestSession,
+} from '../lib/contextStats';
 import { translate } from '../lib/i18n';
 import { botColor, contrastText } from '../lib/theme';
 import { BotAppearancePicker } from './BotAppearancePicker';
@@ -85,10 +98,46 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
   const [editDesktopTarget, setEditDesktopTarget] = useState('');
   const [editBrowserMode, setEditBrowserMode] = useState('');
   const [editPermissionMode, setEditPermissionMode] = useState<PermissionMode>('auto');
+  const [editRecentMessages, setEditRecentMessages] = useState('');
   const [desktopTargets, setDesktopTargets] = useState<DesktopTarget[]>([]);
   const [editInst, setEditInst] = useState('');
   const [editErr, setEditErr] = useState('');
   const [editSaving, setEditSaving] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const liveBot = detail ? bots.find((b) => b.id === detail.id) : undefined;
+  const botSC = detail?.sessionContext ?? liveBot?.sessionContext;
+  const showContextStats =
+    botSC?.showContextStats ?? Boolean(settings?.sessionContext?.showContextStats);
+  const fallbackTtlSec =
+    botSC?.fallbackTtlSec && botSC.fallbackTtlSec > 0
+      ? botSC.fallbackTtlSec
+      : settings?.sessionContext?.fallbackTtlSec || 300;
+  const effectiveContextWindow =
+    botSC?.contextWindowTokens && botSC.contextWindowTokens > 0
+      ? botSC.contextWindowTokens
+      : settings?.sessionContext?.contextWindowTokens || DEFAULT_CONTEXT_WINDOW_TOKENS;
+  const liveSession = pickLatestSession(liveBot?.session, detail?.session);
+  const fill = open ? computeContextFillState(liveSession, effectiveContextWindow) : null;
+  const hasDetailThermal = open && showContextStats && Boolean(fill);
+
+  useEffect(() => {
+    if (!hasDetailThermal) return;
+    setNowMs(Date.now());
+    const tick = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    const id = window.setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [hasDetailThermal, detail?.id, liveSession?.lastCacheTouchAt, liveSession?.lastContextTokens]);
+
+  const thermal = hasDetailThermal
+    ? computeCacheThermalState(liveSession, fallbackTtlSec, nowMs)
+    : null;
 
   const loadDesktopTargets = async () => {
     try {
@@ -116,7 +165,12 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
     setEditModel((detail.modelInherited ? '' : detail.model || '').trim());
     setEditDesktopTarget(detail.desktopTarget || '');
     setEditBrowserMode(detail.browserMode || '');
-    setEditPermissionMode((detail.permissionMode as PermissionMode) || 'auto');
+    setEditPermissionMode(clampPermissionMode(detail.permissionMode || 'auto', ALL_PERMISSION_MODES));
+    setEditRecentMessages(
+      typeof detail.sessionContext?.recentMessages === 'number'
+        ? String(detail.sessionContext.recentMessages)
+        : ''
+    );
     setEditInst(detail.instructions || '');
     setEditErr('');
   }, [
@@ -133,6 +187,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
     detail?.desktopTarget,
     detail?.browserMode,
     detail?.permissionMode,
+    detail?.sessionContext?.recentMessages,
     detail?.instructions,
   ]);
 
@@ -154,6 +209,11 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
 
   const origModel = detail ? (detail.modelInherited ? '' : detail.model || '').trim() : '';
   const origHarness = detail?.harness || settings?.defaultHarness || 'opencode';
+  const origPermissionMode = clampPermissionMode(detail?.permissionMode || 'auto', ALL_PERMISSION_MODES);
+  const origRecentMessages =
+    typeof detail?.sessionContext?.recentMessages === 'number'
+      ? String(detail.sessionContext.recentMessages)
+      : '';
 
   const isDirty = Boolean(
     detail &&
@@ -166,7 +226,8 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
         editModel.trim() !== origModel ||
         (canBindDesktop && editDesktopTarget !== (detail.desktopTarget || '')) ||
         (canIsolateBrowser && editBrowserMode !== (detail.browserMode || '')) ||
-        editPermissionMode !== ((detail.permissionMode as PermissionMode) || 'auto') ||
+        editPermissionMode !== origPermissionMode ||
+        editRecentMessages.trim() !== origRecentMessages ||
         editInst !== (detail.instructions || ''))
   );
 
@@ -177,6 +238,17 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
     if (!name) {
       setEditErr(t('nameRequired'));
       return;
+    }
+    const rawRecent = editRecentMessages.trim();
+    const recentChanged = rawRecent !== origRecentMessages;
+    let parsedRecent: number | null = null;
+    if (recentChanged && rawRecent !== '') {
+      const n = Number.parseInt(rawRecent, 10);
+      if (!Number.isFinite(n) || n < 0 || n > 100) {
+        setEditErr(t('sessionContextRecentRangeErr'));
+        return;
+      }
+      parsedRecent = n;
     }
     setEditSaving(true);
     setEditErr('');
@@ -193,7 +265,49 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
       };
       if (canBindDesktop) body.desktopTarget = editDesktopTarget;
       if (canIsolateBrowser) body.browserMode = editBrowserMode;
-      body.permissionMode = editPermissionMode;
+      const supportedModes = resolveHarnessPermissionModes(editHarness, settings?.harnesses);
+      body.permissionMode = clampPermissionMode(editPermissionMode, supportedModes);
+      if (recentChanged) {
+        const existing = detail.sessionContext;
+        const kept: Record<string, unknown> = {};
+        if (existing?.autoRotate !== undefined) kept.autoRotate = existing.autoRotate;
+        if (existing?.minRotateTokens !== undefined && existing.minRotateTokens > 0) {
+          kept.minRotateTokens = existing.minRotateTokens;
+        }
+        if (existing?.seedMaxChars !== undefined && existing.seedMaxChars > 0) {
+          kept.seedMaxChars = existing.seedMaxChars;
+        }
+        if (existing?.fallbackTtlSec !== undefined && existing.fallbackTtlSec > 0) {
+          kept.fallbackTtlSec = existing.fallbackTtlSec;
+        }
+        if (existing?.showContextStats !== undefined) {
+          kept.showContextStats = existing.showContextStats;
+        }
+        if (existing?.contextWindowTokens !== undefined && existing.contextWindowTokens > 0) {
+          kept.contextWindowTokens = existing.contextWindowTokens;
+        }
+        if (existing?.autoCompact !== undefined) {
+          kept.autoCompact = existing.autoCompact;
+        }
+        if (
+          existing?.autoCompactThresholdPct !== undefined &&
+          existing.autoCompactThresholdPct > 0
+        ) {
+          kept.autoCompactThresholdPct = existing.autoCompactThresholdPct;
+        }
+        if (existing?.autoCompactHarnesses !== undefined) {
+          kept.autoCompactHarnesses = existing.autoCompactHarnesses;
+        }
+        if (rawRecent === '') {
+          if (Object.keys(kept).length > 0) {
+            body.sessionContext = kept;
+          } else {
+            body.clearSessionContext = true;
+          }
+        } else if (parsedRecent !== null) {
+          body.sessionContext = { ...kept, recentMessages: parsedRecent };
+        }
+      }
       const st = await api<BotStatus>(`/api/bots/${encodeURIComponent(detail.id)}`, {
         method: 'PATCH',
         body,
@@ -286,10 +400,65 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
                 <span>{t('statCost')}</span>
               </div>
               <div className="stat">
-                <b id="pState">{detail.busy ? t('busy') : t('idle')}</b>
+                <b id="pState">
+                  {liveBot?.compacting || detail.compacting
+                    ? t('compacting')
+                    : liveBot?.busy || detail.busy
+                      ? t('busy')
+                      : t('idle')}
+                </b>
                 <span>{t('statState')}</span>
               </div>
             </div>
+            {fill && (
+              <div id="pContextRow" className="p-ctx-block">
+                <div className="p-ctx-top">
+                  <span className="p-ctx-lbl">{t('ctxUsageLabel')}</span>
+                  <div className="p-ctx-val">
+                    <span className={`p-ctx-tokens p-ctx-lvl-${fill.level}`}>
+                      {formatTokenCount(fill.usedTokens)} / {formatTokenCount(fill.windowTokens)} · {fill.pct}%
+                    </span>
+                    {thermal && (
+                      <span
+                        className={`ctx-pill ${thermal.isHot ? 'hot' : 'cold'}`}
+                        title={
+                          thermal.isHot
+                            ? t('ctxThermalHotTitle', {
+                                tokens: formatTokenCount(thermal.contextTokens),
+                                rem: formatDurationSec(thermal.remainingSec),
+                                ttl: formatDurationSec(thermal.ttlSec),
+                              })
+                            : t('ctxThermalColdTitle', {
+                                tokens: formatTokenCount(thermal.contextTokens),
+                                ttl: formatDurationSec(thermal.ttlSec),
+                              })
+                        }
+                      >
+                        <span className="ctx-pill-dot" aria-hidden="true" />
+                        <span>
+                          {thermal.isHot
+                            ? t('ctxCacheHotRemaining', { rem: formatDurationSec(thermal.remainingSec) })
+                            : t('ctxCacheColdLabel')}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div
+                  className="p-ctx-bar"
+                  role="progressbar"
+                  aria-valuenow={fill.pct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label={t('ctxUsageLabel')}
+                >
+                  <div
+                    className={`p-ctx-bar-fill lvl-${fill.level}`}
+                    style={{ width: `${Math.round(fill.fillRatio * 100)}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             <BotMemorySection
               open={open}
@@ -328,6 +497,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
               editDesktopTarget={editDesktopTarget}
               editBrowserMode={editBrowserMode}
               editPermissionMode={editPermissionMode}
+              editRecentMessages={editRecentMessages}
               editPrivate={editPrivate}
               editInst={editInst}
               canBindDesktop={canBindDesktop}
@@ -338,6 +508,7 @@ export const BotDetailPanel: React.FC<BotDetailPanelProps> = ({
               onChangeDesktopTarget={setEditDesktopTarget}
               onChangeBrowserMode={setEditBrowserMode}
               onChangePermissionMode={setEditPermissionMode}
+              onChangeRecentMessages={setEditRecentMessages}
               onChangePrivate={setEditPrivate}
               onChangeInst={setEditInst}
               onLoadModels={onLoadModels}

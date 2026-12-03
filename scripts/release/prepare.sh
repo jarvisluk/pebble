@@ -84,24 +84,34 @@ if [ -n "$EXPLICIT_BUILD" ]; then
   BUMP_ARGS+=(--build "$EXPLICIT_BUILD")
 fi
 
+DRY_OUT="$(python3 scripts/version.py bump "${BUMP_ARGS[@]}" --dry-run)"
+PREVIEW_VER="$(printf '%s\n' "$DRY_OUT" | sed -n 's/.*-> \([^ ]*\) (build .*/\1/p')"
+if [ -z "$PREVIEW_VER" ]; then
+  echo "ERROR: unable to determine target version from dry-run output: $DRY_OUT" >&2
+  exit 1
+fi
+PREVIEW_TAG="v$PREVIEW_VER"
+
 if [ "$DRY_RUN" = "1" ]; then
-  DRY_OUT="$(python3 scripts/version.py bump "${BUMP_ARGS[@]}" --dry-run)"
   printf '%s\n' "$DRY_OUT"
-  PREVIEW_VER="$(printf '%s\n' "$DRY_OUT" | sed -n 's/.*-> \([^ ]*\) (build .*/\1/p')"
+  if git rev-parse -q --verify "refs/tags/$PREVIEW_TAG" >/dev/null 2>&1; then
+    echo "WARNING: git tag $PREVIEW_TAG already exists" >&2
+  fi
   echo "--- Changelog preview ---"
-  python3 scripts/version.py changelog --version "${PREVIEW_VER:-$TARGET}"
+  python3 scripts/version.py changelog --version "$PREVIEW_VER"
   exit 0
+fi
+
+# Verify tag does not already exist BEFORE mutating version.json or synced files.
+if git rev-parse -q --verify "refs/tags/$PREVIEW_TAG" >/dev/null 2>&1; then
+  echo "ERROR: git tag $PREVIEW_TAG already exists" >&2
+  exit 1
 fi
 
 python3 scripts/version.py bump "${BUMP_ARGS[@]}"
 
 NEW_VERSION="$(python3 scripts/version.py show --field version)"
 NEW_TAG="$(python3 scripts/version.py show --field tag)"
-
-if git rev-parse -q --verify "refs/tags/$NEW_TAG" >/dev/null 2>&1; then
-  echo "ERROR: git tag $NEW_TAG already exists" >&2
-  exit 1
-fi
 
 python3 scripts/version.py changelog --version "$NEW_VERSION" --write CHANGELOG.md
 

@@ -18,6 +18,7 @@ type IsolatedOptions struct {
 	PermissionMode string
 	MCPRole        string
 	TimeoutSec     int
+	TextOnly       bool
 	ExtraEnv       map[string]string
 	OnToolUse      func(toolName string)
 }
@@ -41,14 +42,19 @@ type RoutinePatch struct {
 // RunIsolated runs a single ephemeral turn for botID without touching or blocking
 // the bot's active main session.
 func (h *Hub) RunIsolated(ctx context.Context, botID, prompt string, opts IsolatedOptions) (*harness.TurnResult, error) {
+	if h.IsDraining() && !h.isBotActiveForDrain(botID) {
+		return nil, ErrHubDraining
+	}
 	h.lanesMu.RLock()
 	lane, ok := h.lanes[botID]
 	var bot config.BotConfig
-	var apiToken string
+	var hubURL string
+	var cfgPath string
 	var mcpCmd []string
 	if ok {
 		bot = lane.bot
-		apiToken = h.cfg.HTTP.APIToken
+		hubURL = h.cfg.HTTP.BaseURL()
+		cfgPath = h.cfg.ConfigPath
 		mcpCmd = config.MCPCommand(h.cfg, bot.ID)
 	}
 	h.lanesMu.RUnlock()
@@ -95,52 +101,94 @@ func (h *Hub) RunIsolated(ctx context.Context, botID, prompt string, opts Isolat
 		h.flushPendingReload(bot.Harness)
 	}()
 
-	platPath := h.platformInstructionsPath()
+	role := strings.TrimSpace(opts.MCPRole)
+	isComputerUse := strings.EqualFold(role, "computer_use")
+	isTextOnly := opts.TextOnly || opts.Source == "memory_dream" || opts.Source == "memory_flush"
+
+	if isTextOnly {
+		// Run single-turn text summarization in an empty temp dir with no tools,
+		// no MCP server, and no PEBBLE.md / AGENTS.md / skills overhead.
+		tmpDir, mkErr := os.MkdirTemp("", "pebble-textonly-*")
+		if mkErr != nil {
+			return nil, fmt.Errorf("create text-only workspace: %w", mkErr)
+		}
+		defer os.RemoveAll(tmpDir)
+		bot.Workspace = tmpDir
+	}
+
+	var platPath string
+	if !isTextOnly && !isComputerUse {
+		platPath = h.platformInstructionsPath()
+	}
 	effectivePrompt := prompt
-	if opts.Source != "memory_dream" && opts.Source != "memory_flush" && !strings.HasPrefix(strings.TrimSpace(prompt), "/") {
+	if !isTextOnly && !strings.HasPrefix(strings.TrimSpace(prompt), "/") {
 		if snap := h.buildMemorySnapshot(ctx, bot, min(h.memorySnapshotMaxChars(), 4000)); snap != "" {
 			effectivePrompt = snap + "\n\n" + effectivePrompt
 		}
 	}
-	if bot.Harness == "dsh" && platPath != "" {
+	if !isTextOnly && bot.Harness == "dsh" && platPath != "" {
 		if raw, err := os.ReadFile(platPath); err == nil && len(raw) > 0 {
 			effectivePrompt = strings.TrimSpace(string(raw)) + "\n\n" + effectivePrompt
 		}
 	}
 
-	extraEnv := map[string]string{
-		"PEBBLE_URL":    h.cfg.HTTP.BaseURL(),
-		"PEBBLE_BOT_ID": bot.ID,
-		"PEBBLE_HOP":    "0",
-	}
-	if h.cfg.ConfigPath != "" {
-		extraEnv["PEBBLE_CONFIG"] = h.cfg.ConfigPath
-	}
-	if h.memoryDisableClaudeAutoMemory() {
-		if _, overridden := bot.Env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; !overridden {
-			extraEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-		}
-	}
+	var scopedTok string
 	var mcpEnv map[string]string
-	if apiToken != "" {
-		extraEnv["PEBBLE_API_TOKEN"] = apiToken
-		mcpEnv = map[string]string{"PEBBLE_API_TOKEN": apiToken}
-	}
-	if role := strings.TrimSpace(opts.MCPRole); role != "" {
-		extraEnv["PEBBLE_MCP_ROLE"] = role
-		if mcpEnv == nil {
-			mcpEnv = make(map[string]string, 1)
+	extraEnv := make(map[string]string, len(opts.ExtraEnv)+8)
+	if isTextOnly {
+		mcpCmd = nil
+		for k, v := range opts.ExtraEnv {
+			if k != "" && v != "" {
+				extraEnv[k] = v
+			}
 		}
-		mcpEnv["PEBBLE_MCP_ROLE"] = role
-	}
-	for k, v := range h.botBrowserEnv(bot) {
-		if k != "" && v != "" {
-			extraEnv[k] = v
+		if h.memoryDisableClaudeAutoMemory() {
+			if _, overridden := bot.Env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; !overridden {
+				extraEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+			}
 		}
-	}
-	for k, v := range opts.ExtraEnv {
-		if k != "" && v != "" {
-			extraEnv[k] = v
+	} else {
+		scopedTok = h.IssueScopedToken(ScopedTokenClaims{
+			BotID:      bot.ID,
+			DeviceID:   strings.TrimSpace(opts.ExtraEnv["PEBBLE_DEVICE_ID"]),
+			Role:       role,
+			CanApprove: false,
+		})
+		defer h.RevokeScopedToken(scopedTok)
+
+		for k, v := range h.botBrowserEnv(bot) {
+			if k != "" && v != "" {
+				extraEnv[k] = v
+			}
+		}
+		for k, v := range opts.ExtraEnv {
+			if k != "" && v != "" {
+				extraEnv[k] = v
+			}
+		}
+		extraEnv["PEBBLE_URL"] = hubURL
+		extraEnv["PEBBLE_BOT_ID"] = bot.ID
+		extraEnv["PEBBLE_HOP"] = "0"
+		if cfgPath != "" && !isComputerUse {
+			extraEnv["PEBBLE_CONFIG"] = cfgPath
+		} else {
+			delete(extraEnv, "PEBBLE_CONFIG")
+		}
+		if h.memoryDisableClaudeAutoMemory() {
+			if _, overridden := bot.Env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; !overridden {
+				extraEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+			}
+		}
+		if scopedTok != "" {
+			extraEnv["PEBBLE_API_TOKEN"] = scopedTok
+			mcpEnv = map[string]string{"PEBBLE_API_TOKEN": scopedTok}
+		}
+		if role != "" {
+			extraEnv["PEBBLE_MCP_ROLE"] = role
+			if mcpEnv == nil {
+				mcpEnv = make(map[string]string, 1)
+			}
+			mcpEnv["PEBBLE_MCP_ROLE"] = role
 		}
 	}
 
@@ -160,6 +208,9 @@ func (h *Hub) RunIsolated(ctx context.Context, botID, prompt string, opts Isolat
 		Prompt:                   effectivePrompt,
 		SessionID:                "",
 		Ephemeral:                true,
+		NoPool:                   true,
+		TextOnly:                 isTextOnly,
+		SkipWorkspaceWrites:      isTextOnly || isComputerUse,
 		PermissionMode:           permMode,
 		PlatformInstructionsPath: platPath,
 		MCPCommand:               mcpCmd,
@@ -419,10 +470,19 @@ func (h *Hub) saveRoutine(botID string, raw config.ScheduleConfig, targetID stri
 	saved := normalized[idx]
 	h.lanesMu.Unlock()
 
+	h.InvalidateBotStatusCache(botID)
+
+	redacted := saved
+	webhookSecretSet := strings.TrimSpace(saved.WebhookSecret) != ""
+	redacted.WebhookSecret = ""
 	h.broadcast(Event{
-		Type:    "routine_updated",
-		BotID:   botID,
-		Payload: map[string]any{"botId": botID, "routine": saved},
+		Type:  "routine_updated",
+		BotID: botID,
+		Payload: map[string]any{
+			"botId":            botID,
+			"routine":          redacted,
+			"webhookSecretSet": webhookSecretSet,
+		},
 	})
 	h.notifySchedulesChanged()
 	return saved, nil
@@ -483,6 +543,8 @@ func (h *Hub) DeleteRoutine(botID, routineID string) error {
 	h.setBotSchedulesLocked(lane, config.NormalizeSchedules(next))
 	h.lanesMu.Unlock()
 
+	h.InvalidateBotStatusCache(botID)
+
 	h.broadcast(Event{
 		Type:    "routine_updated",
 		BotID:   botID,
@@ -538,7 +600,11 @@ func (h *Hub) RecordRoutineRun(run state.RoutineRun) (state.RoutineRun, error) {
 	if h.store == nil {
 		return run, nil
 	}
-	return h.store.RecordRoutineRun(run)
+	saved, err := h.store.RecordRoutineRun(run)
+	if err == nil && saved.BotID != "" {
+		h.InvalidateBotStatusCache(saved.BotID)
+	}
+	return saved, err
 }
 
 func (h *Hub) ListRoutineRuns(botID, routineID string, limit int) ([]state.RoutineRun, error) {
@@ -602,6 +668,7 @@ func (h *Hub) unregisterIsolatedCancel(botID string, id uint64) {
 		}
 	}
 	h.isolatedCancelsMu.Unlock()
+	h.notifyDrainState()
 }
 
 func (h *Hub) cancelIsolatedByBot(botID string) int {

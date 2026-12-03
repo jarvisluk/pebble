@@ -18,7 +18,7 @@ import (
 	"bot-hub/internal/state"
 )
 
-const MaxSyncFileSize = 25 * 1024 * 1024 // 25 MiB
+const MaxSyncFileSize = 50 * 1024 * 1024 // 50 MiB
 
 // FileEntry describes a single syncable file or deletion tombstone inside workspaces/ or media/.
 type FileEntry struct {
@@ -62,33 +62,46 @@ func ShouldSyncPath(relPath string) bool {
 		if seg == "" || seg == "." || seg == ".." {
 			return false
 		}
-		if seg == ".git" || seg == "node_modules" {
+		lowerSeg := strings.ToLower(seg)
+		if lowerSeg == ".git" || lowerSeg == "node_modules" || lowerSeg == ".pebble" || lowerSeg == ".ds_store" {
 			return false
 		}
-		if seg == ".env" || strings.HasPrefix(seg, ".env.") {
+		if lowerSeg == ".env" || strings.HasPrefix(lowerSeg, ".env.") {
 			return false
 		}
 		// Skip bot-local _shared symlink (workspaces/<bot>/_shared/...),
 		// while allowing real files inside workspaces/_shared/...
-		if i == 2 && seg == "_shared" && parts[1] != "_shared" {
+		if i == 2 && lowerSeg == "_shared" && !strings.EqualFold(parts[1], "_shared") {
 			return false
 		}
 	}
 
+	lowerClean := strings.ToLower(clean)
 	base := parts[len(parts)-1]
-	switch base {
-	case "opencode.json", config.PlatformInstructionsFilename, config.LegacyPlatformInstructionsFilename, "CLAUDE.md":
+	lowerBase := strings.ToLower(base)
+	switch lowerBase {
+	case "opencode.json",
+		strings.ToLower(config.PlatformInstructionsFilename),
+		strings.ToLower(config.LegacyPlatformInstructionsFilename),
+		"claude.md":
 		return false
 	}
-	if strings.HasSuffix(clean, "/.agents/skills/"+config.PebbleSetupSkillName+"/SKILL.md") ||
-		strings.HasSuffix(clean, "/.claude/skills/"+config.PebbleSetupSkillName+"/SKILL.md") {
+	if strings.HasSuffix(lowerClean, "/.agents/mcp_config.json") ||
+		strings.Contains(lowerClean, "/.agents/mcp_config.json/") ||
+		strings.HasSuffix(lowerClean, "/.pi/mcp.json") ||
+		strings.Contains(lowerClean, "/.pi/mcp.json/") {
 		return false
 	}
-	if strings.Contains(base, ".conflict-") {
+	setupSkillLower := strings.ToLower(config.PebbleSetupSkillName)
+	if strings.HasSuffix(lowerClean, "/.agents/skills/"+setupSkillLower+"/skill.md") ||
+		strings.HasSuffix(lowerClean, "/.claude/skills/"+setupSkillLower+"/skill.md") {
+		return false
+	}
+	if strings.Contains(lowerBase, ".conflict-") {
 		return false
 	}
 	for _, ext := range []string{".db", ".db-wal", ".db-shm"} {
-		if strings.HasSuffix(strings.ToLower(base), ext) {
+		if strings.HasSuffix(lowerBase, ext) {
 			return false
 		}
 	}
@@ -122,7 +135,8 @@ func BuildManifest(projectRoot, hostID string, includeMedia bool) (*Manifest, er
 			}
 			rel := filepath.ToSlash(relOS)
 			if d.IsDir() {
-				if rel != r && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == ".DS_Store") {
+				lowerName := strings.ToLower(d.Name())
+				if rel != r && (lowerName == ".git" || lowerName == "node_modules" || lowerName == ".ds_store" || lowerName == ".pebble") {
 					return filepath.SkipDir
 				}
 				return nil
@@ -220,6 +234,13 @@ func BuildManifestWithStore(projectRoot, hostID string, store *state.Store, incl
 		if !includeMedia && strings.HasPrefix(rec.Path, "media/") {
 			continue
 		}
+		// Never emit a delete tombstone unless the file is confirmed absent on disk.
+		// Files skipped by BuildManifest because they exceed MaxSyncFileSize, are symlinks,
+		// or hit permission/transient read errors still exist on disk and must not wipe peers.
+		absPath := filepath.Join(projectRoot, filepath.FromSlash(rec.Path))
+		if _, statErr := os.Lstat(absPath); !errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
 		vc := ParseVectorClock(rec.VCJSON)
 		if !rec.Deleted {
 			vc.Increment(hostID)
@@ -273,7 +294,7 @@ func ApplyRemoteFileEntry(
 			}
 			return false, "", nil
 		}
-		data, fErr := fetchData()
+		data, _, fErr := fetchAndVerifyRemoteData(remote, fetchData)
 		if fErr != nil {
 			return false, "", fErr
 		}
@@ -290,6 +311,66 @@ func ApplyRemoteFileEntry(
 	if len(remoteVC) == 0 {
 		// Backward-compatible fallback if peer didn't send a vector clock.
 		remoteVC.Increment(remote.UpdatedBy)
+	}
+
+	// Reconcile live on-disk state before VC comparison so unsaved local edits
+	// or newly created local files are treated as concurrent conflicts rather than
+	// silently overwritten or deleted under VCBefore.
+	fi, statErr := os.Lstat(abs)
+	if statErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return false, "", fmt.Errorf("local path %q is not a regular file", remote.Path)
+		}
+		if fi.Size() > MaxSyncFileSize {
+			return false, "", fmt.Errorf("local file %q exceeds max sync size (%d bytes)", remote.Path, MaxSyncFileSize)
+		}
+		diskSHA, hErr := fileSHA256(abs)
+		if hErr != nil {
+			return false, "", hErr
+		}
+		if !exists || rec.Deleted || rec.SHA256 != diskSHA {
+			if localVC == nil {
+				localVC = make(VectorClock)
+			}
+			localVC.Increment(localHostID)
+			if localHostID != "" {
+				if rv := remoteVC[localHostID]; localVC[localHostID] <= rv {
+					localVC[localHostID] = rv + 1
+				}
+			}
+			rec = state.SyncFileRecord{
+				Path:      remote.Path,
+				SHA256:    diskSHA,
+				Size:      fi.Size(),
+				MTimeUnix: fi.ModTime().Unix(),
+				Deleted:   false,
+				VCJSON:    localVC.MarshalJSONString(),
+				UpdatedBy: localHostID,
+				UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			}
+			exists = true
+			_ = store.UpsertSyncFile(rec)
+		}
+	} else if errors.Is(statErr, os.ErrNotExist) {
+		if exists && !rec.Deleted {
+			if localVC == nil {
+				localVC = make(VectorClock)
+			}
+			localVC.Increment(localHostID)
+			rec = state.SyncFileRecord{
+				Path:      remote.Path,
+				SHA256:    "",
+				Size:      0,
+				MTimeUnix: time.Now().Unix(),
+				Deleted:   true,
+				VCJSON:    localVC.MarshalJSONString(),
+				UpdatedBy: localHostID,
+				UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			}
+			_ = store.UpsertSyncFile(rec)
+		}
+	} else {
+		return false, "", statErr
 	}
 
 	var ord VCOrder
@@ -318,7 +399,7 @@ func ApplyRemoteFileEntry(
 			})
 			return true, "", nil
 		}
-		data, fErr := fetchData()
+		data, actualSHA, fErr := fetchAndVerifyRemoteData(remote, fetchData)
 		if fErr != nil {
 			return false, "", fErr
 		}
@@ -330,7 +411,7 @@ func ApplyRemoteFileEntry(
 		}
 		_ = store.UpsertSyncFile(state.SyncFileRecord{
 			Path:      remote.Path,
-			SHA256:    remote.SHA256,
+			SHA256:    actualSHA,
 			Size:      int64(len(data)),
 			MTimeUnix: remote.ModTimeUnix,
 			Deleted:   false,
@@ -343,14 +424,14 @@ func ApplyRemoteFileEntry(
 	default: // VCConcurrent
 		mergedVC := localVC.Merge(remoteVC)
 		// Same state on both sides (both deleted or identical content): converge clocks without conflict.
-		if (rec.Deleted && remote.Deleted) || (!rec.Deleted && !remote.Deleted && rec.SHA256 != "" && rec.SHA256 == remote.SHA256) {
+		if (rec.Deleted && remote.Deleted) || (!rec.Deleted && !remote.Deleted && rec.SHA256 != "" && remote.SHA256 != "" && strings.EqualFold(rec.SHA256, remote.SHA256)) {
 			rec.VCJSON = mergedVC.MarshalJSONString()
 			_ = store.UpsertSyncFile(rec)
 			return false, "", nil
 		}
 		// Delete vs Edit: edit always wins so newly written work is never lost.
 		if rec.Deleted && !remote.Deleted {
-			data, fErr := fetchData()
+			data, actualSHA, fErr := fetchAndVerifyRemoteData(remote, fetchData)
 			if fErr != nil {
 				return false, "", fErr
 			}
@@ -363,7 +444,7 @@ func ApplyRemoteFileEntry(
 			mergedVC.Increment(localHostID)
 			_ = store.UpsertSyncFile(state.SyncFileRecord{
 				Path:      remote.Path,
-				SHA256:    remote.SHA256,
+				SHA256:    actualSHA,
 				Size:      int64(len(data)),
 				MTimeUnix: remote.ModTimeUnix,
 				Deleted:   false,
@@ -381,9 +462,14 @@ func ApplyRemoteFileEntry(
 		}
 
 		// Both sides edited different content -> deterministic winner + .conflict-<loser> copy.
-		data, fErr := fetchData()
+		data, actualSHA, fErr := fetchAndVerifyRemoteData(remote, fetchData)
 		if fErr != nil {
 			return false, "", fErr
+		}
+		if rec.SHA256 != "" && strings.EqualFold(rec.SHA256, actualSHA) {
+			rec.VCJSON = mergedVC.MarshalJSONString()
+			_ = store.UpsertSyncFile(rec)
+			return false, "", nil
 		}
 		if remoteWinsConflict(rec, localVC, remote, remoteVC) {
 			if localData, rErr := os.ReadFile(abs); rErr == nil {
@@ -401,7 +487,7 @@ func ApplyRemoteFileEntry(
 			}
 			_ = store.UpsertSyncFile(state.SyncFileRecord{
 				Path:      remote.Path,
-				SHA256:    remote.SHA256,
+				SHA256:    actualSHA,
 				Size:      int64(len(data)),
 				MTimeUnix: remote.ModTimeUnix,
 				Deleted:   false,
@@ -409,6 +495,16 @@ func ApplyRemoteFileEntry(
 				UpdatedBy: remote.UpdatedBy,
 				UpdatedAt: remote.UpdatedAt,
 			})
+			if conflictPath != "" {
+				_, _ = store.RecordSyncConflict(state.SyncConflict{
+					Path:         remote.Path,
+					LocalHost:    localHostID,
+					RemoteHost:   remote.UpdatedBy,
+					WinnerSHA:    actualSHA,
+					ConflictSHA:  rec.SHA256,
+					ConflictPath: conflictPath,
+				})
+			}
 			return true, conflictPath, nil
 		}
 
@@ -422,8 +518,37 @@ func ApplyRemoteFileEntry(
 		}
 		rec.VCJSON = mergedVC.MarshalJSONString()
 		_ = store.UpsertSyncFile(rec)
+		if conflictPath != "" {
+			_, _ = store.RecordSyncConflict(state.SyncConflict{
+				Path:         remote.Path,
+				LocalHost:    localHostID,
+				RemoteHost:   remote.UpdatedBy,
+				WinnerSHA:    rec.SHA256,
+				ConflictSHA:  actualSHA,
+				ConflictPath: conflictPath,
+			})
+		}
 		return false, conflictPath, nil
 	}
+}
+
+func fetchAndVerifyRemoteData(remote FileEntry, fetchData func() ([]byte, error)) ([]byte, string, error) {
+	if fetchData == nil {
+		return nil, "", errors.New("fetchData callback is required")
+	}
+	data, err := fetchData()
+	if err != nil {
+		return nil, "", err
+	}
+	if len(data) > MaxSyncFileSize {
+		return nil, "", fmt.Errorf("file %q exceeds max sync size (%d bytes)", remote.Path, MaxSyncFileSize)
+	}
+	sum := sha256.Sum256(data)
+	actualSHA := hex.EncodeToString(sum[:])
+	if want := strings.TrimSpace(remote.SHA256); want != "" && !strings.EqualFold(actualSHA, want) {
+		return nil, "", fmt.Errorf("sha256 mismatch for %q: got %s want %s", remote.Path, actualSHA, want)
+	}
+	return data, actualSHA, nil
 }
 
 func remoteWinsConflict(localRec state.SyncFileRecord, localVC VectorClock, remote FileEntry, remoteVC VectorClock) bool {
@@ -580,20 +705,77 @@ func fileSHA256(absPath string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+var errForbiddenPath = errors.New("forbidden path")
+
+// rejectSymlinkComponents resolves cleanRel beneath root and fails closed if
+// any existing path component beneath root is a symlink or escapes root.
+func rejectSymlinkComponents(root, cleanRel string) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	absTarget := absRoot
+	if cleanRel != "" {
+		absTarget = filepath.Join(absRoot, filepath.FromSlash(cleanRel))
+	}
+	if absTarget != absRoot && !strings.HasPrefix(absTarget, absRoot+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: path escapes root: %q", errForbiddenPath, cleanRel)
+	}
+	if cleanRel == "" {
+		return absRoot, nil
+	}
+
+	resolvedRoot := absRoot
+	rootExists := false
+	if _, lerr := os.Lstat(absRoot); lerr == nil {
+		rootExists = true
+		rr, rerr := filepath.EvalSymlinks(absRoot)
+		if rerr != nil {
+			return "", fmt.Errorf("%w: %v", errForbiddenPath, rerr)
+		}
+		resolvedRoot = rr
+	} else if !os.IsNotExist(lerr) {
+		return "", lerr
+	}
+
+	cur := absRoot
+	deepestExisting := absRoot
+	for _, seg := range strings.Split(cleanRel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("%w: invalid relative path %q", errForbiddenPath, cleanRel)
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: symlink path rejected: %q", errForbiddenPath, cleanRel)
+		}
+		deepestExisting = cur
+	}
+
+	if rootExists || deepestExisting != absRoot {
+		resolvedExisting, rerr := filepath.EvalSymlinks(deepestExisting)
+		if rerr != nil {
+			return "", fmt.Errorf("%w: %v", errForbiddenPath, rerr)
+		}
+		if resolvedExisting != resolvedRoot && !strings.HasPrefix(resolvedExisting, resolvedRoot+string(filepath.Separator)) {
+			return "", fmt.Errorf("%w: path escapes root: %q", errForbiddenPath, cleanRel)
+		}
+	}
+	return absTarget, nil
+}
+
 func safeJoin(root, relPath string) (string, error) {
 	clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"))
 	if clean == "" || clean == "." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "..") {
 		return "", fmt.Errorf("invalid relative path %q", relPath)
 	}
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
-	}
-	absTarget := filepath.Join(absRoot, filepath.FromSlash(clean))
-	if absTarget != absRoot && !strings.HasPrefix(absTarget, absRoot+string(filepath.Separator)) {
-		return "", fmt.Errorf("path escapes root: %q", relPath)
-	}
-	return absTarget, nil
+	return rejectSymlinkComponents(root, clean)
 }
 
 func atomicWriteFile(absPath string, data []byte, perm os.FileMode, modTime time.Time) error {

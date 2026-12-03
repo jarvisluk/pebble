@@ -8,7 +8,8 @@ import AppKit
 @MainActor
 @Observable
 final class HubStore {
-    // 偏好
+    // Preferences
+    var ephemeralPrefs: Bool = false
     var themePref: String {
         didSet {
             let normalized = normalizeThemePref(themePref)
@@ -16,25 +17,44 @@ final class HubStore {
                 themePref = normalized
                 return
             }
-            UserDefaults.standard.set(themePref, forKey: "bothub.theme")
+            if !ephemeralPrefs {
+                UserDefaults.standard.set(themePref, forKey: "bothub.theme")
+            }
             PlatformAppearance.shared.apply(themePref: themePref)
         }
     }
     var langPref: String {
         didSet {
-            UserDefaults.standard.set(langPref, forKey: "bothub.lang")
+            if !ephemeralPrefs {
+                UserDefaults.standard.set(langPref, forKey: "bothub.lang")
+            }
             L.lang = lang
             #if os(iOS)
-            PebbleSharedStore.setPreferredLang(lang)
+            if !ephemeralPrefs {
+                PebbleSharedStore.setPreferredLang(lang)
+            }
             #endif
         }
     }
-    var tsBound: Bool { didSet { UserDefaults.standard.set(tsBound, forKey: "bothub.tsBound") } }
-    var tsControlUrl: String { didSet { UserDefaults.standard.set(tsControlUrl, forKey: "bothub.tsControlUrl") } }
+    var tsBound: Bool {
+        didSet {
+            if !ephemeralPrefs {
+                UserDefaults.standard.set(tsBound, forKey: "bothub.tsBound")
+            }
+        }
+    }
+    var tsControlUrl: String {
+        didSet {
+            if !ephemeralPrefs {
+                UserDefaults.standard.set(tsControlUrl, forKey: "bothub.tsControlUrl")
+            }
+        }
+    }
 
     // 连接
     var servers: [ServerProfile] = []
     var activeServerId: String?
+    var ephemeralServer: ServerProfile? = nil
     var connState: ConnState = .idle
     var connError = ""
     var baseURL = ""
@@ -50,7 +70,12 @@ final class HubStore {
     var unread: [String: Int] = [:]
     var tools: [String: String] = [:]
     var settings: SettingsData?
+    var localEmbedStatus: LocalEmbedStatus? = nil
+    var cacheWindowProfiles: [CacheWindowProfile] = []
+    var activeCacheProbes: [CacheProbeJob] = []
+    var contextStats: ContextStatsSummary?
     var models: [String: [String]] = [:]
+    var modelNames: [String: [String: String]] = [:]
     var modelsGeneration = 0
     var nodes: [NodeInfo] = []
     var tailcat: TailcatStatus?
@@ -61,6 +86,7 @@ final class HubStore {
     var questions: [PendingQuestion] = []
     var approvals: [PendingApproval] = []
     var desktopTargets: [DesktopTarget] = []
+    var clusterActiveHostId: String = ""
     var activeDesktopTarget = ActiveDesktopTarget(target: "local", name: nil, temporary: false, expiresAt: nil)
     var usingStandby = false
     var managedMode = false
@@ -75,6 +101,9 @@ final class HubStore {
     var taskEvents: [String: [BotTaskEvent]] = [:]
     var taskTools: [String: String] = [:]
     var taskStreamText: [String: String] = [:]
+    var ripples: [String: [Ripple]] = [:]
+    var ripplePosts: [String: [RipplePost]] = [:]
+    var rippleEventSeq: [String: Int] = [:]
     var pendingStageOpen: StageOpenEvent?
     var pendingChatInsert: PendingChatInsert?
 
@@ -82,13 +111,26 @@ final class HubStore {
     @ObservationIgnored var connSeq = 0
     @ObservationIgnored var managedIsRemote = false
     @ObservationIgnored let stream = EventStream()
+    @ObservationIgnored let desktopStream = DesktopStreamHub()
     @ObservationIgnored var modelLoadTasks: [String: (UUID, Task<[String], Error>)] = [:]
+    @ObservationIgnored var messageLoadSeq: [String: Int] = [:]
+    @ObservationIgnored var taskLoadSeq: [String: Int] = [:]
+    @ObservationIgnored var rippleLoadSeq: [String: Int] = [:]
     @ObservationIgnored let mediaCache = NSCache<NSString, NSData>()
+
+    private static let explicitOptInCaps: Set<String> = [
+        "desktop.v2",
+        "desktop.v2_hevc",
+        "desktop.v2_remote_video",
+    ]
 
     func supports(_ cap: String) -> Bool {
         if unsupportedCaps.contains(cap) { return false }
         if let info = serverInfo {
             return info.capabilities?.contains(cap) ?? false
+        }
+        if Self.explicitOptInCaps.contains(cap) {
+            return false
         }
         return true
     }
@@ -135,24 +177,54 @@ final class HubStore {
     func dismissUpdateBanner() {
         guard let ver = updateStatus?.latest?.version, !ver.isEmpty else { return }
         dismissedUpdateVersion = ver
-        UserDefaults.standard.set(ver, forKey: "pebble.dismissedUpdate")
+        if !ephemeralPrefs {
+            UserDefaults.standard.set(ver, forKey: "pebble.dismissedUpdate")
+        }
     }
 
-    static func isLocalDesktopTarget(_ target: String) -> Bool {
-        target.isEmpty || target == "local" || target.hasPrefix("virtual:") || target.hasPrefix("local:virtual:")
+    static func isLocalDesktopTarget(
+        _ target: String,
+        selfHostId: String = "",
+        clusterActiveHostId: String = ""
+    ) -> Bool {
+        DesktopTargetResolver.isLocal(
+            target: target,
+            selfHostId: selfHostId,
+            clusterActiveHostId: clusterActiveHostId
+        )
     }
 
-    init(autoConnect: Bool = true) {
+    func isLocalDesktopTarget(_ target: String) -> Bool {
+        let descriptors = desktopTargets.map {
+            DesktopTargetDescriptor(id: $0.id, canonicalId: $0.canonicalId, local: $0.local)
+        }
+        return DesktopTargetResolver.isLocal(
+            target: target,
+            targets: descriptors,
+            selfHostId: serverInfo?.hostId ?? "",
+            clusterActiveHostId: clusterActiveHostId
+        )
+    }
+
+    init(
+        autoConnect: Bool = true,
+        ephemeralPrefs: Bool = false,
+        initialThemePref: String? = nil,
+        initialLangPref: String? = nil
+    ) {
+        self.ephemeralPrefs = ephemeralPrefs
         let d = UserDefaults.standard
-        themePref = normalizeThemePref(d.string(forKey: "bothub.theme"))
-        langPref = d.string(forKey: "bothub.lang") ?? "system"
+        themePref = normalizeThemePref(initialThemePref ?? d.string(forKey: "bothub.theme"))
+        langPref = initialLangPref ?? d.string(forKey: "bothub.lang") ?? "system"
         tsBound = d.bool(forKey: "bothub.tsBound")
         tsControlUrl = d.string(forKey: "bothub.tsControlUrl") ?? ""
         dismissedUpdateVersion = d.string(forKey: "pebble.dismissedUpdate") ?? ""
         PlatformAppearance.shared.apply(themePref: themePref)
         L.lang = lang
         #if os(iOS)
-        PebbleSharedStore.setPreferredLang(lang)
+        if !ephemeralPrefs {
+            PebbleSharedStore.setPreferredLang(lang)
+        }
         #endif
         if autoConnect {
             if let data = SecureStore.read("servers"), let list = try? JSONDecoder().decode([ServerProfile].self, from: data) {
@@ -167,7 +239,10 @@ final class HubStore {
                     await refreshMobileTailscale(includePeers: true)
                 }
             }
-            if let target { Task { await connectProfile(target) } }
+            if let target {
+                connState = .connecting
+                Task { await connectProfile(target) }
+            }
         }
     }
 
@@ -179,9 +254,36 @@ final class HubStore {
         return L.t(key, vars)
     }
 
-    var activeServer: ServerProfile? { servers.first { $0.id == activeServerId } }
+    var activeServer: ServerProfile? { ephemeralServer ?? servers.first { $0.id == activeServerId } }
     var api: APIClient { APIClient(base: baseURL, token: authToken) }
     var isConnected: Bool { connState == .connected }
+    var showContextStatsInChat: Bool { settings?.sessionContext?.showContextStats == true }
+
+    func showContextStatsInChat(for botId: String?, override: SessionContextConfig? = nil) -> Bool {
+        if let v = override?.showContextStats { return v }
+        if let botId, let v = bots.first(where: { $0.id == botId })?.sessionContext?.showContextStats {
+            return v
+        }
+        return showContextStatsInChat
+    }
+
+    func effectiveFallbackTtlSec(for botId: String?, override: SessionContextConfig? = nil) -> Int {
+        if let v = override?.fallbackTtlSec, v > 0 { return v }
+        if let botId, let v = bots.first(where: { $0.id == botId })?.sessionContext?.fallbackTtlSec, v > 0 {
+            return v
+        }
+        if let v = settings?.sessionContext?.fallbackTtlSec, v > 0 { return v }
+        return 300
+    }
+
+    func effectiveContextWindowTokens(for botId: String?, override: SessionContextConfig? = nil) -> Int {
+        if let v = override?.contextWindowTokens, v > 0 { return v }
+        if let botId, let v = bots.first(where: { $0.id == botId })?.sessionContext?.contextWindowTokens, v > 0 {
+            return v
+        }
+        if let v = settings?.sessionContext?.contextWindowTokens, v > 0 { return v }
+        return defaultContextWindowTokens
+    }
 
     func normalizeEndpointURL(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -194,7 +296,7 @@ final class HubStore {
             return try await op(usedClient)
         } catch let err as HubError where err.unauthorized {
             #if os(macOS)
-            if managedMode {
+            if !ephemeralPrefs && managedMode && DesktopHostManager.shared.ready {
                 await DesktopHostManager.shared.refreshStatus()
                 let snap = DesktopHostManager.shared.snapshot
                 let snapURL = normalizeEndpointURL(snap.activeUrl)
@@ -224,15 +326,16 @@ final class HubStore {
         }
     }
 
-    func callAPI<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, as: T.Type = T.self) async throws -> T {
-        try await performAPI { try await $0.call(path, method: method, body: body, as: T.self) }
+    func callAPI<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, as: T.Type = T.self) async throws -> T {
+        try await performAPI { try await $0.call(path, method: method, body: body, timeout: timeout, as: T.self) }
     }
 
-    func rawAPI(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Data {
-        try await performAPI { try await $0.raw(path, method: method, body: body) }
+    func rawAPI(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, requireSameOrigin: Bool = false) async throws -> Data {
+        try await performAPI { try await $0.raw(path, method: method, body: body, timeout: timeout, requireSameOrigin: requireSameOrigin) }
     }
 
     func persistServers() {
+        guard !ephemeralPrefs else { return }
         SecureStore.write("servers", try? JSONEncoder().encode(servers))
         UserDefaults.standard.set(activeServerId, forKey: "bothub.active")
     }

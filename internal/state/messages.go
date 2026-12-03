@@ -23,7 +23,7 @@ type MessageMedia struct {
 
 type StageRef struct {
 	ID          string         `json:"id,omitempty"`
-	Kind        string         `json:"kind"` // file | files | desktop | task | browser | artifact | mcp-app
+	Kind        string         `json:"kind"` // file | files | desktop | task | ripple | browser | artifact | mcp-app
 	Title       string         `json:"title,omitempty"`
 	Subtitle    string         `json:"subtitle,omitempty"`
 	Path        string         `json:"path,omitempty"`
@@ -31,28 +31,36 @@ type StageRef struct {
 	ResourceURI string         `json:"resourceUri,omitempty"`
 	Target      string         `json:"target,omitempty"`
 	TaskID      string         `json:"taskId,omitempty"`
+	RippleID    string         `json:"rippleId,omitempty"`
 	Closable    *bool          `json:"closable,omitempty"`
 	Payload     map[string]any `json:"payload,omitempty"`
 	CreatedAt   string         `json:"createdAt,omitempty"`
 }
 
 type ChatMessage struct {
-	ID           string         `json:"id"`
-	BotID        string         `json:"botId"`
-	Role         string         `json:"role"` // "user" | "assistant" | "bot_in" | "bot_out" | "stage" | "system" | "internal"
-	From         string         `json:"from,omitempty"`
-	To           string         `json:"to,omitempty"`
-	Text         string         `json:"text"`
-	Media        []MessageMedia `json:"media,omitempty"`
-	Stage        *StageRef      `json:"stage,omitempty"`
-	SessionID    string         `json:"sessionId,omitempty"`
-	Turn         int            `json:"turn,omitempty"`
-	Tools        []string       `json:"tools,omitempty"`
-	DurationMs   int64          `json:"durationMs,omitempty"`
-	CostUSD      float64        `json:"costUsd,omitempty"`
-	InputTokens  int            `json:"inputTokens,omitempty"`
-	OutputTokens int            `json:"outputTokens,omitempty"`
-	CreatedAt    string         `json:"createdAt"`
+	ID               string                 `json:"id"`
+	BotID            string                 `json:"botId"`
+	Role             string                 `json:"role"` // "user" | "assistant" | "agent_reply" | "bot_in" | "bot_out" | "stage" | "system" | "internal" | "context_rotation"
+	From             string                 `json:"from,omitempty"`
+	To               string                 `json:"to,omitempty"`
+	Text             string                 `json:"text"`
+	Media            []MessageMedia         `json:"media,omitempty"`
+	Stage            *StageRef              `json:"stage,omitempty"`
+	SessionID        string                 `json:"sessionId,omitempty"`
+	Turn             int                    `json:"turn,omitempty"`
+	Tools            []string               `json:"tools,omitempty"`
+	DurationMs       int64                  `json:"durationMs,omitempty"`
+	CostUSD          float64                `json:"costUsd,omitempty"`
+	InputTokens      int                    `json:"inputTokens,omitempty"`
+	OutputTokens     int                    `json:"outputTokens,omitempty"`
+	CacheReadTokens  int                    `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int                    `json:"cacheWriteTokens,omitempty"`
+	ContextTokens    int                    `json:"contextTokens,omitempty"`
+	CacheHitRate     *float64               `json:"cacheHitRate,omitempty"`
+	Rotation         *ContextRotationRecord `json:"rotation,omitempty"`
+	ClientMsgID      string                 `json:"clientMsgId,omitempty"`
+	OriginHost       string                 `json:"originHost,omitempty"`
+	CreatedAt        string                 `json:"createdAt"`
 }
 
 // MessageStore provides a standalone JSONL fallback when Hub is constructed
@@ -77,10 +85,10 @@ func (s *MessageStore) fileFor(botID string) string {
 func (s *MessageStore) Append(msg ChatMessage) (ChatMessage, error) {
 	if msg.ID == "" {
 		n := s.seq.Add(1)
-		msg.ID = fmt.Sprintf("msg_%d_%d", time.Now().UnixMilli(), n)
+		msg.ID = fmt.Sprintf("msg_%d_%d_%s", time.Now().UTC().UnixMilli(), n, randomIDSuffix(4))
 	}
 	if msg.CreatedAt == "" {
-		msg.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		msg.CreatedAt = formatFixedUTC(time.Now())
 	}
 
 	line, err := json.Marshal(msg)

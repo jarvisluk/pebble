@@ -2,12 +2,50 @@ import SwiftUI
 
 #if os(macOS)
 let composerControlHeight: CGFloat = 36
+let composerInlineActionSize: CGFloat = 32
 #else
 let composerControlHeight: CGFloat = 44
+let composerInlineActionSize: CGFloat = 36
 #endif
 let composerFieldCornerRadius: CGFloat = composerControlHeight / 2
 
 extension View {
+    @ViewBuilder
+    func composerCardSurface(onCard: Bool = false) -> some View {
+        #if os(iOS)
+        self.modifier(IOSComposerCardSurfaceModifier(onCard: onCard))
+        #else
+        self.modifier(MacComposerCardSurfaceModifier(onCard: onCard))
+        #endif
+    }
+
+    @ViewBuilder
+    func composerInlineIconButton(onCard: Bool = false) -> some View {
+        #if os(iOS)
+        self.modifier(IOSComposerInlineIconModifier())
+        #else
+        self.buttonStyle(MacComposerInlineIconButtonStyle(onCard: onCard))
+        #endif
+    }
+
+    @ViewBuilder
+    func composerModelTriggerButton(onCard: Bool = false) -> some View {
+        #if os(iOS)
+        self.buttonStyle(IOSComposerModelTriggerButtonStyle())
+        #else
+        self.buttonStyle(MacComposerModelTriggerButtonStyle(onCard: onCard))
+        #endif
+    }
+
+    @ViewBuilder
+    func composerInlineSendButton(accent: Color) -> some View {
+        #if os(iOS)
+        self.buttonStyle(IOSComposerInlineSendButtonStyle(accent: accent))
+        #else
+        self.buttonStyle(MacComposerInlineSendButtonStyle(accent: accent))
+        #endif
+    }
+
     @ViewBuilder
     func composerGlassButton(onCard: Bool = false) -> some View {
         #if os(iOS)
@@ -49,6 +87,77 @@ extension View {
 }
 
 #if os(macOS)
+private struct MacComposerCardSurfaceModifier: ViewModifier {
+    @Environment(\.palette) private var p
+    var onCard: Bool = false
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let floatFill = p.dark ? p.card : Color(hex: "#ffffff")
+        content
+            .background(onCard ? p.s1 : floatFill, in: shape)
+            .overlay(shape.stroke(p.s2, lineWidth: 1))
+            .shadow(color: .black.opacity(p.dark ? 0.28 : 0.08), radius: 10, y: 3)
+    }
+}
+
+private struct MacComposerInlineIconButtonStyle: ButtonStyle {
+    @Environment(\.palette) private var p
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
+    var onCard: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let hoverFill = onCard ? p.s2 : p.s1
+        let pressFill = onCard ? p.s3 : p.s2
+        configuration.label
+            .frame(width: composerInlineActionSize, height: composerInlineActionSize)
+            .foregroundStyle(isEnabled ? p.text : p.mute)
+            .background(
+                Circle().fill(configuration.isPressed ? pressFill : (hovering ? hoverFill : .clear))
+            )
+            .contentShape(Circle())
+            .onHover { hovering = $0 }
+    }
+}
+
+private struct MacComposerModelTriggerButtonStyle: ButtonStyle {
+    @Environment(\.palette) private var p
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
+    var onCard: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let hoverFill = onCard ? p.s2 : p.s1
+        let pressFill = onCard ? p.s3 : p.s2
+        configuration.label
+            .foregroundStyle(isEnabled ? p.text : p.mute)
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .background(
+                Capsule().fill(configuration.isPressed ? pressFill : (hovering ? hoverFill : .clear))
+            )
+            .contentShape(Capsule())
+            .onHover { hovering = $0 }
+    }
+}
+
+private struct MacComposerInlineSendButtonStyle: ButtonStyle {
+    @Environment(\.palette) private var p
+    @Environment(\.isEnabled) private var isEnabled
+    var accent: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fg: Color = isEnabled ? contrastText(colorToHex(accent) ?? "#171717") : p.mute
+        let bg: Color = isEnabled ? (configuration.isPressed ? accent.opacity(0.82) : accent) : p.s2
+        configuration.label
+            .frame(width: composerInlineActionSize, height: composerInlineActionSize)
+            .foregroundStyle(fg)
+            .background(Circle().fill(bg))
+            .contentShape(Circle())
+    }
+}
+
 private struct MacComposerCircleButtonStyle: ButtonStyle {
     @Environment(\.palette) private var p
     @Environment(\.isEnabled) private var isEnabled
@@ -143,6 +252,76 @@ struct HubMacTextFieldStyle: TextFieldStyle {
     }
 }
 #else
+private struct IOSComposerCardSurfaceModifier: ViewModifier {
+    @Environment(\.palette) private var p
+    var onCard: Bool = false
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: shape)
+        } else {
+            content
+                .background(onCard ? AnyShapeStyle(p.s1) : AnyShapeStyle(.regularMaterial), in: shape)
+                .overlay(shape.stroke(p.s2, lineWidth: 0.5))
+                .shadow(color: .black.opacity(p.dark ? 0.24 : 0.08), radius: 10, y: 3)
+        }
+    }
+}
+
+private struct IOSComposerInlineIconModifier: ViewModifier {
+    @Environment(\.palette) private var p
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content
+            .buttonStyle(.plain)
+            .foregroundStyle(isEnabled ? p.text : p.mute)
+            .frame(width: composerInlineActionSize, height: composerInlineActionSize)
+            .contentShape(Circle())
+    }
+}
+
+private struct IOSComposerModelTriggerButtonStyle: ButtonStyle {
+    @Environment(\.palette) private var p
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(isEnabled ? p.text : p.mute)
+            .padding(.horizontal, 8)
+            .frame(height: 34)
+            .background(
+                Capsule().fill(configuration.isPressed ? p.s1 : .clear)
+            )
+            .contentShape(Capsule())
+    }
+}
+
+private struct IOSComposerInlineSendButtonStyle: ButtonStyle {
+    @Environment(\.palette) private var p
+    @Environment(\.isEnabled) private var isEnabled
+    var accent: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fg: Color = isEnabled ? contrastText(colorToHex(accent) ?? "#171717") : p.mute
+        let bg: Color = isEnabled ? (configuration.isPressed ? accent.opacity(0.82) : accent) : p.s2
+        let base = configuration.label
+            .frame(width: composerInlineActionSize, height: composerInlineActionSize)
+            .foregroundStyle(fg)
+            .contentShape(Circle())
+        if #available(iOS 26.0, *) {
+            if isEnabled {
+                base.glassEffect(.regular.tint(bg).interactive(), in: Circle())
+            } else {
+                base.background(Circle().fill(p.s2))
+            }
+        } else {
+            base.background(Circle().fill(bg))
+        }
+    }
+}
+
 private struct IOSComposerCircleModifier: ViewModifier {
     @Environment(\.palette) private var p
     var onCard: Bool = false

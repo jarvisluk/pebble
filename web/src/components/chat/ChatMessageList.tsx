@@ -7,6 +7,12 @@ import type {
   ResolvedLang,
   StageRef,
 } from '../../types';
+import {
+  clampPercent,
+  formatDurationSec,
+  formatTokenCount,
+  rotationReasonKey,
+} from '../../lib/contextStats';
 import { translate } from '../../lib/i18n';
 import { renderMarkdownHtml } from '../../lib/markdown';
 import { botColor, countToolCalls, formatClockTime, formatDurationMs, formatStamp } from '../../lib/theme';
@@ -14,7 +20,13 @@ import { ApprovalCard } from '../ApprovalCard';
 import { BotAvatar } from '../BotAvatar';
 import { QuestionCard } from '../QuestionCard';
 import { StageJumpCard } from '../stage/StageJumpCard';
-import { MessageAttachments } from './MessageAttachments';
+import { ChatErrorCard } from './ChatErrorCard';
+import {
+  isImageMedia,
+  MessageAttachments,
+  UserImageThumbs,
+  UserMessageText,
+} from './MessageAttachments';
 
 export type TimelineEntry =
   | { kind: 'msg'; msg: ChatMessage }
@@ -30,6 +42,7 @@ interface ChatMessageListProps {
   seenIds: Set<string>;
   approvals: PendingApproval[];
   questions: PendingQuestion[];
+  showContextStats?: boolean;
   lang: ResolvedLang;
   onOpenCreate: () => void;
   onOpenCollab?: (peerId: string) => void;
@@ -54,6 +67,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
   seenIds,
   approvals,
   questions,
+  showContextStats = false,
   lang,
   onOpenCreate,
   onOpenCollab,
@@ -63,7 +77,16 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
   onReplyQuestion,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+  const isMessageVisible = (m: ChatMessage): boolean =>
+    m.role !== 'context_rotation' || showContextStats || m.rotation?.reason === 'auto_compact';
+  const hasVisibleMessages = messages.some(isMessageVisible);
   let lastTs = 0;
+
+  const reasonLabel = (reason?: string): string => {
+    const key = rotationReasonKey(reason);
+    if (key) return t(key);
+    return reason || t('ctxRotCleanStart');
+  };
 
   return (
     <div ref={scrollRef} id={inDesktopSidebar ? undefined : 'scroll'} className="scroll">
@@ -79,7 +102,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
               </button>
             </div>
           </div>
-        ) : messages.length === 0 && !activeBot.busy ? (
+        ) : !hasVisibleMessages && !activeBot.busy && !activeBot.compacting ? (
           <div className="hello">
             <BotAvatar id={activeBot.id} bots={bots} />
             <h2>{activeBot.name}</h2>
@@ -88,6 +111,14 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
         ) : (
           <>
             {timelineItems.map((entry) => {
+              if (
+                entry.kind === 'msg' &&
+                entry.msg.role === 'context_rotation' &&
+                !showContextStats &&
+                entry.msg.rotation?.reason !== 'auto_compact'
+              ) {
+                return null;
+              }
               const stampSource = entry.kind === 'collab' ? entry.createdAt : entry.msg.createdAt;
               const ts = Date.parse(stampSource) || 0;
               let stampEl: React.ReactNode = null;
@@ -138,16 +169,158 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
 
               const m = entry.msg;
               const fresh = seenIds.has(m.id) ? '' : ' fresh';
+
+              if (m.role === 'context_rotation') {
+                const rot = m.rotation;
+                const isAutoCompact = rot?.reason === 'auto_compact';
+                const fromStr = rot ? formatTokenCount(rot.prevContextTokens) : '';
+                const hasAfter = Boolean(rot && rot.actualFirstTurnContextTokens > 0);
+                const toStr = rot
+                  ? hasAfter
+                    ? formatTokenCount(rot.actualFirstTurnContextTokens)
+                    : `~${formatTokenCount(rot.estSeedTokens)}`
+                  : '';
+                let summaryText = m.text || t('ctxRotCleanStart');
+                let savedBadge = '';
+                if (rot) {
+                  if (isAutoCompact) {
+                    summaryText = hasAfter
+                      ? t('ctxCompactDividerSummary', { from: fromStr, to: toStr })
+                      : t('ctxCompactDividerPending', { from: fromStr });
+                    if (hasAfter && rot.savedTokens > 0) {
+                      savedBadge = `-${formatTokenCount(rot.savedTokens)}`;
+                    }
+                  } else {
+                    summaryText =
+                      hasAfter && rot.savedTokens > 0
+                        ? t('ctxRotDividerSummarySaved', {
+                            from: fromStr,
+                            to: toStr,
+                            saved: formatTokenCount(rot.savedTokens),
+                          })
+                        : t('ctxRotDividerSummary', { from: fromStr, to: toStr });
+                  }
+                }
+                const hitProbPct = rot ? clampPercent(rot.hitProb) : null;
+                const modelLabel = rot ? [rot.harness, rot.model].filter(Boolean).join(' · ') : '';
+                return (
+                  <React.Fragment key={m.id}>
+                    {stampEl}
+                    <div className={`msg sys ctx-rot-row${fresh}`}>
+                      <details className="ctx-rot-divider">
+                        <summary className="ctx-rot-summary">
+                          <span className="ctx-rot-pill">
+                            <span>{summaryText}</span>
+                            {savedBadge && (
+                              <span className="ctx-rot-saved-inline">{savedBadge}</span>
+                            )}
+                            <svg
+                              className="ctx-rot-chev"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2.2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            >
+                              <path d="m9 18 6-6-6-6" />
+                            </svg>
+                          </span>
+                        </summary>
+                        {rot && (
+                          <div className="ctx-rot-body">
+                            <dl className="ctx-rot-grid">
+                              <div>
+                                <dt>{t('ctxRotFieldReason')}</dt>
+                                <dd>{reasonLabel(rot.reason)}</dd>
+                              </div>
+                              {isAutoCompact ? (
+                                <>
+                                  <div>
+                                    <dt>{t('ctxRotFieldContext')}</dt>
+                                    <dd>{hasAfter ? `${fromStr} → ${toStr}` : fromStr}</dd>
+                                  </div>
+                                  {rot.savedTokens > 0 && (
+                                    <div>
+                                      <dt>{t('ctxRotFieldSaved')}</dt>
+                                      <dd>
+                                        <span className="mp ctx-rot-saved">
+                                          -{formatTokenCount(rot.savedTokens)}
+                                        </span>
+                                      </dd>
+                                    </div>
+                                  )}
+                                  {modelLabel && (
+                                    <div>
+                                      <dt>{t('ctxRotFieldModel')}</dt>
+                                      <dd>{modelLabel}</dd>
+                                    </div>
+                                  )}
+                                </>
+                              ) : (
+                                <>
+                                  <div>
+                                    <dt>{t('ctxRotFieldIdleTtl')}</dt>
+                                    <dd>
+                                      {formatDurationSec(rot.idleSec)} / {formatDurationSec(rot.effectiveTtlSec)}
+                                    </dd>
+                                  </div>
+                                  {hitProbPct !== null && (
+                                    <div>
+                                      <dt>{t('ctxRotFieldHitProb')}</dt>
+                                      <dd>{hitProbPct}%</dd>
+                                    </div>
+                                  )}
+                                  <div>
+                                    <dt>{t('ctxRotFieldSeed')}</dt>
+                                    <dd>
+                                      {t('ctxRotSeedMeta', {
+                                        msgs: rot.seedMessages,
+                                        chars: formatTokenCount(rot.seedChars),
+                                      })}
+                                    </dd>
+                                  </div>
+                                  <div>
+                                    <dt>{t('ctxRotFieldMemory')}</dt>
+                                    <dd>
+                                      {t('ctxRotMemChars', {
+                                        chars: formatTokenCount(rot.memorySnapshotChars),
+                                      })}
+                                    </dd>
+                                  </div>
+                                </>
+                              )}
+                            </dl>
+                          </div>
+                        )}
+                      </details>
+                    </div>
+                  </React.Fragment>
+                );
+              }
+
               const toolCount = countToolCalls(m.tools);
               const durText = formatDurationMs(m.durationMs);
-              const foot = [
+              const baseFoot = [
                 formatClockTime(m.createdAt),
                 toolCount > 0 ? t('msgToolCalls', { count: toolCount }) : '',
                 durText ? t('msgDuration', { dur: durText }) : '',
-                m.costUsd ? `$${Number(m.costUsd).toFixed(4)}` : '',
               ]
                 .filter(Boolean)
                 .join(' · ');
+
+              const ctxParts: string[] = [];
+              if (showContextStats) {
+                if ((m.contextTokens || 0) > 0) {
+                  ctxParts.push(t('msgCtxTokens', { tokens: formatTokenCount(m.contextTokens) }));
+                }
+                const hitPct = clampPercent(m.cacheHitRate);
+                if (hitPct !== null) {
+                  ctxParts.push(hitPct > 0 ? t('msgCacheHitPct', { pct: hitPct }) : t('msgCacheCold'));
+                }
+              }
+              const ctxFoot = ctxParts.join(' · ');
+              const costFoot = m.costUsd ? `$${Number(m.costUsd).toFixed(4)}` : '';
 
               const mediaEl = (
                 <MessageAttachments media={m.media} lang={lang} onPreviewImage={onPreviewImage} />
@@ -159,22 +332,50 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                   m.from && !['web', 'user', 'cli'].includes(m.from) ? (
                     <div className="label">{t('fromLabel', { from: m.from })}</div>
                   ) : null;
+                const userImages = (m.media || []).filter(isImageMedia);
+                const userFiles = (m.media || []).filter((x) => !isImageMedia(x));
+                const hasText = Boolean(m.text && m.text.trim());
+                const showBubble = hasText || userFiles.length > 0;
                 body = (
                   <div className={`msg me${fresh}`}>
                     {via}
-                    <div className="bubble">
-                      {m.text ? (
-                        <div
-                          dangerouslySetInnerHTML={{
-                            __html: renderMarkdownHtml(m.text, t('copy'), {
-                              details: t('mdDetails'),
-                              image: t('mdImage'),
-                            }),
-                          }}
-                        />
-                      ) : null}
-                      {mediaEl}
-                    </div>
+                    <UserImageThumbs
+                      media={m.media}
+                      lang={lang}
+                      align="end"
+                      onPreviewImage={onPreviewImage}
+                    />
+                    {showBubble && (
+                      <div className="bubble">
+                        {hasText ? (
+                          userImages.length > 0 ? (
+                            <UserMessageText
+                              text={m.text}
+                              media={m.media}
+                              lang={lang}
+                              onPreviewImage={onPreviewImage}
+                            />
+                          ) : (
+                            <div
+                              dangerouslySetInnerHTML={{
+                                __html: renderMarkdownHtml(m.text, t('copy'), {
+                                  details: t('mdDetails'),
+                                  image: t('mdImage'),
+                                }),
+                              }}
+                            />
+                          )
+                        ) : null}
+                        {userFiles.length > 0 && (
+                          <MessageAttachments
+                            media={userFiles}
+                            hideImages
+                            lang={lang}
+                            onPreviewImage={onPreviewImage}
+                          />
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               } else if (m.role === 'assistant') {
@@ -198,7 +399,96 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                       ) : null}
                       {mediaEl}
                     </div>
-                    {foot && <div className="foot">{foot}</div>}
+                    {(baseFoot || ctxFoot || costFoot) && (
+                      <div className="foot">
+                        {baseFoot}
+                        {ctxFoot && (
+                          <span className="foot-ctx">
+                            {baseFoot ? ' · ' : ''}
+                            {ctxFoot}
+                          </span>
+                        )}
+                        {costFoot && (
+                          <span>
+                            {baseFoot || ctxFoot ? ' · ' : ''}
+                            {costFoot}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              } else if (m.role === 'agent_reply') {
+                const summaryDur = (m.durationMs || 0) >= 1000 ? durText : '';
+                const summaryMeta = [
+                  toolCount > 0 ? t('msgToolCalls', { count: toolCount }) : '',
+                  summaryDur,
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+                const tools = m.tools?.filter(Boolean) || [];
+                body = (
+                  <div className={`msg bot agent-reply-row${fresh}`}>
+                    <details className="agent-reply-card">
+                      <summary className="agent-reply-summary">
+                        <svg
+                          className="agent-reply-chev"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="m9 18 6-6-6-6" />
+                        </svg>
+                        <span className="agent-reply-label">{t('agentReplyLabel')}</span>
+                        {summaryMeta && (
+                          <span className="agent-reply-meta">{`· ${summaryMeta}`}</span>
+                        )}
+                      </summary>
+                      <div className="agent-reply-body">
+                        {m.text ? (
+                          <div
+                            className="agent-reply-content"
+                            dangerouslySetInnerHTML={{
+                              __html: renderMarkdownHtml(m.text, t('copy'), {
+                                details: t('mdDetails'),
+                                image: t('mdImage'),
+                              }),
+                            }}
+                          />
+                        ) : null}
+                        {mediaEl}
+                        {tools.length > 0 && (
+                          <div className="agent-reply-tools">
+                            {tools.map((tool, idx) => (
+                              <span key={`${tool}-${idx}`} className="agent-reply-tool">
+                                {tool}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {(baseFoot || ctxFoot || costFoot) && (
+                          <div className="agent-reply-foot">
+                            {baseFoot}
+                            {ctxFoot && (
+                              <span className="foot-ctx">
+                                {baseFoot ? ' · ' : ''}
+                                {ctxFoot}
+                              </span>
+                            )}
+                            {costFoot && (
+                              <span>
+                                {baseFoot || ctxFoot ? ' · ' : ''}
+                                {costFoot}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </details>
                   </div>
                 );
               } else if (m.role === 'stage' && m.stage) {
@@ -211,8 +501,14 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                     />
                   </div>
                 );
+              } else if (m.from === 'error') {
+                body = (
+                  <div className={`msg sys err-row${fresh}`}>
+                    <ChatErrorCard text={m.text} lang={lang} />
+                  </div>
+                );
               } else {
-                const cls = m.from === 'error' ? 'err' : m.from === 'command' ? 'cmd' : '';
+                const cls = m.from === 'command' ? 'cmd' : '';
                 body = (
                   <div className={`msg sys ${cls}${fresh}`}>
                     {cls === 'cmd' ? (
@@ -231,10 +527,12 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
                 </React.Fragment>
               );
             })}
-            {activeBot.busy && (
+            {(activeBot.busy || activeBot.compacting) && (
               <div className="live">
                 <BotAvatar id={activeBot.id} bots={bots} />
-                <span className="shimmer">{t('processing')}</span>
+                <span className="shimmer">
+                  {activeBot.compacting ? t('compactingContext') : t('processing')}
+                </span>
               </div>
             )}
             {approvals.map((apr) => (

@@ -19,14 +19,16 @@ import (
 	"bot-hub/internal/channel"
 	"bot-hub/internal/desktop"
 	"bot-hub/internal/protocol"
+	"bot-hub/internal/update"
 )
 
 // DaemonOptions configures RunDaemon.
 type DaemonOptions struct {
-	Dir        string
-	ServeLocal func(ctx context.Context, dir string) error
-	Out        io.Writer
-	Stdin      io.Reader
+	Dir                   string
+	ServeLocal            func(ctx context.Context, dir string) error
+	ServeLocalWithRestart func(ctx context.Context, dir string, onRestart func(update.RestartRequest)) error
+	Out                   io.Writer
+	Stdin                 io.Reader
 }
 
 type sseClient struct {
@@ -94,11 +96,7 @@ func (s *controlServer) removeClient(c *sseClient) {
 }
 
 func (s *controlServer) authorize(w http.ResponseWriter, r *http.Request) bool {
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+	if !isLoopbackHost(r.Host) {
 		http.Error(w, `{"error":"forbidden host"}`, http.StatusForbidden)
 		return false
 	}
@@ -182,9 +180,13 @@ func (s *controlServer) handler() http.Handler {
 			return
 		}
 		p := s.host.Prefs()
+		prevLink := p.Link
 		p.Mode = strings.TrimSpace(req.Mode)
 		p.Link = strings.TrimSpace(req.Link)
 		p.RemoteToken = strings.TrimSpace(req.RemoteToken)
+		if p.Mode == "remote" && remoteLinkChanged(prevLink, p.Link) {
+			p.AllowNode = false
+		}
 		go s.host.Start(p)
 		WriteJSON(w, map[string]any{"ok": true})
 	})
@@ -371,9 +373,33 @@ func RunDaemon(ctx context.Context, opts DaemonOptions) error {
 		return err
 	}
 
-	var cs *controlServer
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		restartMu      sync.Mutex
+		pendingRestart *update.RestartRequest
+		cs             *controlServer
+	)
+	serveLocal := opts.ServeLocal
+	if opts.ServeLocalWithRestart != nil {
+		serveLocal = func(sctx context.Context, dir string) error {
+			return opts.ServeLocalWithRestart(sctx, dir, func(req update.RestartRequest) {
+				restartMu.Lock()
+				cp := req
+				pendingRestart = &cp
+				restartMu.Unlock()
+				if cs != nil && req.Kind == update.InstallKindMacOSApp {
+					cs.broadcast("update_restart", map[string]any{"version": req.NewVersion})
+					time.Sleep(100 * time.Millisecond)
+				}
+				cancel()
+			})
+		}
+	}
+
 	host := New(dir, Hooks{
-		ServeLocal: opts.ServeLocal,
+		ServeLocal: serveLocal,
 		OnChange: func(snap Snapshot) {
 			if cs != nil {
 				cs.broadcast("status", snap)
@@ -403,9 +429,6 @@ func RunDaemon(ctx context.Context, opts DaemonOptions) error {
 		Handler:           cs.handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-
-	dctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	// Exit cleanly if the parent GUI app terminates or closes stdin.
 	go func() {
@@ -459,5 +482,14 @@ func RunDaemon(ctx context.Context, opts DaemonOptions) error {
 	_ = srv.Shutdown(sctx)
 	host.Halt()
 	host.CloseTailscale()
+
+	restartMu.Lock()
+	req := pendingRestart
+	restartMu.Unlock()
+	if req != nil && req.Exec != nil {
+		if err := req.Exec(); err != nil {
+			return fmt.Errorf("update restart failed: %w", err)
+		}
+	}
 	return nil
 }

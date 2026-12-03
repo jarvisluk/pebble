@@ -25,6 +25,11 @@ extension HubStore {
         let token = UUID()
         let task = Task<[String], Error> {
             let d: ModelsResp = try await self.callAPI("/api/models?harness=\(enc(harness))")
+            if let names = d.modelNames, !names.isEmpty {
+                self.modelNames[harness] = names
+            } else if force {
+                self.modelNames.removeValue(forKey: harness)
+            }
             return d.models ?? []
         }
         modelLoadTasks[harness] = (token, task)
@@ -44,35 +49,116 @@ extension HubStore {
         for (_, entry) in modelLoadTasks { entry.1.cancel() }
         modelLoadTasks.removeAll()
         models = [:]
+        modelNames = [:]
         modelsGeneration += 1
     }
 
     func saveModelsSettings(
         changed: Bool,
-        defaultHarness: String,
+        defaultHarness: String? = nil,
         defaultPermissionMode: String? = nil,
-        defaultModel: String,
+        defaultModel: String? = nil,
         defaultModelsPatch: [String: String]? = nil,
         botUpdates: [(id: String, harness: String, model: String)]
     ) async throws {
+        var needsSettingsReload = false
         if changed {
-            var body: [String: Any] = [
-                "defaultModel": defaultModel,
-            ]
-            if !defaultHarness.isEmpty {
+            var body: [String: Any] = [:]
+            if let defaultModel {
+                body["defaultModel"] = defaultModel
+            }
+            if let defaultHarness, !defaultHarness.isEmpty {
                 body["defaultHarness"] = defaultHarness
             }
             if let defaultModelsPatch, !defaultModelsPatch.isEmpty {
                 body["defaultModelsPatch"] = defaultModelsPatch
             }
             if let defaultPermissionMode, !defaultPermissionMode.isEmpty {
-                body["defaultPermissionMode"] = defaultPermissionMode
+                let normalized = PermissionModes.normalize(defaultPermissionMode)
+                body["defaultPermissionMode"] = normalized.isEmpty ? defaultPermissionMode : normalized
             }
-            settings = try await callAPI("/api/settings", method: "PUT", body: body)
+            if !body.isEmpty {
+                let updated: SettingsData = try await callAPI("/api/settings", method: "PUT", body: body)
+                if updated.harnesses != nil || updated.defaultHarness != nil || updated.defaultModel != nil || updated.defaultPermissionMode != nil {
+                    settings = updated
+                } else {
+                    needsSettingsReload = true
+                }
+            }
         }
         for u in botUpdates { try await updateBot(u.id, ["harness": u.harness, "model": u.model]) }
-        try await loadSettings()
-        try await refreshBots()
+        if needsSettingsReload {
+            try await loadSettings()
+        }
+        if !botUpdates.isEmpty || defaultModel != nil || defaultModelsPatch != nil {
+            try await refreshBots()
+        }
+    }
+
+    func saveSessionContext(_ sessionContext: [String: Any]) async throws {
+        settings = try await callAPI("/api/settings", method: "PUT", body: ["sessionContext": sessionContext])
+    }
+
+    @discardableResult
+    func loadContextStats(botId: String? = nil, days: Int = 30, limit: Int = 20) async throws -> ContextStatsSummary {
+        let trimmedBotId = botId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveBotId = (trimmedBotId?.isEmpty == false) ? trimmedBotId : nil
+        let stats = try await performAPI {
+            try await $0.loadContextStats(botId: effectiveBotId, days: days, limit: limit)
+        }
+        if effectiveBotId == nil {
+            contextStats = stats
+        }
+        return stats
+    }
+
+    // MARK: Prompt Cache Windows
+
+    @discardableResult
+    func loadCacheWindows() async throws -> CacheWindowsResponse {
+        let resp = try await performAPI { try await $0.loadCacheWindows() }
+        cacheWindowProfiles = resp.profiles ?? []
+        activeCacheProbes = (resp.activeProbes ?? []).filter { !$0.isTerminal }
+        return resp
+    }
+
+    @discardableResult
+    func startCacheWindowProbe(harness: String, provider: String = "", model: String, botId: String? = nil) async throws -> CacheProbeJob {
+        let job = try await performAPI {
+            try await $0.startCacheWindowProbe(harness: harness, provider: provider, model: model, botId: botId)
+        }
+        upsertCacheProbe(job)
+        return job
+    }
+
+    @discardableResult
+    func cancelCacheWindowProbe(profileKey: String) async throws -> Bool {
+        let resp = try await performAPI { try await $0.cancelCacheWindowProbe(profileKey: profileKey) }
+        if resp.cancelled == true {
+            activeCacheProbes.removeAll { $0.profileKey == profileKey }
+        }
+        _ = try? await loadCacheWindows()
+        return resp.cancelled ?? false
+    }
+
+    @discardableResult
+    func deleteCacheWindowProfile(profileKey: String) async throws -> Bool {
+        let resp = try await performAPI { try await $0.deleteCacheWindowProfile(profileKey: profileKey) }
+        if resp.deleted == true {
+            cacheWindowProfiles.removeAll { $0.profileKey == profileKey }
+        }
+        _ = try? await loadCacheWindows()
+        return resp.deleted ?? false
+    }
+
+    func upsertCacheProbe(_ job: CacheProbeJob) {
+        if job.isTerminal {
+            activeCacheProbes.removeAll { $0.profileKey == job.profileKey }
+        } else if let idx = activeCacheProbes.firstIndex(where: { $0.profileKey == job.profileKey }) {
+            activeCacheProbes[idx] = job
+        } else {
+            activeCacheProbes.append(job)
+        }
     }
 
     func saveSharedUserMd(_ content: String) async throws {
@@ -107,14 +193,27 @@ extension HubStore {
     }
 
     func supportedPermissionModes(for harnessId: String?) -> [String] {
-        harnessInfo(harnessId)?.supportedModes ?? ["auto"]
+        guard let info = harnessInfo(harnessId) else {
+            return PermissionModes.canonical
+        }
+        return info.supportedModes
     }
 
     func clampPermissionMode(_ raw: String?, harnessId: String?) -> String {
         let modes = supportedPermissionModes(for: harnessId)
-        let cur = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cur = PermissionModes.normalize(raw)
         if !cur.isEmpty && modes.contains(cur) { return cur }
         return modes.contains("auto") ? "auto" : (modes.first ?? "auto")
+    }
+
+    func permissionModeLabel(_ raw: String?) -> String? {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = PermissionModes.normalize(trimmed)
+        let mode = normalized.isEmpty ? trimmed : normalized
+        let key = "permMode_\(mode)"
+        let localized = t(key)
+        return localized == key ? mode : localized
     }
 
     // MARK: 更新检测
@@ -153,6 +252,33 @@ extension HubStore {
             updateStatus = st
         } catch let e as HubError where e.isUnsupportedCapability {
             markUnsupported("update.check")
+        } catch {}
+    }
+
+    func applyUpdate() async {
+        guard !baseURL.isEmpty else { return }
+        do {
+            let st: UpdateStatus = try await callAPI("/api/update/apply", method: "POST", body: [:])
+            updateStatus = st
+        } catch let e as HubError {
+            if e.code != "self_update_unsupported" && e.isUnsupportedCapability {
+                markUnsupported("update.apply")
+                return
+            }
+            if var cur = updateStatus {
+                cur.state = "error"
+                cur.error = e.message
+                cur.errorCode = e.code.isEmpty ? "apply_failed" : e.code
+                updateStatus = cur
+            }
+        } catch {}
+    }
+
+    func cancelUpdate() async {
+        guard !baseURL.isEmpty else { return }
+        do {
+            let st: UpdateStatus = try await callAPI("/api/update/cancel", method: "POST", body: [:])
+            updateStatus = st
         } catch {}
     }
 }

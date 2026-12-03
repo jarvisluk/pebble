@@ -22,6 +22,7 @@ struct BotInfoSheet: View {
     @State private var editDesktopTarget = ""
     @State private var editBrowserMode = ""
     @State private var editPermMode = "auto"
+    @State private var editRecentMessages = ""
     @State private var saving = false
     @State private var err = ""
     @State private var confirm: ConfirmItem?
@@ -46,7 +47,9 @@ struct BotInfoSheet: View {
     private var dirty: Bool {
         guard let a = active else { return false }
         let activePerm = hub.clampPermissionMode(a.permissionMode, harnessId: a.harness)
+        let currentEditPerm = hub.clampPermissionMode(editPermMode, harnessId: editHarness)
         let baseModel = (a.modelInherited == true ? "" : (a.model ?? "")).trimmingCharacters(in: .whitespaces)
+        let baseRecentMessages = a.sessionContext?.recentMessages.map(String.init) ?? ""
         return editName != (a.name ?? botId) || editDesc != (a.description ?? "")
             || editAvatar != (a.avatar ?? "") || editColor != (a.color ?? "")
             || editHarness != (a.harness ?? "")
@@ -54,7 +57,8 @@ struct BotInfoSheet: View {
             || editPrivate != (a.privateSessions ?? false)
             || (canBindDesktop && editDesktopTarget != (a.desktopTarget ?? ""))
             || (canIsolateBrowser && editBrowserMode != (a.browserMode ?? ""))
-            || editPermMode != activePerm
+            || currentEditPerm != activePerm
+            || editRecentMessages.trimmingCharacters(in: .whitespacesAndNewlines) != baseRecentMessages
             || editInst != (detail?.instructions ?? "")
     }
 
@@ -118,6 +122,23 @@ struct BotInfoSheet: View {
                     }
                     LabeledContent(hub.t("statTurns"), value: "\(active?.session?.turnCount ?? 0)")
                     LabeledContent(hub.t("statCost"), value: String(format: "$%.4f", active?.session?.totalCostUsd ?? 0))
+                    if let session = active?.session,
+                       let fillState = computeContextFillState(
+                           session: session,
+                           fallbackWindowTokens: hub.effectiveContextWindowTokens(for: botId, override: active?.sessionContext)
+                       ) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            LabeledContent(hub.t("ctxCurrentContext")) {
+                                ContextFillBadgeView(
+                                    session: session,
+                                    botId: botId,
+                                    sessionContextOverride: active?.sessionContext,
+                                    compactMode: false
+                                )
+                            }
+                            ContextFillBarView(state: fillState)
+                        }
+                    }
                 }
 
                 BotMemorySectionView(botId: botId, accent: pal.accent, error: $err, confirm: $confirm)
@@ -187,18 +208,37 @@ struct BotInfoSheet: View {
                                     .foregroundStyle(p.mute)
                             }
                         } else {
+                            let activeEditPerm = hub.clampPermissionMode(editPermMode, harnessId: editHarness)
                             VStack(alignment: .leading, spacing: 3) {
                                 HubMenuPicker(
                                     title: hub.t("permMode"),
-                                    selection: $editPermMode,
+                                    selection: Binding(
+                                        get: { activeEditPerm },
+                                        set: { editPermMode = $0 }
+                                    ),
                                     options: permModes.map { ($0, hub.t("permMode_\($0)")) }
                                 )
-                                Text(hub.t("permDesc_\(editPermMode)"))
+                                Text(hub.t("permDesc_\(activeEditPerm)"))
                                     .font(.system(size: AppFont.caption))
                                     .foregroundStyle(p.mute)
                             }
                         }
                         Toggle(hub.t("privateSessions"), isOn: $editPrivate).tint(pal.accent)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HubFormField(label: hub.t("botRecentMessages")) {
+                                TextField(
+                                    hub.t("botRecentMessages"),
+                                    text: $editRecentMessages,
+                                    prompt: Text(hub.t("botRecentMessagesPh", ["n": hub.settings?.sessionContext?.recentMessages ?? 16]))
+                                )
+                                .monoInput()
+                                .numberPadKeyboard()
+                            }
+                            Text(hub.t("botRecentMessagesHint"))
+                                .font(.system(size: AppFont.caption))
+                                .foregroundStyle(p.mute)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         VStack(alignment: .leading, spacing: 6) {
                             Text("AGENTS.md").font(.system(size: AppFont.secondary)).foregroundStyle(.secondary)
                             if loading && detail == nil {
@@ -268,6 +308,7 @@ struct BotInfoSheet: View {
         editDesktopTarget = src?.desktopTarget ?? ""
         editBrowserMode = src?.browserMode ?? ""
         editPermMode = hub.clampPermissionMode(src?.permissionMode, harnessId: src?.harness)
+        editRecentMessages = src?.sessionContext?.recentMessages.map(String.init) ?? ""
         loading = true
         Task { _ = try? await hub.refreshDesktopTargets() }
         Task {
@@ -291,6 +332,7 @@ struct BotInfoSheet: View {
         editDesktopTarget = d.desktopTarget ?? ""
         editBrowserMode = d.browserMode ?? ""
         editPermMode = hub.clampPermissionMode(d.permissionMode, harnessId: d.harness)
+        editRecentMessages = d.sessionContext?.recentMessages.map(String.init) ?? ""
         if !editHarness.isEmpty {
             Task { _ = try? await hub.loadModels(editHarness) }
         }
@@ -299,6 +341,31 @@ struct BotInfoSheet: View {
     private func save() {
         let n = editName.trimmingCharacters(in: .whitespaces)
         guard !n.isEmpty else { err = hub.t("nameRequired"); return }
+        let trimmedRM = editRecentMessages.trimmingCharacters(in: .whitespacesAndNewlines)
+        let origRM = active?.sessionContext?.recentMessages.map(String.init) ?? ""
+        let rmChanged = trimmedRM != origRM
+        var scOverride: SessionContextConfig? = nil
+        var clearSC = false
+        if rmChanged {
+            if trimmedRM.isEmpty {
+                if var existing = active?.sessionContext {
+                    existing.recentMessages = nil
+                    if existing.hasAnyField {
+                        scOverride = existing
+                    } else {
+                        clearSC = true
+                    }
+                }
+            } else {
+                guard let rmVal = Int(trimmedRM), rmVal >= 0, rmVal <= 100 else {
+                    err = hub.t("sessionContextInvalidNumber")
+                    return
+                }
+                var cfg = active?.sessionContext ?? SessionContextConfig()
+                cfg.recentMessages = rmVal
+                scOverride = cfg
+            }
+        }
         err = ""
         saving = true
         Task {
@@ -312,11 +379,11 @@ struct BotInfoSheet: View {
                     "model": editModel.trimmingCharacters(in: .whitespaces),
                     "instructions": editInst,
                     "privateSessions": editPrivate,
-                    "permissionMode": editPermMode,
+                    "permissionMode": hub.clampPermissionMode(editPermMode, harnessId: editHarness),
                 ]
                 if canBindDesktop { body["desktopTarget"] = editDesktopTarget }
                 if canIsolateBrowser { body["browserMode"] = editBrowserMode }
-                try await hub.updateBot(botId, body)
+                try await hub.updateBot(botId, body, sessionContext: scOverride, clearSessionContext: clearSC)
                 apply(try await hub.botDetail(botId))
             } catch { err = errText(error, hub.t("saveFailed")) }
             saving = false

@@ -19,11 +19,24 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 	ctx, cancel := withTurnTimeout(ctx, bot.TimeoutSec, opts)
 	defer cancel()
 
-	base, pw, err := h.ensure(ctx)
-	if err != nil {
-		return nil, err
+	var (
+		srv *ocServer
+		err error
+	)
+	if h.needsIsolatedServer(opts) {
+		var releaseServer func()
+		srv, releaseServer, err = h.startIsolatedServer(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseServer()
+	} else {
+		srv, err = h.ensure(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
-	api := h.apiClient(base, pw)
+	api := h.apiClient(srv.baseURL, srv.password)
 	model := modelRef(bot.Model)
 	mode := EffectivePermissionMode(opts)
 	targetAgent := strings.TrimSpace(bot.Agent)
@@ -95,11 +108,24 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 				agentToApply = "build"
 			}
 			if agentToApply != "" {
-				if code, _ := api.do(ctx, http.MethodPost, "/api/session/"+sid+"/agent", map[string]any{"agent": agentToApply}, nil); code == http.StatusNotFound && !reusedKnown {
-					// Ignore if server does not support /agent or custom agent name.
+				code, err := api.do(ctx, http.MethodPost, "/api/session/"+sid+"/agent", map[string]any{"agent": agentToApply}, nil)
+				if err != nil {
+					if code == http.StatusNotFound && reusedKnown {
+						h.applied.Delete(sid)
+						h.appliedAgent.Delete(sid)
+						sid = ""
+						reusedKnown = false
+					} else if code == http.StatusNotFound && !reusedKnown {
+						// Server may not support /agent or custom agent name; do not cache unapplied agent.
+					} else {
+						return nil, fmt.Errorf("switch agent: %w", err)
+					}
+				} else {
+					h.appliedAgent.Store(sid, targetAgent)
 				}
+			} else {
+				h.appliedAgent.Store(sid, targetAgent)
 			}
-			h.appliedAgent.Store(sid, targetAgent)
 		}
 	}
 	if sid == "" {
@@ -119,9 +145,16 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 		}(sid)
 	}
 
-	partial := &TurnResult{BotID: bot.ID, SessionID: sid}
-	ch := h.subscribe(sid)
-	defer func() { h.unsubscribe(partial.SessionID) }()
+	initProv, initModel := splitProviderModel(bot.Model)
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: sid,
+		Provider:  initProv,
+		Model:     initModel,
+	}
+	sub := srv.subscribe(sid)
+	defer func() { srv.unsubscribe(partial.SessionID, sub) }()
+	sseResync := srv.resyncChan()
 
 	var ocFiles []map[string]any
 	for _, att := range opts.Attachments {
@@ -133,14 +166,14 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 		}
 	}
 
-	sendTurn := func(targetSID string) (bool, int, error) {
+	sendTurn := func(targetSID string) (bool, int, string, error) {
 		if cmdName, cmdArgs, ok := ParseSlashCommand(opts.Prompt); ok {
 			if cmdName == "compact" {
-				code, err := api.do(ctx, http.MethodPost, "/api/session/"+targetSID+"/compact", map[string]any{}, nil)
+				code, raw, err := api.doRaw(ctx, http.MethodPost, "/api/session/"+targetSID+"/compact", map[string]any{})
 				if err != nil {
-					return true, code, fmt.Errorf("compact session: %w", err)
+					return true, code, "", fmt.Errorf("compact session: %w", err)
 				}
-				return true, code, nil
+				return true, code, extractOpenCodeExecutionID(raw), nil
 			}
 			cmdBody := map[string]any{
 				"name": cmdName,
@@ -149,46 +182,48 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 			if len(ocFiles) > 0 {
 				cmdBody["files"] = ocFiles
 			}
-			code, err := api.do(ctx, http.MethodPost, "/api/session/"+targetSID+"/command", cmdBody, nil)
+			code, raw, err := api.doRaw(ctx, http.MethodPost, "/api/session/"+targetSID+"/command", cmdBody)
 			if err != nil {
 				if code == http.StatusBadRequest || code == http.StatusNotFound {
 					promptBody := map[string]any{"text": AppendAttachmentContext(opts.Prompt, opts.Attachments)}
 					if len(ocFiles) > 0 {
 						promptBody["files"] = ocFiles
 					}
-					pcode, perr := api.do(ctx, http.MethodPost, "/api/session/"+targetSID+"/prompt", promptBody, nil)
+					pcode, praw, perr := api.doRaw(ctx, http.MethodPost, "/api/session/"+targetSID+"/prompt", promptBody)
 					if perr != nil {
-						return false, pcode, fmt.Errorf("send prompt: %w", perr)
+						return false, pcode, "", fmt.Errorf("send prompt: %w", perr)
 					}
-					return false, pcode, nil
+					return false, pcode, extractOpenCodeExecutionID(praw), nil
 				}
-				return false, code, fmt.Errorf("send command: %w", err)
+				return false, code, "", fmt.Errorf("send command: %w", err)
 			}
-			return false, code, nil
+			return false, code, extractOpenCodeExecutionID(raw), nil
 		}
 		promptBody := map[string]any{"text": AppendAttachmentContext(opts.Prompt, opts.Attachments)}
 		if len(ocFiles) > 0 {
 			promptBody["files"] = ocFiles
 		}
-		code, err := api.do(ctx, http.MethodPost, "/api/session/"+targetSID+"/prompt", promptBody, nil)
+		code, raw, err := api.doRaw(ctx, http.MethodPost, "/api/session/"+targetSID+"/prompt", promptBody)
 		if err != nil {
-			return false, code, fmt.Errorf("send prompt: %w", err)
+			return false, code, "", fmt.Errorf("send prompt: %w", err)
 		}
-		return false, code, nil
+		return false, code, extractOpenCodeExecutionID(raw), nil
 	}
 
-	isCompact, code, err := sendTurn(sid)
+	isCompact, code, turnExecID, err := sendTurn(sid)
 	if err != nil && code == http.StatusNotFound && reusedKnown {
 		h.applied.Delete(sid)
-		h.unsubscribe(sid)
+		h.appliedAgent.Delete(sid)
+		srv.unsubscribe(sid, sub)
 		newSID, cerr := createSession()
 		if cerr != nil {
 			return partial, cerr
 		}
 		sid = newSID
 		partial.SessionID = sid
-		ch = h.subscribe(sid)
-		isCompact, _, err = sendTurn(sid)
+		sub = srv.subscribe(sid)
+		sseResync = srv.resyncChan()
+		isCompact, _, turnExecID, err = sendTurn(sid)
 	}
 	if err != nil {
 		return partial, err
@@ -196,12 +231,13 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 
 	var texts []string
 	var usage Usage
+	sawTurnActivity := false
 	var formMu sync.Mutex
-	activeForms := make(map[string]context.CancelFunc)
+	activeForms := make(map[string]*activePermEntry)
 	cancelAllForms := func() {
 		formMu.Lock()
-		for id, cancel := range activeForms {
-			cancel()
+		for id, entry := range activeForms {
+			entry.cancel()
 			delete(activeForms, id)
 		}
 		formMu.Unlock()
@@ -209,11 +245,11 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 	defer cancelAllForms()
 
 	var permMu sync.Mutex
-	activePerms := make(map[string]context.CancelFunc)
+	activePerms := make(map[string]*activePermEntry)
 	cancelAllPerms := func() {
 		permMu.Lock()
-		for id, cancel := range activePerms {
-			cancel()
+		for id, entry := range activePerms {
+			entry.cancel()
 			delete(activePerms, id)
 		}
 		permMu.Unlock()
@@ -230,271 +266,750 @@ func (h *OpenCodeHarness) RunTurn(ctx context.Context, opts RunOptions) (*TurnRe
 		_, _ = api.do(cctx, http.MethodDelete, path, nil, nil)
 	}
 
+	finishSuccess := func() *TurnResult {
+		dur := time.Since(started)
+		text := strings.Join(texts, "\n")
+		if isCompact && text == "" {
+			text = "Session context compacted."
+		}
+		return &TurnResult{
+			BotID:      bot.ID,
+			SessionID:  sid,
+			Provider:   partial.Provider,
+			Model:      partial.Model,
+			Text:       text,
+			DurationMs: dur.Milliseconds(),
+			Duration:   dur,
+			Usage:      usage,
+		}
+	}
+
+	handleEvent := func(evt ocEvent) (*TurnResult, error, bool) {
+		var d struct {
+			ID          string         `json:"id"`
+			RequestID   string         `json:"requestID"`
+			ExecutionID string         `json:"executionID"`
+			Action      string         `json:"action"`
+			Permission  string         `json:"permission"`
+			Resources   []string       `json:"resources"`
+			Patterns    []string       `json:"patterns"`
+			Metadata    map[string]any `json:"metadata"`
+			Message     string         `json:"message"`
+			Title       string         `json:"title"`
+			Delta       string         `json:"delta"`
+			Text        string         `json:"text"`
+			Name        string         `json:"name"`
+			ProviderID  string         `json:"providerID"`
+			ModelID     string         `json:"modelID"`
+			Model       *struct {
+				ProviderID string `json:"providerID"`
+				ID         string `json:"id"`
+				ModelID    string `json:"modelID"`
+			} `json:"model"`
+			Cost   float64
+			Tokens *struct {
+				Input  int `json:"input"`
+				Output int `json:"output"`
+				Cache  struct {
+					Read  int `json:"read"`
+					Write int `json:"write"`
+				} `json:"cache"`
+			} `json:"tokens"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Form *struct {
+				ID     string `json:"id"`
+				Title  string `json:"title"`
+				Fields []struct {
+					Key         string           `json:"key"`
+					Title       string           `json:"title"`
+					Description string           `json:"description"`
+					Type        string           `json:"type"`
+					Required    bool             `json:"required"`
+					Hidden      bool             `json:"hidden"`
+					Placeholder string           `json:"placeholder"`
+					Default     any              `json:"default"`
+					Options     []QuestionOption `json:"options"`
+					Custom      bool             `json:"custom"`
+				} `json:"fields"`
+			} `json:"form"`
+		}
+		_ = json.Unmarshal(evt.Data, &d)
+		if turnExecID != "" && d.ExecutionID != "" && d.ExecutionID != turnExecID {
+			return nil, nil, false
+		}
+		switch evt.Type {
+		case "session.text.delta":
+			sawTurnActivity = true
+			h.clearPendingInterrupt(sid)
+			if opts.OnText != nil && d.Delta != "" {
+				opts.OnText(d.Delta)
+			}
+		case "session.text.ended":
+			sawTurnActivity = true
+			h.clearPendingInterrupt(sid)
+			if t := strings.TrimSpace(d.Text); t != "" {
+				texts = append(texts, t)
+			}
+		case "session.tool.input.started":
+			sawTurnActivity = true
+			h.clearPendingInterrupt(sid)
+			if opts.OnToolUse != nil {
+				opts.OnToolUse(d.Name)
+			}
+		case "session.step.ended":
+			sawTurnActivity = true
+			h.clearPendingInterrupt(sid)
+			usage.CostUSD += d.Cost
+			if p := strings.TrimSpace(d.ProviderID); p != "" {
+				partial.Provider = p
+			}
+			if m := strings.TrimSpace(d.ModelID); m != "" {
+				partial.Model = m
+			}
+			if d.Model != nil {
+				if p := strings.TrimSpace(d.Model.ProviderID); p != "" {
+					partial.Provider = p
+				}
+				if m := strings.TrimSpace(d.Model.ModelID); m != "" {
+					partial.Model = m
+				} else if m := strings.TrimSpace(d.Model.ID); m != "" {
+					partial.Model = m
+				}
+			}
+			if d.Tokens != nil {
+				usage.RecordStep(d.Tokens.Input, d.Tokens.Output, d.Tokens.Cache.Read, d.Tokens.Cache.Write)
+			}
+		case "permission.asked":
+			sawTurnActivity = true
+			h.clearPendingInterrupt(sid)
+			permID := d.ID
+			if permID == "" {
+				return nil, nil, false
+			}
+			action := strings.TrimSpace(d.Action)
+			if action == "" {
+				action = strings.TrimSpace(d.Permission)
+			}
+			resources := d.Resources
+			if len(resources) == 0 {
+				resources = d.Patterns
+			}
+			rawInput := make(map[string]any, len(d.Metadata)+2)
+			for k, v := range d.Metadata {
+				rawInput[k] = v
+			}
+			if len(resources) > 0 {
+				rawInput["resources"] = resources
+			}
+			if strings.TrimSpace(d.Message) != "" {
+				rawInput["message"] = d.Message
+			}
+			toolName := action
+			if toolName == "" {
+				toolName = "tool"
+			}
+			summary := strings.TrimSpace(strings.Join(resources, ", "))
+			if summary == "" {
+				summary = strings.TrimSpace(d.Message)
+			}
+			if summary == "" {
+				summary = strings.TrimSpace(d.Title)
+			}
+			title := strings.TrimSpace(d.Title)
+			if title == "" {
+				title = strings.TrimSpace(d.Message)
+			}
+			if title == "" {
+				title = toolName
+			}
+			req := PermissionRequest{
+				ID:       permID,
+				ToolName: toolName,
+				Kind:     NormalizeToolKind(action, toolName),
+				Title:    title,
+				Summary:  summary,
+				RawInput: rawInput,
+				Options:  StandardPermissionOptions(true),
+			}
+			pCtx, pCancel := context.WithCancel(ctx)
+			permEntry := &activePermEntry{cancel: pCancel}
+			permMu.Lock()
+			if prev, exists := activePerms[permID]; exists {
+				prev.cancel()
+			}
+			activePerms[permID] = permEntry
+			permMu.Unlock()
+			go func() {
+				defer pCancel()
+				resp := ResolveApprovalDecision(pCtx, opts, req)
+				permMu.Lock()
+				if activePerms[permID] == permEntry {
+					delete(activePerms, permID)
+				}
+				permMu.Unlock()
+				if pCtx.Err() != nil && ctx.Err() == nil {
+					// External permission.replied cancelled our pending prompt.
+					return
+				}
+				decision := "reject"
+				switch resp.Decision {
+				case "allow_once":
+					decision = "once"
+				case "allow_always":
+					decision = "always"
+				}
+				body := map[string]any{"decision": decision}
+				if decision == "reject" && strings.TrimSpace(resp.Reason) != "" {
+					body["message"] = strings.TrimSpace(resp.Reason)
+				}
+				rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _ = api.do(rctx, http.MethodPost, "/api/session/"+sid+"/permission/"+url.PathEscape(permID)+"/reply", body, nil)
+				rcancel()
+			}()
+		case "permission.replied":
+			targetID := strings.TrimSpace(d.RequestID)
+			if targetID == "" {
+				targetID = strings.TrimSpace(d.ID)
+			}
+			if targetID != "" {
+				permMu.Lock()
+				if entry, ok := activePerms[targetID]; ok {
+					entry.cancel()
+					delete(activePerms, targetID)
+				}
+				permMu.Unlock()
+			}
+		case "form.created":
+			sawTurnActivity = true
+			h.clearPendingInterrupt(sid)
+			if d.Form == nil || d.Form.ID == "" {
+				return nil, nil, false
+			}
+			fields := make([]QuestionField, 0, len(d.Form.Fields))
+			for _, f := range d.Form.Fields {
+				if f.Hidden || f.Type == "external" {
+					continue
+				}
+				fields = append(fields, QuestionField{
+					Key:         f.Key,
+					Title:       f.Title,
+					Description: f.Description,
+					Type:        f.Type,
+					Required:    f.Required,
+					Placeholder: f.Placeholder,
+					Default:     f.Default,
+					Options:     f.Options,
+					Custom:      f.Custom,
+				})
+			}
+			if opts.OnQuestion == nil || len(fields) == 0 {
+				go cancelForm(d.Form.ID, "non-interactive")
+				return nil, nil, false
+			}
+			qCtx, qCancel := context.WithCancel(ctx)
+			formID := d.Form.ID
+			formTitle := d.Form.Title
+			formEntry := &activePermEntry{cancel: qCancel}
+			formMu.Lock()
+			if prev, ok := activeForms[formID]; ok {
+				prev.cancel()
+			}
+			activeForms[formID] = formEntry
+			formMu.Unlock()
+			go func() {
+				defer qCancel()
+				resp, err := opts.OnQuestion(qCtx, QuestionRequest{
+					ID:     formID,
+					Title:  formTitle,
+					Fields: fields,
+				})
+				formMu.Lock()
+				if activeForms[formID] == formEntry {
+					delete(activeForms, formID)
+				}
+				formMu.Unlock()
+				if qCtx.Err() != nil {
+					if ctx.Err() != nil {
+						cancelForm(formID, "interrupted")
+					}
+					return
+				}
+				if err != nil || resp.Cancelled {
+					cancelForm(formID, resp.Message)
+					return
+				}
+				_, _ = api.do(ctx, http.MethodPost, "/api/session/"+sid+"/form/"+url.PathEscape(formID)+"/reply", map[string]any{"answer": resp.Answers}, nil)
+			}()
+		case "form.replied", "form.cancelled":
+			targetFormID := strings.TrimSpace(d.ID)
+			if targetFormID == "" && d.Form != nil {
+				targetFormID = strings.TrimSpace(d.Form.ID)
+			}
+			if targetFormID == "" {
+				targetFormID = strings.TrimSpace(d.RequestID)
+			}
+			if targetFormID != "" {
+				formMu.Lock()
+				if entry, ok := activeForms[targetFormID]; ok {
+					entry.cancel()
+					delete(activeForms, targetFormID)
+				}
+				formMu.Unlock()
+			}
+		case "session.execution.failed":
+			h.clearPendingInterrupt(sid)
+			partial.Text = strings.Join(texts, "\n")
+			msg := "unknown error"
+			if d.Error != nil && d.Error.Message != "" {
+				msg = d.Error.Message
+			}
+			return partial, fmt.Errorf("opencode failed for bot %q: %s", bot.ID, msg), true
+		case "session.execution.interrupted":
+			if ctx.Err() == nil && !sawTurnActivity && h.consumePendingInterrupt(sid) {
+				// Late interrupted event left over from the previously cancelled turn on this session.
+				return nil, nil, false
+			}
+			partial.Text = strings.Join(texts, "\n")
+			return partial, fmt.Errorf("bot %q interrupted", bot.ID), true
+		case "session.execution.succeeded":
+			h.clearPendingInterrupt(sid)
+			return finishSuccess(), nil, true
+		}
+		return nil, nil, false
+	}
+
+	drainBuffered := func() (*TurnResult, error, bool) {
+		for {
+			select {
+			case evt := <-sub.events:
+				if r, e, done := handleEvent(evt); done {
+					return r, e, true
+				}
+			default:
+				return nil, nil, false
+			}
+		}
+	}
+
+	checkStatusOnResync := func() (*TurnResult, error, bool) {
+		if r, e, done := drainBuffered(); done {
+			return r, e, true
+		}
+		if srv.isDown() {
+			partial.Text = strings.Join(texts, "\n")
+			return partial, fmt.Errorf("opencode server stopped for bot %q", bot.ID), true
+		}
+		statusCtx, statusCancel := context.WithTimeout(ctx, 5*time.Second)
+		code, raw, err := api.doRaw(statusCtx, http.MethodGet, "/api/session/"+sid, nil)
+		statusCancel()
+		if ctx.Err() != nil {
+			return nil, nil, false
+		}
+		if code == http.StatusNotFound {
+			partial.Text = strings.Join(texts, "\n")
+			return partial, fmt.Errorf("opencode session %q lost after event stream disconnect", sid), true
+		}
+		if err != nil && code == 0 {
+			partial.Text = strings.Join(texts, "\n")
+			return partial, fmt.Errorf("opencode server unreachable for bot %q: %w", bot.ID, err), true
+		}
+		if err != nil || len(raw) == 0 {
+			return nil, nil, false
+		}
+		state, errMsg := parseOpenCodeSessionStatus(raw)
+		switch state {
+		case "failed":
+			h.clearPendingInterrupt(sid)
+			partial.Text = strings.Join(texts, "\n")
+			if errMsg == "" {
+				errMsg = "unknown error"
+			}
+			return partial, fmt.Errorf("opencode failed for bot %q: %s", bot.ID, errMsg), true
+		case "interrupted":
+			if ctx.Err() == nil && !sawTurnActivity && h.consumePendingInterrupt(sid) {
+				return nil, nil, false
+			}
+			partial.Text = strings.Join(texts, "\n")
+			return partial, fmt.Errorf("bot %q interrupted", bot.ID), true
+		case "idle":
+			if r, e, done := drainBuffered(); done {
+				return r, e, true
+			}
+			if isCompact {
+				h.clearPendingInterrupt(sid)
+				return finishSuccess(), nil, true
+			}
+			msgCtx, msgCancel := context.WithTimeout(ctx, 5*time.Second)
+			fetched, fetchedOK := fetchLatestOpenCodeAssistantMessage(msgCtx, api, sid, turnExecID, started)
+			msgCancel()
+			if ctx.Err() != nil {
+				return nil, nil, false
+			}
+			if !sawTurnActivity {
+				// Before any turn activity has been observed, only treat "idle" as completed
+				// if the server explicitly has an assistant message verified for THIS turn
+				// (matching turnExecID or created after turn start). Otherwise keep waiting
+				// on the reconnected SSE stream instead of returning an empty turn.
+				if !fetchedOK || !fetched.verifiedForTurn || fetched.text == "" {
+					return nil, nil, false
+				}
+				texts = []string{fetched.text}
+				applyFetchedOpenCodeMeta(partial, &usage, fetched)
+				h.clearPendingInterrupt(sid)
+				return finishSuccess(), nil, true
+			}
+			if fetchedOK && fetched.text != "" {
+				texts = []string{fetched.text}
+				applyFetchedOpenCodeMeta(partial, &usage, fetched)
+				h.clearPendingInterrupt(sid)
+				return finishSuccess(), nil, true
+			}
+			if len(texts) > 0 {
+				h.clearPendingInterrupt(sid)
+				return finishSuccess(), nil, true
+			}
+			partial.Text = strings.Join(texts, "\n")
+			return partial, fmt.Errorf("opencode turn for bot %q lost final output after event stream disconnect", bot.ID), true
+		default:
+			return nil, nil, false
+		}
+	}
+
 	for {
 		select {
+		case <-srv.down:
+			cancelAllForms()
+			cancelAllPerms()
+			partial.Text = strings.Join(texts, "\n")
+			return partial, fmt.Errorf("opencode server stopped for bot %q", bot.ID)
+
 		case <-ctx.Done():
 			// Stop the running execution so the session is free for the next turn.
 			cancelAllForms()
 			cancelAllPerms()
 			partial.Text = strings.Join(texts, "\n")
-			ictx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ictx, icancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_, _ = api.do(ictx, http.MethodPost, "/api/session/"+sid+"/interrupt", nil, nil)
-			cancel()
+			icancel()
+			// Wait briefly for the server's interrupted ack so it does not leak into the next turn;
+			// if it arrives later, pendingInterrupt guards the next turn from aborting.
+			sawTerminal := false
+			ackTimer := time.NewTimer(h.effectiveInterruptWait())
+		waitAck:
+			for {
+				select {
+				case evt := <-sub.events:
+					if evt.Type == "session.execution.interrupted" ||
+						evt.Type == "session.execution.succeeded" ||
+						evt.Type == "session.execution.failed" {
+						var d struct {
+							ExecutionID string `json:"executionID"`
+						}
+						_ = json.Unmarshal(evt.Data, &d)
+						if turnExecID != "" && d.ExecutionID != "" && d.ExecutionID != turnExecID {
+							continue
+						}
+						sawTerminal = true
+						break waitAck
+					}
+				case <-srv.down:
+					sawTerminal = true
+					break waitAck
+				case <-ackTimer.C:
+					break waitAck
+				}
+			}
+			ackTimer.Stop()
+			if sawTerminal {
+				h.clearPendingInterrupt(sid)
+			} else {
+				h.markPendingInterrupt(sid)
+			}
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return partial, fmt.Errorf("bot %q timed out after %ds", bot.ID, bot.TimeoutSec)
 			}
 			return partial, fmt.Errorf("bot %q interrupted", bot.ID)
 
-		case evt := <-ch:
-			var d struct {
-				ID         string         `json:"id"`
-				RequestID  string         `json:"requestID"`
-				Action     string         `json:"action"`
-				Permission string         `json:"permission"`
-				Resources  []string       `json:"resources"`
-				Patterns   []string       `json:"patterns"`
-				Metadata   map[string]any `json:"metadata"`
-				Message    string         `json:"message"`
-				Title      string         `json:"title"`
-				Delta      string         `json:"delta"`
-				Text       string         `json:"text"`
-				Name       string         `json:"name"`
-				Cost       float64
-				Tokens     *struct {
-					Input  int `json:"input"`
-					Output int `json:"output"`
-					Cache  struct {
-						Read int `json:"read"`
-					} `json:"cache"`
-				} `json:"tokens"`
-				Error *struct {
-					Message string `json:"message"`
-				} `json:"error"`
-				Form *struct {
-					ID     string `json:"id"`
-					Title  string `json:"title"`
-					Fields []struct {
-						Key         string           `json:"key"`
-						Title       string           `json:"title"`
-						Description string           `json:"description"`
-						Type        string           `json:"type"`
-						Required    bool             `json:"required"`
-						Hidden      bool             `json:"hidden"`
-						Placeholder string           `json:"placeholder"`
-						Default     any              `json:"default"`
-						Options     []QuestionOption `json:"options"`
-						Custom      bool             `json:"custom"`
-					} `json:"fields"`
-				} `json:"form"`
+		case <-sseResync:
+			sseResync = srv.resyncChan()
+			if r, e, done := checkStatusOnResync(); done {
+				return r, e
 			}
-			_ = json.Unmarshal(evt.Data, &d)
-			switch evt.Type {
-			case "session.text.delta":
-				if opts.OnText != nil && d.Delta != "" {
-					opts.OnText(d.Delta)
-				}
-			case "session.text.ended":
-				if t := strings.TrimSpace(d.Text); t != "" {
-					texts = append(texts, t)
-				}
-			case "session.tool.input.started":
-				if opts.OnToolUse != nil {
-					opts.OnToolUse(d.Name)
-				}
-			case "session.step.ended":
-				usage.CostUSD += d.Cost
-				if d.Tokens != nil {
-					usage.InputTokens += d.Tokens.Input
-					usage.OutputTokens += d.Tokens.Output
-					usage.CacheReadTokens += d.Tokens.Cache.Read
-				}
-			case "permission.asked":
-				permID := d.ID
-				if permID == "" {
-					continue
-				}
-				action := strings.TrimSpace(d.Action)
-				if action == "" {
-					action = strings.TrimSpace(d.Permission)
-				}
-				resources := d.Resources
-				if len(resources) == 0 {
-					resources = d.Patterns
-				}
-				rawInput := make(map[string]any, len(d.Metadata)+2)
-				for k, v := range d.Metadata {
-					rawInput[k] = v
-				}
-				if len(resources) > 0 {
-					rawInput["resources"] = resources
-				}
-				if strings.TrimSpace(d.Message) != "" {
-					rawInput["message"] = d.Message
-				}
-				toolName := action
-				if toolName == "" {
-					toolName = "tool"
-				}
-				summary := strings.TrimSpace(strings.Join(resources, ", "))
-				if summary == "" {
-					summary = strings.TrimSpace(d.Message)
-				}
-				if summary == "" {
-					summary = strings.TrimSpace(d.Title)
-				}
-				title := strings.TrimSpace(d.Title)
-				if title == "" {
-					title = strings.TrimSpace(d.Message)
-				}
-				if title == "" {
-					title = toolName
-				}
-				req := PermissionRequest{
-					ID:       permID,
-					ToolName: toolName,
-					Kind:     NormalizeToolKind(action, toolName),
-					Title:    title,
-					Summary:  summary,
-					RawInput: rawInput,
-					Options:  StandardPermissionOptions(true),
-				}
-				pCtx, pCancel := context.WithCancel(ctx)
-				permMu.Lock()
-				if prev, exists := activePerms[permID]; exists {
-					prev()
-				}
-				activePerms[permID] = pCancel
-				permMu.Unlock()
-				go func() {
-					defer pCancel()
-					resp := ResolveApprovalDecision(pCtx, opts, req)
-					permMu.Lock()
-					delete(activePerms, permID)
-					permMu.Unlock()
-					if pCtx.Err() != nil && ctx.Err() == nil {
-						// External permission.replied cancelled our pending prompt.
-						return
-					}
-					decision := "reject"
-					switch resp.Decision {
-					case "allow_once":
-						decision = "once"
-					case "allow_always":
-						decision = "always"
-					}
-					body := map[string]any{"decision": decision}
-					if decision == "reject" && strings.TrimSpace(resp.Reason) != "" {
-						body["message"] = strings.TrimSpace(resp.Reason)
-					}
-					rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
-					_, _ = api.do(rctx, http.MethodPost, "/api/session/"+sid+"/permission/"+url.PathEscape(permID)+"/reply", body, nil)
-					rcancel()
-				}()
-			case "permission.replied":
-				targetID := strings.TrimSpace(d.RequestID)
-				if targetID == "" {
-					targetID = strings.TrimSpace(d.ID)
-				}
-				if targetID != "" {
-					permMu.Lock()
-					if cancel, ok := activePerms[targetID]; ok {
-						cancel()
-						delete(activePerms, targetID)
-					}
-					permMu.Unlock()
-				}
-			case "form.created":
-				if d.Form == nil || d.Form.ID == "" {
-					continue
-				}
-				fields := make([]QuestionField, 0, len(d.Form.Fields))
-				for _, f := range d.Form.Fields {
-					if f.Hidden || f.Type == "external" {
-						continue
-					}
-					fields = append(fields, QuestionField{
-						Key:         f.Key,
-						Title:       f.Title,
-						Description: f.Description,
-						Type:        f.Type,
-						Required:    f.Required,
-						Placeholder: f.Placeholder,
-						Default:     f.Default,
-						Options:     f.Options,
-						Custom:      f.Custom,
-					})
-				}
-				if opts.OnQuestion == nil || len(fields) == 0 {
-					go cancelForm(d.Form.ID, "non-interactive")
-					continue
-				}
-				qCtx, qCancel := context.WithCancel(ctx)
-				formID := d.Form.ID
-				formTitle := d.Form.Title
-				formMu.Lock()
-				if prev, ok := activeForms[formID]; ok {
-					prev()
-				}
-				activeForms[formID] = qCancel
-				formMu.Unlock()
-				go func() {
-					defer qCancel()
-					resp, err := opts.OnQuestion(qCtx, QuestionRequest{
-						ID:     formID,
-						Title:  formTitle,
-						Fields: fields,
-					})
-					formMu.Lock()
-					delete(activeForms, formID)
-					formMu.Unlock()
-					if qCtx.Err() != nil {
-						if ctx.Err() != nil {
-							cancelForm(formID, "interrupted")
-						}
-						return
-					}
-					if err != nil || resp.Cancelled {
-						cancelForm(formID, resp.Message)
-						return
-					}
-					_, _ = api.do(ctx, http.MethodPost, "/api/session/"+sid+"/form/"+url.PathEscape(formID)+"/reply", map[string]any{"answer": resp.Answers}, nil)
-				}()
-			case "form.replied", "form.cancelled":
-				if d.ID != "" {
-					formMu.Lock()
-					if cancel, ok := activeForms[d.ID]; ok {
-						cancel()
-						delete(activeForms, d.ID)
-					}
-					formMu.Unlock()
-				}
-			case "session.execution.failed":
-				partial.Text = strings.Join(texts, "\n")
-				msg := "unknown error"
-				if d.Error != nil && d.Error.Message != "" {
-					msg = d.Error.Message
-				}
-				return partial, fmt.Errorf("opencode failed for bot %q: %s", bot.ID, msg)
-			case "session.execution.interrupted":
-				partial.Text = strings.Join(texts, "\n")
-				return partial, fmt.Errorf("bot %q interrupted", bot.ID)
-			case "session.execution.succeeded":
-				dur := time.Since(started)
-				text := strings.Join(texts, "\n")
-				if isCompact && text == "" {
-					text = "Session context compacted."
-				}
-				return &TurnResult{
-					BotID:      bot.ID,
-					SessionID:  sid,
-					Text:       text,
-					DurationMs: dur.Milliseconds(),
-					Duration:   dur,
-					Usage:      usage,
-				}, nil
+
+		case <-sub.resync:
+			if r, e, done := checkStatusOnResync(); done {
+				return r, e
+			}
+
+		case evt := <-sub.events:
+			if r, e, done := handleEvent(evt); done {
+				return r, e
 			}
 		}
 	}
+}
+
+func extractOpenCodeExecutionID(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var doc struct {
+		ExecutionID string `json:"executionID"`
+		Data        *struct {
+			ExecutionID string `json:"executionID"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return ""
+	}
+	if s := strings.TrimSpace(doc.ExecutionID); s != "" {
+		return s
+	}
+	if doc.Data != nil {
+		return strings.TrimSpace(doc.Data.ExecutionID)
+	}
+	return ""
+}
+
+func parseOpenCodeSessionStatus(raw []byte) (state string, errMsg string) {
+	type payload struct {
+		Status          string `json:"status"`
+		State           string `json:"state"`
+		ExecutionStatus string `json:"executionStatus"`
+		Busy            *bool  `json:"busy"`
+		Running         *bool  `json:"running"`
+		Error           *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	var doc struct {
+		payload
+		Data *payload `json:"data"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return "", ""
+	}
+	p := doc.payload
+	if doc.Data != nil {
+		p = *doc.Data
+	}
+	if p.Error != nil {
+		errMsg = strings.TrimSpace(p.Error.Message)
+	}
+	rawState := strings.ToLower(strings.TrimSpace(p.ExecutionStatus))
+	if rawState == "" {
+		rawState = strings.ToLower(strings.TrimSpace(p.Status))
+	}
+	if rawState == "" {
+		rawState = strings.ToLower(strings.TrimSpace(p.State))
+	}
+	switch rawState {
+	case "idle", "completed", "succeeded", "done", "ready":
+		return "idle", errMsg
+	case "failed", "error":
+		return "failed", errMsg
+	case "interrupted", "cancelled", "canceled":
+		return "interrupted", errMsg
+	case "running", "busy", "in_progress", "pending":
+		return "running", errMsg
+	}
+	if p.Busy != nil {
+		if *p.Busy {
+			return "running", errMsg
+		}
+		return "idle", errMsg
+	}
+	if p.Running != nil {
+		if *p.Running {
+			return "running", errMsg
+		}
+		return "idle", errMsg
+	}
+	return "", errMsg
+}
+
+type ocFetchedMessage struct {
+	text            string
+	providerID      string
+	modelID         string
+	cost            float64
+	hasTokens       bool
+	inputTokens     int
+	outputTokens    int
+	cacheRead       int
+	cacheWrite      int
+	verifiedForTurn bool
+}
+
+func applyFetchedOpenCodeMeta(partial *TurnResult, usage *Usage, m ocFetchedMessage) {
+	if partial != nil {
+		if m.providerID != "" {
+			partial.Provider = m.providerID
+		}
+		if m.modelID != "" {
+			partial.Model = m.modelID
+		}
+	}
+	if usage != nil && usage.Steps == 0 {
+		if m.cost > 0 && usage.CostUSD == 0 {
+			usage.CostUSD = m.cost
+		}
+		if m.hasTokens {
+			usage.RecordStep(m.inputTokens, m.outputTokens, m.cacheRead, m.cacheWrite)
+		}
+	}
+}
+
+func fetchLatestOpenCodeAssistantMessage(ctx context.Context, api *ocAPI, sid, turnExecID string, started time.Time) (ocFetchedMessage, bool) {
+	code, raw, err := api.doRaw(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sid)+"/message", nil)
+	if err != nil || code < 200 || code >= 300 || len(raw) == 0 {
+		return ocFetchedMessage{}, false
+	}
+	return parseLatestOpenCodeAssistantMessage(raw, turnExecID, started)
+}
+
+func parseLatestOpenCodeAssistantMessage(raw []byte, turnExecID string, started time.Time) (ocFetchedMessage, bool) {
+	type ocTokens struct {
+		Input  int `json:"input"`
+		Output int `json:"output"`
+		Cache  struct {
+			Read  int `json:"read"`
+			Write int `json:"write"`
+		} `json:"cache"`
+	}
+	type ocPart struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	type ocMsgMeta struct {
+		Role        string    `json:"role"`
+		ExecutionID string    `json:"executionID"`
+		ProviderID  string    `json:"providerID"`
+		ModelID     string    `json:"modelID"`
+		Cost        float64   `json:"cost"`
+		Tokens      *ocTokens `json:"tokens"`
+		CreatedAt   any       `json:"createdAt"`
+		Time        *struct {
+			Created   any `json:"created"`
+			Completed any `json:"completed"`
+		} `json:"time"`
+	}
+	type ocMsgEntry struct {
+		ocMsgMeta
+		Info    *ocMsgMeta `json:"info"`
+		Text    string     `json:"text"`
+		Content string     `json:"content"`
+		Parts   []ocPart   `json:"parts"`
+	}
+
+	items, ok := decodeOpenCodeDataList[ocMsgEntry](raw)
+	if !ok || len(items) == 0 {
+		return ocFetchedMessage{}, false
+	}
+
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		meta := it.ocMsgMeta
+		if it.Info != nil {
+			meta = *it.Info
+		}
+		if !strings.EqualFold(strings.TrimSpace(meta.Role), "assistant") {
+			continue
+		}
+		execID := strings.TrimSpace(meta.ExecutionID)
+		if turnExecID != "" && execID != "" && execID != turnExecID {
+			continue
+		}
+		var textParts []string
+		for _, p := range it.Parts {
+			if (p.Type == "" || p.Type == "text") && strings.TrimSpace(p.Text) != "" {
+				textParts = append(textParts, strings.TrimSpace(p.Text))
+			}
+		}
+		text := strings.Join(textParts, "\n")
+		if text == "" {
+			text = strings.TrimSpace(it.Text)
+		}
+		if text == "" {
+			text = strings.TrimSpace(it.Content)
+		}
+		verified := false
+		if turnExecID != "" && execID == turnExecID {
+			verified = true
+		} else {
+			var tsVal any = meta.CreatedAt
+			if meta.Time != nil {
+				if meta.Time.Completed != nil {
+					tsVal = meta.Time.Completed
+				} else if meta.Time.Created != nil {
+					tsVal = meta.Time.Created
+				}
+			}
+			if msgTime, ok := parseOpenCodeTimestamp(tsVal); ok && !started.IsZero() && !msgTime.Before(started.Add(-250*time.Millisecond)) {
+				verified = true
+			}
+		}
+		out := ocFetchedMessage{
+			text:            text,
+			providerID:      strings.TrimSpace(meta.ProviderID),
+			modelID:         strings.TrimSpace(meta.ModelID),
+			cost:            meta.Cost,
+			verifiedForTurn: verified,
+		}
+		if meta.Tokens != nil {
+			out.hasTokens = true
+			out.inputTokens = meta.Tokens.Input
+			out.outputTokens = meta.Tokens.Output
+			out.cacheRead = meta.Tokens.Cache.Read
+			out.cacheWrite = meta.Tokens.Cache.Write
+		}
+		return out, true
+	}
+	return ocFetchedMessage{}, false
+}
+
+func parseOpenCodeTimestamp(v any) (time.Time, bool) {
+	switch x := v.(type) {
+	case float64:
+		if x <= 0 {
+			return time.Time{}, false
+		}
+		if x > 1e12 {
+			return time.UnixMilli(int64(x)), true
+		}
+		return time.Unix(int64(x), 0), true
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return time.Time{}, false
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t, true
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// CleanupSession deletes an isolated OpenCode session (e.g. after a multi-turn probe).
+func (h *OpenCodeHarness) CleanupSession(ctx context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	h.applied.Delete(sessionID)
+	h.appliedAgent.Delete(sessionID)
+	srv, err := h.ensure(ctx)
+	if err != nil {
+		return err
+	}
+	api := h.apiClient(srv.baseURL, srv.password)
+	_, err = api.do(ctx, http.MethodDelete, "/api/session/"+sessionID, nil, nil)
+	return err
 }
 
 // modelRef splits "provider/model/id" into opencode's {providerID, id}.

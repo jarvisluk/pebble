@@ -1,17 +1,15 @@
 package cli
 
 import (
-	"bot-hub/internal/config"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"path/filepath"
-	"strconv"
 	"strings"
+
+	"bot-hub/internal/pebbleapi"
 )
 
 // --- bot ---
@@ -31,7 +29,7 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 			return err
 		}
 		c := resolveClient(co, cwd)
-		body, err := c.DoJSON(ctx, http.MethodGet, "/api/bots", nil)
+		body, err := c.ListBots(ctx)
 		if err != nil {
 			return err
 		}
@@ -47,20 +45,13 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 			*id = fs.Arg(0)
 		}
 		c := resolveClient(co, cwd)
-		target := c.ResolveBotID(*id)
-		if target == "" {
-			return errors.New("bot ID is required (--id or PEBBLE_BOT_ID)")
-		}
-		body, err := c.DoJSON(ctx, http.MethodGet, "/api/bots/"+url.PathEscape(target), nil)
+		body, err := c.GetBot(ctx, *id)
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "create":
-		if err := rejectComputerUseRole("bot create"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("bot create", stderr, &co)
 		id := fs.String("id", "", "unique bot ID")
 		name := fs.String("name", "", "display name")
@@ -74,9 +65,13 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 		priv := fs.Bool("private-sessions", false, "enable private sessions")
 		deskTarget := fs.String("desktop-target", "", "bound desktop screen target (e.g. local, virtual:<slot>, <nodeId>, <nodeId>:virtual:<slot>)")
 		browserMode := fs.String("browser-mode", "", "browser isolation mode (auto|isolated|attach)")
-		permMode := fs.String("permission-mode", "", "permission mode (auto|edit|ask|plan)")
+		permMode := fs.String("permission-mode", "", "permission mode (auto|ask|plan)")
 		force := fs.Bool("force", false, "skip strict harness/model validation")
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapBotMutate, "bot create"); err != nil {
 			return err
 		}
 		visited := map[string]bool{}
@@ -122,18 +117,13 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 		if visited["permission-mode"] {
 			payload["permissionMode"] = *permMode
 		}
-		c := resolveClient(co, cwd)
-		path := appendValidateDryRunQuery("/api/bots", !*force, false)
-		body, err := c.DoJSON(ctx, http.MethodPost, path, payload)
+		body, err := c.CreateBot(ctx, payload, !*force)
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "update":
-		if err := rejectComputerUseRole("bot update"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("bot update", stderr, &co)
 		id := fs.String("id", "", "bot ID (defaults to current bot)")
 		name := fs.String("name", "", "new display name")
@@ -148,10 +138,14 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 		priv := fs.Bool("private-sessions", false, "enable private sessions")
 		deskTarget := fs.String("desktop-target", "", "bound desktop screen target (empty string follows default)")
 		browserMode := fs.String("browser-mode", "", "browser isolation mode (auto|isolated|attach)")
-		permMode := fs.String("permission-mode", "", "permission mode (auto|edit|ask|plan)")
+		permMode := fs.String("permission-mode", "", "permission mode (auto|ask|plan)")
 		dryRun := fs.Bool("dry-run", false, "validate and preview update without applying changes")
 		force := fs.Bool("force", false, "skip strict harness/model validation")
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapBotMutate, "bot update"); err != nil {
 			return err
 		}
 		visited := map[string]bool{}
@@ -202,26 +196,21 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 		if len(payload) == 0 {
 			return errors.New("specify at least one field to update (--name, --description, --avatar, --color, --instructions, --instructions-file, --model, --inherit-model, --harness, --private-sessions, --desktop-target, --browser-mode, --permission-mode)")
 		}
-		c := resolveClient(co, cwd)
-		target := c.ResolveBotID(*id)
-		if target == "" {
-			return errors.New("bot ID is required (--id or PEBBLE_BOT_ID)")
-		}
-		path := appendValidateDryRunQuery("/api/bots/"+url.PathEscape(target), !*force, *dryRun)
-		body, err := c.DoJSON(ctx, http.MethodPatch, path, payload)
+		body, err := c.UpdateBot(ctx, *id, payload, !*force, *dryRun)
 		if err != nil {
 			return err
 		}
 		return writeJSONOut(stdout, body)
 
 	case "delete":
-		if err := rejectComputerUseRole("bot delete"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("bot delete", stderr, &co)
 		id := fs.String("id", "", "bot ID to delete")
 		confirmSelf := fs.Bool("confirm-self", false, "confirm deleting the currently active bot")
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapBotMutate, "bot delete"); err != nil {
 			return err
 		}
 		if *id == "" && fs.NArg() > 0 {
@@ -231,11 +220,10 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 		if target == "" {
 			return errors.New("--id is required")
 		}
-		c := resolveClient(co, cwd)
 		if c.SelfBotID() != "" && target == c.SelfBotID() && !*confirmSelf {
 			return fmt.Errorf("refusing to delete current bot %q without --confirm-self", target)
 		}
-		body, err := c.DoJSON(ctx, http.MethodDelete, "/api/bots/"+url.PathEscape(target), nil)
+		body, err := c.DeleteBot(ctx, target)
 		if err != nil {
 			return err
 		}
@@ -245,6 +233,7 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 		fs := newSubFlagSet("bot message", stderr, &co)
 		id := fs.String("id", "", "target bot ID")
 		msg := fs.String("message", "", "message text")
+		async := fs.Bool("async", false, "dispatch asynchronously as a background task")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
@@ -258,11 +247,10 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 			return errors.New("--id and --message are required")
 		}
 		c := resolveClient(co, cwd)
-		hop, _ := strconv.Atoi(config.LookupEnv("PEBBLE_HOP", "BOT_HUB_HOP"))
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/bots/"+url.PathEscape(strings.TrimSpace(*id))+"/message", map[string]any{
-			"message":   *msg,
-			"fromBotId": c.SelfBotID(),
-			"hop":       hop,
+		body, err := c.MessageBot(ctx, pebbleapi.BotMessageRequest{
+			BotID:   *id,
+			Message: *msg,
+			Async:   *async,
 		})
 		if err != nil {
 			return err
@@ -284,42 +272,43 @@ func runBotCmd(ctx context.Context, args []string, cwd string, stdout, stderr io
 			*text = strings.Join(fs.Args(), " ")
 		}
 		c := resolveClient(co, cwd)
-		target := c.ResolveBotID(*id)
-		if target == "" {
+		if err := c.Check(pebbleapi.CapBotSend, "bot send"); err != nil {
+			return err
+		}
+		if c.ResolveBotID(*id) == "" {
 			return errors.New("bot ID is required (--id or PEBBLE_BOT_ID)")
 		}
 		if strings.TrimSpace(*text) == "" && len(images) == 0 && len(files) == 0 {
 			return errors.New("--text (or positional text), --image, or --file is required")
 		}
-		type attPayload struct {
-			Path string `json:"path"`
-		}
-		resolvePaths := func(paths []string) []attPayload {
-			var out []attPayload
-			for _, p := range paths {
-				p = strings.TrimSpace(p)
-				if p == "" {
-					continue
-				}
-				if !filepath.IsAbs(p) && cwd != "" {
-					p = filepath.Join(cwd, p)
-				}
-				out = append(out, attPayload{Path: p})
+		resolvePath := func(p string) string {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				return ""
 			}
-			return out
+			if !filepath.IsAbs(p) && cwd != "" {
+				p = filepath.Join(cwd, p)
+			}
+			return p
 		}
-		imgList := resolvePaths(images)
-		fileList := resolvePaths(files)
-		payload := map[string]any{
-			"text": *text,
+		var imgList []pebbleapi.OutboundImage
+		for _, p := range images {
+			if rp := resolvePath(p); rp != "" {
+				imgList = append(imgList, pebbleapi.OutboundImage{Path: rp})
+			}
 		}
-		if len(imgList) > 0 {
-			payload["images"] = imgList
+		var fileList []pebbleapi.OutboundFile
+		for _, p := range files {
+			if rp := resolvePath(p); rp != "" {
+				fileList = append(fileList, pebbleapi.OutboundFile{Path: rp})
+			}
 		}
-		if len(fileList) > 0 {
-			payload["files"] = fileList
-		}
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/bots/"+url.PathEscape(target)+"/outbound", payload)
+		body, err := c.SendMessage(ctx, pebbleapi.SendMessageRequest{
+			BotID:  *id,
+			Text:   *text,
+			Images: imgList,
+			Files:  fileList,
+		})
 		if err != nil {
 			return err
 		}

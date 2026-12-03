@@ -1,5 +1,8 @@
+import ImageIO
+import LocalAuthentication
 import Observation
 import SwiftUI
+import VideoToolbox
 #if canImport(UIKit)
 import UIKit
 typealias PlatformImage = UIImage
@@ -18,6 +21,24 @@ extension Image {
         self.init(nsImage: img)
         #endif
     }
+}
+
+@MainActor
+func platformRenderAvatarMenuImage<V: View>(size: CGFloat, @ViewBuilder content: () -> V) -> PlatformImage? {
+    let renderer = ImageRenderer(
+        content: content()
+            .frame(width: size, height: size)
+    )
+    #if canImport(UIKit)
+    renderer.scale = 3.0
+    return renderer.uiImage?.withRenderingMode(.alwaysOriginal)
+    #elseif canImport(AppKit)
+    renderer.scale = 2.0
+    guard let img = renderer.nsImage else { return nil }
+    img.size = NSSize(width: size, height: size)
+    img.isTemplate = false
+    return img
+    #endif
 }
 
 enum AppFont {
@@ -83,10 +104,52 @@ func readClipboardString() -> String {
 }
 
 func openExternalURL(_ url: URL) {
+    guard isAllowedExternalWebURL(url) else { return }
     #if canImport(UIKit)
     UIApplication.shared.open(url)
     #elseif canImport(AppKit)
     NSWorkspace.shared.open(url)
+    #endif
+}
+
+func openSystemSettingsURL(_ url: URL) {
+    guard let scheme = url.scheme?.lowercased() else { return }
+    #if canImport(UIKit)
+    guard scheme == "app-settings" || url.absoluteString == UIApplication.openSettingsURLString else { return }
+    UIApplication.shared.open(url)
+    #elseif canImport(AppKit)
+    guard scheme == "x-apple.systempreferences" else { return }
+    NSWorkspace.shared.open(url)
+    #endif
+}
+
+func decodePlatformImage(from data: Data, maxPixelSize: Int? = nil) async -> PlatformImage? {
+    guard !data.isEmpty else { return nil }
+    let cgImage: CGImage? = await Task.detached(priority: .userInitiated) {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        var opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let maxPixelSize, maxPixelSize > 0 {
+            opts[kCGImageSourceThumbnailMaxPixelSize] = maxPixelSize
+        } else if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                  let w = props[kCGImagePropertyPixelWidth] as? Int,
+                  let h = props[kCGImagePropertyPixelHeight] as? Int,
+                  max(w, h) > 0 {
+            opts[kCGImageSourceThumbnailMaxPixelSize] = max(w, h)
+        }
+        if let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            return thumb
+        }
+        return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+    }.value
+    guard let cgImage else { return nil }
+    #if canImport(UIKit)
+    return UIImage(cgImage: cgImage)
+    #elseif canImport(AppKit)
+    return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     #endif
 }
 
@@ -233,17 +296,13 @@ struct PlatformNotificationExtrasRows: View {
         #if os(iOS)
         let la = LiveActivityManager.shared
         let pm = PushManager.shared
-        HStack {
-            Text(hub.t("pushLiveActivity"))
-            Spacer()
+        LabeledContent(hub.t("pushLiveActivity")) {
             Text(la.activitiesEnabled ? hub.t("pushEnabled") : hub.t("pushDisabled"))
-                .foregroundStyle(la.activitiesEnabled ? p.sageInk : .secondary)
+                .foregroundStyle(la.activitiesEnabled ? p.sageInk : p.mute)
         }
-        HStack {
-            Text(hub.t("pushServerChannel"))
-            Spacer()
+        LabeledContent(hub.t("pushServerChannel")) {
             Text(pushModeLabel(pm.serverStatus.mode))
-                .foregroundStyle(pm.serverStatus.configured ? p.sageInk : .secondary)
+                .foregroundStyle(pm.serverStatus.configured ? p.sageInk : p.mute)
         }
         #else
         EmptyView()
@@ -291,6 +350,7 @@ struct PlatformDesktopHostModeSection: View {
                     get: { snap.allowNode },
                     set: { next in Task { await host.setLocalNode(enabled: next) } }
                 ))
+                .tint(p.sageInk)
                 if snap.allowNode {
                     LabeledContent(hub.t("macNodeStatus")) {
                         let statusText = snap.nodeConnected ? hub.t("macNodeConnected")
@@ -523,9 +583,29 @@ extension ToolbarItemPlacement {
     }
 }
 
-struct HubSplitLeadingToolbar<First: View, Second: View>: ToolbarContent {
+struct HubSplitLeadingToolbar<First: View, Second: View, Third: View>: ToolbarContent {
     @ViewBuilder var first: () -> First
     @ViewBuilder var second: () -> Second
+    @ViewBuilder var third: () -> Third
+
+    init(
+        @ViewBuilder first: @escaping () -> First,
+        @ViewBuilder second: @escaping () -> Second,
+        @ViewBuilder third: @escaping () -> Third
+    ) {
+        self.first = first
+        self.second = second
+        self.third = third
+    }
+
+    init(
+        @ViewBuilder first: @escaping () -> First,
+        @ViewBuilder second: @escaping () -> Second
+    ) where Third == EmptyView {
+        self.first = first
+        self.second = second
+        self.third = { EmptyView() }
+    }
 
     var body: some ToolbarContent {
         #if os(iOS)
@@ -538,6 +618,14 @@ struct HubSplitLeadingToolbar<First: View, Second: View>: ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             second()
         }
+        if Third.self != EmptyView.self {
+            if #available(iOS 26.0, *) {
+                ToolbarSpacer(.fixed, placement: .topBarLeading)
+            }
+            ToolbarItem(placement: .topBarLeading) {
+                third()
+            }
+        }
         #elseif os(macOS)
         // 与右侧工具栏按钮一致：使用系统工具栏玻璃样式，不自定义 `.glass` 圆形按钮。
         ToolbarItem(placement: .navigation) {
@@ -549,6 +637,72 @@ struct HubSplitLeadingToolbar<First: View, Second: View>: ToolbarContent {
         ToolbarItem(placement: .navigation) {
             second()
         }
+        if Third.self != EmptyView.self {
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.fixed, placement: .navigation)
+            }
+            ToolbarItem(placement: .navigation) {
+                third()
+            }
+        }
+        #endif
+    }
+}
+
+/// Toolbar-safe dropdown menu trigger that displays a rasterized avatar + title reliably on both macOS and iOS.
+/// On macOS, SwiftUI toolbar `Menu` converts its label into an `NSToolbarItem` and ignores custom `Canvas` views,
+/// so passing a pre-rendered `PlatformImage` via `Label` + `.titleAndIcon` keeps the colored avatar intact.
+struct HubToolbarImageMenu<MenuContent: View>: View {
+    let title: String
+    let image: PlatformImage?
+    let fallbackSystemImage: String
+    let helpText: String
+    @ViewBuilder var content: () -> MenuContent
+
+    var body: some View {
+        #if os(macOS)
+        Menu {
+            content()
+        } label: {
+            Label {
+                Text(title)
+            } icon: {
+                if let image {
+                    Image(platform: image)
+                        .renderingMode(.original)
+                } else {
+                    Image(systemName: fallbackSystemImage)
+                }
+            }
+            .labelStyle(.titleAndIcon)
+        }
+        .menuIndicator(.visible)
+        .help(helpText)
+        .accessibilityLabel(helpText)
+        .accessibilityValue(title)
+        #else
+        Menu {
+            content()
+        } label: {
+            HStack(spacing: 5) {
+                if let image {
+                    Image(platform: image)
+                        .renderingMode(.original)
+                } else {
+                    Image(systemName: fallbackSystemImage)
+                }
+                Text(title)
+                    .font(.system(size: AppFont.secondary, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: AppFont.caption, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 4)
+        }
+        .accessibilityLabel(helpText)
+        .accessibilityValue(title)
         #endif
     }
 }
@@ -685,40 +839,38 @@ extension View {
         modifier(IOSWindowVisibilityModifier())
         #endif
     }
+}
 
-    /// iOS/iPadOS 使用原生 `.inspector`；macOS 上避开 SystemSplitView+NavigationSplitView 的两阶段约束崩溃循环。
+var platformInspectorUsesWindowToolbarTitle: Bool {
+    #if os(macOS)
+    return true
+    #else
+    return false
+    #endif
+}
+
+extension View {
+    /// macOS 原生 `.inspector` 顶栏标题：触发系统 `inspectorTrackingSeparator`，
+    /// 使聊天栏标题居中、右上角按钮被侧边面板顶走，并让工作区标题与顶栏齐平。
     @ViewBuilder
-    func hubSplitInspector<Panel: View>(isPresented: Binding<Bool>, @ViewBuilder panel: @escaping () -> Panel) -> some View {
+    func hubInspectorToolbarTitle(_ title: String) -> some View {
         #if os(macOS)
-        self
+        self.toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(title)
+                    .font(.system(size: AppFont.cardTitle, weight: .semibold))
+                    .lineLimit(1)
+            }
+        }
         #else
-        self.inspector(isPresented: isPresented, content: panel)
+        self
         #endif
     }
 
-    /// macOS 在主对话区域右侧嵌入纯 SwiftUI 侧边工作面板，替代系统 `.inspector`。
+    /// 全端（macOS / iPadOS / iOS）统一使用原生 `.inspector`，使 macOS 标题栏自动推开按钮并居中聊天标题。
     @ViewBuilder
-    func hubMacTrailingPanel<Panel: View>(isPresented: Bool, width: CGFloat = 360, @ViewBuilder panel: @escaping () -> Panel) -> some View {
-        #if os(macOS)
-        HStack(spacing: 0) {
-            self.frame(maxWidth: .infinity, maxHeight: .infinity)
-            if isPresented {
-                panel()
-                    .frame(width: width)
-                    .frame(maxHeight: .infinity)
-                    .overlay(alignment: .leading) {
-                        Rectangle()
-                            .fill(platformSeparatorColor)
-                            .frame(width: 0.5)
-                            .ignoresSafeArea()
-                    }
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
-            }
-        }
-        .animation(.easeInOut(duration: 0.2), value: isPresented)
-        #else
-        self
-        #endif
+    func hubSplitInspector<Panel: View>(isPresented: Binding<Bool>, @ViewBuilder panel: @escaping () -> Panel) -> some View {
+        self.inspector(isPresented: isPresented, content: panel)
     }
 }
 
@@ -1000,4 +1152,75 @@ extension Notification.Name {
     static let hubOpenSettings = Notification.Name("pebble.openSettings")
     static let hubNewBot = Notification.Name("pebble.newBot")
     static let hubOpenUnboxPermissions = Notification.Name("pebble.openUnboxPermissions")
+}
+
+/// Triggers native Touch ID / Face ID / Apple Watch / device passcode verification
+/// before sensitive cluster membership changes (adding or removing hosts).
+@MainActor
+func platformAuthenticateLocal(reason: String) async -> Bool {
+    let ctx = LAContext()
+    var err: NSError?
+    guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+        // Fallback if simulator or device has no passcode configured.
+        return true
+    }
+    return await withCheckedContinuation { cont in
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+            cont.resume(returning: ok)
+        }
+    }
+}
+
+var platformSupportsHardwareHEVC: Bool {
+    VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+}
+
+var platformSupportsAppRelaunch: Bool {
+    #if os(macOS)
+    return true
+    #else
+    return false
+    #endif
+}
+
+var platformSupportsCaptureShortcuts: Bool {
+    #if os(macOS)
+    return true
+    #else
+    return false
+    #endif
+}
+
+@MainActor
+func platformOpenDesktopPrivacySettings(permission: String, hub: HubStore, target: String) {
+    Task {
+        _ = try? await hub.requestDesktopPermission(target: target, permission: permission, openSettings: true)
+    }
+    #if os(macOS)
+    if hub.isLocalDesktopTarget(target) {
+        let pane: String
+        switch permission {
+        case "accessibility":
+            pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        default:
+            pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        if let url = URL(string: pane) {
+            openSystemSettingsURL(url)
+        }
+    }
+    #endif
+}
+
+@MainActor
+func platformRelaunchPebbleApp() {
+    #if os(macOS)
+    let bundlePath = Bundle.main.bundleURL.path
+    DesktopHostManager.shared.shutdown()
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+    proc.arguments = ["-c", "sleep 0.4; /usr/bin/open -n \"$1\"", "_", bundlePath]
+    try? proc.run()
+    NSApp.terminate(nil)
+    #endif
 }

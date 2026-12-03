@@ -20,11 +20,12 @@ import (
 )
 
 type linuxVirtualBackend struct {
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	pgid    int
-	display string
-	dbus    string
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	pgid      int
+	display   string
+	xauthPath string
+	dbus      string
 }
 
 func newPlatformVirtualBackend() virtualBackend {
@@ -132,7 +133,7 @@ var (
 	reservedDisplays  = map[string]bool{}
 )
 
-func reserveFreeDisplay() string {
+func reserveFreeDisplay() (string, error) {
 	reservedDisplayMu.Lock()
 	defer reservedDisplayMu.Unlock()
 	for n := 99; n < 199; n++ {
@@ -149,9 +150,9 @@ func reserveFreeDisplay() string {
 			continue
 		}
 		reservedDisplays[disp] = true
-		return disp
+		return disp, nil
 	}
-	return ":99"
+	return "", errors.New("no free virtual X11 display available")
 }
 
 func releaseDisplay(disp string) {
@@ -183,14 +184,23 @@ func (b *linuxVirtualBackend) Start(ctx context.Context, resolution string) erro
 	}
 	b.mu.Unlock()
 
-	disp := reserveFreeDisplay()
+	disp, err := reserveFreeDisplay()
+	if err != nil {
+		return err
+	}
+	xauthPath, err := writeXAuthorityFile(disp)
+	if err != nil {
+		releaseDisplay(disp)
+		return fmt.Errorf("failed to create Xauthority cookie: %w", err)
+	}
 	w, h := parseResolution(resolution)
 	screenArg := fmt.Sprintf("%dx%dx24", w, h)
 
 	// Start Xvfb + openbox (+ optional at-spi-bus-launcher) inside a single isolated process group.
 	// Using a shell supervisor ensures SIGSTOP/SIGCONT/SIGTERM affects the entire virtual display session.
+	// Xvfb uses a private 0600 MIT-MAGIC-COOKIE-1 file via $XAUTHORITY instead of -ac.
 	script := fmt.Sprintf(
-		`Xvfb %s -screen 0 %s -nolisten tcp -ac &
+		`Xvfb %s -screen 0 %s -nolisten tcp -auth "$XAUTHORITY" &
 XVFB_PID=$!
 for i in $(seq 1 50); do
   if [ -S "/tmp/.X11-unix/X%s" ]; then break; fi
@@ -213,9 +223,12 @@ wait $XVFB_PID`,
 	} else {
 		cmd = exec.Command("/bin/sh", "-c", script)
 	}
+	cmd.Env = mergeEnv(os.Environ(), []string{"XAUTHORITY=" + xauthPath})
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	if err := cmd.Start(); err != nil {
+		releaseDisplay(disp)
+		_ = os.Remove(xauthPath)
 		return fmt.Errorf("failed to start virtual desktop: %w", err)
 	}
 
@@ -238,6 +251,7 @@ wait $XVFB_PID`,
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		_ = cmd.Wait()
 		releaseDisplay(disp)
+		_ = os.Remove(xauthPath)
 		return errors.New("Xvfb timed out; virtual display did not become ready")
 	}
 
@@ -245,19 +259,24 @@ wait $XVFB_PID`,
 	b.cmd = cmd
 	b.pgid = pgid
 	b.display = disp
+	b.xauthPath = xauthPath
 	b.mu.Unlock()
 
-	go func(c *exec.Cmd, d string) {
+	go func(c *exec.Cmd, d, xauth string) {
 		_ = c.Wait()
 		b.mu.Lock()
 		if b.cmd == c {
 			b.cmd = nil
 			b.pgid = 0
 			b.display = ""
+			b.xauthPath = ""
 		}
 		b.mu.Unlock()
 		releaseDisplay(d)
-	}(cmd, disp)
+		if xauth != "" {
+			_ = os.Remove(xauth)
+		}
+	}(cmd, disp, xauthPath)
 
 	return nil
 }
@@ -287,10 +306,14 @@ func (b *linuxVirtualBackend) Stop() error {
 	pgid := b.pgid
 	cmd := b.cmd
 	disp := b.display
+	xauth := b.xauthPath
 	b.mu.Unlock()
 
 	if pgid <= 0 {
 		releaseDisplay(disp)
+		if xauth != "" {
+			_ = os.Remove(xauth)
+		}
 		return nil
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)
@@ -314,20 +337,28 @@ func (b *linuxVirtualBackend) Stop() error {
 		b.cmd = nil
 		b.pgid = 0
 		b.display = ""
+		b.xauthPath = ""
 	}
 	b.mu.Unlock()
 	releaseDisplay(disp)
+	if xauth != "" {
+		_ = os.Remove(xauth)
+	}
 	return nil
 }
 
 func (b *linuxVirtualBackend) Env() []string {
 	b.mu.Lock()
 	disp := b.display
+	xauth := b.xauthPath
 	dbus := b.dbus
 	b.mu.Unlock()
 	var env []string
 	if disp != "" {
 		env = append(env, "DISPLAY="+disp)
+	}
+	if xauth != "" {
+		env = append(env, "XAUTHORITY="+xauth)
 	}
 	if dbus != "" {
 		env = append(env, "DBUS_SESSION_BUS_ADDRESS="+dbus)

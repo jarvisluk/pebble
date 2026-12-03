@@ -6,9 +6,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"strings"
+
+	"bot-hub/internal/pebbleapi"
 )
 
 // --- routine ---
@@ -29,11 +29,7 @@ func runRoutineCmd(ctx context.Context, args []string, cwd string, stdout, stder
 			return err
 		}
 		c := resolveClient(co, cwd)
-		target := c.ResolveBotID(*botID)
-		if target == "" {
-			return errors.New("bot ID is required (--bot or PEBBLE_BOT_ID)")
-		}
-		body, err := c.DoJSON(ctx, http.MethodGet, "/api/bots/"+url.PathEscape(target)+"/routines", nil)
+		body, err := c.ListRoutines(ctx, *botID)
 		if err != nil {
 			return err
 		}
@@ -57,15 +53,14 @@ func runRoutineCmd(ctx context.Context, args []string, cwd string, stdout, stder
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapRoutineMutate, "routine upsert"); err != nil {
+			return err
+		}
 		visited := map[string]bool{}
 		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 		if strings.TrimSpace(*name) == "" || strings.TrimSpace(*prompt) == "" {
 			return errors.New("--name and --prompt are required")
-		}
-		c := resolveClient(co, cwd)
-		target := c.ResolveBotID(*botID)
-		if target == "" {
-			return errors.New("bot ID is required (--bot or PEBBLE_BOT_ID)")
 		}
 		payload := map[string]any{
 			"name":   strings.TrimSpace(*name),
@@ -101,7 +96,7 @@ func runRoutineCmd(ctx context.Context, args []string, cwd string, stdout, stder
 		if visited["enabled"] {
 			payload["enabled"] = *enabled
 		}
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/bots/"+url.PathEscape(target)+"/routines?upsert=1", payload)
+		body, err := c.UpsertRoutine(ctx, *botID, payload)
 		if err != nil {
 			return err
 		}
@@ -114,18 +109,17 @@ func runRoutineCmd(ctx context.Context, args []string, cwd string, stdout, stder
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapRoutineMutate, "routine delete"); err != nil {
+			return err
+		}
 		if *id == "" && fs.NArg() > 0 {
 			*id = fs.Arg(0)
 		}
 		if strings.TrimSpace(*id) == "" {
 			return errors.New("--id is required")
 		}
-		c := resolveClient(co, cwd)
-		target := c.ResolveBotID(*botID)
-		if target == "" {
-			return errors.New("bot ID is required (--bot or PEBBLE_BOT_ID)")
-		}
-		body, err := c.DoJSON(ctx, http.MethodDelete, "/api/bots/"+url.PathEscape(target)+"/routines/"+url.PathEscape(strings.TrimSpace(*id)), nil)
+		body, err := c.DeleteRoutine(ctx, *botID, *id)
 		if err != nil {
 			return err
 		}
@@ -138,18 +132,17 @@ func runRoutineCmd(ctx context.Context, args []string, cwd string, stdout, stder
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapRoutineMutate, "routine run"); err != nil {
+			return err
+		}
 		if *id == "" && fs.NArg() > 0 {
 			*id = fs.Arg(0)
 		}
 		if strings.TrimSpace(*id) == "" {
 			return errors.New("--id is required")
 		}
-		c := resolveClient(co, cwd)
-		target := c.ResolveBotID(*botID)
-		if target == "" {
-			return errors.New("bot ID is required (--bot or PEBBLE_BOT_ID)")
-		}
-		body, err := c.DoJSON(ctx, http.MethodPost, "/api/bots/"+url.PathEscape(target)+"/routines/"+url.PathEscape(strings.TrimSpace(*id))+"/run", nil)
+		body, err := c.RunRoutine(ctx, *botID, *id)
 		if err != nil {
 			return err
 		}

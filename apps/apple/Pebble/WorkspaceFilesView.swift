@@ -32,8 +32,11 @@ struct WorkspaceFilesView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(inWideStage ? p.card : p.page)
             .task(id: "\(botId)-\(initialDir)") {
-            await loadDir(initialDir)
-        }
+                dirPath = initialDir
+                listResult = nil
+                listErr = ""
+                await loadDir(initialDir)
+            }
         .onChange(of: showHidden) { _, _ in
             Task { await loadDir(dirPath) }
         }
@@ -266,14 +269,18 @@ struct WorkspaceFilesView: View {
         listErr = ""
         do {
             let res = try await hub.listWorkspaceFiles(botId: botId, path: path, showHidden: showHidden)
-            guard seq == listSeq else { return }
+            guard seq == listSeq, !Task.isCancelled else { return }
             listResult = res
             dirPath = res.path
+        } catch is CancellationError {
+            return
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            return
         } catch {
-            guard seq == listSeq else { return }
+            guard seq == listSeq, !Task.isCancelled else { return }
             listErr = error.localizedDescription
         }
-        if seq == listSeq {
+        if seq == listSeq, !Task.isCancelled {
             listLoading = false
         }
     }

@@ -35,6 +35,7 @@ const (
 	AuthorUser         = "user"
 	AuthorAgent        = "agent"
 	AuthorDream        = "dream"
+	AuthorImport       = "import"
 	AuthorMagpieImport = "magpie_import"
 
 	OriginMemory  = "memory"
@@ -65,6 +66,7 @@ var (
 	ErrPathOutsideJail = errors.New("path is outside allowed memory directories")
 	ErrProtectedFile   = errors.New("protected workspace file cannot be modified")
 	ErrIndexTooLarge   = errors.New("memory index exceeds allowed line limit")
+	ErrDocIDCollision  = errors.New("memory doc_id collides with another owner")
 )
 
 // SecretError is a structured error returned when SecretGuard blocks a write.
@@ -89,14 +91,55 @@ func (e *SecretError) Unwrap() error {
 	return ErrSecretDetected
 }
 
-// EmbeddingConfig configures optional Tier 1 OpenAI-compatible embeddings.
+// EmbeddingConfig configures optional Tier 1 embeddings (managed local llama-server or custom OpenAI-compatible endpoint).
 type EmbeddingConfig struct {
-	Enabled    bool   `json:"enabled"`
-	BaseURL    string `json:"baseUrl,omitempty"`
-	APIKey     string `json:"apiKey,omitempty"`
-	Model      string `json:"model,omitempty"`
-	Dimensions int    `json:"dimensions,omitempty"`
-	TimeoutSec int    `json:"timeoutSec,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	Provider       string `json:"provider,omitempty"`       // "" / "custom" | "local"
+	LocalModel     string `json:"localModel,omitempty"`     // preset ID when Provider == "local"
+	IdleTimeoutSec int    `json:"idleTimeoutSec,omitempty"` // default: 300s auto-unload
+	MirrorURL      string `json:"mirrorUrl,omitempty"`      // optional HuggingFace/download mirror override
+	BaseURL        string `json:"baseUrl,omitempty"`
+	APIKey         string `json:"apiKey,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Dimensions     int    `json:"dimensions,omitempty"`
+	TimeoutSec     int    `json:"timeoutSec,omitempty"`
+}
+
+// LocalEmbedModelInfo describes one curated local GGUF embedding model preset and its install state.
+type LocalEmbedModelInfo struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Filename    string `json:"filename"`
+	SizeBytes   int64  `json:"sizeBytes"`
+	Dims        int    `json:"dims"`
+	ContextLen  int    `json:"contextLen"`
+	Recommended bool   `json:"recommended,omitempty"`
+	Installed   bool   `json:"installed"`
+	Active      bool   `json:"active,omitempty"`
+}
+
+// LocalEmbedInstallState tracks an active or recently failed runtime/model download.
+type LocalEmbedInstallState struct {
+	Active     bool   `json:"active"`
+	ModelID    string `json:"modelId,omitempty"`
+	Stage      string `json:"stage,omitempty"` // "runtime" | "extracting" | "model" | "verifying" | "indexing"
+	BytesDone  int64  `json:"bytesDone,omitempty"`
+	BytesTotal int64  `json:"bytesTotal,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// LocalEmbedStatus reports managed local llama.cpp embedding runtime and model state.
+type LocalEmbedStatus struct {
+	Supported        bool                    `json:"supported"`
+	Platform         string                  `json:"platform,omitempty"`
+	RuntimeTag       string                  `json:"runtimeTag,omitempty"`
+	RuntimeInstalled bool                    `json:"runtimeInstalled"`
+	RuntimeBytes     int64                   `json:"runtimeBytes,omitempty"`
+	Running          bool                    `json:"running"`
+	RunningModel     string                  `json:"runningModel,omitempty"`
+	IdleTimeoutSec   int                     `json:"idleTimeoutSec"`
+	Install          *LocalEmbedInstallState `json:"install,omitempty"`
+	Models           []LocalEmbedModelInfo   `json:"models"`
 }
 
 // Config configures the Pebble memory engine.
@@ -107,6 +150,7 @@ type Config struct {
 	DreamEnabled     bool            `json:"dreamEnabled,omitempty"`
 	DreamModel       string          `json:"dreamModel,omitempty"`
 	MagpieConfigDir  string          `json:"-"`
+	LocalEmbedDir    string          `json:"-"`
 }
 
 // ConfigSummary is a secret-safe view of Config exposed in StatusSummary.
@@ -116,6 +160,7 @@ type ConfigSummary struct {
 	DreamEnabled     bool   `json:"dreamEnabled"`
 	DreamModel       string `json:"dreamModel,omitempty"`
 	SemanticEnabled  bool   `json:"semanticEnabled"`
+	SemanticProvider string `json:"semanticProvider,omitempty"`
 	SemanticBaseURL  string `json:"semanticBaseUrl,omitempty"`
 	SemanticModel    string `json:"semanticModel,omitempty"`
 	SemanticHasKey   bool   `json:"semanticHasKey,omitempty"`
@@ -123,14 +168,16 @@ type ConfigSummary struct {
 
 // SemanticStatus describes Tier 1 embedding search availability.
 type SemanticStatus struct {
-	Enabled        bool   `json:"enabled"`
-	ModelReady     bool   `json:"modelReady"`
-	IndexReady     bool   `json:"indexReady"`
-	Active         bool   `json:"active"`
-	Model          string `json:"model,omitempty"`
-	EmbeddedChunks int    `json:"embeddedChunks,omitempty"`
-	TotalChunks    int    `json:"totalChunks,omitempty"`
-	Error          string `json:"error,omitempty"`
+	Enabled        bool              `json:"enabled"`
+	Provider       string            `json:"provider,omitempty"`
+	ModelReady     bool              `json:"modelReady"`
+	IndexReady     bool              `json:"indexReady"`
+	Active         bool              `json:"active"`
+	Model          string            `json:"model,omitempty"`
+	EmbeddedChunks int               `json:"embeddedChunks,omitempty"`
+	TotalChunks    int               `json:"totalChunks,omitempty"`
+	Error          string            `json:"error,omitempty"`
+	Local          *LocalEmbedStatus `json:"local,omitempty"`
 }
 
 // MagpieStatus describes local Magpie Memory coexistence state.

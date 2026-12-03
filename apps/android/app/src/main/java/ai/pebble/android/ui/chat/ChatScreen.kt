@@ -53,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -87,6 +88,7 @@ import ai.pebble.android.data.StageRef
 import ai.pebble.android.data.errText
 import ai.pebble.android.data.formatStamp
 import ai.pebble.android.data.parseIsoInstant
+import ai.pebble.android.ui.nav.ChatScrollRequest
 import ai.pebble.android.ui.theme.BotAvatar
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.LocalPalette
@@ -121,6 +123,7 @@ fun ChatScreen(
     onOpenBotInfo: (() -> Unit)? = null,
     onSelectBot: ((String) -> Unit)? = null,
     onCloseSidebar: (() -> Unit)? = null,
+    scrollRequest: ChatScrollRequest? = null,
 ) {
     val p = LocalPalette.current
     val context = LocalContext.current
@@ -147,9 +150,11 @@ fun ChatScreen(
     val botQuestions = store.questions.filter { it.botId == botId }
     val showStop = (bot?.isBusy == true) && input.trim().isEmpty()
 
-    val timelineEntries = remember(messages) {
+    val showContextStats = store.showContextStatsInChatFor(botId, bot?.sessionContext)
+    val timelineEntries = remember(messages, showContextStats) {
         val entries = mutableListOf<TimelineEntry>()
         for (m in messages) {
+            if (m.role == "context_rotation" && !showContextStats && m.rotation?.reason != "auto_compact") continue
             if (m.role == "bot_out" || m.role == "bot_in") {
                 val rawPeer = if (m.role == "bot_out") m.to.orEmpty() else m.from.orEmpty()
                 val peerId = rawPeer.removePrefix("bot:")
@@ -170,26 +175,34 @@ fun ChatScreen(
         store.setActiveChat(botId)
         runCatching { store.loadMessages(botId) }
         runCatching { store.fetchBotTasks(botId) }
+        runCatching { store.fetchBotRipples(botId) }
         commands = runCatching { store.fetchCommands(botId) }.getOrDefault(emptyList())
     }
 
-    LaunchedEffect(store.pendingChatInsert?.seq) {
+    LaunchedEffect(botId, store.pendingChatInsert?.seq) {
         val insert = store.pendingChatInsert ?: return@LaunchedEffect
         if (insert.text.isEmpty()) return@LaunchedEffect
+        if (!insert.botId.isNullOrEmpty() && insert.botId != botId) return@LaunchedEffect
         val needsSpace = input.isNotEmpty() && !input.last().isWhitespace()
         input += (if (needsSpace) " " else "") + insert.text
+        store.consumePendingChatInsert(insert.seq)
     }
 
     DisposableEffect(botId) {
         onDispose {
-            store.setActiveChat(null)
+            store.clearActiveChatIf(botId)
         }
     }
 
-    LaunchedEffect(timelineEntries.size, botApprovals.size, botQuestions.size, bot?.isBusy) {
+    LaunchedEffect(timelineEntries.size, botApprovals.size, botQuestions.size, bot?.isBusy, scrollRequest?.seq) {
+        val req = scrollRequest?.takeIf { it.botId == botId }
         if (timelineEntries.isNotEmpty() || botApprovals.isNotEmpty() || botQuestions.isNotEmpty()) {
-            val total = timelineEntries.size + botApprovals.size + botQuestions.size + 1
-            runCatching { listState.animateScrollToItem(total) }
+            if (req?.position == "top") {
+                runCatching { listState.scrollToItem(0) }
+            } else {
+                val total = timelineEntries.size + botApprovals.size + botQuestions.size + 1
+                runCatching { listState.animateScrollToItem(total) }
+            }
         }
     }
 
@@ -197,6 +210,7 @@ fun ChatScreen(
         scope.launch {
             val info = withContext(Dispatchers.IO) { readUriPayload(context, uri, forceImage) } ?: return@launch
             val localId = UUID.randomUUID().toString()
+            val nextImgIdx = pendingAttachments.count { it.isImage } + 1
             pendingAttachments.add(
                 PendingAttachment(
                     id = localId,
@@ -206,6 +220,9 @@ fun ChatScreen(
                     uploading = true,
                 ),
             )
+            if (info.isImage) {
+                input = insertImageTokensIntoDraft(input, nextImgIdx, 1)
+            }
             try {
                 val res = store.uploadAttachment(botId, info.bytes, info.name, info.mime)
                 val idx = pendingAttachments.indexOfFirst { it.id == localId }
@@ -280,20 +297,28 @@ fun ChatScreen(
     }
 
     fun submit() {
+        if (sending || pendingAttachments.any { it.uploading }) return
         val text = input
-        val readyMediaIds = pendingAttachments.mapNotNull { if (!it.uploading && it.error == null) it.media?.id else null }
+        val readyAttachments = pendingAttachments.filter { !it.uploading && it.error == null && it.media != null }
+        val readyMediaIds = readyAttachments.mapNotNull { it.media?.id }
         val trimmed = text.trim()
-        if ((trimmed.isEmpty() && readyMediaIds.isEmpty()) || sending) return
+        if (trimmed.isEmpty() && readyMediaIds.isEmpty()) return
+        val sentIds = readyAttachments.map { it.id }.toSet()
         input = ""
-        pendingAttachments.clear()
+        pendingAttachments.removeAll { it.id in sentIds }
         sendErr = ""
         sending = true
         scope.launch {
             try {
                 store.sendMessage(botId, trimmed, readyMediaIds)
             } catch (e: Throwable) {
-                input = text
-                sendErr = errText(e, store.t("sendFailed"))
+                val msg = errText(e, store.t("sendFailed"))
+                if (!msg.endsWith("interrupted")) {
+                    if (input.isEmpty()) input = text
+                    val existingIds = pendingAttachments.map { it.id }.toSet()
+                    pendingAttachments.addAll(0, readyAttachments.filter { it.id !in existingIds })
+                    sendErr = msg
+                }
             } finally {
                 sending = false
             }
@@ -329,10 +354,13 @@ fun ChatScreen(
         }
     }
 
+    val topBarScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (inDesktopSidebar) p.card else p.page),
+            .background(if (inDesktopSidebar) p.card else p.page)
+            .then(if (!inDesktopSidebar) Modifier.nestedScroll(topBarScrollBehavior.nestedScrollConnection) else Modifier),
     ) {
         ChatTopBar(
             store = store,
@@ -350,6 +378,7 @@ fun ChatScreen(
             onOpenBotInfo = onOpenBotInfo,
             onSelectBot = onSelectBot,
             onCloseSidebar = onCloseSidebar,
+            scrollBehavior = if (inDesktopSidebar) null else topBarScrollBehavior,
         )
 
         ChatStatusBanners(
@@ -380,7 +409,7 @@ fun ChatScreen(
                 botApprovals = botApprovals,
                 botQuestions = botQuestions,
                 sendErr = sendErr,
-                isEmptyMessages = messages.isEmpty(),
+                isEmptyMessages = timelineEntries.isEmpty(),
                 onCollabClick = { if (it.isNotEmpty()) collabPeerId = it },
                 onPreviewMedia = { previewMedia = it },
                 onOpenStageRef = { ref -> onOpenStageRef(botId, ref) },
@@ -405,7 +434,14 @@ fun ChatScreen(
                 onInputChange = ::onInputChange,
                 onUpdateInput = { input = it },
                 onDismissAutocomplete = { acDismissed = true },
-                onRemoveAttachment = { id -> pendingAttachments.removeAll { it.id == id } },
+                onRemoveAttachment = { id ->
+                    val target = pendingAttachments.firstOrNull { it.id == id }
+                    if (target?.isImage == true) {
+                        val imgIdx = pendingAttachments.filter { it.isImage }.indexOfFirst { it.id == id } + 1
+                        if (imgIdx > 0) input = removeImageTokenFromDraft(input, imgIdx)
+                    }
+                    pendingAttachments.removeAll { it.id == id }
+                },
                 onPickPhotos = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                 onPickFiles = { filePicker.launch(arrayOf("*/*")) },
                 onInterrupt = ::interrupt,
@@ -425,6 +461,17 @@ fun ChatScreen(
                                         kind = "task",
                                         taskId = task.id,
                                         title = task.displayTitle,
+                                    ),
+                                )
+                            },
+                            onSelectRipple = { ripple ->
+                                onOpenStageRef(
+                                    botId,
+                                    StageRef(
+                                        id = "ripple:${ripple.id}",
+                                        kind = "ripple",
+                                        rippleId = ripple.id,
+                                        title = ripple.displayTitle,
                                     ),
                                 )
                             },

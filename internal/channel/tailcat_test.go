@@ -20,6 +20,7 @@ import (
 )
 
 func TestGuardTailcatRequiresToken(t *testing.T) {
+	t.Parallel()
 	s := &HTTPServer{cfg: config.HTTPConfig{Host: "127.0.0.1", APIToken: "secret"}}
 	h := s.guard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	do := func(host, token string) int {
@@ -71,7 +72,8 @@ func newTestServer(t *testing.T, rawJSON string) (*HTTPServer, *hub.Hub) {
 func TestTailcatTokenSyncRevealAndEnvProtection(t *testing.T) {
 	srv, h := newTestServer(t, `{"bots":[{"id":"a","name":"A"}]}`)
 
-	// ResetToken generates token, syncs Hub + opencode.json, and reveals once in POST response.
+	// ResetToken generates token, syncs Hub + rotates bot-scoped opencode.json token, and reveals once in POST response.
+	prevBotTok := h.GetOrIssueBotToken("a")
 	req := httptest.NewRequest("POST", "/api/tailcat", strings.NewReader(`{"resetToken":true}`))
 	req.Host = "127.0.0.1:3789"
 	rec := httptest.NewRecorder()
@@ -88,9 +90,20 @@ func TestTailcatTokenSyncRevealAndEnvProtection(t *testing.T) {
 	if h.Config().HTTP.APIToken != tok {
 		t.Fatalf("hub token not synced: got %q want %q", h.Config().HTTP.APIToken, tok)
 	}
+	rotatedBotTok := h.GetOrIssueBotToken("a")
+	if rotatedBotTok == "" || rotatedBotTok == prevBotTok || rotatedBotTok == tok || !strings.HasPrefix(rotatedBotTok, hub.ScopedTokenPrefix) {
+		t.Fatalf("expected rotated bot-scoped token, prev=%q got=%q master=%q", prevBotTok, rotatedBotTok, tok)
+	}
+	if _, stillValid := h.LookupScopedToken(prevBotTok); stillValid {
+		t.Fatal("expected previous bot-scoped token to be revoked on apiToken rotation")
+	}
 	ocBytes, err := os.ReadFile(filepath.Join(h.BotWorkspace("a"), "opencode.json"))
-	if err != nil || !strings.Contains(string(ocBytes), tok) {
-		t.Fatalf("opencode.json not synced with new token: err=%v body=%s", err, string(ocBytes))
+	if err != nil || !strings.Contains(string(ocBytes), rotatedBotTok) || strings.Contains(string(ocBytes), tok) {
+		t.Fatalf("opencode.json must contain rotated scoped token and NEVER master token: err=%v body=%s", err, string(ocBytes))
+	}
+	ctxBytes, err := os.ReadFile(filepath.Join(h.BotWorkspace("a"), config.WorkspaceContextRelPath))
+	if err != nil || strings.Contains(string(ctxBytes), tok) || strings.Contains(string(ctxBytes), "apiToken") {
+		t.Fatalf(".pebble/context.json must never contain master apiToken: err=%v body=%s", err, string(ctxBytes))
 	}
 
 	// Passive GET /api/tailcat must NOT leak apiToken; ?reveal=1 reveals it.

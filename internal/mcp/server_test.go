@@ -1,9 +1,12 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,14 +14,56 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"bot-hub/internal/protocol"
 )
 
-func TestMCPStdioToolsFlow(t *testing.T) {
+func parseListedToolNames(t *testing.T, line string) []string {
+	t.Helper()
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(line), &listResp); err != nil {
+		t.Fatalf("parse tools/list: %v\nline=%s", err, line)
+	}
+	names := make([]string, 0, len(listResp.Result.Tools))
+	for _, tool := range listResp.Result.Tools {
+		names = append(names, tool.Name)
+	}
+	return names
+}
+
+func assertToolSetEquals(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("expected %d tools (%v), got %d (%v)", len(want), want, len(got), got)
+	}
+	wantSet := make(map[string]bool, len(want))
+	for _, n := range want {
+		wantSet[n] = true
+	}
+	for _, n := range got {
+		if !wantSet[n] {
+			t.Fatalf("unexpected tool %q in %v (want %v)", n, got, want)
+		}
+	}
+}
+
+func TestMCPStdioCoreToolsetAndHiddenCallCompat(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/researcher/message":
-			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"botId":"researcher","sessionId":"ses_r","text":"done"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/nodes/_default/call":
+			_, _ = w.Write([]byte(`{"callId":"1","nodeId":"macbook","ok":true,"exitCode":0,"output":"compat-exec"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/assistant/tasks":
+			_, _ = w.Write([]byte(`{"id":"tsk_compat","botId":"assistant","kind":"worker","status":"queued"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -29,6 +74,8 @@ func TestMCPStdioToolsFlow(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_bot","arguments":{"botId":"researcher","message":"hi"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"node_exec","arguments":{"command":"uname"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"task_spawn","arguments":{"prompt":"check repo"}}}`,
 		"",
 	}, "\n")
 
@@ -39,52 +86,134 @@ func TestMCPStdioToolsFlow(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 JSON-RPC responses, got %d:\n%s", len(lines), out.String())
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 JSON-RPC responses, got %d:\n%s", len(lines), out.String())
 	}
 	if !strings.Contains(lines[0], `"name":"pebble"`) {
 		t.Fatalf("expected serverInfo.name=pebble in initialize response:\n%s", lines[0])
 	}
 
-	var listResp struct {
-		Result struct {
-			Tools []struct {
-				Name string `json:"name"`
-			} `json:"tools"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
-		t.Fatalf("parse tools/list: %v", err)
-	}
-	want := map[string]bool{
-		"send_message":     true,
-		"message_bot":      true,
-		"node_exec":        true,
-		"node_file":        true,
-		"desktop_task":     true,
-		"request_takeover": true,
-		"recall_session":   true,
-		"open_stage":       true,
-		"recall_memory":    true,
-		"read_memory":      true,
-		"save_memory":      true,
-		"forget_memory":    true,
-		"task_spawn":       true,
-		"task_status":      true,
-		"task_read":        true,
-		"task_send":        true,
-		"task_cancel":      true,
-	}
-	if len(listResp.Result.Tools) != len(want) {
-		t.Fatalf("expected %d core tools, got %d: %+v", len(want), len(listResp.Result.Tools), listResp.Result.Tools)
-	}
-	for _, tool := range listResp.Result.Tools {
-		if !want[tool.Name] {
-			t.Fatalf("unexpected tool in MCP list: %q", tool.Name)
-		}
-	}
+	// Default core toolset exposes exactly the 10 core primitives.
+	got := parseListedToolNames(t, lines[1])
+	assertToolSetEquals(t, got, CoreToolNames())
+
 	if !strings.Contains(lines[2], "Reply from bot:researcher") {
 		t.Fatalf("expected message_bot reply, got %s", lines[2])
+	}
+	// Hidden tools remain callable in core mode for backward compatibility.
+	if !strings.Contains(lines[3], "compat-exec") || strings.Contains(lines[3], `"isError":true`) {
+		t.Fatalf("expected hidden node_exec callable in core mode, got %s", lines[3])
+	}
+	if !strings.Contains(lines[4], "tsk_compat") || strings.Contains(lines[4], `"isError":true`) {
+		t.Fatalf("expected hidden task_spawn callable in core mode, got %s", lines[4])
+	}
+}
+
+func TestMCPFullToolsetEnvAndOption(t *testing.T) {
+	listReq := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}` + "\n"
+
+	// 1. PEBBLE_MCP_TOOLSET=full without coordinator approval -> 18 tools.
+	t.Setenv("PEBBLE_MCP_TOOLSET", "full")
+	var outEnv bytes.Buffer
+	if err := NewServer("http://127.0.0.1:1", "assistant").ServeStdio(context.Background(), strings.NewReader(listReq), &outEnv); err != nil {
+		t.Fatal(err)
+	}
+	assertToolSetEquals(t, parseListedToolNames(t, strings.TrimSpace(outEnv.String())), FullToolNames())
+
+	// 2. Explicit ServerOptions.Toolset="core" overrides PEBBLE_MCP_TOOLSET=full -> 10 tools.
+	var outOverride bytes.Buffer
+	srvCore := NewServerWithOptions(ServerOptions{HubURL: "http://127.0.0.1:1", SelfBotID: "assistant", Toolset: ToolsetCore})
+	if err := srvCore.ServeStdio(context.Background(), strings.NewReader(listReq), &outOverride); err != nil {
+		t.Fatal(err)
+	}
+	assertToolSetEquals(t, parseListedToolNames(t, strings.TrimSpace(outOverride.String())), CoreToolNames())
+
+	// 3. Explicit ServerOptions.Toolset="full" + PEBBLE_COORDINATOR_CAN_APPROVE=1 -> 19 tools.
+	t.Setenv("PEBBLE_MCP_TOOLSET", "")
+	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "1")
+	var outFullApprove bytes.Buffer
+	srvFull := NewServerWithOptions(ServerOptions{HubURL: "http://127.0.0.1:1", SelfBotID: "assistant", Toolset: "FULL"})
+	if err := srvFull.ServeStdio(context.Background(), strings.NewReader(listReq), &outFullApprove); err != nil {
+		t.Fatal(err)
+	}
+	want19 := append(FullToolNames(), "task_approve")
+	assertToolSetEquals(t, parseListedToolNames(t, strings.TrimSpace(outFullApprove.String())), want19)
+
+	// 4. Full toolset with empty SelfBotID and unset PEBBLE_COORDINATOR_CAN_APPROVE -> 18 tools (no task_approve leak).
+	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "")
+	t.Setenv("PEBBLE_BOT_ID", "")
+	t.Setenv("BOT_HUB_BOT_ID", "")
+	var outEmptyBot bytes.Buffer
+	srvEmptyBot := NewServerWithOptions(ServerOptions{HubURL: "http://127.0.0.1:1", Toolset: ToolsetFull})
+	if err := srvEmptyBot.ServeStdio(context.Background(), strings.NewReader(listReq), &outEmptyBot); err != nil {
+		t.Fatal(err)
+	}
+	assertToolSetEquals(t, parseListedToolNames(t, strings.TrimSpace(outEmptyBot.String())), FullToolNames())
+
+	// 5. computer_use overrides ToolsetFull -> strictly 3 tools.
+	t.Setenv("PEBBLE_MCP_ROLE", "computer_use")
+	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "1")
+	var outCU bytes.Buffer
+	srvCU := NewServerWithOptions(ServerOptions{HubURL: "http://127.0.0.1:1", SelfBotID: "assistant", Toolset: ToolsetFull})
+	if err := srvCU.ServeStdio(context.Background(), strings.NewReader(listReq), &outCU); err != nil {
+		t.Fatal(err)
+	}
+	assertToolSetEquals(t, parseListedToolNames(t, strings.TrimSpace(outCU.String())), ComputerUseToolNames())
+}
+
+func TestMCPWorkspaceContextDiscovery(t *testing.T) {
+	var gotAuth, gotPath string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/api/bots/ws-bot/outbound" {
+			_, _ = w.Write([]byte(`{"id":"msg_ws","media":[]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer api.Close()
+
+	wsDir := t.TempDir()
+	ctxDir := filepath.Join(wsDir, ".pebble")
+	if err := os.MkdirAll(ctxDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctxJSON, err := json.Marshal(map[string]any{
+		"version":    1,
+		"hubUrl":     api.URL,
+		"botId":      "ws-bot",
+		"configPath": filepath.Join(wsDir, "bots.json"),
+		"apiToken":   "ws-secret-tok",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctxDir, "context.json"), ctxJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PEBBLE_URL", "")
+	t.Setenv("BOT_HUB_URL", "")
+	t.Setenv("PEBBLE_BOT_ID", "")
+	t.Setenv("BOT_HUB_BOT_ID", "")
+	t.Setenv("PEBBLE_API_TOKEN", "")
+	t.Setenv("BOT_HUB_API_TOKEN", "")
+	t.Setenv("PEBBLE_CONFIG", "")
+	t.Setenv("BOT_HUB_CONFIG", "")
+
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{"text":"hello from workspace"}}}` + "\n"
+	var out bytes.Buffer
+	srv := NewServerWithOptions(ServerOptions{Cwd: wsDir})
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Message sent to user (id=msg_ws, attachments=0)") {
+		t.Fatalf("expected send_message via .pebble/context.json to succeed, got:\n%s", out.String())
+	}
+	if gotAuth != "Bearer ws-secret-tok" || gotPath != "/api/bots/ws-bot/outbound" {
+		t.Fatalf("unexpected request from workspace context: auth=%q path=%q", gotAuth, gotPath)
 	}
 }
 
@@ -115,6 +244,53 @@ func TestMCPRecallSessionTool(t *testing.T) {
 	}
 }
 
+func TestMCPSearchHistoryTool(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/bots/assistant/history":
+			q := r.URL.Query()
+			if q.Get("query") != "cache ttl" || q.Get("callerBotId") != "assistant" || q.Get("limit") != "5" || q.Get("sessionId") != "ses_1" {
+				http.Error(w, `{"error":"bad bot history query"}`, http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"query":"cache ttl","total":1,"returned":1,"hits":[{"messageId":"m1","sessionId":"ses_1","excerpt":"discussed cache ttl"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/history":
+			q := r.URL.Query()
+			if q.Get("botId") != "*" || q.Get("query") != "deploy" || q.Get("callerBotId") != "assistant" {
+				http.Error(w, `{"error":"bad wildcard history query"}`, http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"query":"deploy","total":1,"returned":1,"hits":[{"messageId":"m2","sessionId":"ses_2","botId":"ops","excerpt":"deploy done"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_history","arguments":{"query":"cache ttl","limit":5,"sessionId":"ses_1"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_history","arguments":{"query":"deploy","botId":"*"}}}`,
+		"",
+	}, "\n")
+
+	var out bytes.Buffer
+	srv := NewServer(api.URL, "assistant")
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d:\n%s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], "discussed cache ttl") {
+		t.Fatalf("unexpected bot search_history output:\n%s", lines[0])
+	}
+	if !strings.Contains(lines[1], "deploy done") {
+		t.Fatalf("unexpected wildcard search_history output:\n%s", lines[1])
+	}
+}
+
 func TestMCPNodeToolsAndTokenRotation(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config", "bots.json")
@@ -126,6 +302,7 @@ func TestMCPNodeToolsAndTokenRotation(t *testing.T) {
 	}
 
 	var authCalls atomic.Int32
+	var gotTakeover map[string]any
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer tok-v2" {
 			authCalls.Add(1)
@@ -149,7 +326,8 @@ func TestMCPNodeToolsAndTokenRotation(t *testing.T) {
 				http.NotFound(w, r)
 			}
 		case r.Method == http.MethodPost && r.URL.Path == "/api/desktop/takeover/request":
-			_, _ = w.Write([]byte(`{"ok":true,"note":"人类已扫码完成"}`))
+			_ = json.NewDecoder(r.Body).Decode(&gotTakeover)
+			_, _ = w.Write([]byte(`{"ok":true,"note":"Human completed QR login"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -157,10 +335,12 @@ func TestMCPNodeToolsAndTokenRotation(t *testing.T) {
 	defer api.Close()
 
 	t.Setenv("PEBBLE_API_TOKEN", "tok-v1")
+	t.Setenv("PEBBLE_TASK_ID", "tsk_desk")
+	t.Setenv("PEBBLE_DEVICE_ID", "mac-mini")
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"node_exec","arguments":{"command":"uname"}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"node_file","arguments":{"op":"read","path":"~/a.txt"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"request_takeover","arguments":{"reason":"请扫码登录"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"request_takeover","arguments":{"reason":"Please scan QR login"}}}`,
 		"",
 	}, "\n")
 
@@ -177,12 +357,15 @@ func TestMCPNodeToolsAndTokenRotation(t *testing.T) {
 		t.Fatalf("expected exactly 1 401 retry before caching fresh token, got %d", authCalls.Load())
 	}
 	if !strings.Contains(lines[0], "ok-exec") ||
-		!strings.Contains(lines[1], "file-body") || !strings.Contains(lines[2], "人类已扫码完成") {
+		!strings.Contains(lines[1], "file-body") || !strings.Contains(lines[2], "Human completed QR login") {
 		t.Fatalf("unexpected node/takeover tool outputs:\n%s", out.String())
+	}
+	if gotTakeover["taskId"] != "tsk_desk" || gotTakeover["deviceId"] != "mac-mini" {
+		t.Fatalf("expected takeover to propagate taskId and deviceId, got %#v", gotTakeover)
 	}
 }
 
-func TestMCPDesktopTaskAndRoleFiltering(t *testing.T) {
+func TestMCPDesktopTaskAndStrictComputerUseAllowlist(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config", "bots.json")
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
@@ -192,20 +375,33 @@ func TestMCPDesktopTaskAndRoleFiltering(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var unexpectedHit atomic.Int32
+	var gotDesktopMode string
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodPost && r.URL.Path == "/api/desktop/task" {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/desktop/task":
+			var body struct {
+				Mode string `json:"mode"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotDesktopMode = body.Mode
 			_, _ = w.Write([]byte(`{"ok":true,"text":"opened Safari and logged in"}`))
-			return
+		case r.Method == http.MethodPost && r.URL.Path == "/api/nodes/_default/call":
+			_, _ = w.Write([]byte(`{"callId":"1","nodeId":"macbook","ok":true,"exitCode":0,"output":"cu-exec-ok"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/desktop/takeover/request":
+			_, _ = w.Write([]byte(`{"ok":true,"note":"resumed"}`))
+		default:
+			unexpectedHit.Add(1)
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}))
 	defer api.Close()
 
-	// 1. Main role exposes desktop_task.
+	// 1. Main role exposes desktop_task (including mode=browser).
 	mainInput := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_task","arguments":{"goal":"open Safari"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_task","arguments":{"goal":"open Safari","mode":"browser"}}}`,
 		"",
 	}, "\n")
 	var mainOut bytes.Buffer
@@ -214,51 +410,73 @@ func TestMCPDesktopTaskAndRoleFiltering(t *testing.T) {
 		t.Fatal(err)
 	}
 	mainLines := strings.Split(strings.TrimSpace(mainOut.String()), "\n")
-	if !strings.Contains(mainLines[0], `"desktop_task"`) {
-		t.Fatalf("expected desktop_task visible:\n%s", mainLines[0])
+	if !strings.Contains(mainLines[0], `"desktop_task"`) || !strings.Contains(mainLines[0], `"browser"`) {
+		t.Fatalf("expected desktop_task with mode=browser visible:\n%s", mainLines[0])
 	}
-	if !strings.Contains(mainLines[1], "opened Safari and logged in") {
-		t.Fatalf("expected desktop_task output, got %s", mainLines[1])
+	if !strings.Contains(mainLines[1], "opened Safari and logged in") || gotDesktopMode != "browser" {
+		t.Fatalf("expected desktop_task output and mode=browser, got mode=%q line=%s", gotDesktopMode, mainLines[1])
 	}
 
-	// 2. computer_use role exposes 3 tools and blocks nested desktop_task (test PEBBLE_MCP_ROLE + legacy BOT_HUB_MCP_ROLE).
+	// 2. computer_use role exposes ONLY 3 tools and strictly blocks EVERY other tool in tools/call.
 	t.Setenv("PEBBLE_MCP_ROLE", "computer_use")
-	cuInput := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_task","arguments":{"goal":"nested"}}}`,
-		"",
-	}, "\n")
+	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "1")
+	blockedCalls := []string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_message","arguments":{"text":"hi"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_bot","arguments":{"botId":"ops","message":"hi"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_spawn","arguments":{"prompt":"p"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"task_status","arguments":{"taskId":"tsk_1"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"task_read","arguments":{"taskId":"tsk_1"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"task_send","arguments":{"taskId":"tsk_1","message":"m"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"task_cancel","arguments":{"taskId":"tsk_1"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"task_approve","arguments":{"approvalId":"apr_1","decision":"allow_once"}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"open_stage","arguments":{"kind":"desktop"}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"recall_session","arguments":{"tail":5}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"search_history","arguments":{"query":"x"}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"recall_memory","arguments":{"query":"x"}}}`,
+		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"read_memory","arguments":{"id":"mem_1"}}}`,
+		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"save_memory","arguments":{"text":"x"}}}`,
+		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"forget_memory","arguments":{"id":"mem_1"}}}`,
+		`{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"desktop_task","arguments":{"goal":"nested"}}}`,
+	}
+	allowedCalls := []string{
+		`{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"node_exec","arguments":{"command":"echo ok"}}}`,
+		`{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"node_file","arguments":{"op":"read","path":"~/a.txt"}}}`,
+		`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"request_takeover","arguments":{"reason":"scan qr"}}}`,
+	}
+	cuInputs := append([]string{`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`}, blockedCalls...)
+	cuInputs = append(cuInputs, allowedCalls...)
+	cuInputs = append(cuInputs, "")
+
 	var cuOut bytes.Buffer
 	cuSrv := NewServerWithConfig(api.URL, "assistant", cfgPath)
-	if err := cuSrv.ServeStdio(context.Background(), strings.NewReader(cuInput), &cuOut); err != nil {
+	if err := cuSrv.ServeStdio(context.Background(), strings.NewReader(strings.Join(cuInputs, "\n")), &cuOut); err != nil {
 		t.Fatal(err)
 	}
 	cuLines := strings.Split(strings.TrimSpace(cuOut.String()), "\n")
-	var cuList struct {
-		Result struct {
-			Tools []struct {
-				Name string `json:"name"`
-			} `json:"tools"`
-		} `json:"result"`
+	if len(cuLines) != 1+len(blockedCalls)+len(allowedCalls) {
+		t.Fatalf("unexpected response count %d:\n%s", len(cuLines), cuOut.String())
 	}
-	if err := json.Unmarshal([]byte(cuLines[0]), &cuList); err != nil {
-		t.Fatal(err)
+	assertToolSetEquals(t, parseListedToolNames(t, cuLines[0]), ComputerUseToolNames())
+	for i := 1; i <= len(blockedCalls); i++ {
+		if !strings.Contains(cuLines[i], `"isError":true`) || !strings.Contains(cuLines[i], "computer-use worker") {
+			t.Fatalf("expected computer_use to reject call %d, got: %s", i, cuLines[i])
+		}
 	}
-	if len(cuList.Result.Tools) != 3 {
-		t.Fatalf("expected 3 tools for computer_use role, got %d: %+v", len(cuList.Result.Tools), cuList.Result.Tools)
+	if unexpectedHit.Load() != 0 {
+		t.Fatalf("blocked computer_use calls must not hit Hub HTTP API, got %d hits", unexpectedHit.Load())
 	}
-	if strings.Contains(cuLines[0], `"desktop_task"`) || !strings.Contains(cuLines[0], `"node_exec"`) {
-		t.Fatalf("expected computer_use role to expose node_exec and hide desktop_task:\n%s", cuLines[0])
-	}
-	if !strings.Contains(cuLines[1], `"isError":true`) {
-		t.Fatalf("expected nested desktop_task rejected, got %s", cuLines[1])
+	for i := 1 + len(blockedCalls); i < len(cuLines); i++ {
+		if strings.Contains(cuLines[i], `"isError":true`) {
+			t.Fatalf("expected allowed computer_use call %d to succeed, got: %s", i, cuLines[i])
+		}
 	}
 
+	// 3. Legacy BOT_HUB_MCP_ROLE fallback still activates computer_use.
 	t.Setenv("PEBBLE_MCP_ROLE", "")
 	t.Setenv("BOT_HUB_MCP_ROLE", "computer_use")
 	legacySrv := NewServerWithConfig(api.URL, "assistant", cfgPath)
-	if legacySrv.role != "computer_use" {
-		t.Fatalf("expected legacy BOT_HUB_MCP_ROLE fallback, got %q", legacySrv.role)
+	if !legacySrv.client.Policy().IsComputerUse() {
+		t.Fatalf("expected legacy BOT_HUB_MCP_ROLE fallback to activate computer_use policy")
 	}
 }
 
@@ -386,6 +604,7 @@ func TestMCPMemoryToolsAndComputerUseBlock(t *testing.T) {
 func TestMCPTaskToolsAndCoordinatorApproval(t *testing.T) {
 	var gotSpawn, gotSend, gotApprove map[string]any
 	var gotAsyncMsg map[string]any
+	var approveCalls atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -404,6 +623,7 @@ func TestMCPTaskToolsAndCoordinatorApproval(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/tasks/tsk_1/cancel":
 			_, _ = w.Write([]byte(`{"id":"tsk_1","status":"cancelled"}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/approvals/apr_1/reply":
+			approveCalls.Add(1)
 			_ = json.NewDecoder(r.Body).Decode(&gotApprove)
 			_, _ = w.Write([]byte(`{"ok":true,"items":[]}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/researcher/message":
@@ -415,6 +635,20 @@ func TestMCPTaskToolsAndCoordinatorApproval(t *testing.T) {
 	}))
 	defer api.Close()
 
+	// 1. Without PEBBLE_COORDINATOR_CAN_APPROVE=1, task_approve is rejected in tools/call.
+	denyInput := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_approve","arguments":{"approvalId":"apr_1","decision":"allow_once"}}}` + "\n"
+	var denyOut bytes.Buffer
+	if err := NewServer(api.URL, "assistant").ServeStdio(context.Background(), strings.NewReader(denyInput), &denyOut); err != nil {
+		t.Fatalf("ServeStdio deny failed: %v", err)
+	}
+	if !strings.Contains(denyOut.String(), `"isError":true`) || !strings.Contains(denyOut.String(), "PEBBLE_COORDINATOR_CAN_APPROVE=1") {
+		t.Fatalf("expected task_approve rejected without PEBBLE_COORDINATOR_CAN_APPROVE=1, got: %s", denyOut.String())
+	}
+	if approveCalls.Load() != 0 {
+		t.Fatalf("rejected task_approve must not reach HTTP endpoint")
+	}
+
+	// 2. With PEBBLE_COORDINATOR_CAN_APPROVE=1 and ToolsetFull, task_approve is listed and succeeds.
 	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "1")
 	t.Setenv("PEBBLE_TASK_ID", "tsk_parent")
 	input := strings.Join([]string{
@@ -430,7 +664,7 @@ func TestMCPTaskToolsAndCoordinatorApproval(t *testing.T) {
 	}, "\n")
 
 	var out bytes.Buffer
-	srv := NewServer(api.URL, "assistant")
+	srv := NewServerWithOptions(ServerOptions{HubURL: api.URL, SelfBotID: "assistant", Toolset: ToolsetFull})
 	if err := srv.ServeStdio(context.Background(), strings.NewReader(input), &out); err != nil {
 		t.Fatalf("ServeStdio failed: %v", err)
 	}
@@ -467,5 +701,316 @@ func TestMCPTaskToolsAndCoordinatorApproval(t *testing.T) {
 	}
 	if gotAsyncMsg["async"] != true {
 		t.Fatalf("unexpected async message_bot payload: %#v", gotAsyncMsg)
+	}
+}
+
+func TestMCPPanicRecoveryAndOversizedFrameHandling(t *testing.T) {
+	srv := NewServer("http://127.0.0.1:1", "assistant")
+	srv.toolHandler = func(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool) {
+		if name == "boom_tool" {
+			panic("unexpected nil deref")
+		}
+		return "ok:" + name, false
+	}
+
+	// 1. Panic during tool dispatch returns clean JSON-RPC -32603 and keeps ServeStdio alive.
+	// 2. Oversized (>8 MiB) JSON-RPC frame returns clean JSON-RPC -32600 with "id":null and keeps ServeStdio alive.
+	// 3. Invalid JSON parse error returns -32700 with "id":null.
+	// 4. Subsequent initialize & normal tool call succeed cleanly.
+	oversized := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ok_tool","arguments":{"pad":"` +
+		strings.Repeat("x", defaultMaxRPCFrameBytes+128) + `"}}}`
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"boom_tool","arguments":{}}}`,
+		oversized,
+		`{invalid json`,
+		`{"jsonrpc":"2.0","id":4,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ok_tool","arguments":{}}}`,
+		"",
+	}, "\n")
+
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("ServeStdio failed instead of recovering: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 responses, got %d:\n%s", len(lines), out.String())
+	}
+
+	var r1, r2, r3 struct {
+		ID    json.RawMessage `json:"id"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &r1); err != nil || r1.Error == nil || r1.Error.Code != -32603 || string(r1.ID) != "1" || !strings.Contains(r1.Error.Message, "unexpected nil deref") {
+		t.Fatalf("expected -32603 panic recovery for id=1, got: %s", lines[0])
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &r2); err != nil || r2.Error == nil || r2.Error.Code != -32600 || string(r2.ID) != "null" || !strings.Contains(r2.Error.Message, "maximum frame size") {
+		t.Fatalf("expected -32600 oversized frame error with id:null, got: %s", lines[1])
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &r3); err != nil || r3.Error == nil || r3.Error.Code != -32700 || string(r3.ID) != "null" {
+		t.Fatalf("expected -32700 parse error with id:null, got: %s", lines[2])
+	}
+
+	var initResp struct {
+		Result struct {
+			ServerInfo struct {
+				Version string `json:"version"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[3]), &initResp); err != nil {
+		t.Fatalf("decode initialize response: %v", err)
+	}
+	wantVer := strings.TrimSpace(protocol.AppVersion)
+	if wantVer == "" {
+		wantVer = "0.1.0"
+	}
+	if initResp.Result.ServerInfo.Version != wantVer {
+		t.Fatalf("serverInfo.version = %q, want %q", initResp.Result.ServerInfo.Version, wantVer)
+	}
+	if !strings.Contains(lines[4], `"ok:ok_tool"`) || strings.Contains(lines[4], `"isError":true`) {
+		t.Fatalf("expected subsequent tool call to succeed after panic & oversized frame, got: %s", lines[4])
+	}
+}
+
+func TestMCPLiveCoordinatorApproveToggleWithoutRestart(t *testing.T) {
+	t.Setenv("PEBBLE_COORDINATOR_CAN_APPROVE", "")
+	t.Setenv("PEBBLE_MCP_ROLE", "")
+
+	var canApprove atomic.Bool
+	var approveCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/bots/coord-bot":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                    "coord-bot",
+				"coordinatorCanApprove": canApprove.Load(),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/approvals/apr_dyn/reply":
+			approveCalls.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	// Single long-lived Server created while PEBBLE_COORDINATOR_CAN_APPROVE is empty.
+	srv := NewServerWithOptions(ServerOptions{
+		HubURL:    api.URL,
+		SelfBotID: "coord-bot",
+		Toolset:   ToolsetFull,
+	})
+
+	runRPC := func(line string) string {
+		var out bytes.Buffer
+		if err := srv.ServeStdio(context.Background(), strings.NewReader(line+"\n"), &out); err != nil {
+			t.Fatalf("ServeStdio failed: %v", err)
+		}
+		return strings.TrimSpace(out.String())
+	}
+
+	// 1. Initially disabled on Hub -> task_approve absent from tools/list and rejected in tools/call.
+	listOff := runRPC(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	if strings.Contains(listOff, `"task_approve"`) {
+		t.Fatalf("expected task_approve hidden when Hub coordinatorCanApprove=false:\n%s", listOff)
+	}
+	callOff := runRPC(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_approve","arguments":{"approvalId":"apr_dyn","decision":"allow_once"}}}`)
+	if !strings.Contains(callOff, `"isError":true`) || approveCalls.Load() != 0 {
+		t.Fatalf("expected task_approve blocked when Hub coordinatorCanApprove=false, got %s (calls=%d)", callOff, approveCalls.Load())
+	}
+
+	// 2. Enable dynamically on Hub -> SAME Server immediately exposes & permits task_approve.
+	canApprove.Store(true)
+	listOn := runRPC(`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`)
+	if !strings.Contains(listOn, `"task_approve"`) {
+		t.Fatalf("expected task_approve exposed after Hub enables coordinatorCanApprove:\n%s", listOn)
+	}
+	callOn := runRPC(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_approve","arguments":{"approvalId":"apr_dyn","decision":"allow_once"}}}`)
+	if strings.Contains(callOn, `"isError":true`) || approveCalls.Load() != 1 {
+		t.Fatalf("expected task_approve to succeed after Hub enables coordinatorCanApprove, got %s (calls=%d)", callOn, approveCalls.Load())
+	}
+
+	// 3. Disable again on Hub -> SAME Server immediately hides & blocks task_approve again.
+	canApprove.Store(false)
+	listOffAgain := runRPC(`{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}`)
+	if strings.Contains(listOffAgain, `"task_approve"`) {
+		t.Fatalf("expected task_approve hidden again after Hub disables coordinatorCanApprove:\n%s", listOffAgain)
+	}
+	callOffAgain := runRPC(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"task_approve","arguments":{"approvalId":"apr_dyn","decision":"allow_once"}}}`)
+	if !strings.Contains(callOffAgain, `"isError":true`) || approveCalls.Load() != 1 {
+		t.Fatalf("expected task_approve blocked again after Hub disables coordinatorCanApprove, got %s (calls=%d)", callOffAgain, approveCalls.Load())
+	}
+}
+
+func TestServeStdioContextCancelWhileIdleAndDuringToolCall(t *testing.T) {
+	t.Run("idle_blocking_reader", func(t *testing.T) {
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		t.Cleanup(func() {
+			_ = inW.Close()
+			_ = inR.Close()
+			_ = outW.Close()
+			_ = outR.Close()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		srv := NewServer("http://127.0.0.1:1", "assistant")
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.ServeStdio(ctx, inR, outW)
+		}()
+
+		if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"); err != nil {
+			t.Fatalf("write ping: %v", err)
+		}
+		line, err := bufio.NewReader(outR).ReadString('\n')
+		if err != nil || !strings.Contains(line, `"id":1`) {
+			t.Fatalf("ping response = %q err=%v", line, err)
+		}
+
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ServeStdio err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeStdio blocked on idle reader after context cancel")
+		}
+	})
+
+	t.Run("during_tool_call", func(t *testing.T) {
+		inR, inW := io.Pipe()
+		t.Cleanup(func() {
+			_ = inW.Close()
+			_ = inR.Close()
+		})
+
+		started := make(chan struct{})
+		toolCanceled := make(chan error, 1)
+		srv := NewServer("http://127.0.0.1:1", "assistant")
+		srv.toolHandler = func(ctx context.Context, name string, _ json.RawMessage) (string, bool) {
+			close(started)
+			<-ctx.Done()
+			toolCanceled <- ctx.Err()
+			return "canceled", true
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var out bytes.Buffer
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.ServeStdio(ctx, inR, &out)
+		}()
+
+		if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow_tool","arguments":{}}}`+"\n"); err != nil {
+			t.Fatalf("write tool call: %v", err)
+		}
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("tool handler did not start")
+		}
+
+		cancel()
+		select {
+		case terr := <-toolCanceled:
+			if !errors.Is(terr, context.Canceled) {
+				t.Fatalf("tool ctx err = %v, want context.Canceled", terr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("tool handler did not receive cancellation")
+		}
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ServeStdio err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeStdio did not return after tool call cancel")
+		}
+	})
+}
+
+func TestMCPSubBotHidesAndRejectsSendMessage(t *testing.T) {
+	var outboundCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/assistant/outbound":
+			outboundCalls.Add(1)
+			_, _ = w.Write([]byte(`{"id":"msg_1","media":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/bots/researcher/message":
+			_, _ = w.Write([]byte(`{"botId":"researcher","sessionId":"ses_r","text":"ok"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	run := func(t *testing.T, taskID, taskKind, toolset string, input string) []string {
+		t.Helper()
+		t.Setenv("PEBBLE_TASK_ID", taskID)
+		t.Setenv("PEBBLE_TASK_KIND", taskKind)
+		var out bytes.Buffer
+		srv := NewServerWithOptions(ServerOptions{HubURL: api.URL, SelfBotID: "assistant", Toolset: toolset})
+		if err := srv.ServeStdio(context.Background(), strings.NewReader(input), &out); err != nil {
+			t.Fatalf("ServeStdio failed: %v", err)
+		}
+		return strings.Split(strings.TrimSpace(out.String()), "\n")
+	}
+
+	req := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_message","arguments":{"text":"hi user"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_bot","arguments":{"botId":"researcher","message":"ping"}}}`,
+		"",
+	}, "\n")
+
+	// 1. Interactive sub-bot (worker) hides send_message in list and rejects calls, while keeping other tools.
+	lines := run(t, "tsk_sub_1", "worker", ToolsetCore, req)
+	listed := parseListedToolNames(t, lines[0])
+	for _, name := range listed {
+		if name == "send_message" {
+			t.Fatalf("expected send_message hidden for interactive sub-bot, got %v", listed)
+		}
+	}
+	if !strings.Contains(lines[1], `"isError":true`) || !strings.Contains(lines[1], "unavailable in sub-bot sessions") {
+		t.Fatalf("expected send_message rejected for sub-bot, got: %s", lines[1])
+	}
+	if outboundCalls.Load() != 0 {
+		t.Fatalf("rejected send_message must not call outbound endpoint")
+	}
+	if strings.Contains(lines[2], `"isError":true`) || !strings.Contains(lines[2], "Reply from bot:researcher") {
+		t.Fatalf("expected non-send_message tool to remain callable for sub-bot, got: %s", lines[2])
+	}
+
+	// 2. Full toolset in interactive sub-bot also hides send_message.
+	fullLines := run(t, "tsk_sub_2", "worker", ToolsetFull, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`+"\n")
+	for _, name := range parseListedToolNames(t, fullLines[0]) {
+		if name == "send_message" {
+			t.Fatalf("expected send_message hidden in full toolset for sub-bot")
+		}
+	}
+
+	// 3. Routine task still exposes and allows send_message.
+	rtLines := run(t, "tsk_rt_1", "routine", ToolsetCore, req)
+	foundSend := false
+	for _, name := range parseListedToolNames(t, rtLines[0]) {
+		if name == "send_message" {
+			foundSend = true
+		}
+	}
+	if !foundSend {
+		t.Fatalf("expected send_message visible for routine task")
+	}
+	if strings.Contains(rtLines[1], `"isError":true`) || outboundCalls.Load() != 1 {
+		t.Fatalf("expected send_message allowed for routine task, got: %s (calls=%d)", rtLines[1], outboundCalls.Load())
 	}
 }

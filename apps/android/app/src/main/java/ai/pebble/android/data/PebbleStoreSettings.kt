@@ -22,7 +22,14 @@ internal suspend fun PebbleStore.loadModelsImpl(harness: String, force: Boolean 
         modelLoadJobs[harness]?.let { return it.await() }
     }
     val job = scope.async {
-        api.call<ModelsResp>("/api/models?harness=${encodeURIComponent(harness)}").models.orEmpty()
+        val resp = api.call<ModelsResp>("/api/models?harness=${encodeURIComponent(harness)}")
+        val names = resp.modelNames
+        if (!names.isNullOrEmpty()) {
+            modelNames[harness] = names
+        } else if (force) {
+            modelNames.remove(harness)
+        }
+        resp.models.orEmpty()
     }
     modelLoadJobs[harness] = job
     return try {
@@ -42,37 +49,165 @@ internal fun PebbleStore.resetModelsCacheImpl() {
     modelLoadJobs.values.forEach { it.cancel() }
     modelLoadJobs.clear()
     models.clear()
+    modelNames.clear()
     modelsGeneration += 1
 }
 
 internal suspend fun PebbleStore.saveModelsSettingsImpl(
     changed: Boolean,
-    defaultHarness: String,
+    defaultHarness: String? = null,
     defaultPermissionMode: String? = null,
-    defaultModel: String,
+    defaultModel: String? = null,
     defaultModelsPatch: Map<String, String>? = null,
+    sessionContext: Map<String, Any?>? = null,
     botUpdates: List<Triple<String, String, String>>,
 ) {
+    var needsSettingsReload = false
     if (changed) {
-        val body = mutableMapOf<String, Any?>(
-            "defaultModel" to defaultModel,
-        )
-        if (defaultHarness.isNotEmpty()) {
+        val body = mutableMapOf<String, Any?>()
+        if (defaultModel != null) {
+            body["defaultModel"] = defaultModel
+        }
+        if (!defaultHarness.isNullOrEmpty()) {
             body["defaultHarness"] = defaultHarness
         }
         if (!defaultModelsPatch.isNullOrEmpty()) {
             body["defaultModelsPatch"] = defaultModelsPatch
         }
         if (!defaultPermissionMode.isNullOrEmpty()) {
-            body["defaultPermissionMode"] = defaultPermissionMode
+            val normalized = normalizePermissionMode(defaultPermissionMode)
+            body["defaultPermissionMode"] = normalized.ifEmpty { defaultPermissionMode }
         }
-        settings = api.call("/api/settings", method = "PUT", body = body)
+        if (sessionContext != null) {
+            body["sessionContext"] = sessionContext
+        }
+        if (body.isNotEmpty()) {
+            val updated: SettingsData = api.call("/api/settings", method = "PUT", body = body)
+            if (updated.harnesses != null || updated.defaultHarness != null || updated.defaultModel != null || updated.defaultPermissionMode != null) {
+                settings = updated
+            } else {
+                needsSettingsReload = true
+            }
+        }
     }
     for ((bid, h, m) in botUpdates) {
         updateBot(bid, mapOf("harness" to h, "model" to m))
     }
-    loadSettings()
-    refreshBots()
+    if (needsSettingsReload) {
+        loadSettings()
+    }
+    if (botUpdates.isNotEmpty() || defaultModel != null || !defaultModelsPatch.isNullOrEmpty()) {
+        refreshBots()
+    }
+}
+
+internal suspend fun PebbleStore.saveSessionContextImpl(
+    autoRotate: Boolean,
+    recentMessages: Int,
+    minRotateTokens: Int,
+    seedMaxChars: Int,
+    fallbackTtlSec: Int,
+    showContextStats: Boolean = false,
+    contextWindowTokens: Int = DEFAULT_CONTEXT_WINDOW_TOKENS,
+    autoCompact: Boolean = false,
+    autoCompactThresholdPct: Int = DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    autoCompactHarnesses: List<String> = listOf("agy"),
+) {
+    settings = api.call(
+        "/api/settings",
+        method = "PUT",
+        body = mapOf(
+            "sessionContext" to mapOf(
+                "autoRotate" to autoRotate,
+                "recentMessages" to recentMessages.coerceIn(0, 100),
+                "minRotateTokens" to minRotateTokens.coerceAtLeast(0),
+                "seedMaxChars" to seedMaxChars.coerceAtLeast(0),
+                "fallbackTtlSec" to fallbackTtlSec.coerceAtLeast(0),
+                "showContextStats" to showContextStats,
+                "contextWindowTokens" to contextWindowTokens.coerceIn(MIN_CONTEXT_WINDOW_TOKENS, MAX_CONTEXT_WINDOW_TOKENS),
+                "autoCompact" to autoCompact,
+                "autoCompactThresholdPct" to autoCompactThresholdPct.coerceIn(MIN_AUTO_COMPACT_THRESHOLD_PCT, MAX_AUTO_COMPACT_THRESHOLD_PCT),
+                "autoCompactHarnesses" to autoCompactHarnesses,
+            ),
+        ),
+    )
+}
+
+internal suspend fun PebbleStore.loadContextStatsImpl(
+    botId: String? = null,
+    days: Int = 30,
+    limit: Int = 20,
+): ContextStatsSummary {
+    val params = mutableListOf(
+        "days=${days.coerceAtLeast(1)}",
+        "limit=${limit.coerceAtLeast(1)}",
+    )
+    botId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        params.add("botId=${encodeURIComponent(it)}")
+    }
+    val resp = api.call<ContextStatsSummary>("/api/context-stats?${params.joinToString("&")}")
+    if (botId.isNullOrBlank()) {
+        contextStats = resp
+    }
+    return resp
+}
+
+internal fun PebbleStore.upsertCacheProbeJob(job: CacheProbeJob) {
+    lastCacheProbeEvent = job
+    val list = activeCacheProbes.toMutableList()
+    val idx = list.indexOfFirst { it.profileKey == job.profileKey }
+    if (job.isTerminal) {
+        if (idx >= 0) list.removeAt(idx)
+    } else if (idx >= 0) {
+        list[idx] = job
+    } else {
+        list.add(0, job)
+    }
+    activeCacheProbes = list
+}
+
+internal suspend fun PebbleStore.loadCacheWindowsImpl(): CacheWindowsResponse {
+    val resp = api.call<CacheWindowsResponse>("/api/cache-windows")
+    cacheWindowProfiles = resp.profiles
+    activeCacheProbes = resp.activeProbes.filterNot { it.isTerminal }
+    return resp
+}
+
+internal suspend fun PebbleStore.startCacheProbeImpl(
+    harness: String,
+    model: String,
+    provider: String? = null,
+    botId: String? = null,
+): CacheProbeJob {
+    val body = mutableMapOf<String, Any?>(
+        "harness" to harness.trim(),
+        "model" to model.trim(),
+    )
+    provider?.trim()?.takeIf { it.isNotEmpty() }?.let { body["provider"] = it }
+    botId?.trim()?.takeIf { it.isNotEmpty() }?.let { body["botId"] = it }
+    val job = api.call<CacheProbeJob>("/api/cache-windows/probe", method = "POST", body = body)
+    upsertCacheProbeJob(job)
+    return job
+}
+
+internal suspend fun PebbleStore.cancelCacheProbeImpl(profileKey: String): Boolean {
+    val resp = api.call<CacheProbeCancelResp>(
+        "/api/cache-windows/probe/cancel",
+        method = "POST",
+        body = mapOf("profileKey" to profileKey),
+    )
+    activeCacheProbes = activeCacheProbes.filterNot { it.profileKey == profileKey }
+    return resp.cancelled
+}
+
+internal suspend fun PebbleStore.deleteCacheProfileImpl(profileKey: String): Boolean {
+    val resp = api.call<CacheProfileDeleteResp>(
+        "/api/cache-windows/profile/delete",
+        method = "POST",
+        body = mapOf("profileKey" to profileKey),
+    )
+    cacheWindowProfiles = cacheWindowProfiles.filterNot { it.profileKey == profileKey }
+    return resp.deleted
 }
 
 internal suspend fun PebbleStore.saveSharedUserMdImpl(content: String) {
@@ -202,5 +337,32 @@ internal suspend fun PebbleStore.saveUpdateConfigImpl(
         updateStatus = api.call<UpdateStatus>("/api/update/config", method = "PATCH", body = body)
     } catch (err: HubException) {
         if (err.isUnsupportedCapability) markUnsupported("update.check")
+    } catch (_: Throwable) {}
+}
+
+internal suspend fun PebbleStore.applyUpdateImpl() {
+    if (baseURL.isEmpty()) return
+    try {
+        updateStatus = api.call<UpdateStatus>("/api/update/apply", method = "POST", body = emptyMap<String, Any?>())
+    } catch (err: HubException) {
+        if (err.code != "self_update_unsupported" && err.isUnsupportedCapability) {
+            markUnsupported("update.apply")
+            return
+        }
+        val cur = updateStatus
+        if (cur != null) {
+            updateStatus = cur.copy(
+                state = "error",
+                error = err.message,
+                errorCode = err.code.ifBlank { "apply_failed" },
+            )
+        }
+    } catch (_: Throwable) {}
+}
+
+internal suspend fun PebbleStore.cancelUpdateImpl() {
+    if (baseURL.isEmpty()) return
+    try {
+        updateStatus = api.call<UpdateStatus>("/api/update/cancel", method = "POST", body = emptyMap<String, Any?>())
     } catch (_: Throwable) {}
 }

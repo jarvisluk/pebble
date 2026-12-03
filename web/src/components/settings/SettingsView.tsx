@@ -3,20 +3,24 @@ import type {
   BotStatus,
   ConfirmOptions,
   LangPref,
+  LocalEmbedStatusEvent,
   NodeInfo,
   ResolvedLang,
   ServerInfo,
   SettingsData,
   SettingsTab,
+  ThemePref,
   UpdateStatus,
 } from '../../types';
 import { translate } from '../../lib/i18n';
 import type { ViewDir, ViewState } from '../../lib/useViewTransition';
+import { ContextTab } from './ContextTab';
 import { DesktopTab } from './DesktopTab';
 import { GeneralTab } from './GeneralTab';
 import { MemoryTab } from './MemoryTab';
 import { ModelsTab } from './ModelsTab';
 import { NetworkTab } from './NetworkTab';
+import type { CacheProbeEvent } from './CacheWindowsCard';
 
 interface SettingsViewProps {
   hidden: boolean;
@@ -30,17 +34,26 @@ interface SettingsViewProps {
   updateStatus: UpdateStatus | null;
   updateChecking: boolean;
   canCheckUpdate: boolean;
+  canApplyUpdate: boolean;
   models: Record<string, string[]>;
   nodesFromEvents: NodeInfo[] | null;
+  clusterRefreshSeq?: number;
+  cacheProbeEvent: CacheProbeEvent | null;
+  localEmbedEvent: LocalEmbedStatusEvent | null;
   lang: ResolvedLang;
   langPref: LangPref;
+  themePref: ThemePref;
   onOpenMenu: () => void;
+  onThemeChange: (pref: ThemePref) => void;
   onLangChange: (pref: LangPref) => void;
   onCheckUpdates: () => Promise<void>;
+  onApplyUpdate: () => Promise<void>;
+  onCancelUpdate: () => Promise<void>;
   onSaveUpdateConfig: (patch: { autoCheck?: boolean; interval?: string; channel?: string }) => Promise<void>;
   onToast: (msg: string) => void;
   onConfirm: (opts: ConfirmOptions) => void;
   onSettingsUpdated: (s: SettingsData) => void;
+  onReloadSettings: (fresh?: boolean) => Promise<SettingsData>;
   onReloadBots: () => Promise<void>;
   onLoadModels: (harness: string, force?: boolean) => Promise<string[]>;
   onResetModels: () => void;
@@ -63,17 +76,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   updateStatus,
   updateChecking,
   canCheckUpdate,
+  canApplyUpdate,
   models,
   nodesFromEvents,
+  clusterRefreshSeq = 0,
+  cacheProbeEvent,
+  localEmbedEvent,
   lang,
   langPref,
+  themePref,
   onOpenMenu,
+  onThemeChange,
   onLangChange,
   onCheckUpdates,
+  onApplyUpdate,
+  onCancelUpdate,
   onSaveUpdateConfig,
   onToast,
   onConfirm,
   onSettingsUpdated,
+  onReloadSettings,
   onReloadBots,
   onLoadModels,
   onResetModels,
@@ -86,19 +108,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
 
   const [modelsDirty, setModelsDirty] = useState(false);
+  const [contextDirty, setContextDirty] = useState(false);
   const [memoryDirty, setMemoryDirty] = useState(false);
   const [desktopDirty, setDesktopDirty] = useState(false);
   const [modelsSaving, setModelsSaving] = useState(false);
+  const [contextSaving, setContextSaving] = useState(false);
 
   const modelsSaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const modelsResetRef = useRef<(() => void) | null>(null);
+  const contextSaveRef = useRef<(() => Promise<boolean>) | null>(null);
+  const contextResetRef = useRef<(() => void) | null>(null);
   const memorySaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const memoryResetRef = useRef<(() => void) | null>(null);
   const desktopSaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const desktopResetRef = useRef<(() => void) | null>(null);
 
   const activeDirty =
-    tab === 'models' ? modelsDirty : tab === 'memory' ? memoryDirty : tab === 'desktop' ? desktopDirty : false;
+    tab === 'models'
+      ? modelsDirty
+      : tab === 'context'
+        ? contextDirty
+        : tab === 'memory'
+          ? memoryDirty
+          : tab === 'desktop'
+            ? desktopDirty
+            : false;
 
   useEffect(() => {
     onDirtyChange?.(activeDirty);
@@ -106,6 +140,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const activeSave = useCallback(async (): Promise<boolean> => {
     if (tab === 'models' && modelsSaveRef.current) return modelsSaveRef.current();
+    if (tab === 'context' && contextSaveRef.current) return contextSaveRef.current();
     if (tab === 'memory' && memorySaveRef.current) return memorySaveRef.current();
     if (tab === 'desktop' && desktopSaveRef.current) return desktopSaveRef.current();
     return true;
@@ -113,6 +148,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const activeReset = useCallback(() => {
     modelsResetRef.current?.();
+    contextResetRef.current?.();
     memoryResetRef.current?.();
     desktopResetRef.current?.();
   }, []);
@@ -142,9 +178,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ? 'tabDesktop'
         : tab === 'memory'
           ? 'tabMemory'
-          : tab === 'general'
-            ? 'tabGeneral'
-            : 'tabModels';
+          : tab === 'context'
+            ? 'tabContext'
+            : tab === 'general'
+              ? 'tabGeneral'
+              : 'tabModels';
 
   const activePane = !hidden;
 
@@ -205,15 +243,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </button>
         <h1 id="setTitle">{t(titleKey)}</h1>
         <div className="hd-acts">
-          {tab === 'models' && (
+          {(tab === 'models' || tab === 'context') && (
             <button
               type="button"
               id="settingsSubmit"
               className="btn go set-save"
-              disabled={!modelsDirty || modelsSaving}
-              onClick={() => void modelsSaveRef.current?.()}
+              disabled={tab === 'models' ? !modelsDirty || modelsSaving : !contextDirty || contextSaving}
+              onClick={() => void (tab === 'models' ? modelsSaveRef.current?.() : contextSaveRef.current?.())}
             >
-              {modelsSaving ? t('saving') : t('saveConfig')}
+              {(tab === 'models' ? modelsSaving : contextSaving) ? t('saving') : t('saveConfig')}
             </button>
           )}
         </div>
@@ -237,12 +275,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <GeneralTab
               lang={lang}
               langPref={langPref}
+              themePref={themePref}
               serverInfo={serverInfo}
               updateStatus={updateStatus}
               updateChecking={updateChecking}
               canCheckUpdate={canCheckUpdate}
+              canApplyUpdate={canApplyUpdate}
+              onThemeChange={onThemeChange}
               onLangChange={onLangChange}
               onCheckUpdates={onCheckUpdates}
+              onApplyUpdate={onApplyUpdate}
+              onCancelUpdate={onCancelUpdate}
               onSaveUpdateConfig={onSaveUpdateConfig}
               onReopenUnbox={onReopenUnbox}
             />
@@ -255,7 +298,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               models={models}
               lang={lang}
               onToast={onToast}
-              onConfirm={onConfirm}
               onSettingsUpdated={onSettingsUpdated}
               onReloadBots={onReloadBots}
               onLoadModels={onLoadModels}
@@ -266,13 +308,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               resetRef={modelsResetRef}
             />
           )}
+          {tab === 'context' && (
+            <ContextTab
+              active={activePane}
+              settings={settings}
+              cacheProbeEvent={cacheProbeEvent}
+              lang={lang}
+              onToast={onToast}
+              onConfirm={onConfirm}
+              onSettingsUpdated={onSettingsUpdated}
+              onLoadModels={onLoadModels}
+              onPreloadAllModels={preloadAllModels}
+              onDirtyChange={setContextDirty}
+              onSavingChange={setContextSaving}
+              saveRef={contextSaveRef}
+              resetRef={contextResetRef}
+            />
+          )}
           {tab === 'memory' && (
             <MemoryTab
               active={activePane}
               settings={settings}
+              localEmbedEvent={localEmbedEvent}
               lang={lang}
               onToast={onToast}
+              onConfirm={onConfirm}
               onSettingsUpdated={onSettingsUpdated}
+              onReloadSettings={onReloadSettings}
               onDirtyChange={setMemoryDirty}
               saveRef={memorySaveRef}
               resetRef={memoryResetRef}
@@ -296,6 +358,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {tab === 'remote' && (
             <NetworkTab
               active={activePane}
+              clusterRefreshSeq={clusterRefreshSeq}
               nodesFromEvents={nodesFromEvents}
               lang={lang}
               onToast={onToast}

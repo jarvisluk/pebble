@@ -6,21 +6,32 @@ package main
 #cgo CFLAGS: -x objective-c
 #cgo LDFLAGS: -framework Cocoa
 #import <Cocoa/Cocoa.h>
+#import <CoreFoundation/CoreFoundation.h>
 
 static void configureMacWindowNative(void *ptr) {
 	if (ptr == NULL) {
 		return;
 	}
-	void (^apply)(void) = ^{
-		NSWindow *win = (__bridge NSWindow *)ptr;
-		[win setMovableByWindowBackground:NO];
-		[win setOpaque:YES];
-	};
 	if ([NSThread isMainThread]) {
-		apply();
-	} else {
-		dispatch_async(dispatch_get_main_queue(), apply);
+		NSWindow *win = (__bridge NSWindow *)ptr;
+		if ([win isKindOfClass:[NSWindow class]]) {
+			[win setMovableByWindowBackground:NO];
+			[win setOpaque:YES];
+		}
+		return;
 	}
+	// Retain across the async boundary and release on the main queue so the
+	// NSWindow cannot be deallocated before the block runs (and any final
+	// deallocation still happens on the main AppKit thread).
+	CFTypeRef retained = CFRetain((CFTypeRef)ptr);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		NSWindow *win = (__bridge NSWindow *)retained;
+		if ([win isKindOfClass:[NSWindow class]]) {
+			[win setMovableByWindowBackground:NO];
+			[win setOpaque:YES];
+		}
+		CFRelease(retained);
+	});
 }
 */
 import "C"

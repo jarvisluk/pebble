@@ -12,17 +12,22 @@ import (
 
 	"github.com/coder/websocket"
 
+	"bot-hub/internal/config"
 	"bot-hub/internal/harness"
 	"bot-hub/internal/protocol"
 )
 
 const (
-	wsReadLimitBytes   = 16 << 20
-	wsHelloTimeout     = 10 * time.Second
-	wsWriteTimeout     = 5 * time.Second
-	wsKeepalivePeriod  = 20 * time.Second
-	wsPromptWaitLimit  = 15 * time.Minute
+	wsReadLimitBytes  = 16 << 20
+	wsHelloTimeout    = 10 * time.Second
+	wsWriteTimeout    = 5 * time.Second
+	wsKeepalivePeriod = 20 * time.Second
+	wsPromptWaitLimit = 15 * time.Minute
 )
+
+// wsMaxConcurrentPrompts caps concurrent in-flight approval/question handler
+// goroutines per node WebSocket connection to prevent prompt-flood DoS.
+var wsMaxConcurrentPrompts = 16
 
 // WebSocket JSON frame types between remote nodes and the Primary Hub.
 const (
@@ -93,6 +98,7 @@ type AgentContextFile struct {
 // AgentStartRequest starts a remote agent turn on a node.
 type AgentStartRequest struct {
 	TaskID         string             `json:"taskId"`
+	DispatchSeq    int64              `json:"dispatchSeq,omitempty"`
 	BotID          string             `json:"botId"`
 	BotName        string             `json:"botName,omitempty"`
 	Harness        string             `json:"harness,omitempty"`
@@ -113,16 +119,19 @@ type AgentStartRequest struct {
 
 // AgentSendRequest delivers a follow-up prompt to an existing remote task.
 type AgentSendRequest struct {
-	TaskID         string `json:"taskId"`
-	Prompt         string `json:"prompt"`
-	PermissionMode string `json:"permissionMode,omitempty"`
-	TimeoutSec     int    `json:"timeoutSec,omitempty"`
+	TaskID         string            `json:"taskId"`
+	DispatchSeq    int64             `json:"dispatchSeq,omitempty"`
+	Prompt         string            `json:"prompt"`
+	PermissionMode string            `json:"permissionMode,omitempty"`
+	TimeoutSec     int               `json:"timeoutSec,omitempty"`
+	ExtraEnv       map[string]string `json:"extraEnv,omitempty"`
 }
 
 // AgentCancelRequest requests cancellation of an active remote task.
 type AgentCancelRequest struct {
-	TaskID string `json:"taskId"`
-	Reason string `json:"reason,omitempty"`
+	TaskID      string `json:"taskId"`
+	DispatchSeq int64  `json:"dispatchSeq,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 const (
@@ -135,17 +144,18 @@ const (
 
 // AgentEvent streams progress and terminal outcomes for a remote task back to the Hub.
 type AgentEvent struct {
-	TaskID     string         `json:"taskId"`
-	Type       string         `json:"type"` // "chunk" | "tool_use" | "status" | "done" | "error"
-	Chunk      string         `json:"chunk,omitempty"`
-	ToolName   string         `json:"toolName,omitempty"`
-	Status     string         `json:"status,omitempty"`
-	Text       string         `json:"text,omitempty"`
-	SessionID  string         `json:"sessionId,omitempty"`
-	Tools      []string       `json:"tools,omitempty"`
-	DurationMs int64          `json:"durationMs,omitempty"`
-	Usage      *harness.Usage `json:"usage,omitempty"`
-	Error      string         `json:"error,omitempty"`
+	TaskID      string         `json:"taskId"`
+	DispatchSeq int64          `json:"dispatchSeq,omitempty"`
+	Type        string         `json:"type"` // "chunk" | "tool_use" | "status" | "done" | "error"
+	Chunk       string         `json:"chunk,omitempty"`
+	ToolName    string         `json:"toolName,omitempty"`
+	Status      string         `json:"status,omitempty"`
+	Text        string         `json:"text,omitempty"`
+	SessionID   string         `json:"sessionId,omitempty"`
+	Tools       []string       `json:"tools,omitempty"`
+	DurationMs  int64          `json:"durationMs,omitempty"`
+	Usage       *harness.Usage `json:"usage,omitempty"`
+	Error       string         `json:"error,omitempty"`
 }
 
 // AgentApprovalRequest bridges a harness OnPermission prompt from a node to the Hub.
@@ -240,6 +250,12 @@ func (w *wsConn) closeNormal(reason string) {
 
 // ServeWS runs the Hub-side lifecycle for an authenticated node WebSocket connection.
 func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
+	r.ServeWSWithAuth(ctx, rawConn, NodeAuth{})
+}
+
+// ServeWSWithAuth runs the Hub-side lifecycle for a node WebSocket connection,
+// enforcing credential-to-node ownership binding via auth.
+func (r *Registry) ServeWSWithAuth(ctx context.Context, rawConn *websocket.Conn, auth NodeAuth) {
 	wsc := newWSConn(rawConn)
 	defer rawConn.CloseNow()
 
@@ -270,7 +286,7 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 		return
 	}
 
-	nodeID, prevWS, info, orphanedTasks, hooks, changed, err := r.registerWSNode(hello, wsc)
+	nodeID, prevWS, info, orphanedTasks, hooks, changed, err := r.registerWSNode(hello, wsc, auth)
 	if err != nil {
 		_ = wsc.writeFrame(ctx, FrameHelloAck, WSHelloAckPayload{
 			OK:              false,
@@ -281,7 +297,7 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 		return
 	}
 	if prevWS != nil && prevWS != wsc {
-		prevWS.closeNormal("replaced by new connection")
+		go prevWS.closeNormal("replaced by new connection")
 	}
 
 	r.mu.Lock()
@@ -305,9 +321,10 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 	for _, task := range orphanedTasks {
 		if task.cb.OnEvent != nil {
 			task.cb.OnEvent(AgentEvent{
-				TaskID: task.taskID,
-				Type:   AgentEventError,
-				Error:  "remote task lost after node reconnect",
+				TaskID:      task.taskID,
+				DispatchSeq: task.dispatchSeq,
+				Type:        AgentEventError,
+				Error:       "remote task lost after node reconnect",
 			})
 		}
 	}
@@ -333,6 +350,12 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 		}
 	}()
 
+	limit := wsMaxConcurrentPrompts
+	if limit <= 0 {
+		limit = 16
+	}
+	promptSem := make(chan struct{}, limit)
+
 	for {
 		frame, err := wsc.readFrame(connCtx)
 		if err != nil {
@@ -343,7 +366,7 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 		case FrameHello:
 			var upd WSHelloPayload
 			if json.Unmarshal(frame.Payload, &upd) == nil && strings.TrimSpace(upd.ID) == nodeID {
-				_, _, _, _, _, chg, uerr := r.registerWSNode(upd, wsc)
+				_, _, _, _, _, chg, uerr := r.registerWSNode(upd, wsc, auth)
 				if uerr == nil && chg {
 					r.notify()
 				}
@@ -357,10 +380,8 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 		case FrameRPCResult:
 			var res Result
 			if json.Unmarshal(frame.Payload, &res) == nil {
-				if res.NodeID == "" {
-					res.NodeID = nodeID
-				}
-				r.Deliver(res)
+				res.NodeID = nodeID
+				r.DeliverFromNode(nodeID, res)
 			}
 		case FrameAgentEvent:
 			var evt AgentEvent
@@ -370,20 +391,46 @@ func (r *Registry) ServeWS(ctx context.Context, rawConn *websocket.Conn) {
 		case FrameAgentApprovalReq:
 			var req AgentApprovalRequest
 			if json.Unmarshal(frame.Payload, &req) == nil {
-				go r.handleAgentApprovalReq(nodeID, req)
+				select {
+				case promptSem <- struct{}{}:
+					go func(req AgentApprovalRequest) {
+						defer func() { <-promptSem }()
+						r.handleAgentApprovalReq(nodeID, req)
+					}(req)
+				default:
+					_ = wsc.writeFrame(connCtx, FrameAgentApprovalResp, AgentApprovalResponse{
+						RequestID: req.RequestID,
+						TaskID:    req.TaskID,
+						Error:     "too many concurrent approval prompts",
+						Response:  harness.PermissionResponse{Decision: "reject", Reason: "too many concurrent approval prompts"},
+					})
+				}
 			}
 		case FrameAgentQuestionReq:
 			var req AgentQuestionRequest
 			if json.Unmarshal(frame.Payload, &req) == nil {
-				go r.handleAgentQuestionReq(nodeID, req)
+				select {
+				case promptSem <- struct{}{}:
+					go func(req AgentQuestionRequest) {
+						defer func() { <-promptSem }()
+						r.handleAgentQuestionReq(nodeID, req)
+					}(req)
+				default:
+					_ = wsc.writeFrame(connCtx, FrameAgentQuestionResp, AgentQuestionResponse{
+						RequestID: req.RequestID,
+						TaskID:    req.TaskID,
+						Error:     "too many concurrent question prompts",
+						Response:  harness.QuestionResponse{Cancelled: true, Message: "too many concurrent question prompts"},
+					})
+				}
 			}
 		}
 	}
 }
 
-func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn) (string, *wsConn, NodeInfo, []*agentTaskEntry, NodeLifecycleHooks, bool, error) {
+func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn, auth NodeAuth) (string, *wsConn, NodeInfo, []*agentTaskEntry, NodeLifecycleHooks, bool, error) {
 	id := strings.TrimSpace(hello.ID)
-	if !validNodeIDRe.MatchString(id) {
+	if !IsValidNodeID(id) {
 		return "", nil, NodeInfo{}, nil, NodeLifecycleHooks{}, false, fmt.Errorf("invalid node id %q", hello.ID)
 	}
 	name := strings.TrimSpace(hello.Name)
@@ -400,10 +447,14 @@ func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn) (string, *w
 	defer r.mu.Unlock()
 
 	e, ok := r.nodes[id]
+	if err := r.authorizeNodeBindingLocked(id, e, ok, now, auth); err != nil {
+		return "", nil, NodeInfo{}, nil, NodeLifecycleHooks{}, false, err
+	}
 	if !ok {
 		e = &nodeEntry{cmdCh: make(chan Command, 8), activeTasks: make(map[string]struct{})}
 		r.nodes[id] = e
 	}
+	r.bindNodeOwnershipLocked(id, e, auth)
 	if e.activeTasks == nil {
 		e.activeTasks = make(map[string]struct{})
 	}
@@ -423,6 +474,11 @@ func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn) (string, *w
 	e.ws = wsc
 	e.transport = "ws"
 
+	maxPerm := strings.TrimSpace(hello.MaxPermissionMode)
+	if norm, err := config.NormalizePermissionMode(maxPerm); err == nil {
+		maxPerm = norm
+	}
+
 	changed := !ok || !wasConnected || wasInGrace ||
 		e.info.Name != name ||
 		e.info.OS != hello.OS ||
@@ -431,7 +487,7 @@ func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn) (string, *w
 		e.info.HomeDir != hello.HomeDir ||
 		e.info.ProtocolVersion != proto ||
 		e.info.Version != ver ||
-		e.info.MaxPermissionMode != strings.TrimSpace(hello.MaxPermissionMode) ||
+		e.info.MaxPermissionMode != maxPerm ||
 		!slices.Equal(e.info.Capabilities, caps) ||
 		!slices.Equal(e.info.Permissions, perms) ||
 		len(e.info.Harnesses) != len(hello.Harnesses) ||
@@ -450,29 +506,36 @@ func (r *Registry) registerWSNode(hello WSHelloPayload, wsc *wsConn) (string, *w
 		Version:           ver,
 		Harnesses:         append([]NodeHarnessInfo(nil), hello.Harnesses...),
 		Workspaces:        append([]NodeWorkspace(nil), hello.Workspaces...),
-		MaxPermissionMode: strings.TrimSpace(hello.MaxPermissionMode),
+		MaxPermissionMode: maxPerm,
 		ActiveTaskIDs:     append([]string(nil), hello.ActiveTaskIDs...),
 	}
 	e.connected = true
 	e.lastSeen = now
 
 	var orphaned []*agentTaskEntry
-	if len(e.activeTasks) > 0 {
-		reported := make(map[string]bool, len(hello.ActiveTaskIDs))
-		for _, tid := range hello.ActiveTaskIDs {
+	reported := make(map[string]bool, len(hello.ActiveTaskIDs))
+	for _, tid := range hello.ActiveTaskIDs {
+		if tid != "" {
 			reported[tid] = true
 		}
-		for tid := range e.activeTasks {
-			if !reported[tid] {
-				delete(e.activeTasks, tid)
-				if task, exists := r.agentTasks[tid]; exists && task.running {
-					task.running = false
-					if task.cancel != nil {
-						task.cancel()
-					}
-					orphaned = append(orphaned, task)
-				}
+	}
+	for tid, task := range r.agentTasks {
+		if task.nodeID != id || reported[tid] {
+			continue
+		}
+		delete(e.activeTasks, tid)
+		delete(r.agentTasks, tid)
+		if task.running {
+			task.running = false
+			if task.cancel != nil {
+				task.cancel()
 			}
+			orphaned = append(orphaned, task)
+		}
+	}
+	for tid := range e.activeTasks {
+		if !reported[tid] {
+			delete(e.activeTasks, tid)
 		}
 	}
 
@@ -604,14 +667,18 @@ func (r *Registry) StartAgentTask(ctx context.Context, nodeID string, req AgentS
 	if e.activeTasks == nil {
 		e.activeTasks = make(map[string]struct{})
 	}
+	if prev := r.agentTasks[taskID]; prev != nil && prev.cancel != nil {
+		prev.cancel()
+	}
 	taskCtx, taskCancel := context.WithCancel(context.Background())
 	entry := &agentTaskEntry{
-		nodeID:  targetID,
-		taskID:  taskID,
-		cb:      cb,
-		running: true,
-		ctx:     taskCtx,
-		cancel:  taskCancel,
+		nodeID:      targetID,
+		taskID:      taskID,
+		dispatchSeq: req.DispatchSeq,
+		cb:          cb,
+		running:     true,
+		ctx:         taskCtx,
+		cancel:      taskCancel,
 	}
 	r.agentTasks[taskID] = entry
 	e.activeTasks[taskID] = struct{}{}
@@ -623,8 +690,8 @@ func (r *Registry) StartAgentTask(ctx context.Context, nodeID string, req AgentS
 		if cur, ok := r.agentTasks[taskID]; ok && cur == entry {
 			cur.running = false
 			delete(r.agentTasks, taskID)
+			delete(e.activeTasks, taskID)
 		}
-		delete(e.activeTasks, taskID)
 		r.mu.Unlock()
 		taskCancel()
 		return err
@@ -656,27 +723,48 @@ func (r *Registry) SendAgentTask(ctx context.Context, nodeID string, req AgentSe
 		r.mu.Unlock()
 		return fmt.Errorf("node %q does not have an active WebSocket connection", resolvedID)
 	}
+	task = r.agentTasks[taskID]
+	if task == nil || task.nodeID != resolvedID {
+		r.mu.Unlock()
+		return fmt.Errorf("unknown remote agent task %q", taskID)
+	}
 	if e.activeTasks == nil {
 		e.activeTasks = make(map[string]struct{})
 	}
-	if task != nil {
-		if task.cancel != nil {
-			task.cancel()
-		}
-		taskCtx, taskCancel := context.WithCancel(context.Background())
-		task.ctx = taskCtx
-		task.cancel = taskCancel
-		task.running = true
-		e.activeTasks[taskID] = struct{}{}
+	if task.cancel != nil {
+		task.cancel()
 	}
+	taskCtx, taskCancel := context.WithCancel(context.Background())
+	task.ctx = taskCtx
+	task.cancel = taskCancel
+	task.dispatchSeq = req.DispatchSeq
+	task.running = true
+	task.doneAt = time.Time{}
+	e.activeTasks[taskID] = struct{}{}
 	wsc := e.ws
 	r.mu.Unlock()
 
-	return wsc.writeFrame(ctx, FrameAgentSend, req)
+	if err := wsc.writeFrame(ctx, FrameAgentSend, req); err != nil {
+		r.mu.Lock()
+		if cur, ok := r.agentTasks[taskID]; ok && cur == task && cur.dispatchSeq == req.DispatchSeq {
+			cur.running = false
+			delete(e.activeTasks, taskID)
+		}
+		r.mu.Unlock()
+		taskCancel()
+		return err
+	}
+	return nil
 }
 
 // CancelAgentTask cancels an active remote agent task on nodeID.
 func (r *Registry) CancelAgentTask(ctx context.Context, nodeID, taskID, reason string) error {
+	return r.CancelAgentTaskWithDispatch(ctx, nodeID, taskID, 0, reason)
+}
+
+// CancelAgentTaskWithDispatch cancels an active remote agent task on nodeID,
+// optionally fencing the cancellation to a specific dispatchSeq.
+func (r *Registry) CancelAgentTaskWithDispatch(ctx context.Context, nodeID, taskID string, dispatchSeq int64, reason string) error {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return errors.New("taskId is required")
@@ -694,17 +782,27 @@ func (r *Registry) CancelAgentTask(ctx context.Context, nodeID, taskID, reason s
 		wsc = e.ws
 	}
 	if wsc == nil {
-		// Node already offline/in-grace: clean up locally so callers unblock.
+		// Node already offline/in-grace: clean up locally so callers unblock,
+		// unless this cancel targets a stale dispatchSeq.
+		if task != nil && dispatchSeq > 0 && task.dispatchSeq > 0 && task.dispatchSeq != dispatchSeq {
+			r.mu.Unlock()
+			return nil
+		}
 		var notifyErr bool
+		var taskSeq int64
 		if e != nil {
 			delete(e.activeTasks, taskID)
 		}
-		if task != nil && task.running {
-			task.running = false
-			if task.cancel != nil {
-				task.cancel()
+		if task != nil {
+			taskSeq = task.dispatchSeq
+			delete(r.agentTasks, taskID)
+			if task.running {
+				task.running = false
+				if task.cancel != nil {
+					task.cancel()
+				}
+				notifyErr = true
 			}
-			notifyErr = true
 		}
 		r.mu.Unlock()
 		if notifyErr && task.cb.OnEvent != nil {
@@ -712,37 +810,80 @@ func (r *Registry) CancelAgentTask(ctx context.Context, nodeID, taskID, reason s
 			if msg == "" {
 				msg = "task cancelled"
 			}
-			task.cb.OnEvent(AgentEvent{TaskID: taskID, Type: AgentEventError, Error: msg})
+			task.cb.OnEvent(AgentEvent{TaskID: taskID, DispatchSeq: taskSeq, Type: AgentEventError, Error: msg})
 		}
 		return nil
 	}
 	r.mu.Unlock()
 
 	return wsc.writeFrame(ctx, FrameAgentCancel, AgentCancelRequest{
-		TaskID: taskID,
-		Reason: reason,
+		TaskID:      taskID,
+		DispatchSeq: dispatchSeq,
+		Reason:      reason,
 	})
+}
+
+func (r *Registry) pruneIdleAgentTasksLocked() {
+	limit := r.maxIdleAgentTasks
+	if limit <= 0 {
+		limit = defaultMaxIdleAgentTasks
+	}
+	type idleTask struct {
+		id     string
+		doneAt time.Time
+	}
+	var idle []idleTask
+	for tid, t := range r.agentTasks {
+		if !t.running {
+			idle = append(idle, idleTask{id: tid, doneAt: t.doneAt})
+		}
+	}
+	if len(idle) <= limit {
+		return
+	}
+	slices.SortFunc(idle, func(a, b idleTask) int {
+		if a.doneAt.Before(b.doneAt) {
+			return -1
+		}
+		if a.doneAt.After(b.doneAt) {
+			return 1
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	drop := len(idle) - limit
+	for i := 0; i < drop; i++ {
+		delete(r.agentTasks, idle[i].id)
+	}
 }
 
 func (r *Registry) handleAgentEvent(nodeID string, evt AgentEvent) {
 	r.mu.Lock()
 	task := r.agentTasks[evt.TaskID]
+	if task == nil || task.nodeID != nodeID {
+		r.mu.Unlock()
+		return
+	}
+	if task.dispatchSeq > 0 && evt.DispatchSeq > 0 && evt.DispatchSeq != task.dispatchSeq {
+		r.mu.Unlock()
+		return
+	}
 	isTerminal := evt.Type == AgentEventDone || evt.Type == AgentEventError
 	if isTerminal {
 		if e, ok := r.nodes[nodeID]; ok {
 			delete(e.activeTasks, evt.TaskID)
 		}
-		if task != nil {
-			task.running = false
-			if task.cancel != nil {
-				task.cancel()
-			}
+		task.running = false
+		if task.cancel != nil {
+			task.cancel()
+		}
+		if evt.Type == AgentEventError {
+			delete(r.agentTasks, evt.TaskID)
+		} else {
+			task.doneAt = time.Now()
+			r.pruneIdleAgentTasksLocked()
 		}
 	}
-	var onEvent func(AgentEvent)
-	if task != nil {
-		onEvent = task.cb.OnEvent
-	}
+	onEvent := task.cb.OnEvent
 	r.mu.Unlock()
 
 	if onEvent != nil {
@@ -753,12 +894,22 @@ func (r *Registry) handleAgentEvent(nodeID string, evt AgentEvent) {
 func (r *Registry) handleAgentApprovalReq(nodeID string, req AgentApprovalRequest) {
 	r.mu.Lock()
 	task := r.agentTasks[req.TaskID]
-	var handler func(context.Context, AgentApprovalRequest) (harness.PermissionResponse, error)
-	var taskCtx context.Context
-	if task != nil {
-		handler = task.cb.OnApproval
-		taskCtx = task.ctx
+	if task == nil || task.nodeID != nodeID || !task.running {
+		reason := "task does not belong to this node"
+		if task != nil && task.nodeID == nodeID && !task.running {
+			reason = "task is not running"
+		}
+		r.mu.Unlock()
+		_ = r.sendWSFrameToNode(context.Background(), nodeID, FrameAgentApprovalResp, AgentApprovalResponse{
+			RequestID: req.RequestID,
+			TaskID:    req.TaskID,
+			Error:     reason,
+			Response:  harness.PermissionResponse{Decision: "reject", Reason: reason},
+		})
+		return
 	}
+	handler := task.cb.OnApproval
+	taskCtx := task.ctx
 	r.mu.Unlock()
 
 	respMsg := AgentApprovalResponse{
@@ -787,12 +938,22 @@ func (r *Registry) handleAgentApprovalReq(nodeID string, req AgentApprovalReques
 func (r *Registry) handleAgentQuestionReq(nodeID string, req AgentQuestionRequest) {
 	r.mu.Lock()
 	task := r.agentTasks[req.TaskID]
-	var handler func(context.Context, AgentQuestionRequest) (harness.QuestionResponse, error)
-	var taskCtx context.Context
-	if task != nil {
-		handler = task.cb.OnQuestion
-		taskCtx = task.ctx
+	if task == nil || task.nodeID != nodeID || !task.running {
+		reason := "task does not belong to this node"
+		if task != nil && task.nodeID == nodeID && !task.running {
+			reason = "task is not running"
+		}
+		r.mu.Unlock()
+		_ = r.sendWSFrameToNode(context.Background(), nodeID, FrameAgentQuestionResp, AgentQuestionResponse{
+			RequestID: req.RequestID,
+			TaskID:    req.TaskID,
+			Error:     reason,
+			Response:  harness.QuestionResponse{Cancelled: true, Message: reason},
+		})
+		return
 	}
+	handler := task.cb.OnQuestion
+	taskCtx := task.ctx
 	r.mu.Unlock()
 
 	respMsg := AgentQuestionResponse{

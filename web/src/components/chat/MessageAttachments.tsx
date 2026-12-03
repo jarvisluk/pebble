@@ -1,6 +1,7 @@
 import React from 'react';
 import type { MessageMedia, ResolvedLang } from '../../types';
 import { translate } from '../../lib/i18n';
+import { splitUserTextWithImageRefs } from '../../lib/inlineImages';
 
 export function isImageMedia(m: MessageMedia): boolean {
   if (m.kind === 'image') return true;
@@ -15,15 +16,87 @@ export function formatFileSize(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export const MessageAttachments: React.FC<{
+export const UserImageThumbs: React.FC<{
+  media?: MessageMedia[];
+  lang: ResolvedLang;
+  align?: 'start' | 'end';
+  onPreviewImage: (img: MessageMedia) => void;
+}> = ({ media, lang, align = 'end', onPreviewImage }) => {
+  const images = (media || []).filter(isImageMedia);
+  if (images.length === 0) return null;
+  const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+
+  return (
+    <div className={`user-img-thumbs ${align}`}>
+      {images.map((img, idx) => {
+        const refLabel = t('inlineImageRef', { n: idx + 1 });
+        return (
+          <button
+            key={img.id || `${idx}`}
+            type="button"
+            className="user-img-thumb"
+            title={img.name ? `${refLabel} · ${img.name}` : refLabel}
+            aria-label={refLabel}
+            onClick={() => onPreviewImage(img)}
+          >
+            <img
+              src={img.url}
+              alt={img.alt || img.name || refLabel}
+              loading="lazy"
+            />
+            <span className="user-img-badge">#{idx + 1}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+};
+
+export const UserMessageText: React.FC<{
+  text: string;
   media?: MessageMedia[];
   lang: ResolvedLang;
   onPreviewImage: (img: MessageMedia) => void;
-}> = ({ media, lang, onPreviewImage }) => {
+}> = ({ text, media, lang, onPreviewImage }) => {
+  const images = (media || []).filter(isImageMedia);
+  const segments = splitUserTextWithImageRefs(text, images);
+  if (segments.length === 0) return null;
+  const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+
+  return (
+    <div className="inline-img-text">
+      {segments.map((seg, i) => {
+        if (seg.kind === 'text') {
+          return <React.Fragment key={`t-${i}`}>{seg.value}</React.Fragment>;
+        }
+        const label = t('inlineImageRef', { n: seg.index });
+        return (
+          <button
+            key={`img-${seg.index}-${i}`}
+            type="button"
+            className="inline-img-link"
+            title={seg.media.name || label}
+            onClick={() => onPreviewImage(seg.media)}
+          >
+            {label}
+          </button>
+        );
+      })}
+    </div>
+  );
+};
+
+export const MessageAttachments: React.FC<{
+  media?: MessageMedia[];
+  hideImages?: boolean;
+  lang: ResolvedLang;
+  onPreviewImage: (img: MessageMedia) => void;
+}> = ({ media, hideImages = false, lang, onPreviewImage }) => {
   if (!media || media.length === 0) return null;
   const t = (k: string) => translate(lang, k);
-  const images = media.filter(isImageMedia);
+  const images = hideImages ? [] : media.filter(isImageMedia);
   const files = media.filter((m) => !isImageMedia(m));
+  if (images.length === 0 && files.length === 0) return null;
 
   return (
     <>

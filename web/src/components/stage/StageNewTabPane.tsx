@@ -1,7 +1,8 @@
 import React, { useMemo } from 'react';
-import type { BotTask, NodeInfo, ResolvedLang, StageKind } from '../../types';
+import type { BotTask, NodeInfo, ResolvedLang, Ripple, StageKind } from '../../types';
 import { translate } from '../../lib/i18n';
 import {
+  isRippleActive,
   isTaskActive,
   resolveRemoteDeviceName,
   taskDisplayTitle,
@@ -13,11 +14,14 @@ import { StageIcon } from './StageIcon';
 interface StageNewTabPaneProps {
   canUseFiles: boolean;
   tasks: BotTask[];
+  ripples?: Ripple[];
   nodes: NodeInfo[];
   lang: ResolvedLang;
   onOpenFiles: () => void;
-  onOpenDesktop: () => void;
+  onOpenAllScreens: () => void;
+  onOpenDesktop: (target?: string, label?: string) => void;
   onOpenTask: (task: BotTask) => void;
+  onOpenRipple?: (ripple: Ripple) => void;
 }
 
 interface LauncherItem {
@@ -31,15 +35,25 @@ interface LauncherItem {
 export const StageNewTabPane: React.FC<StageNewTabPaneProps> = ({
   canUseFiles,
   tasks,
+  ripples = [],
   nodes,
   lang,
   onOpenFiles,
+  onOpenAllScreens,
   onOpenDesktop,
   onOpenTask,
+  onOpenRipple,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
 
   const items: LauncherItem[] = [];
+  items.push({
+    id: 'desktop_grid',
+    kind: 'desktop_grid',
+    title: t('stageAllScreens'),
+    desc: t('stageAllScreensDesc'),
+    onClick: onOpenAllScreens,
+  });
   if (canUseFiles) {
     items.push({
       id: 'files',
@@ -54,8 +68,13 @@ export const StageNewTabPane: React.FC<StageNewTabPaneProps> = ({
     kind: 'desktop',
     title: t('remoteDesktop'),
     desc: t('stageDesktopTabDesc'),
-    onClick: onOpenDesktop,
+    onClick: () => onOpenDesktop(),
   });
+
+  const onlineDesktopNodes = useMemo(
+    () => nodes.filter((n) => n.connected && (n.permissions || []).includes('desktop')),
+    [nodes]
+  );
 
   const launcherTasks = useMemo(() => tasksForStageLauncher(tasks, 8), [tasks]);
 
@@ -89,6 +108,83 @@ export const StageNewTabPane: React.FC<StageNewTabPaneProps> = ({
             </button>
           ))}
         </div>
+
+        {onlineDesktopNodes.length > 0 && (
+          <div className="stage-new-tasks">
+            <div className="stage-new-sec">
+              <span>{t('stageOnlineScreens')}</span>
+              <span className="stage-new-sec-cnt">{onlineDesktopNodes.length}</span>
+            </div>
+            <div className="stage-launcher-list">
+              {onlineDesktopNodes.map((n) => (
+                <button
+                  key={n.id}
+                  type="button"
+                  className="stage-launcher-row"
+                  onClick={() => onOpenDesktop(n.id, n.name || n.id)}
+                >
+                  <span className="stage-launcher-ico">
+                    <StageIcon kind="desktop" />
+                  </span>
+                  <span className="stage-launcher-main">
+                    <span className="stage-launcher-title">{n.name || n.id}</span>
+                    <span className="stage-launcher-desc">
+                      {[n.os, n.arch].filter(Boolean).join(' · ') || n.id}
+                    </span>
+                  </span>
+                  <span className="stage-launcher-chev">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {ripples.length > 0 && onOpenRipple && (
+          <div className="stage-new-tasks">
+            <div className="stage-new-sec">
+              <span>{t('stageRipplesSection')}</span>
+              <span className="stage-new-sec-cnt">{ripples.length}</span>
+            </div>
+            <div className="stage-launcher-list">
+              {ripples.slice(0, 6).map((rp) => {
+                const live = isRippleActive(rp.status);
+                const statusKey = `rippleStatus_${rp.status}`;
+                const statusLbl =
+                  translate(lang, statusKey) === statusKey ? rp.status : t(statusKey);
+                return (
+                  <button
+                    key={rp.id}
+                    type="button"
+                    className="stage-launcher-row stage-launcher-task"
+                    onClick={() => onOpenRipple(rp)}
+                  >
+                    <span className="stage-launcher-ico">
+                      <StageIcon kind="ripple" />
+                    </span>
+                    <span className="stage-launcher-main">
+                      <span className="stage-launcher-title">{rp.title || rp.id}</span>
+                      <span className="stage-launcher-desc">
+                        {t('rippleStripSummary', {
+                          active: rp.activeCount || 0,
+                          waiting: rp.waitingCount || 0,
+                          posts: rp.postCount || 0,
+                        })}
+                      </span>
+                    </span>
+                    <span className={`task-pill ${live ? 'ok' : 'busy'}`}>
+                      {live && <span className="task-dot pulse" />}
+                      <span>{statusLbl}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {launcherTasks.length > 0 && (
           <div className="stage-new-tasks">

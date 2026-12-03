@@ -7,12 +7,15 @@ import type {
   TailcatStatus,
   TailscaleStatus,
 } from '../../types';
-import { api, CLIENT_PROTOCOL } from '../../lib/api';
+import { api, APIError, CLIENT_PROTOCOL } from '../../lib/api';
+import { normalizePermissionMode } from '../../lib/composerModel';
 import { translate } from '../../lib/i18n';
 import { buildPairingLink, maskedPairingLink, stripLinkFragment } from '../../lib/pairing';
+import { DevicesMatrixCard } from './DevicesMatrixCard';
 
 interface NetworkTabProps {
   active: boolean;
+  clusterRefreshSeq?: number;
   nodesFromEvents: NodeInfo[] | null;
   lang: ResolvedLang;
   onToast: (msg: string) => void;
@@ -22,6 +25,7 @@ interface NetworkTabProps {
 
 export const NetworkTab: React.FC<NetworkTabProps> = ({
   active,
+  clusterRefreshSeq = 0,
   nodesFromEvents,
   lang,
   onToast,
@@ -74,19 +78,42 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
 
   const loadLocalNode = useCallback(async () => {
     try {
-      const res = await fetch('/api/local-node');
-      const st = res.ok ? ((await res.json()) as LocalNodeState) : null;
+      const st = await api<LocalNodeState>('/api/local-node');
       const valid = st && st.available ? st : null;
       setLocalNode(valid);
       if (valid) setLocalNodeName(valid.name || '');
-      if (localNodeTimerRef.current) window.clearTimeout(localNodeTimerRef.current);
+      if (localNodeTimerRef.current) {
+        window.clearTimeout(localNodeTimerRef.current);
+        localNodeTimerRef.current = null;
+      }
       if (valid && valid.enabled && !valid.connected && active) {
         localNodeTimerRef.current = window.setTimeout(() => void loadLocalNode(), 1000);
       }
     } catch {
+      if (localNodeTimerRef.current) {
+        window.clearTimeout(localNodeTimerRef.current);
+        localNodeTimerRef.current = null;
+      }
       setLocalNode(null);
     }
   }, [active]);
+
+  const handleLocalNodeMutationError = useCallback(
+    (err: unknown) => {
+      if (err instanceof APIError) {
+        if (err.status === 401) return;
+        if (err.status === 403 || err.status === 404 || err.status === 405 || err.status === 501) {
+          setLocalNode(null);
+        }
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg && msg !== 'unauthorized') {
+        setRemoteErr(msg);
+        onToast(msg);
+      }
+    },
+    [onToast]
+  );
 
   const applyTailcatState = useCallback(
     (tr: TailcatStatus) => {
@@ -267,6 +294,14 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
 
   return (
     <div id="sTabRemote" className="tab-pane tab-anim">
+      <DevicesMatrixCard
+        active={active}
+        refreshSeq={clusterRefreshSeq}
+        lang={lang}
+        onToast={onToast}
+        onConfirm={onConfirm}
+        onOpenDesktopTarget={onOpenDesktopTarget}
+      />
       {localNode && (
         <section className="set-card" id="localNodeBox">
           <div className="set-card-hd">
@@ -296,14 +331,11 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
                   const apply = async () => {
                     setRemoteErr('');
                     try {
-                      const res = await fetch('/api/local-node', {
+                      const d = await api<LocalNodeState>('/api/local-node', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ enabled: next }),
+                        body: { enabled: next },
                       });
-                      const d = (await res.json()) as LocalNodeState & { error?: string };
-                      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
-                      setLocalNode(d);
+                      setLocalNode(d && d.available ? d : null);
                       onToast(d.enabled ? t('localNodeEnabled') : t('localNodeDisabled'));
                       setTimeout(
                         () =>
@@ -313,7 +345,7 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
                         350
                       );
                     } catch (e) {
-                      setRemoteErr(e instanceof Error ? e.message : String(e));
+                      handleLocalNodeMutationError(e);
                     }
                   };
                   if (!next) {
@@ -352,17 +384,14 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
                 }
                 setRemoteErr('');
                 try {
-                  const res = await fetch('/api/local-node', {
+                  const d = await api<LocalNodeState>('/api/local-node', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name }),
+                    body: { name },
                   });
-                  const d = await res.json();
-                  if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
-                  setLocalNode(d);
+                  setLocalNode(d && d.available ? d : null);
                   onToast(t('nodeNameSaved'));
                 } catch (e) {
-                  setRemoteErr(e instanceof Error ? e.message : String(e));
+                  handleLocalNodeMutationError(e);
                 }
               }}
             >
@@ -390,16 +419,13 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
                       if (e.target.checked) cur.add(perm);
                       else cur.delete(perm);
                       try {
-                        const res = await fetch('/api/local-node', {
+                        const d = await api<LocalNodeState>('/api/local-node', {
                           method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ permissions: [...cur] }),
+                          body: { permissions: [...cur] },
                         });
-                        const d = await res.json();
-                        if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
-                        setLocalNode(d);
+                        setLocalNode(d && d.available ? d : null);
                       } catch (err) {
-                        setRemoteErr(err instanceof Error ? err.message : String(err));
+                        handleLocalNodeMutationError(err);
                       }
                     }}
                   />
@@ -828,17 +854,16 @@ export const NetworkTab: React.FC<NetworkTabProps> = ({
                         {(hasAgentPerm || n.maxPermissionMode || activeCount > 0 || n.reconnecting) && (
                           <div className="node-tags-row">
                             {hasAgentPerm && <span className="task-pill device">{t('nodeCapAgent')}</span>}
-                            {n.maxPermissionMode && (
-                              <span className="mp">
-                                {t('nodeMaxPerm', {
-                                  mode:
-                                    translate(lang, `permMode_${n.maxPermissionMode}`) ===
-                                    `permMode_${n.maxPermissionMode}`
-                                      ? n.maxPermissionMode
-                                      : t(`permMode_${n.maxPermissionMode}`),
-                                })}
-                              </span>
-                            )}
+                            {n.maxPermissionMode && (() => {
+                              const mode = normalizePermissionMode(n.maxPermissionMode);
+                              return (
+                                <span className="mp">
+                                  {t('nodeMaxPerm', {
+                                    mode: mode ? t(`permMode_${mode}`) : n.maxPermissionMode,
+                                  })}
+                                </span>
+                              );
+                            })()}
                             {activeCount > 0 && (
                               <span className="mp ok">{t('nodeActiveTasks', { n: activeCount })}</span>
                             )}

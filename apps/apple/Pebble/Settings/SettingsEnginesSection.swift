@@ -111,7 +111,7 @@ extension SettingsModelsTab {
 
             if loggingIn {
                 HStack(spacing: 8) {
-                    if let urlStr = loginTask?.loginUrl, let u = URL(string: urlStr) {
+                    if let urlStr = loginTask?.loginUrl, let u = validatedExternalWebURL(urlStr) {
                         Button(hub.t("engineOpenLogin")) { openExternalURL(u) }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -215,7 +215,7 @@ extension SettingsModelsTab {
                         .controlSize(.small)
                     }
                 }
-                if !urlStr.isEmpty, let u = URL(string: urlStr) {
+                if !urlStr.isEmpty, let u = validatedExternalWebURL(urlStr) {
                     Button(hub.t("engineViewDocs")) { openExternalURL(u) }
                         .buttonStyle(.borderless)
                         .font(.system(size: AppFont.secondary))
@@ -278,7 +278,7 @@ extension SettingsModelsTab {
             do {
                 var st = try await hub.startHarnessLogin(id)
                 loginTasks[id] = st
-                if let urlStr = st.loginUrl, !urlStr.isEmpty, let u = URL(string: urlStr) {
+                if let urlStr = st.loginUrl, let u = validatedExternalWebURL(urlStr) {
                     openExternalURL(u)
                 }
                 while !Task.isCancelled && st.state == "running" && st.authStatus != "ready" {

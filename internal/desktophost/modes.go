@@ -20,11 +20,72 @@ import (
 	"time"
 )
 
+// canonicalRemoteLink normalizes a remote target link for identity comparison
+// (stripping fragments/tokens, trailing slashes, and normalizing scheme/host case).
+func canonicalRemoteLink(raw string) string {
+	clean, _ := tunnel.ExtractTokenFromLink(raw)
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return ""
+	}
+	lower := strings.ToLower(clean)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if u, err := url.Parse(clean); err == nil && u.Host != "" {
+			return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + strings.TrimRight(u.Path, "/")
+		}
+	}
+	if strings.HasPrefix(lower, "tailscale://") {
+		if addr, err := tunnel.ParseTailscaleLink(clean); err == nil {
+			return "tailscale://" + strings.ToLower(addr)
+		}
+	}
+	if strings.HasPrefix(lower, "tailcat://") {
+		return "tailcat://" + strings.TrimRight(clean[len("tailcat://"):], "/")
+	}
+	return strings.TrimRight(clean, "/")
+}
+
+// remoteLinkChanged reports whether switching to nextLink targets a different
+// remote host than prevLink.
+func remoteLinkChanged(prevLink, nextLink string) bool {
+	return canonicalRemoteLink(prevLink) != canonicalRemoteLink(nextLink)
+}
+
 // Start runs mode p ("local" or "remote") and updates the active URL/token.
+// Concurrent lifecycle operations are serialized and any in-flight Start is preempted cleanly.
 func (h *Host) Start(p Prefs) {
-	h.Halt()
+	h.preemptActiveStart()
+	h.opMu.Lock()
+	modeURL, ok := h.startLocked(p)
+	h.opMu.Unlock()
+	if ok && h.hooks.OnModeURL != nil {
+		h.hooks.OnModeURL(modeURL)
+	}
+}
+
+func (h *Host) startLocked(p Prefs) (string, bool) {
+	h.haltLocked()
 	h.setStatusState("starting", "")
+
+	var linkChanged bool
+	if p.Mode == "remote" {
+		cleanLink, _ := tunnel.ExtractTokenFromLink(p.Link)
+		h.mu.Lock()
+		linkChanged = remoteLinkChanged(h.prefs.Link, cleanLink)
+		if linkChanged {
+			h.prefs.AllowNode = false
+		}
+		h.mu.Unlock()
+		if linkChanged {
+			p.AllowNode = false
+			h.Save()
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
+	h.setActiveStartCancel(cancel)
+	defer h.setActiveStartCancel(nil)
+
 	done := make(chan struct{})
 	var (
 		modeURL string
@@ -37,20 +98,33 @@ func (h *Host) Start(p Prefs) {
 	case "remote":
 		modeURL, tok, err = h.startRemote(ctx, p.Link, p.RemoteToken, done)
 	default:
+		close(done)
 		err = errors.New("unknown mode")
 	}
 	if err != nil {
+		preempted := ctx.Err() != nil
 		cancel()
-		h.setStatusState("error", err.Error())
-		return
+		<-done
+		if !preempted {
+			h.setStatusState("error", err.Error())
+		}
+		return "", false
+	}
+	if ctx.Err() != nil {
+		cancel()
+		<-done
+		return "", false
 	}
 
 	h.mu.Lock()
 	h.prefs.Mode = p.Mode
 	if p.Mode == "remote" {
 		cleanLink, linkTok := tunnel.ExtractTokenFromLink(p.Link)
-		if cleanLink != h.prefs.Link && linkTok == "" && strings.TrimSpace(p.RemoteToken) == "" {
-			h.prefs.RemoteToken = ""
+		if linkChanged || remoteLinkChanged(h.prefs.Link, cleanLink) {
+			h.prefs.AllowNode = false
+			if linkTok == "" && strings.TrimSpace(p.RemoteToken) == "" {
+				h.prefs.RemoteToken = ""
+			}
 		}
 		h.prefs.Link = cleanLink
 		if tok != "" {
@@ -64,9 +138,7 @@ func (h *Host) Start(p Prefs) {
 
 	h.Save()
 	h.setStatusState("", "")
-	if h.hooks.OnModeURL != nil {
-		h.hooks.OnModeURL(modeURL)
-	}
+	return modeURL, true
 }
 
 func (h *Host) startLocal(ctx context.Context, done chan struct{}) (string, string, error) {
@@ -88,6 +160,9 @@ func (h *Host) startLocal(ctx context.Context, done chan struct{}) (string, stri
 	go func() { errc <- h.hooks.ServeLocal(ctx, h.dir); close(done) }()
 	warmClient := &http.Client{Timeout: 3 * time.Second}
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
 		select {
 		case err := <-errc:
 			return "", "", fmt.Errorf("local service exited: %v", err)
@@ -188,18 +263,7 @@ func (h *Host) startRemote(ctx context.Context, rawLink, overrideToken string, d
 		}
 		upstream = u
 		closeClient = func() error { return nil }
-		h.mu.Lock()
-		tsNode := h.tsNode
-		tsBound := h.prefs.TailscaleBound
-		tsCtrl := h.prefs.TailscaleControlURL
-		h.mu.Unlock()
-		if tsNode == nil && tsBound {
-			if _, serr := h.TailscaleStart(ctx, "", tsCtrl, false); serr == nil {
-				h.mu.Lock()
-				tsNode = h.tsNode
-				h.mu.Unlock()
-			}
-		}
+		tsNode := h.ensureTailscaleNodeForDial(ctx)
 		if tsNode != nil {
 			wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
 			werr := tsNode.WaitRunning(wctx)
@@ -270,9 +334,13 @@ func (h *Host) startRemote(ctx context.Context, rawLink, overrideToken string, d
 	}
 
 	h.mu.Lock()
+	linkChanged := remoteLinkChanged(h.prefs.Link, link)
 	nodeID, nodeName := h.prefs.NodeID, h.prefs.NodeName
-	allowNode := h.prefs.AllowNode
-	if tok == "" && h.prefs.Link == link {
+	allowNode := h.prefs.AllowNode && !linkChanged
+	if linkChanged {
+		h.prefs.AllowNode = false
+	}
+	if tok == "" && !linkChanged {
 		tok = h.prefs.RemoteToken
 	}
 	perms := append([]string(nil), h.prefs.NodePerms...)
@@ -290,34 +358,16 @@ func (h *Host) startRemote(ctx context.Context, rawLink, overrideToken string, d
 	})
 	h.mu.Lock()
 	h.nodeAgent = agent
+	if linkChanged || tok != "" {
+		h.prefs.RemoteToken = tok
+	}
 	h.mu.Unlock()
 
-	rp := &httputil.ReverseProxy{
-		Transport:     tr,
-		FlushInterval: -1,
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			if upstream != nil {
-				pr.Out.URL.Scheme = upstream.Scheme
-				pr.Out.URL.Host = upstream.Host
-				pr.Out.Host = upstream.Host
-				return
-			}
-			pr.Out.URL.Scheme = "http"
-			pr.Out.URL.Host = pr.In.Host
-			pr.Out.Host = pr.In.Host
-		},
-		ModifyResponse: func(resp *http.Response) error {
+	srv := &http.Server{
+		Handler: newRemoteProxyHandler(upstream, tr, func(resp *http.Response) error {
 			h.syncRemoteTokenFromResponse(resp)
 			return nil
-		},
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/local-node", h.HandleLocalNode)
-	mux.Handle("/", rp)
-
-	srv := &http.Server{
-		Handler:           mux,
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -348,31 +398,84 @@ func (h *Host) startRemote(ctx context.Context, rawLink, overrideToken string, d
 	return localURL + "/", tok, nil
 }
 
-// syncRemoteTokenFromResponse adopts a browser login or cookie-authenticated token
-// without letting a stale host cookie overwrite an explicit Authorization Bearer token.
+// requireSameOrigin guards the local remote-mode proxy against cross-site
+// requests and CSWSH upgrades before forwarding to ReverseProxy. Requests with
+// no Origin header (e.g. native Apple/Android clients) pass through unchanged.
+func requireSameOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host != r.Host {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"cross-origin request rejected"}`))
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// newRemoteProxyHandler builds the loopback-guarded, CSWSH-safe HTTP/WebSocket
+// reverse proxy handler used in desktop remote mode.
+func newRemoteProxyHandler(upstream *url.URL, tr http.RoundTripper, modifyResponse func(*http.Response) error) http.Handler {
+	rp := &httputil.ReverseProxy{
+		Transport:     tr,
+		FlushInterval: -1,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			if upstream != nil {
+				pr.Out.URL.Scheme = upstream.Scheme
+				pr.Out.URL.Host = upstream.Host
+				pr.Out.Host = upstream.Host
+				// Only rewrite Origin when the caller originally sent one (validated
+				// by requireSameOrigin above); never inject a synthetic Origin for
+				// native clients that omit the header.
+				if pr.In.Header.Get("Origin") != "" {
+					pr.Out.Header.Set("Origin", upstream.Scheme+"://"+upstream.Host)
+				}
+				return
+			}
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = pr.In.Host
+			pr.Out.Host = pr.In.Host
+		},
+		ModifyResponse: modifyResponse,
+	}
+
+	mux := http.NewServeMux()
+	// Never expose local-node mutation or proxy upstream /api/local-node on the
+	// untrusted remote-Hub origin; local-node control lives exclusively on the
+	// authenticated daemon /control/local-node API or native Go tray/bindings.
+	mux.HandleFunc("/api/local-node", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"local-node control is not exposed on remote proxy"}`))
+	})
+	mux.Handle("/", rp)
+
+	return requireLoopbackHost(requireSameOrigin(mux))
+}
+
+// syncRemoteTokenFromResponse adopts a browser login token strictly from a
+// successful POST /api/login Set-Cookie response, never from arbitrary request cookies.
 func (h *Host) syncRemoteTokenFromResponse(resp *http.Response) {
 	if resp == nil || resp.StatusCode != http.StatusOK || resp.Request == nil {
 		return
 	}
-	if resp.Request.URL.Path == "/api/login" {
-		for _, c := range resp.Cookies() {
-			if c.Name == "bot_hub_token" && c.Value != "" {
-				h.setRemoteToken(c.Value)
-				break
-			}
-		}
+	if resp.Request.Method != http.MethodPost || resp.Request.URL.Path != "/api/login" {
 		return
 	}
-	if strings.HasPrefix(resp.Request.URL.Path, "/api/") &&
-		strings.TrimSpace(resp.Request.Header.Get("Authorization")) == "" {
-		if c, err := resp.Request.Cookie("bot_hub_token"); err == nil && c.Value != "" {
+	for _, c := range resp.Cookies() {
+		if c.Name == "bot_hub_token" && strings.TrimSpace(c.Value) != "" {
 			h.setRemoteToken(c.Value)
+			break
 		}
 	}
 }
 
 func (h *Host) peerHTTPClient(ctx context.Context, rawLink, fallbackToken string) (*http.Client, string, string, func(), error) {
 	link, linkTok := tunnel.ExtractTokenFromLink(rawLink)
+	link = strings.TrimSpace(link)
 	tok := strings.TrimSpace(linkTok)
 	if tok == "" {
 		tok = strings.TrimSpace(fallbackToken)
@@ -382,37 +485,75 @@ func (h *Host) peerHTTPClient(ctx context.Context, rawLink, fallbackToken string
 		if err != nil {
 			return nil, "", "", nil, err
 		}
-		cli := &http.Client{
-			Timeout: 15 * time.Second,
-			Transport: &http.Transport{
-				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) { return dial(dctx) },
-			},
+		tr := &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) { return dial(dctx) },
 		}
-		return cli, "http://tailcat.local", tok, func() { _ = closeClient() }, nil
+		cli := &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: tr,
+		}
+		return cli, "http://tailcat.local", tok, func() {
+			tr.CloseIdleConnections()
+			_ = closeClient()
+		}, nil
+	}
+	if strings.HasPrefix(link, "tailscale://") {
+		addr, err := tunnel.ParseTailscaleLink(link)
+		if err != nil {
+			return nil, "", "", nil, err
+		}
+		tsNode := h.ensureTailscaleNodeForDial(ctx)
+		var tr *http.Transport
+		if tsNode != nil {
+			wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
+			werr := tsNode.WaitRunning(wctx)
+			wcancel()
+			if werr != nil {
+				return nil, "", "", nil, fmt.Errorf("tailscale node not ready: %w", werr)
+			}
+			dialAddr := addr
+			tr = &http.Transport{
+				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+					return tsNode.Dial(dctx, dialAddr)
+				},
+			}
+		} else {
+			tr = &http.Transport{}
+		}
+		cli := &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: tr,
+		}
+		return cli, "http://" + addr, tok, func() { tr.CloseIdleConnections() }, nil
 	}
 	return &http.Client{Timeout: 15 * time.Second}, strings.TrimRight(link, "/"), tok, func() {}, nil
 }
 
 // FailoverToLocal pulls state from the remote primary and switches to local mode.
 func (h *Host) FailoverToLocal() {
+	h.opMu.Lock()
 	h.mu.Lock()
 	p := h.prefs
 	h.mu.Unlock()
 	if p.Mode != "remote" || strings.TrimSpace(p.Link) == "" {
+		h.opMu.Unlock()
 		return
 	}
 	h.setStatus("Syncing data from primary host and switching to local failover…")
 	if err := EnsureConfig(h.dir); err != nil {
+		h.opMu.Unlock()
 		h.setStatus("Failed to initialize local config: " + err.Error())
 		return
 	}
 	cfg, _, err := config.Load(h.dir, "")
 	if err != nil {
+		h.opMu.Unlock()
 		h.setStatus("Failed to load local config: " + err.Error())
 		return
 	}
 	store, err := state.NewStore(cfg.StateFile)
 	if err != nil {
+		h.opMu.Unlock()
 		h.setStatus("Failed to open local state DB: " + err.Error())
 		return
 	}
@@ -422,10 +563,10 @@ func (h *Host) FailoverToLocal() {
 	cli, peerBase, peerTok, cleanup, dialErr := h.peerHTTPClient(ctx, p.Link, p.RemoteToken)
 	pulled := false
 	if dialErr == nil {
-		defer cleanup()
 		if _, err := svc.PullFromPeer(ctx, cli, peerBase, peerTok); err == nil {
 			pulled = true
 		}
+		cleanup()
 	}
 	cancel()
 	if !pulled && cfg.Sync.GitEnabled() {
@@ -436,25 +577,33 @@ func (h *Host) FailoverToLocal() {
 	_ = store.Close()
 
 	p.Mode = "local"
-	h.Start(p)
+	modeURL, ok := h.startLocked(p)
+	h.opMu.Unlock()
+	if ok && h.hooks.OnModeURL != nil {
+		h.hooks.OnModeURL(modeURL)
+	}
 }
 
 // FailbackToRemote pushes local delta to the remote primary and switches back to remote mode.
 func (h *Host) FailbackToRemote() {
+	h.opMu.Lock()
 	h.mu.Lock()
 	p := h.prefs
 	h.mu.Unlock()
 	if p.Mode != "local" || strings.TrimSpace(p.Link) == "" {
+		h.opMu.Unlock()
 		return
 	}
 	h.setStatus("Syncing local changes back to primary host…")
 	cfg, _, err := config.Load(h.dir, "")
 	if err != nil {
+		h.opMu.Unlock()
 		h.setStatus("Failed to load local config: " + err.Error())
 		return
 	}
 	store, err := state.NewStore(cfg.StateFile)
 	if err != nil {
+		h.opMu.Unlock()
 		h.setStatus("Failed to open local state DB: " + err.Error())
 		return
 	}
@@ -465,6 +614,7 @@ func (h *Host) FailbackToRemote() {
 	if err != nil {
 		cancel()
 		_ = store.Close()
+		h.opMu.Unlock()
 		h.setStatus("Failed to reach primary host; staying in local mode: " + err.Error())
 		return
 	}
@@ -473,6 +623,7 @@ func (h *Host) FailbackToRemote() {
 	cancel()
 	if pushErr != nil {
 		_ = store.Close()
+		h.opMu.Unlock()
 		h.setStatus("Failed to sync changes; staying in local mode: " + pushErr.Error())
 		return
 	}
@@ -484,13 +635,11 @@ func (h *Host) FailbackToRemote() {
 	_ = store.Close()
 
 	p.Mode = "remote"
-	h.Start(p)
-}
-
-func (h *Host) remoteToken() string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.prefs.RemoteToken
+	modeURL, ok := h.startLocked(p)
+	h.opMu.Unlock()
+	if ok && h.hooks.OnModeURL != nil {
+		h.hooks.OnModeURL(modeURL)
+	}
 }
 
 func (h *Host) setRemoteToken(tok string) {

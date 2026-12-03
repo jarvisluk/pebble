@@ -1,8 +1,11 @@
 import SwiftUI
 
 extension View {
-    /// 原生 Form 套 DESIGN 页面底色与卡片圆角。
+    /// 原生 Form 套 DESIGN 页面底色与分组卡片圆角。
     func hubForm() -> some View { modifier(HubSurface(form: true)) }
+
+    /// 设置页分组 Form：参考系统设置（insetGrouped 圆角分组卡片 + 组外标题/页脚 + 宽屏居中限宽）。
+    func hubSettingsForm() -> some View { modifier(HubSurface(form: true, maxWidth: 720)) }
 
     /// 窄宽度：insetGrouped + page 底。
     @ViewBuilder
@@ -52,6 +55,26 @@ struct HubFormField<Field: View>: View {
     }
 }
 
+/// 系统设置风格的行内键值输入行（左标签、右对齐无框输入值，避免分组卡片内叠套输入框）。
+struct HubInlineField<Field: View>: View {
+    @Environment(\.palette) private var p
+    var label: String
+    @ViewBuilder var field: () -> Field
+
+    var body: some View {
+        LabeledContent {
+            field()
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+                .foregroundStyle(p.text)
+                .frame(minWidth: 56, maxWidth: 112, alignment: .trailing)
+        } label: {
+            Text(label)
+                .layoutPriority(1)
+        }
+    }
+}
+
 struct HubLabeledContentStyle: LabeledContentStyle {
     @Environment(\.palette) private var p
 
@@ -90,20 +113,18 @@ struct HubRowButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let fg: Color = configuration.role == .destructive ? p.danger : (isEnabled ? p.text : p.mute)
-        HStack(spacing: 8) {
-            configuration.label
-            Spacer(minLength: 8)
-        }
-        .foregroundStyle(fg)
-        .padding(.vertical, 2)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(configuration.isPressed ? Color.primary.opacity(0.08) : (hovering ? Color.primary.opacity(0.04) : .clear))
-                .padding(.horizontal, -8)
-                .padding(.vertical, -4)
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+        configuration.label
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .foregroundStyle(fg)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(configuration.isPressed ? Color.primary.opacity(0.08) : (hovering ? Color.primary.opacity(0.04) : .clear))
+                    .padding(.horizontal, -8)
+                    .padding(.vertical, -4)
+            )
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
     }
 }
 
@@ -123,17 +144,18 @@ extension ContainerValues {
 @available(iOS 18.0, macOS 15.0, *)
 struct HubFormStyle: FormStyle {
     @Environment(\.palette) private var p
+    var maxWidth: CGFloat? = nil
 
     func makeBody(configuration: Configuration) -> some View {
         let cardFill = p.dark ? Color(hex: "#1c1c1e") : p.card
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 22) {
                 Group(sections: configuration.content) { sections in
                     ForEach(sections) { section in
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 7) {
                             if !section.header.isEmpty {
                                 section.header
-                                    .font(.system(size: AppFont.secondary, weight: .regular))
+                                    .font(.system(size: AppFont.secondary, weight: .semibold))
                                     .foregroundStyle(p.mute)
                                     .padding(.horizontal, 16)
                             }
@@ -144,14 +166,14 @@ struct HubFormStyle: FormStyle {
                                             let flush = subview.containerValues.hubFlushRow
                                             if idx > 0 {
                                                 Rectangle()
-                                                    .fill(Color.primary.opacity(p.dark ? 0.10 : 0.08))
+                                                    .fill(Color.primary.opacity(p.dark ? 0.11 : 0.08))
                                                     .frame(height: 0.5)
                                                     .padding(.leading, flush ? 0 : 16)
                                             }
                                             subview
                                                 .frame(maxWidth: .infinity, alignment: .leading)
                                                 .padding(.horizontal, flush ? 0 : 16)
-                                                .padding(.vertical, flush ? 0 : 12)
+                                                .padding(.vertical, flush ? 0 : 11)
                                         }
                                     }
                                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -163,6 +185,7 @@ struct HubFormStyle: FormStyle {
                                 section.footer
                                     .font(.system(size: AppFont.caption))
                                     .foregroundStyle(p.mute)
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .padding(.horizontal, 16)
                             }
                         }
@@ -171,8 +194,9 @@ struct HubFormStyle: FormStyle {
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
-            .padding(.bottom, 24)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.bottom, 28)
+            .frame(maxWidth: maxWidth ?? .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
     }
 }
@@ -180,6 +204,7 @@ struct HubFormStyle: FormStyle {
 struct HubSurface: ViewModifier {
     @Environment(\.palette) private var p
     var form: Bool
+    var maxWidth: CGFloat? = nil
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
@@ -188,7 +213,7 @@ struct HubSurface: ViewModifier {
                 .labeledContentStyle(HubLabeledContentStyle())
                 .toggleStyle(HubSwitchToggleStyle())
                 .textFieldStyle(.plain)
-                .formStyle(HubFormStyle())
+                .formStyle(HubFormStyle(maxWidth: maxWidth))
                 .scrollDismissesKeyboard(.interactively)
                 .background(p.page.ignoresSafeArea())
                 .font(.system(size: AppFont.body))

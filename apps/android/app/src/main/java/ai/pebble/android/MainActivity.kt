@@ -3,7 +3,6 @@ package ai.pebble.android
 import android.app.Application
 import android.content.Intent
 import android.graphics.Color
-import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -11,36 +10,62 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.key
 import androidx.core.view.WindowCompat
 import ai.pebble.android.data.PebbleStore
+import ai.pebble.android.data.SharedHttp
+import ai.pebble.android.data.openExternalHttpUrl
+import ai.pebble.android.i18n.L
+import ai.pebble.android.ui.nav.DeepLinkAppearance
+import ai.pebble.android.ui.nav.DeepLinkRoute
 import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.nav.RootScaffold
+import ai.pebble.android.ui.nav.applyDeepLinkAppearance
+import ai.pebble.android.ui.nav.dispatchConnectedDeepLink
+import ai.pebble.android.ui.nav.routeIncomingDeepLink
+import ai.pebble.android.ui.nav.shouldPersistDeepLinkAppearance
 import ai.pebble.android.ui.theme.PebbleTheme
-import kotlinx.coroutines.launch
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import java.lang.ref.WeakReference
 
-class PebbleApplication : Application() {
+class PebbleApplication : Application(), SingletonImageLoader.Factory {
     val store: PebbleStore by lazy { PebbleStore(this) }
+
+    override fun newImageLoader(context: PlatformContext): ImageLoader =
+        ImageLoader.Builder(context)
+            .components {
+                add(OkHttpNetworkFetcherFactory(callFactory = { SharedHttp.apiClient }))
+            }
+            .build()
 }
 
 class MainActivity : ComponentActivity() {
     private val appStore: PebbleStore
         get() = (application as PebbleApplication).store
 
-    private var routerRef: PebbleRouter? = null
-    private var pendingDeepLink: Uri? = null
+    private val router = PebbleRouter()
+    private var externalUrlHandler: ((String) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        pendingDeepLink = intent?.data
+        router.translate = appStore::t
+        router.isCompact = resources.configuration.screenWidthDp < 600
 
-        appStore.onOpenExternalUrl = { rawUrl ->
-            runCatching {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl)))
-            }
+        val activityRef = WeakReference(this)
+        val appCtx = applicationContext
+        val urlHandler: (String) -> Unit = { rawUrl ->
+            val ctx = activityRef.get()?.takeIf { !it.isFinishing && !it.isDestroyed } ?: appCtx
+            openExternalHttpUrl(ctx, rawUrl)
+        }
+        externalUrlHandler = urlHandler
+        appStore.onOpenExternalUrl = urlHandler
+
+        if (savedInstanceState == null) {
+            intent?.dataString?.let { handleDeepLink(it) }
         }
 
         setContent {
@@ -50,9 +75,6 @@ class MainActivity : ComponentActivity() {
                 "light" -> false
                 else -> sysDark
             }
-            val router = remember { PebbleRouter() }
-            routerRef = router
-            val scope = rememberCoroutineScope()
 
             DisposableEffect(dark) {
                 enableEdgeToEdge(
@@ -70,15 +92,10 @@ class MainActivity : ComponentActivity() {
                 onDispose {}
             }
 
-            LaunchedEffect(Unit) {
-                pendingDeepLink?.let { uri ->
-                    pendingDeepLink = null
-                    scope.launch { handleDeepLink(uri, router) }
-                }
-            }
-
             PebbleTheme(dark = dark) {
-                RootScaffold(store = appStore, router = router)
+                key(appStore.langRevision) {
+                    RootScaffold(store = appStore, router = router)
+                }
             }
         }
     }
@@ -88,55 +105,53 @@ class MainActivity : ComponentActivity() {
         appStore.onForegroundChanged(true)
     }
 
+    override fun onResume() {
+        super.onResume()
+        appStore.onActivityResumed()
+    }
+
+    override fun onPause() {
+        if (!isChangingConfigurations) {
+            appStore.prepareBackgroundServiceForPause()
+        }
+        super.onPause()
+    }
+
     override fun onStop() {
         super.onStop()
         appStore.onForegroundChanged(false)
     }
 
+    override fun onDestroy() {
+        if (appStore.onOpenExternalUrl === externalUrlHandler) {
+            appStore.onOpenExternalUrl = null
+        }
+        externalUrlHandler = null
+        super.onDestroy()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val uri = intent.data ?: return
-        val r = routerRef
-        if (r != null) {
-            handleDeepLink(uri, r)
-        } else {
-            pendingDeepLink = uri
-        }
+        intent.dataString?.let { handleDeepLink(it) }
     }
 
-    private fun handleDeepLink(uri: Uri, router: PebbleRouter) {
-        val scheme = uri.scheme?.lowercase() ?: return
-        if (scheme != "pebble" && scheme != "bothub") return
-        val host = uri.host?.lowercase().orEmpty()
-        val parts = uri.pathSegments.orEmpty()
-        when (host) {
-            "connect" -> {
-                val link = uri.getQueryParameter("link")?.trim().orEmpty()
-                if (link.isNotEmpty()) {
-                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
-                        runCatching { appStore.addAndConnectServer(label = "", address = link, token = "") }
-                    }
-                }
-            }
-            "bot" -> {
-                val botId = parts.firstOrNull().orEmpty()
-                if (botId.isNotEmpty()) {
-                    router.openBot(botId)
-                }
-            }
-            "desktop" -> {
-                val target = uri.getQueryParameter("target").orEmpty().ifBlank { "local" }
-                router.openDesktop(target)
-            }
-            "interrupt" -> {
-                val botId = parts.firstOrNull().orEmpty()
-                if (botId.isNotEmpty()) {
-                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
-                        runCatching { appStore.interruptBot(botId) }
-                    }
-                }
-            }
-        }
+    private fun handleDeepLink(rawUrl: String) {
+        val route = DeepLinkRoute.parse(rawUrl) ?: return
+        val persistAppearance = shouldPersistDeepLinkAppearance(
+            action = route.action,
+            isEphemeralSession = appStore.isEphemeralSession,
+        )
+        routeIncomingDeepLink(
+            route = route,
+            isConnected = appStore.isConnected && appStore.activeServer != null,
+            router = router,
+            applyAppearance = { theme, lang ->
+                applyDeepLinkAppearance(DeepLinkAppearance(theme, lang), appStore, persist = persistAppearance)
+            },
+            dispatchConnected = { action ->
+                dispatchConnectedDeepLink(action, appStore, router)
+            },
+        )
     }
 }

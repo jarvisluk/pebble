@@ -29,7 +29,7 @@ func (h *Hub) ResetSession(botID string) (state.SessionRecord, bool, error) {
 	cancel := lane.cancel
 	lane.cancelMu.Unlock()
 	if cancel != nil {
-		cancel()
+		cancel(errTurnUserStopped)
 		h.desktop.CancelTakeoversByBot(botID)
 	}
 	if h.cancelIsolatedByBot(botID) > 0 {
@@ -40,6 +40,7 @@ func (h *Hub) ResetSession(botID string) (state.SessionRecord, bool, error) {
 
 	prev, existed, err := h.store.ArchiveActive(botID, "reset", "", "")
 	if err == nil {
+		h.InvalidateBotStatusCache(botID)
 		_ = h.store.DismissPendingReceipts(botID)
 	}
 	if err == nil && existed {
@@ -85,6 +86,7 @@ func (h *Hub) RotateSession(botID, handoffNote string, deferUntilTurnEnd bool) (
 	if err != nil {
 		return nil, err
 	}
+	h.InvalidateBotStatusCache(botID)
 	if h.store != nil {
 		_ = h.store.DismissPendingReceipts(botID)
 	}
@@ -127,6 +129,12 @@ func (h *Hub) isPrivateFor(targetBotID, callerBotID string) bool {
 	return ok && b.PrivateSessions
 }
 
+// IsPrivateFor reports whether targetBotID has PrivateSessions enabled and
+// should be hidden from callerBotID.
+func (h *Hub) IsPrivateFor(targetBotID, callerBotID string) bool {
+	return h.isPrivateFor(strings.TrimSpace(targetBotID), strings.TrimSpace(callerBotID))
+}
+
 // ListSessions lists archived and active sessions visible to callerBotID.
 func (h *Hub) ListSessions(callerBotID string, opts state.SessionListOptions) ([]state.SessionSummary, error) {
 	if h.store == nil {
@@ -165,4 +173,25 @@ func (h *Hub) RecallSession(callerBotID string, opts state.RecallOptions) (*stat
 		return nil, fmt.Errorf("%w: bot %q sessions are private", ErrForbidden, res.Session.BotID)
 	}
 	return res, nil
+}
+
+// SearchHistory searches cross-session message history while enforcing PrivateSessions isolation.
+func (h *Hub) SearchHistory(callerBotID string, opts state.HistorySearchOptions) (*state.HistorySearchResult, error) {
+	if h.store == nil {
+		return &state.HistorySearchResult{
+			Query: strings.TrimSpace(opts.Query),
+			Hits:  []state.HistoryHit{},
+		}, nil
+	}
+	callerBotID = strings.TrimSpace(callerBotID)
+	botFilter := strings.TrimSpace(opts.BotID)
+	if botFilter == "" && callerBotID != "" {
+		botFilter = callerBotID
+		opts.BotID = botFilter
+	}
+	if botFilter != "" && botFilter != "*" && h.isPrivateFor(botFilter, callerBotID) {
+		return nil, fmt.Errorf("%w: bot %q sessions are private", ErrForbidden, botFilter)
+	}
+	opts.ExcludedBotIDs = append(opts.ExcludedBotIDs, h.privateBotIDsExcept(callerBotID)...)
+	return h.store.SearchHistory(opts)
 }

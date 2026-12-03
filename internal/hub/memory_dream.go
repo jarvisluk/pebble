@@ -30,6 +30,9 @@ type DreamRunResult struct {
 
 // RunMemoryDream runs Dream consolidation for one bot (if botID != "") or all configured bots.
 func (h *Hub) RunMemoryDream(ctx context.Context, botID string, force bool) ([]DreamRunResult, error) {
+	if h.IsDraining() {
+		return nil, ErrHubDraining
+	}
 	if h.memory == nil {
 		return nil, errors.New("memory store unavailable")
 	}
@@ -61,8 +64,22 @@ func (h *Hub) RunMemoryDream(ctx context.Context, botID string, force bool) ([]D
 	return results, nil
 }
 
+func (h *Hub) memoryDreamModel() string {
+	h.lanesMu.RLock()
+	defer h.lanesMu.RUnlock()
+	if h.cfg == nil {
+		return ""
+	}
+	return h.cfg.Memory.EffectiveDreamModel()
+}
+
 func (h *Hub) runDreamForBot(ctx context.Context, bot config.BotConfig, dreamModel string, minNew int, force bool) DreamRunResult {
 	res := DreamRunResult{BotID: bot.ID}
+	if !force && strings.TrimSpace(dreamModel) == "" {
+		res.Skipped = true
+		res.Reason = "dream model not configured"
+		return res
+	}
 	h.dreamMu.Lock()
 	if h.dreamActive[bot.ID] {
 		h.dreamMu.Unlock()
@@ -72,10 +89,12 @@ func (h *Hub) runDreamForBot(ctx context.Context, bot config.BotConfig, dreamMod
 	}
 	h.dreamActive[bot.ID] = true
 	h.dreamMu.Unlock()
+	h.notifyDrainState()
 	defer func() {
 		h.dreamMu.Lock()
 		delete(h.dreamActive, bot.ID)
 		h.dreamMu.Unlock()
+		h.notifyDrainState()
 	}()
 
 	cur := h.memory.GetDreamCursor(memory.ScopeBot, bot.ID)
@@ -114,6 +133,7 @@ func (h *Hub) runDreamForBot(ctx context.Context, bot config.BotConfig, dreamMod
 		Model:          dreamModel,
 		PermissionMode: config.PermissionModePlan,
 		TimeoutSec:     180,
+		TextOnly:       true,
 	})
 	if err != nil {
 		res.Error = err.Error()
@@ -179,7 +199,7 @@ func (h *Hub) collectDreamMessages(botID string, sinceRowID int64) (excerpts []s
 	rows, err := h.store.DB().Query(`
 		SELECT id, session_id, role, text, created_at
 		FROM messages
-		WHERE bot_id = ? AND id > ? AND role IN ('user', 'assistant', 'bot_in', 'bot_out')
+		WHERE bot_id = ? AND id > ? AND role IN ('user', 'assistant', 'agent_reply', 'bot_in', 'bot_out')
 		ORDER BY id ASC
 		LIMIT 200
 	`, botID, sinceRowID)
@@ -215,18 +235,60 @@ func (h *Hub) collectDreamMessages(botID string, sinceRowID int64) (excerpts []s
 	return excerpts, maxRowID, lastSessionID, count
 }
 
+func readDailyLogWithinMemoryJail(botMemRoot, dailyDir, name string) ([]byte, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return nil, os.ErrPermission
+	}
+	memInfo, err := os.Lstat(botMemRoot)
+	if err != nil || memInfo.Mode()&os.ModeSymlink != 0 || !memInfo.IsDir() {
+		return nil, os.ErrPermission
+	}
+	realMemRoot, err := filepath.EvalSymlinks(botMemRoot)
+	if err != nil {
+		return nil, err
+	}
+	dailyInfo, err := os.Lstat(dailyDir)
+	if err != nil || dailyInfo.Mode()&os.ModeSymlink != 0 || !dailyInfo.IsDir() {
+		return nil, os.ErrPermission
+	}
+	realDaily, err := filepath.EvalSymlinks(dailyDir)
+	if err != nil {
+		return nil, err
+	}
+	if rel, rerr := filepath.Rel(realMemRoot, realDaily); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, os.ErrPermission
+	}
+	cand := filepath.Join(realDaily, name)
+	fi, err := os.Lstat(cand)
+	if err != nil || fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return nil, os.ErrPermission
+	}
+	realPath, err := filepath.EvalSymlinks(cand)
+	if err != nil {
+		return nil, err
+	}
+	if rel, rerr := filepath.Rel(realMemRoot, realPath); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, os.ErrPermission
+	}
+	return os.ReadFile(realPath)
+}
+
 func (h *Hub) collectRecentDailyLogs(botID, sinceDate string) (logs []string, latestDate string) {
 	if h.memory == nil {
 		return nil, sinceDate
 	}
-	dir := filepath.Join(h.memory.WorkspacesDir(), botID, "memory", "daily")
+	botMemRoot := filepath.Join(h.memory.WorkspacesDir(), botID, "memory")
+	dir := filepath.Join(botMemRoot, "daily")
+	if info, err := os.Lstat(dir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, sinceDate
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, sinceDate
 	}
 	var names []string
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
+		if ent.IsDir() || ent.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
 			continue
 		}
 		names = append(names, ent.Name())
@@ -241,7 +303,7 @@ func (h *Hub) collectRecentDailyLogs(botID, sinceDate string) (logs []string, la
 		if sinceDate != "" && d < sinceDate {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, name))
+		raw, err := readDailyLogWithinMemoryJail(botMemRoot, dir, name)
 		if err != nil || strings.TrimSpace(string(raw)) == "" {
 			continue
 		}
@@ -279,7 +341,10 @@ func (h *Hub) collectDismissedHints(botID string) []string {
 }
 
 func (h *Hub) triggerSessionFlushAsync(botID, sessionID, reason string) {
-	if h.memory == nil || h.store == nil || !h.memoryEnabled() {
+	// Only run background LLM session flush when automatic memory consolidation
+	// (memory.dream.enabled) is explicitly enabled AND a dedicated dreamModel is
+	// configured (prevents silent background spend on expensive main models).
+	if h.memory == nil || h.store == nil || !h.memoryDreamEnabled() || h.memoryDreamModel() == "" {
 		return
 	}
 	h.closeMu.Lock()
@@ -320,9 +385,10 @@ func (h *Hub) triggerSessionFlushAsync(botID, sessionID, reason string) {
 			return
 		}
 
-		h.lanesMu.RLock()
-		dreamModel := h.cfg.Memory.EffectiveDreamModel()
-		h.lanesMu.RUnlock()
+		dreamModel := h.memoryDreamModel()
+		if dreamModel == "" {
+			return
+		}
 
 		prompt := memory.BuildFlushPrompt(botID, reason, strings.Join(lines, "\n"))
 		turnRes, err := h.RunIsolated(ctx, botID, prompt, IsolatedOptions{
@@ -330,6 +396,7 @@ func (h *Hub) triggerSessionFlushAsync(botID, sessionID, reason string) {
 			Model:          dreamModel,
 			PermissionMode: config.PermissionModePlan,
 			TimeoutSec:     60,
+			TextOnly:       true,
 		})
 		if err != nil || turnRes == nil {
 			if err != nil && ctx.Err() == nil {

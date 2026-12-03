@@ -12,6 +12,8 @@ import (
 )
 
 func TestClaudePermissionModesAndControlRequests(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -121,16 +123,20 @@ done
 		t.Fatal("expected plan mode to auto-deny Edit without invoking OnPermission")
 	}
 
-	// 6. edit mode: workspace Write auto-allowed without prompting.
+	// 6. legacy "edit" mode normalizes to "ask": prompts OnPermission and uses default CLI mode.
+	var promptedLegacyEdit bool
 	if _, err := h.RunTurn(context.Background(), RunOptions{
-		Bot:    config.BotConfig{ID: "c1", Workspace: ws, PermissionMode: config.PermissionModeEdit},
+		Bot:    config.BotConfig{ID: "c1", Workspace: ws, PermissionMode: "edit"},
 		Prompt: "case_edit_inside",
 		OnPermission: func(_ context.Context, req PermissionRequest) (PermissionResponse, error) {
-			t.Fatal("edit mode should auto-allow workspace write")
-			return PermissionResponse{}, nil
+			promptedLegacyEdit = true
+			return PermissionResponse{Decision: "allow_once"}, nil
 		},
 	}); err != nil {
-		t.Fatalf("edit RunTurn failed: %v", err)
+		t.Fatalf("legacy edit RunTurn failed: %v", err)
+	}
+	if !promptedLegacyEdit {
+		t.Fatal("expected legacy edit mode normalized to ask to invoke OnPermission")
 	}
 
 	rawArgs, _ := os.ReadFile(argsLog)
@@ -139,11 +145,13 @@ done
 		"--permission-mode bypassPermissions",
 		"--permission-mode default --permission-prompt-tool stdio",
 		"--permission-mode plan --permission-prompt-tool stdio",
-		"--permission-mode acceptEdits --permission-prompt-tool stdio",
 	} {
 		if !strings.Contains(sArgs, want) {
 			t.Fatalf("expected args to contain %q:\n%s", want, sArgs)
 		}
+	}
+	if strings.Contains(sArgs, "acceptEdits") {
+		t.Fatalf("unexpected acceptEdits flag in unified 3-tier mode:\n%s", sArgs)
 	}
 
 	rawResp, _ := os.ReadFile(respLog)
@@ -170,6 +178,8 @@ done
 }
 
 func TestClaudeInterruptCancelsPendingApproval(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	_ = os.MkdirAll(ws, 0o755)
@@ -186,7 +196,7 @@ done
 	h := &ClaudeHarness{binary: fakeClaude, cmdCache: make(map[string][]SlashCommand)}
 	defer h.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	unblocked := make(chan struct{})
 	permStarted := make(chan struct{})
@@ -211,5 +221,276 @@ done
 	case <-unblocked:
 	case <-time.After(time.Second):
 		t.Fatal("OnPermission was not cancelled on turn interrupt")
+	}
+}
+
+func TestClaudeSkipsSubagentContentAndEnforcesPoolHygiene(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	tmp := t.TempDir()
+	ws1 := filepath.Join(tmp, "ws1")
+	ws2 := filepath.Join(tmp, "ws2")
+	_ = os.MkdirAll(ws1, 0o755)
+	_ = os.MkdirAll(ws2, 0o755)
+	pidLog := filepath.Join(tmp, "claude-pids.log")
+	stdinLog := filepath.Join(tmp, "claude-stdin.log")
+	fakeClaude := filepath.Join(tmp, "claude")
+
+	script := `#!/bin/sh
+echo "$$:$PWD" >> "` + pidLog + `"
+while IFS= read -r line; do
+  echo "$line" >> "` + stdinLog + `"
+  case "$line" in
+    *'"type":"user"'*)
+      if printf '%s' "$line" | grep -q "subagent_leak"; then
+        printf '{"type":"assistant","session_id":"cl-s1","parent_tool_use_id":"toolu_sub","isSidechain":true,"message":{"id":"m-sub","model":"claude-haiku-4-5","content":[{"type":"text","text":"SECRET_SUBAGENT_TEXT"},{"type":"tool_use","name":"SubTool"}]}}\n'
+        printf '{"type":"assistant","session_id":"cl-s1","message":{"id":"m-main","model":"claude-opus-4","content":[{"type":"text","text":"main reply"}]}}\n'
+        printf '{"type":"result","session_id":"cl-s1","is_error":false,"result":""}\n'
+      elif printf '%s' "$line" | grep -q "stale_perm"; then
+        # Emit control_request and finish turn immediately before OnPermission answers.
+        printf '{"type":"control_request","request_id":"req-stale","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo hi"}}}\n'
+        printf '{"type":"result","session_id":"cl-s1","is_error":false,"result":"finished early"}\n'
+      elif printf '%s' "$line" | grep -q "err_turn"; then
+        printf '{"type":"result","session_id":"cl-s1","is_error":true,"result":"rate limited"}\n'
+      else
+        printf '{"type":"result","session_id":"cl-s1","is_error":false,"result":"ok"}\n'
+      fi
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &ClaudeHarness{binary: fakeClaude, cmdCache: make(map[string][]SlashCommand)}
+	defer h.Close()
+
+	// 1. Subagent assistant content (text & tool_use) must NOT leak to OnText, result.Text, or OnToolUse.
+	var streamed strings.Builder
+	var tools []string
+	res1, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "c-hyg", Workspace: ws1, PermissionMode: config.PermissionModeAsk},
+		Prompt:    "subagent_leak",
+		OnText:    func(s string) { streamed.WriteString(s) },
+		OnToolUse: func(n string) { tools = append(tools, n) },
+	})
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	if strings.Contains(res1.Text, "SECRET_SUBAGENT_TEXT") || strings.Contains(streamed.String(), "SECRET_SUBAGENT_TEXT") {
+		t.Fatalf("subagent text leaked: result=%q streamed=%q", res1.Text, streamed.String())
+	}
+	if res1.Text != "main reply" || len(tools) != 0 {
+		t.Fatalf("unexpected result=%q tools=%+v", res1.Text, tools)
+	}
+
+	// 2. Turn ending with a pending control_request must suppress stale control_response writes into the pooled proc.
+	permCancelled := make(chan struct{})
+	res2, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "c-hyg", Workspace: ws1, PermissionMode: config.PermissionModeAsk},
+		SessionID: res1.SessionID,
+		Prompt:    "stale_perm",
+		OnPermission: func(pCtx context.Context, _ PermissionRequest) (PermissionResponse, error) {
+			<-pCtx.Done()
+			close(permCancelled)
+			return PermissionResponse{Decision: "cancelled"}, pCtx.Err()
+		},
+	})
+	if err != nil || res2.Text != "finished early" {
+		t.Fatalf("turn 2 failed: res=%+v err=%v", res2, err)
+	}
+	select {
+	case <-permCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("expected pending OnPermission cancelled on turn end")
+	}
+	time.Sleep(60 * time.Millisecond)
+	stdinRaw, _ := os.ReadFile(stdinLog)
+	if strings.Contains(string(stdinRaw), `"request_id":"req-stale"`) {
+		t.Fatalf("stale control_response was written into live pooled claude proc:\n%s", stdinRaw)
+	}
+
+	// 3. Result with is_error=true must drop the pooled proc so the next turn starts fresh.
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "c-hyg", Workspace: ws1, PermissionMode: config.PermissionModeAsk},
+		SessionID: res1.SessionID,
+		Prompt:    "err_turn",
+	}); err == nil || !strings.Contains(err.Error(), "rate limited") {
+		t.Fatalf("expected err_turn to fail with rate limited, got %v", err)
+	}
+
+	// 4. Next turn after err_turn spawns PID #2; changing workspace spawns PID #3; empty SessionID spawns PID #4.
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "c-hyg", Workspace: ws1, PermissionMode: config.PermissionModeAsk},
+		SessionID: res1.SessionID,
+		Prompt:    "after_err",
+	}); err != nil {
+		t.Fatalf("after_err failed: %v", err)
+	}
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "c-hyg", Workspace: ws2, PermissionMode: config.PermissionModeAsk},
+		SessionID: res1.SessionID,
+		Prompt:    "new_ws",
+	}); err != nil {
+		t.Fatalf("new_ws failed: %v", err)
+	}
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "c-hyg", Workspace: ws2, PermissionMode: config.PermissionModeAsk},
+		Prompt: "fresh_empty_sid",
+	}); err != nil {
+		t.Fatalf("fresh_empty_sid failed: %v", err)
+	}
+
+	rawPids, err := os.ReadFile(pidLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidLines := strings.Split(strings.TrimSpace(string(rawPids)), "\n")
+	// Turn 1 & 2 share PID #1; Turn 3 fails and drops PID #1; Turn 4 = PID #2; Turn 5 (ws2) = PID #3; Turn 6 (empty sid) = PID #4.
+	if len(pidLines) != 4 {
+		t.Fatalf("expected 4 distinct claude launches (1+2 shared, drop on IsError, workspace change, empty SessionID), got %d:\n%s", len(pidLines), rawPids)
+	}
+}
+
+func TestClaudeSkipWorkspaceWritesAndTextOnlyIsolation(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	tmp := t.TempDir()
+	argsLog := filepath.Join(tmp, "claude-args.log")
+	fakeClaude := filepath.Join(tmp, "claude")
+
+	script := `#!/bin/sh
+{
+  printf 'RUN:'
+  for a in "$@"; do
+    printf '[%s] ' "$a"
+  done
+  printf '\n'
+} >> "` + argsLog + `"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      printf '{"type":"result","session_id":"cl-iso-1","is_error":false,"result":"ok"}\n'
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	platFile := filepath.Join(tmp, "PEBBLE.md")
+	if err := os.WriteFile(platFile, []byte("# Platform Guide From File\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &ClaudeHarness{binary: fakeClaude, cmdCache: make(map[string][]SlashCommand)}
+	defer h.Close()
+
+	assertCleanDir := func(t *testing.T, dir string) {
+		t.Helper()
+		if _, err := os.Stat(filepath.Join(dir, "CLAUDE.md")); !os.IsNotExist(err) {
+			t.Fatalf("expected no CLAUDE.md in %s, stat err=%v", dir, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".claude")); !os.IsNotExist(err) {
+			t.Fatalf("expected no .claude dir in %s, stat err=%v", dir, err)
+		}
+	}
+
+	// 1. SkipWorkspaceWrites + SystemPromptAppend -> clean worktree, passes --append-system-prompt + MCP.
+	wsWT := filepath.Join(tmp, "wt")
+	_ = os.MkdirAll(wsWT, 0o755)
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:                 config.BotConfig{ID: "c-iso", Workspace: wsWT, PermissionMode: config.PermissionModeAuto},
+		Prompt:              "work in worktree",
+		NoPool:              true,
+		SkipWorkspaceWrites: true,
+		SystemPromptAppend:  "# Slim Worker Guide",
+		MCPCommand:          []string{"/usr/local/bin/pebble", "mcp", "--bot-id", "c-iso"},
+		MCPEnv:              map[string]string{"PEBBLE_TASK_ID": "tsk_1"},
+	}); err != nil {
+		t.Fatalf("worktree RunTurn failed: %v", err)
+	}
+	assertCleanDir(t, wsWT)
+
+	// 2. SkipWorkspaceWrites + PlatformInstructionsPath fallback -> clean dir, reads file into --append-system-prompt.
+	wsFallback := filepath.Join(tmp, "fallback")
+	_ = os.MkdirAll(wsFallback, 0o755)
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:                      config.BotConfig{ID: "c-iso", Workspace: wsFallback, PermissionMode: config.PermissionModeAuto},
+		Prompt:                   "fallback prompt",
+		NoPool:                   true,
+		SkipWorkspaceWrites:      true,
+		PlatformInstructionsPath: platFile,
+	}); err != nil {
+		t.Fatalf("fallback RunTurn failed: %v", err)
+	}
+	assertCleanDir(t, wsFallback)
+
+	// 3. computer_use role (even without SkipWorkspaceWrites) -> clean dir, no --append-system-prompt from PEBBLE.md.
+	wsCU := filepath.Join(tmp, "cu")
+	_ = os.MkdirAll(wsCU, 0o755)
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:                      config.BotConfig{ID: "c-iso", Workspace: wsCU, PermissionMode: config.PermissionModeAuto},
+		Prompt:                   "desktop goal",
+		Ephemeral:                true,
+		NoPool:                   true,
+		PlatformInstructionsPath: platFile,
+		MCPEnv:                   map[string]string{"PEBBLE_MCP_ROLE": "computer_use"},
+	}); err != nil {
+		t.Fatalf("computer_use RunTurn failed: %v", err)
+	}
+	assertCleanDir(t, wsCU)
+
+	// 4. TextOnly + Ephemeral (memory_dream / memory_flush) -> clean dir, no tools, strict empty MCP, no prompt tool, no probeSessions entry.
+	wsText := filepath.Join(tmp, "textonly")
+	_ = os.MkdirAll(wsText, 0o755)
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:                      config.BotConfig{ID: "c-iso", Workspace: wsText, PermissionMode: config.PermissionModePlan},
+		Prompt:                   "summarize",
+		Ephemeral:                true,
+		NoPool:                   true,
+		TextOnly:                 true,
+		PlatformInstructionsPath: platFile,
+		SystemPromptAppend:       "must-be-ignored",
+		MCPCommand:               []string{"/usr/local/bin/pebble", "mcp"},
+	}); err != nil {
+		t.Fatalf("TextOnly RunTurn failed: %v", err)
+	}
+	assertCleanDir(t, wsText)
+	h.mu.Lock()
+	probeLen := len(h.probeSessions)
+	h.mu.Unlock()
+	if probeLen != 0 {
+		t.Fatalf("TextOnly must not record into probeSessions, got %d", probeLen)
+	}
+
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 claude runs, got %d:\n%s", len(lines), rawArgs)
+	}
+	if !strings.Contains(lines[0], "[--append-system-prompt] [# Slim Worker Guide]") || !strings.Contains(lines[0], "[--mcp-config]") {
+		t.Fatalf("run 1 missing expected --append-system-prompt or --mcp-config:\n%s", lines[0])
+	}
+	if !strings.Contains(lines[1], "[--append-system-prompt] [# Platform Guide From File]") {
+		t.Fatalf("run 2 missing PlatformInstructionsPath fallback in --append-system-prompt:\n%s", lines[1])
+	}
+	if strings.Contains(lines[2], "--append-system-prompt") {
+		t.Fatalf("computer_use run must not inject PEBBLE.md via --append-system-prompt:\n%s", lines[2])
+	}
+	for _, want := range []string{`[--no-session-persistence]`, `[--mcp-config] [{"mcpServers":{}}]`, `[--strict-mcp-config]`, `[--tools] []`} {
+		if !strings.Contains(lines[3], want) {
+			t.Fatalf("TextOnly run missing %s:\n%s", want, lines[3])
+		}
+	}
+	for _, forbidden := range []string{"--permission-prompt-tool", "--append-system-prompt", "must-be-ignored"} {
+		if strings.Contains(lines[3], forbidden) {
+			t.Fatalf("TextOnly run must not contain %q:\n%s", forbidden, lines[3])
+		}
 	}
 }

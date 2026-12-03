@@ -71,6 +71,7 @@ import ai.pebble.android.ui.theme.MonoFont
 import ai.pebble.android.ui.theme.PebbleDimens
 import ai.pebble.android.ui.theme.TagPill
 import coil3.compose.SubcomposeAsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
 import androidx.compose.ui.res.painterResource
@@ -109,6 +110,8 @@ fun WorkspaceFilesView(
             if (seq != listSeq) return
             listResult = res
             dirPath = res.path
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             if (seq != listSeq) return
             listErr = errText(e, store.t("opFailed"))

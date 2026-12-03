@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type {
   ActiveDesktopTarget,
   BotStatus,
@@ -11,32 +11,43 @@ import type {
   PendingQuestion,
   PermissionMode,
   ResolvedLang,
+  Ripple,
   ScreenState,
+  SettingsData,
   StageRef,
   StageTab,
   TakeoverRequest,
 } from '../types';
+import { DEFAULT_CONTEXT_WINDOW_TOKENS } from '../lib/contextStats';
+import type { HashRouteScrollRequest } from '../lib/hashRoute';
 import { translate } from '../lib/i18n';
 import {
   type BotStageState,
+  createDesktopGridTab,
   createDesktopTab,
   createFileTab,
   createFilesTab,
   createNewTab,
+  createRippleTab,
   createTaskTab,
   ensureNonEmptyStageState,
 } from '../lib/stageTabs';
 import { botColor, contrastText } from '../lib/theme';
+import { api } from '../lib/api';
 import { ChatView } from './ChatView';
+import type { BotRuntimePatch } from './chat/ChatSettingsPopover';
 import { DesktopStage } from './DesktopStage';
+import { DesktopGridPane, type GridLayoutMode } from './desktop/DesktopGridPane';
 import { WorkspaceFilesPane } from './WorkspaceFilesPane';
 import { StageExtensionPane } from './stage/StageExtensionPane';
 import { StageFilePreviewPane } from './stage/StageFilePreviewPane';
 import { StageNewTabPane } from './stage/StageNewTabPane';
+import { StageRipplePane } from './stage/StageRipplePane';
 import { StageTabBar } from './stage/StageTabBar';
 import { StageTaskPane } from './stage/StageTaskPane';
 
 interface StageShellProps {
+  authenticated?: boolean;
   deskOpen: boolean;
   deskChatOpen: boolean;
   botStageState?: BotStageState;
@@ -46,25 +57,37 @@ interface StageShellProps {
   activeBotId: string | null;
   msgsMap: Record<string, ChatMessage[]>;
   tasksMap: Record<string, BotTask[]>;
+  ripplesMap: Record<string, Ripple[]>;
   taskToolMap: Record<string, string>;
   taskChunksMap: Record<string, string>;
   taskEventSeqMap: Record<string, number>;
+  rippleEventSeqMap: Record<string, number>;
   nodes: NodeInfo[];
   seenIds: Set<string>;
   toolMap: Record<string, string>;
   takeovers: TakeoverRequest[];
   approvals: PendingApproval[];
   questions: PendingQuestion[];
+  settings?: SettingsData | null;
   harnesses?: HarnessInfo[];
+  models?: Record<string, string[]>;
+  modelNames?: Record<string, Record<string, string>>;
+  showContextStats?: boolean;
+  fallbackCacheTtlSec?: number;
+  contextWindowTokens?: number;
   lang: ResolvedLang;
   deskInputRef: React.RefObject<HTMLTextAreaElement | null>;
-  stageInsert: { seq: number; text: string } | null;
+  scrollRequest?: HashRouteScrollRequest | null;
+  stageInsert: { seq: number; botId: string; text: string } | null;
   deskTarget: string;
   activeDeskTarget: ActiveDesktopTarget;
   screenSeq: number;
   liveScreen: ScreenState | null;
+  supportsV2: boolean;
+  supportsV2HEVC: boolean;
   supportsWS: boolean;
   supportsHEVC: boolean;
+  selfHostId?: string;
   onUnsupportedCap: (cap: string) => void;
   setDeskOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setDeskChatOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -75,10 +98,11 @@ interface StageShellProps {
   onOpenStageRef: (ref: StageRef) => void;
   setCollabPeerId: React.Dispatch<React.SetStateAction<string | null>>;
   setCreateOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  setStageInsert: React.Dispatch<React.SetStateAction<{ seq: number; text: string } | null>>;
+  setStageInsert: React.Dispatch<React.SetStateAction<{ seq: number; botId: string; text: string } | null>>;
   setTakeovers: React.Dispatch<React.SetStateAction<TakeoverRequest[]>>;
   onConfirm: React.Dispatch<React.SetStateAction<ConfirmOptions | null>>;
   onTaskUpdated: (task: BotTask) => void;
+  onRippleUpdated: (ripple: Ripple) => void;
   closeAllOverlays: () => void;
   selectBot: (id: string) => Promise<void>;
   selectDesktopTarget: (next: string) => Promise<void>;
@@ -91,15 +115,19 @@ interface StageShellProps {
   ) => Promise<void>;
   handleReplyQuestion: (id: string, answers: Record<string, unknown>, cancelled: boolean) => Promise<void>;
   handleChangePermissionMode: (botId: string, mode: PermissionMode) => Promise<void>;
+  onLoadModels?: (harness: string, force?: boolean) => Promise<string[]>;
+  handleUpdateBotRuntime?: (botId: string, patch: BotRuntimePatch) => Promise<boolean>;
   handleResolveTakeover: (to: TakeoverRequest) => Promise<void>;
-  handleSendMessage: (text: string, mediaIds?: string[]) => Promise<void>;
+  handleSendMessage: (text: string, mediaIds?: string[]) => Promise<boolean | void>;
   handleInterrupt: () => Promise<void>;
   onInspectTask: (taskId: string) => void;
+  onInspectRipple: (rippleId: string) => void;
   onOpenPermissions: () => void;
   showToast: (msg: string) => void;
 }
 
 export const StageShell: React.FC<StageShellProps> = ({
+  authenticated = true,
   deskOpen,
   deskChatOpen,
   botStageState,
@@ -109,25 +137,37 @@ export const StageShell: React.FC<StageShellProps> = ({
   activeBotId,
   msgsMap,
   tasksMap,
+  ripplesMap,
   taskToolMap,
   taskChunksMap,
   taskEventSeqMap,
+  rippleEventSeqMap,
   nodes,
   seenIds,
   toolMap,
   takeovers,
   approvals,
   questions,
+  settings,
   harnesses,
+  models,
+  modelNames,
+  showContextStats = false,
+  fallbackCacheTtlSec = 300,
+  contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
   lang,
   deskInputRef,
+  scrollRequest,
   stageInsert,
   deskTarget,
   activeDeskTarget,
   screenSeq,
   liveScreen,
+  supportsV2,
+  supportsV2HEVC,
   supportsWS,
   supportsHEVC,
+  selfHostId,
   onUnsupportedCap,
   setDeskOpen,
   setDeskChatOpen,
@@ -142,6 +182,7 @@ export const StageShell: React.FC<StageShellProps> = ({
   setTakeovers,
   onConfirm,
   onTaskUpdated,
+  onRippleUpdated,
   closeAllOverlays,
   selectBot,
   selectDesktopTarget,
@@ -149,14 +190,24 @@ export const StageShell: React.FC<StageShellProps> = ({
   handleReplyApproval,
   handleReplyQuestion,
   handleChangePermissionMode,
+  onLoadModels,
+  handleUpdateBotRuntime,
   handleResolveTakeover,
   handleSendMessage,
   handleInterrupt,
   onInspectTask,
+  onInspectRipple,
   onOpenPermissions,
   showToast,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+  const [gridLayout, setGridLayout] = useState<GridLayoutMode>('grid');
+  const viewerClientIdRef = useRef(`web-${Math.random().toString(36).slice(2, 10)}`);
+  const stageBodyRef = useRef<HTMLDivElement>(null);
+  const appliedStageScrollSeqRef = useRef(0);
+  const hadReportedFocusRef = useRef(false);
+  const authenticatedRef = useRef(authenticated);
+  authenticatedRef.current = authenticated;
 
   const stageState = ensureNonEmptyStageState(botStageState, t);
   const activeTab =
@@ -164,7 +215,104 @@ export const StageShell: React.FC<StageShellProps> = ({
   const hasDesktopTab = stageState.tabs.some((x) => x.kind === 'desktop');
   const activeDesktopTarget =
     (activeTab?.kind === 'desktop' && activeTab.target) || deskTarget || 'local';
+
+  // Report current Stage screen focus so bots can inspect via `pebble desktop focus`.
+  useEffect(() => {
+    const clientId = viewerClientIdRef.current;
+    if (!authenticated) {
+      hadReportedFocusRef.current = false;
+      return;
+    }
+    const isDesktop = deskOpen && activeTab?.kind === 'desktop';
+    const isGrid = deskOpen && activeTab?.kind === 'desktop_grid';
+    if (!isDesktop && !isGrid) {
+      if (hadReportedFocusRef.current) {
+        hadReportedFocusRef.current = false;
+        api('/api/desktop/viewer', {
+          method: 'POST',
+          body: { clientId, clear: true },
+        }).catch(() => {});
+      }
+      return;
+    }
+    const sendFocus = () => {
+      if (document.hidden) return;
+      hadReportedFocusRef.current = true;
+      const payload = isGrid
+        ? {
+            clientId,
+            botId: activeBotId || '',
+            mode: 'grid',
+            targets: [
+              'local',
+              ...nodes
+                .filter((n) => n.connected && (n.permissions || []).includes('desktop'))
+                .map((n) => n.id),
+            ],
+          }
+        : {
+            clientId,
+            botId: activeBotId || '',
+            mode: 'single',
+            target: activeDesktopTarget,
+            name:
+              activeTab?.title ||
+              nodes.find((n) => n.id === activeDesktopTarget)?.name ||
+              activeDesktopTarget,
+          };
+      api('/api/desktop/viewer', { method: 'POST', body: payload }).catch(() => {});
+    };
+    sendFocus();
+    const timer = window.setInterval(sendFocus, 45_000);
+    const onVisibility = () => {
+      if (!document.hidden) sendFocus();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [authenticated, deskOpen, activeTab?.kind, activeTab?.title, activeDesktopTarget, activeBotId, nodes]);
+
+  useEffect(() => {
+    const clientId = viewerClientIdRef.current;
+    return () => {
+      if (hadReportedFocusRef.current && authenticatedRef.current) {
+        hadReportedFocusRef.current = false;
+        api('/api/desktop/viewer', { method: 'POST', body: { clientId, clear: true } }).catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!deskOpen || !scrollRequest || scrollRequest.botId !== activeBotId) return;
+    if (appliedStageScrollSeqRef.current === scrollRequest.seq) return;
+    appliedStageScrollSeqRef.current = scrollRequest.seq;
+
+    const applyStageScroll = () => {
+      const body = stageBodyRef.current;
+      if (!body) return;
+      const sc = body.querySelector<HTMLElement>(
+        '.subchat-body, .ripple-feed, .ws-preview-body'
+      );
+      if (!sc) return;
+      const top = scrollRequest.position === 'top' ? 0 : sc.scrollHeight;
+      if (typeof sc.scrollTo === 'function') {
+        sc.scrollTo({ top, behavior: 'smooth' });
+      } else {
+        sc.scrollTop = top;
+      }
+    };
+
+    const rafId = window.requestAnimationFrame(applyStageScroll);
+    const timerId = window.setTimeout(applyStageScroll, 250);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
+  }, [deskOpen, activeBotId, scrollRequest]);
   const activeBotTasks = activeBotId ? tasksMap[activeBotId] || [] : [];
+  const activeBotRipples = activeBotId ? ripplesMap[activeBotId] || [] : [];
   const activeTaskId =
     activeTab?.kind === 'task'
       ? activeTab.taskId ||
@@ -174,6 +322,16 @@ export const StageShell: React.FC<StageShellProps> = ({
     ? Object.values(tasksMap)
         .flat()
         .find((item) => item.id === activeTaskId) || null
+    : null;
+  const activeRippleId =
+    activeTab?.kind === 'ripple'
+      ? activeTab.rippleId ||
+        (activeTab.id.startsWith('ripple:') ? activeTab.id.slice('ripple:'.length) : activeTab.id)
+      : '';
+  const activeRipple = activeRippleId
+    ? Object.values(ripplesMap)
+        .flat()
+        .find((item) => item.id === activeRippleId) || null
     : null;
 
   const botAccentStyle: React.CSSProperties | undefined = activeBot
@@ -204,6 +362,7 @@ export const StageShell: React.FC<StageShellProps> = ({
             activeBot={activeBot}
             messages={activeBotId ? msgsMap[activeBotId] || [] : []}
             tasks={activeBotId ? tasksMap[activeBotId] || [] : []}
+            ripples={activeBotRipples}
             taskToolMap={taskToolMap}
             nodes={nodes}
             seenIds={seenIds}
@@ -211,15 +370,27 @@ export const StageShell: React.FC<StageShellProps> = ({
             takeovers={takeovers}
             approvals={activeBotId ? approvals.filter((a) => a.botId === activeBotId) : []}
             questions={activeBotId ? questions.filter((q) => q.botId === activeBotId) : []}
+            settings={settings}
             harnesses={harnesses}
+            models={models}
+            modelNames={modelNames}
+            showContextStats={showContextStats}
+            fallbackCacheTtlSec={fallbackCacheTtlSec}
+            contextWindowTokens={contextWindowTokens}
             deskOpen={deskOpen}
             inDesktopSidebar
             lang={lang}
             inputRef={deskInputRef}
+            scrollRequest={scrollRequest}
             pendingInsert={stageInsert}
+            onConsumePendingInsert={(seq) =>
+              setStageInsert((cur) => (cur?.seq === seq ? null : cur))
+            }
             onReplyApproval={handleReplyApproval}
             onReplyQuestion={handleReplyQuestion}
             onChangePermissionMode={handleChangePermissionMode}
+            onLoadModels={onLoadModels}
+            onUpdateBotRuntime={handleUpdateBotRuntime}
             onOpenMenu={() => {}}
             onToggleDesktop={() => {}}
             onOpenDesktopTarget={(target) => {
@@ -231,6 +402,7 @@ export const StageShell: React.FC<StageShellProps> = ({
             onResolveTakeover={(to) => void handleResolveTakeover(to)}
             onOpenDetail={() => {}}
             onInspectTask={onInspectTask}
+            onInspectRipple={onInspectRipple}
             onOpenCollab={(peerId) => {
               setCollabPeerId(peerId);
             }}
@@ -252,17 +424,40 @@ export const StageShell: React.FC<StageShellProps> = ({
           tabs={stageState.tabs}
           activeTabId={activeTab.id}
           chatOpen={deskChatOpen}
-          botName={activeBot?.name}
+          bots={bots}
+          activeBotId={activeBotId || ''}
           lang={lang}
+          takeovers={takeovers}
+          showGridLayout={activeTab.kind === 'desktop_grid'}
+          gridLayout={gridLayout}
+          onChangeGridLayout={setGridLayout}
           onBack={() => setDeskOpen(false)}
           onToggleChat={() => setDeskChatOpen((v) => !v)}
+          onSelectBot={(id) => void selectBot(id)}
           onSelectTab={onSelectStageTab}
           onCloseTab={onCloseStageTab}
           onNewTab={() => onOpenStageTab(createNewTab(t), false)}
         />
 
         {deskOpen && (
-          <div className="stage-body">
+          <div ref={stageBodyRef} className="stage-body">
+            {activeTab.kind === 'desktop_grid' && (
+              <div className="stage-pane-slot">
+                <DesktopGridPane
+                  active={deskOpen && activeTab.kind === 'desktop_grid'}
+                  layout={gridLayout}
+                  takeovers={takeovers}
+                  lang={lang}
+                  onTakeoversChange={setTakeovers}
+                  onToast={showToast}
+                  onOpenScreen={(target, label) => {
+                    setDeskTarget(target);
+                    onOpenStageTab(createDesktopTab(t, target, label), false);
+                  }}
+                />
+              </div>
+            )}
+
             {hasDesktopTab && (
               <div className="stage-pane-slot stage-desktop-slot" hidden={activeTab.kind !== 'desktop'}>
                 <DesktopStage
@@ -276,10 +471,16 @@ export const StageShell: React.FC<StageShellProps> = ({
                   embeddedInStage
                   activeBotName={activeBot?.name}
                   lang={lang}
+                  supportsV2={supportsV2}
+                  supportsV2HEVC={supportsV2HEVC}
                   supportsWS={supportsWS}
                   supportsHEVC={supportsHEVC}
+                  selfHostId={selfHostId}
                   onUnsupportedCap={onUnsupportedCap}
-                  onChangeTarget={(next) => void selectDesktopTarget(next)}
+                  onChangeTarget={(next) => {
+                    setDeskTarget(next);
+                    onOpenStageTab(createDesktopTab(t, next), false);
+                  }}
                   onActiveTargetSync={(next) => applyActiveDesktopTarget(next)}
                   onTakeoversChange={setTakeovers}
                   onResolveTakeover={handleResolveTakeover}
@@ -295,14 +496,18 @@ export const StageShell: React.FC<StageShellProps> = ({
                 <StageNewTabPane
                   canUseFiles={canUseFiles}
                   tasks={activeBotTasks}
+                  ripples={activeBotRipples}
                   nodes={nodes}
                   lang={lang}
                   onOpenFiles={() => onOpenStageTab(createFilesTab(t), true)}
-                  onOpenDesktop={() => {
-                    const target = activeBot?.desktopTarget || activeDeskTarget.target || 'local';
-                    onOpenStageTab(createDesktopTab(t, target), true);
+                  onOpenAllScreens={() => onOpenStageTab(createDesktopGridTab(t), true)}
+                  onOpenDesktop={(explicitTarget, label) => {
+                    const target = explicitTarget || activeBot?.desktopTarget || activeDeskTarget.target || 'local';
+                    setDeskTarget(target);
+                    onOpenStageTab(createDesktopTab(t, target, label), true);
                   }}
                   onOpenTask={(task) => onOpenStageTab(createTaskTab(task, t), true)}
+                  onOpenRipple={(rp) => onOpenStageTab(createRippleTab(rp, t), true)}
                 />
               </div>
             )}
@@ -327,7 +532,7 @@ export const StageShell: React.FC<StageShellProps> = ({
                   lang={lang}
                   onQuotePath={(relPath) => {
                     setDeskChatOpen(true);
-                    setStageInsert({ seq: Date.now(), text: `@${relPath} ` });
+                    setStageInsert({ seq: Date.now(), botId: activeBotId || '', text: `@${relPath} ` });
                   }}
                   onToast={showToast}
                 />
@@ -341,6 +546,10 @@ export const StageShell: React.FC<StageShellProps> = ({
                   task={activeTask}
                   bots={bots}
                   nodes={nodes}
+                  settings={settings}
+                  harnesses={harnesses}
+                  models={models}
+                  modelNames={modelNames}
                   liveTool={taskToolMap[activeTaskId]}
                   liveChunk={taskChunksMap[activeTaskId] || ''}
                   taskRefreshSeq={taskEventSeqMap[activeTaskId] || 0}
@@ -351,6 +560,15 @@ export const StageShell: React.FC<StageShellProps> = ({
                   onToast={showToast}
                   onConfirm={onConfirm}
                   onTaskUpdated={onTaskUpdated}
+                  onRippleUpdated={onRippleUpdated}
+                  onOpenRipple={(rid) => {
+                    const rp =
+                      Object.values(ripplesMap)
+                        .flat()
+                        .find((r) => r.id === rid) || { id: rid, botId: activeBotId || '' };
+                    onOpenStageTab(createRippleTab(rp, t), false);
+                  }}
+                  onLoadModels={onLoadModels}
                   onReplyApproval={handleReplyApproval}
                   onReplyQuestion={handleReplyQuestion}
                   onResolveTakeover={handleResolveTakeover}
@@ -363,11 +581,28 @@ export const StageShell: React.FC<StageShellProps> = ({
               </div>
             )}
 
+            {activeTab.kind === 'ripple' && activeRippleId && (
+              <div className="stage-pane-slot">
+                <StageRipplePane
+                  rippleId={activeRippleId}
+                  ripple={activeRipple}
+                  bots={bots}
+                  rippleRefreshSeq={rippleEventSeqMap[activeRippleId] || 0}
+                  lang={lang}
+                  onToast={showToast}
+                  onRippleUpdated={onRippleUpdated}
+                  onOpenMemberTask={(task) => onOpenStageTab(createTaskTab(task, t), false)}
+                />
+              </div>
+            )}
+
             {activeTab.kind !== 'new' &&
               activeTab.kind !== 'files' &&
               activeTab.kind !== 'file' &&
               activeTab.kind !== 'desktop' &&
-              activeTab.kind !== 'task' && (
+              activeTab.kind !== 'desktop_grid' &&
+              activeTab.kind !== 'task' &&
+              activeTab.kind !== 'ripple' && (
                 <div className="stage-pane-slot">
                   <StageExtensionPane tab={activeTab} lang={lang} />
                 </div>

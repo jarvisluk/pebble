@@ -2,14 +2,13 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"strings"
+
+	"bot-hub/internal/pebbleapi"
 )
 
 // --- settings ---
@@ -30,11 +29,7 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 			return err
 		}
 		c := resolveClient(co, cwd)
-		path := "/api/settings"
-		if *fresh {
-			path += "?fresh=1"
-		}
-		body, err := c.DoJSON(ctx, http.MethodGet, path, nil)
+		body, err := c.GetSettings(ctx, *fresh)
 		if err != nil {
 			return err
 		}
@@ -47,62 +42,13 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 			return err
 		}
 		c := resolveClient(co, cwd)
-		targetHarness := strings.TrimSpace(*harnessName)
-		if targetHarness == "" && c.SelfBotID() != "" {
-			if botBody, err := c.DoJSON(ctx, http.MethodGet, "/api/bots/"+url.PathEscape(c.SelfBotID()), nil); err == nil {
-				var botDoc struct {
-					Harness string `json:"harness"`
-				}
-				if json.Unmarshal(botBody, &botDoc) == nil && strings.TrimSpace(botDoc.Harness) != "" {
-					targetHarness = strings.TrimSpace(botDoc.Harness)
-				}
-			}
-		}
-		if targetHarness == "" {
-			if sBody, err := c.DoJSON(ctx, http.MethodGet, "/api/settings", nil); err == nil {
-				var sDoc struct {
-					DefaultHarness string `json:"defaultHarness"`
-				}
-				if json.Unmarshal(sBody, &sDoc) == nil && strings.TrimSpace(sDoc.DefaultHarness) != "" {
-					targetHarness = strings.TrimSpace(sDoc.DefaultHarness)
-				}
-			}
-		}
-		if targetHarness == "" {
-			targetHarness = "opencode"
-		}
-
-		q := url.Values{}
-		q.Set("harness", targetHarness)
-		body, err := c.DoJSON(ctx, http.MethodGet, "/api/models?"+q.Encode(), nil)
+		body, err := c.ListModels(ctx, *harnessName)
 		if err != nil {
 			return err
 		}
-		var mDoc struct {
-			Models []string `json:"models"`
-		}
-		if err := json.Unmarshal(body, &mDoc); err != nil {
-			return writeJSONOut(stdout, body)
-		}
-		if mDoc.Models == nil {
-			mDoc.Models = []string{}
-		}
-		outBytes, err := json.Marshal(struct {
-			Harness string   `json:"harness"`
-			Models  []string `json:"models"`
-		}{
-			Harness: targetHarness,
-			Models:  mDoc.Models,
-		})
-		if err != nil {
-			return err
-		}
-		return writeJSONOut(stdout, outBytes)
+		return writeJSONOut(stdout, body)
 
 	case "set":
-		if err := rejectComputerUseRole("settings set"); err != nil {
-			return err
-		}
 		fs := newSubFlagSet("settings set", stderr, &co)
 		defHarness := fs.String("default-harness", "", "hub-wide default harness")
 		defModel := fs.String("default-model", "", "hub-wide default model")
@@ -117,9 +63,23 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 		clearDeskModel := fs.Bool("clear-desktop-model", false, "clear desktop worker model")
 		sharedUserMD := fs.String("shared-user-md", "", "shared _shared/USER.md markdown content")
 		sharedUserMDFile := fs.String("shared-user-md-file", "", "path to markdown file for _shared/USER.md")
+		autoRotate := fs.Bool("auto-rotate", false, "enable cache-aware automatic session rotation")
+		recentMessages := fs.Int("recent-messages", 16, "number of recent messages seeded into new sessions (0-100)")
+		minRotateTokens := fs.Int("min-rotate-tokens", 24000, "minimum context tokens before auto-rotation triggers")
+		seedMaxChars := fs.Int("seed-max-chars", 28000, "maximum seed characters carried into rotated sessions")
+		fallbackTTLSec := fs.Int("fallback-ttl-sec", 300, "fallback cache TTL in seconds before a profile is learned")
+		showContextStats := fs.Bool("show-context-stats", false, "show context cache hit rate and rotation stats in chat")
+		contextWindow := fs.Int("context-window", 300000, "working context window ceiling in tokens for fill-level and auto-compact (16000-4000000)")
+		autoCompact := fs.Bool("auto-compact", false, "automatically queue /compact after a turn when context usage crosses threshold")
+		autoCompactThreshold := fs.Int("auto-compact-threshold", 75, "auto-compact trigger threshold percentage (50-95)")
+		autoCompactHarnesses := fs.String("auto-compact-harnesses", "", "comma-separated target harnesses for auto-compact (e.g. agy,dsh; empty disables all)")
 		dryRun := fs.Bool("dry-run", false, "validate and preview impact without applying changes")
 		force := fs.Bool("force", false, "skip strict harness/model validation")
 		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		c := resolveClient(co, cwd)
+		if err := c.Check(pebbleapi.CapSettingsMutate, "settings set"); err != nil {
 			return err
 		}
 
@@ -206,13 +166,55 @@ func runSettingsCmd(ctx context.Context, args []string, cwd string, stdout, stde
 			payload["sharedUserMd"] = userMD
 		}
 
+		scPayload := map[string]any{}
+		if visited["auto-rotate"] {
+			scPayload["autoRotate"] = *autoRotate
+		}
+		if visited["recent-messages"] {
+			scPayload["recentMessages"] = *recentMessages
+		}
+		if visited["min-rotate-tokens"] {
+			scPayload["minRotateTokens"] = *minRotateTokens
+		}
+		if visited["seed-max-chars"] {
+			scPayload["seedMaxChars"] = *seedMaxChars
+		}
+		if visited["fallback-ttl-sec"] {
+			scPayload["fallbackTtlSec"] = *fallbackTTLSec
+		}
+		if visited["show-context-stats"] {
+			scPayload["showContextStats"] = *showContextStats
+		}
+		if visited["context-window"] {
+			scPayload["contextWindowTokens"] = *contextWindow
+		}
+		if visited["auto-compact"] {
+			scPayload["autoCompact"] = *autoCompact
+		}
+		if visited["auto-compact-threshold"] {
+			scPayload["autoCompactThresholdPct"] = *autoCompactThreshold
+		}
+		if visited["auto-compact-harnesses"] {
+			raw := strings.TrimSpace(*autoCompactHarnesses)
+			list := []string{}
+			if raw != "" {
+				for _, part := range strings.Split(raw, ",") {
+					if item := strings.TrimSpace(part); item != "" {
+						list = append(list, item)
+					}
+				}
+			}
+			scPayload["autoCompactHarnesses"] = list
+		}
+		if len(scPayload) > 0 {
+			payload["sessionContext"] = scPayload
+		}
+
 		if len(payload) == 0 {
 			return errors.New("specify at least one setting to update")
 		}
 
-		c := resolveClient(co, cwd)
-		path := appendValidateDryRunQuery("/api/settings", !*force, *dryRun)
-		body, err := c.DoJSON(ctx, http.MethodPatch, path, payload)
+		body, err := c.UpdateSettings(ctx, payload, !*force, *dryRun)
 		if err != nil {
 			return err
 		}

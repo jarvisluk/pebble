@@ -8,20 +8,29 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 
 internal fun PebbleStore.startStreamImpl(url: String, tok: String) {
+    val seq = connSeq
     stream.start(
         scope = scope,
         base = url,
         token = tok,
-        onStatus = { ok -> online = ok },
+        onStatus = { ok ->
+            if (seq != connSeq) return@start
+            online = ok
+        },
         onUnauthorized = {
+            if (seq != connSeq) return@start
             connState = ConnState.UNAUTHORIZED
             connError = L.t("needsToken")
+            clearActiveNotificationsAndService()
         },
-        onEvent = { type, payload -> handleEvent(type, payload, url, tok) },
+        onEvent = { type, payload ->
+            if (seq != connSeq) return@start
+            handleEvent(type, payload, url, tok, seq)
+        },
     )
 }
 
-private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, tok: String) {
+private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, tok: String, seq: Int) {
     when (type) {
         "message" -> {
             val bid = p["botId"]?.asDisplayString() ?: return
@@ -41,7 +50,11 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
                 activeBusyBots.add(st.id)
                 if (!wasBusy) botSteps[st.id] = 0
                 val tool = tools[st.id]
-                val statusLabel = if (!tool.isNullOrBlank()) L.t("callingTool", mapOf("tool" to tool)) else L.t("thinking")
+                val statusLabel = when {
+                    st.compacting -> L.t("ctxCompactingStatus")
+                    !tool.isNullOrBlank() -> L.t("callingTool", mapOf("tool" to tool))
+                    else -> L.t("thinking")
+                }
                 if (!inForeground) {
                     NotificationHelper.updateBotActivity(appContext, st.id, st.displayName, statusLabel, botSteps[st.id] ?: 0)
                 }
@@ -50,7 +63,7 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
                 val hadBusy = activeBusyBots.remove(st.id) || wasBusy
                 val steps = botSteps.remove(st.id) ?: 0
                 if (hadBusy && !inForeground) {
-                    val preview = last[st.id]?.let { plainPreview(it.body) }.orEmpty()
+                    val preview = last[st.id]?.let { formatLastMessagePreview(it) { key -> L.t(key) } }.orEmpty()
                     val summary = if (preview.isNotEmpty()) {
                         preview.take(90)
                     } else if (steps == 1) {
@@ -161,7 +174,7 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
             val bid = p["botId"]?.asDisplayString() ?: return
             scope.launch {
                 runCatching { ApiClient(url, tok).call<RoutinesResp>("/api/bots/${encodeURIComponent(bid)}/routines") }
-                    .getOrNull()?.routines?.let { routines[bid] = it }
+                    .getOrNull()?.routines?.let { if (seq == connSeq) routines[bid] = it }
             }
         }
         "task_created" -> {
@@ -194,6 +207,47 @@ private fun PebbleStore.handleEvent(type: String, p: JsonObject, url: String, to
             val tool = p["tool"]?.asDisplayString().orEmpty()
             if (taskTools[taskId] != tool) {
                 taskTools[taskId] = tool
+            }
+        }
+        "ripple_created", "ripple_updated" -> {
+            val ripple = runCatching { HubJson.decodeFromJsonElement<Ripple>(p) }.getOrNull() ?: return
+            upsertRipple(ripple)
+            rippleEventSeq[ripple.id] = (rippleEventSeq[ripple.id] ?: 0) + 1
+        }
+        "ripple_post" -> {
+            val post = runCatching { HubJson.decodeFromJsonElement<RipplePost>(p) }.getOrNull() ?: return
+            val list = ripplePosts[post.rippleId].orEmpty().toMutableList()
+            if (list.none { it.seq == post.seq }) {
+                list.add(post)
+                list.sortBy { it.seq }
+                ripplePosts[post.rippleId] = list
+            }
+            rippleEventSeq[post.rippleId] = (rippleEventSeq[post.rippleId] ?: 0) + 1
+        }
+        "cache_probe_updated" -> {
+            val job = runCatching { HubJson.decodeFromJsonElement<CacheProbeJob>(p) }.getOrNull() ?: return
+            upsertCacheProbeJob(job)
+            if (job.isTerminal) {
+                scope.launch {
+                    if (seq == connSeq) {
+                        runCatching { loadCacheWindows() }
+                    }
+                }
+            }
+        }
+        "local_embed_status" -> {
+            val st = runCatching { HubJson.decodeFromJsonElement<LocalEmbedStatus>(p) }.getOrNull() ?: return
+            localEmbedStatus = st
+        }
+        "update_status" -> {
+            val st = runCatching { HubJson.decodeFromJsonElement<UpdateStatus>(p) }.getOrNull() ?: return
+            updateStatus = st
+        }
+        "resync_required" -> {
+            scope.launch {
+                if (seq == connSeq) {
+                    resyncSnapshotImpl(url, tok, seq)
+                }
             }
         }
     }

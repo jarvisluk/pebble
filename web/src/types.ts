@@ -1,8 +1,8 @@
 export type LangPref = 'system' | 'zh-CN' | 'en';
 export type ResolvedLang = 'zh-CN' | 'en';
 export type ThemePref = 'system' | 'light' | 'dark';
-export type SettingsTab = 'general' | 'models' | 'memory' | 'desktop' | 'remote';
-export type PermissionMode = 'auto' | 'edit' | 'ask' | 'plan';
+export type SettingsTab = 'general' | 'models' | 'context' | 'memory' | 'desktop' | 'remote';
+export type PermissionMode = 'auto' | 'ask' | 'plan';
 
 export interface PermissionCapabilities {
   modes?: PermissionMode[];
@@ -33,10 +33,102 @@ export interface PendingApproval {
   createdAt: string;
 }
 
+export interface SessionContextConfig {
+  autoRotate?: boolean;
+  recentMessages?: number;
+  minRotateTokens?: number;
+  seedMaxChars?: number;
+  fallbackTtlSec?: number;
+  showContextStats?: boolean;
+  contextWindowTokens?: number;
+  autoCompact?: boolean;
+  autoCompactThresholdPct?: number;
+  autoCompactHarnesses?: string[];
+}
+
+export interface ContextRotationRecord {
+  id: string;
+  botId: string;
+  oldSessionId?: string;
+  newSessionId?: string;
+  harness?: string;
+  provider?: string;
+  model?: string;
+  reason: string;
+  idleSec: number;
+  effectiveTtlSec: number;
+  hitProb: number;
+  prevContextTokens: number;
+  seedMessages: number;
+  seedChars: number;
+  memorySnapshotChars: number;
+  estSeedTokens: number;
+  actualFirstTurnContextTokens: number;
+  savedTokens: number;
+  createdAt: string;
+  completedAt?: string;
+}
+
+export interface ContextStatsSummary {
+  days: number;
+  botId?: string;
+  totalCacheHitRate: number;
+  cacheHitCount: number;
+  cacheEvalCount: number;
+  rotationCount: number;
+  completedRotationCount: number;
+  avgFirstTurnContextTokens: number;
+  totalSavedTokens: number;
+  recentRotations: ContextRotationRecord[];
+}
+
+export interface CacheWindowProfile {
+  profileKey: string;
+  harness: string;
+  provider: string;
+  model: string;
+  status: 'unknown' | 'learning' | 'probed' | 'unsupported' | string;
+  lowerBoundSec: number;
+  upperBoundSec: number;
+  estimatedTtlSec: number;
+  confidence: number;
+  sampleCount: number;
+  lastProbedAt?: string;
+  lastObservedAt?: string;
+  updatedAt?: string;
+}
+
+export interface CacheProbeJob {
+  profileKey: string;
+  harness: string;
+  provider: string;
+  model: string;
+  phase: 'smoke' | 'bracketing' | 'binary_search' | 'done' | 'error' | 'cancelled' | string;
+  step: number;
+  lowerBoundSec: number;
+  upperBoundSec: number;
+  startedAt: string;
+  message?: string;
+  error?: string;
+}
+
+export interface CacheWindowsResponse {
+  profiles: CacheWindowProfile[];
+  activeProbes: CacheProbeJob[];
+}
+
 export interface BotSessionInfo {
   sessionId?: string;
   turnCount?: number;
   totalCostUsd?: number;
+  lastCacheReadTokens?: number;
+  lastCacheWriteTokens?: number;
+  lastContextTokens?: number;
+  lastCacheTouchAt?: string;
+  effectiveTtlSec?: number;
+  contextWindowTokens?: number;
+  lastContextWindowTokens?: number;
+  provider?: string;
 }
 
 export interface BotStatus {
@@ -50,10 +142,13 @@ export interface BotStatus {
   modelInherited?: boolean;
   workspace?: string;
   busy?: boolean;
+  compacting?: boolean;
   privateSessions?: boolean;
   desktopTarget?: string;
   browserMode?: 'auto' | 'isolated' | 'attach' | string;
   permissionMode?: PermissionMode;
+  sessionContext?: SessionContextConfig;
+  session?: BotSessionInfo;
   latestStage?: StageRef;
 }
 
@@ -76,7 +171,9 @@ export interface MessageMedia {
 export interface ChatMessage {
   id: string;
   botId: string;
-  role: 'user' | 'assistant' | 'bot_out' | 'bot_in' | 'stage' | 'system' | string;
+  sessionId?: string;
+  turn?: number;
+  role: 'user' | 'assistant' | 'agent_reply' | 'bot_out' | 'bot_in' | 'stage' | 'system' | 'context_rotation' | string;
   from?: string;
   to?: string;
   text: string;
@@ -86,6 +183,11 @@ export interface ChatMessage {
   tools?: string[];
   durationMs?: number;
   costUsd?: number;
+  contextTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  cacheHitRate?: number;
+  rotation?: ContextRotationRecord;
 }
 
 export interface HarnessInfo {
@@ -130,6 +232,7 @@ export interface SettingsData {
   defaultModels?: Record<string, string>;
   sharedUserMd?: string;
   memory?: MemoryConfig;
+  sessionContext?: SessionContextConfig;
   desktopHarness?: string;
   desktopModel?: string;
   canResetDesktopMode?: boolean;
@@ -141,6 +244,7 @@ export interface ServerInfo {
   minClientProtocol?: number;
   minNodeProtocol?: number;
   version?: string;
+  hostId?: string;
   capabilities?: string[];
 }
 
@@ -164,15 +268,42 @@ export interface UpdateReleaseInfo {
   prerelease?: boolean;
 }
 
+export interface UpdateDrainStatus {
+  activeTurns: number;
+  queuedTurns: number;
+  activeTasks: number;
+  pendingInputs: number;
+  startedAt?: string;
+  idleSeconds?: number;
+}
+
 export interface UpdateStatus {
   currentVersion: string;
-  state: 'idle' | 'checking' | 'up_to_date' | 'available' | 'error' | string;
+  state:
+    | 'idle'
+    | 'checking'
+    | 'up_to_date'
+    | 'available'
+    | 'downloading'
+    | 'verifying'
+    | 'waiting_idle'
+    | 'draining'
+    | 'restarting'
+    | 'error'
+    | string;
   hasUpdate: boolean;
   latest?: UpdateReleaseInfo;
   checkedAt?: string;
   error?: string;
   errorCode?: string;
   config: UpdateConfig;
+  selfUpdateSupported?: boolean;
+  selfUpdateReason?: string;
+  installKind?: string;
+  targetVersion?: string;
+  localSource?: boolean;
+  progress?: number;
+  drain?: UpdateDrainStatus;
 }
 
 export interface NodeHarnessInfo {
@@ -324,12 +455,58 @@ export interface MemoryItem {
   updatedAt?: string;
 }
 
+export type MemoryEmbedProvider = 'local' | 'custom';
+
+export interface LocalEmbedModelInfo {
+  id: string;
+  name: string;
+  filename: string;
+  sizeBytes: number;
+  dims: number;
+  contextLen: number;
+  recommended?: boolean;
+  installed: boolean;
+  active?: boolean;
+}
+
+export interface LocalEmbedInstallState {
+  active: boolean;
+  modelId?: string;
+  stage?: 'runtime' | 'extracting' | 'model' | 'verifying' | 'indexing' | 'error' | string;
+  bytesDone?: number;
+  bytesTotal?: number;
+  error?: string;
+}
+
+export interface LocalEmbedStatus {
+  supported: boolean;
+  platform?: string;
+  runtimeTag?: string;
+  runtimeInstalled: boolean;
+  runtimeBytes?: number;
+  running: boolean;
+  runningModel?: string;
+  idleTimeoutSec: number;
+  install?: LocalEmbedInstallState;
+  models: LocalEmbedModelInfo[];
+}
+
+export interface LocalEmbedStatusEvent {
+  seq: number;
+  status: LocalEmbedStatus;
+}
+
 export interface MemorySemanticStatus {
   enabled?: boolean;
+  provider?: MemoryEmbedProvider | string;
   modelReady?: boolean;
   indexReady?: boolean;
   active?: boolean;
   model?: string;
+  embeddedChunks?: number;
+  totalChunks?: number;
+  error?: string;
+  local?: LocalEmbedStatus;
 }
 
 export interface MemoryResponse {
@@ -352,9 +529,14 @@ export interface MemoryDreamConfig {
 
 export interface MemoryEmbeddingConfig {
   enabled?: boolean;
+  provider?: MemoryEmbedProvider | string;
+  localModel?: string;
+  idleTimeoutSec?: number;
+  mirrorUrl?: string;
   baseUrl?: string;
   apiKey?: string;
   hasApiKey?: boolean;
+  clearApiKey?: boolean;
   model?: string;
 }
 
@@ -390,6 +572,7 @@ export interface MemoryStatus {
   chunkCount?: number;
   counts?: MemoryCounts;
   semantic?: MemorySemanticStatus;
+  localEmbed?: LocalEmbedStatus;
   magpie?: MemoryMagpieInfo;
   recentDreams?: MemoryDreamEntry[];
 }
@@ -476,6 +659,7 @@ export interface TakeoverRequest {
 
 export interface DesktopTarget {
   id: string;
+  canonicalId?: string;
   name: string;
   local?: boolean;
   hostId?: string;
@@ -608,6 +792,8 @@ export type BotTaskKind = 'worker' | 'routine' | 'desktop';
 export type BotTaskStatus =
   | 'queued'
   | 'running'
+  | 'waiting'
+  | 'paused_quota'
   | 'waiting_approval'
   | 'waiting_question'
   | 'waiting_takeover'
@@ -631,8 +817,16 @@ export interface BotTask {
   workspaceId?: string;
   isolation?: 'current' | 'worktree' | 'temp_dir' | string;
   branch?: string;
+  worktreeBranch?: string;
   worktreePath?: string;
   checkpointRef?: string;
+  baseRef?: string;
+  rippleId?: string;
+  alias?: string;
+  role?: 'worker' | 'verifier' | 'reviewer' | string;
+  groupName?: string;
+  lastReadSeq?: number;
+  forkedFrom?: string;
   delivery: BotTaskDelivery | string;
   dependsOn?: string[];
   parentTaskId?: string;
@@ -694,6 +888,59 @@ export interface TaskDiffFile {
   deletions?: number;
 }
 
+export interface TaskLandResult {
+  taskId: string;
+  landed: boolean;
+  clean?: boolean;
+  branch?: string;
+  appliedFiles?: string[];
+  conflicts?: string[];
+  removedWorktree?: boolean;
+  error?: string;
+}
+
+export type RippleStatus = 'active' | 'paused' | 'completed' | 'cancelled';
+export type RipplePostKind = 'brief' | 'update' | 'question' | 'review' | 'decision' | 'system';
+export type RippleAuthorKind = 'coordinator' | 'worker' | 'user' | 'system';
+
+export interface RipplePost {
+  seq: number;
+  rippleId: string;
+  botId: string;
+  authorKind: RippleAuthorKind | string;
+  authorId?: string;
+  authorAlias: string;
+  mentions?: string[];
+  kind: RipplePostKind | string;
+  body: string;
+  attachments?: Record<string, unknown>;
+  hop?: number;
+  createdAt: string;
+}
+
+export interface Ripple {
+  id: string;
+  botId: string;
+  title: string;
+  goal: string;
+  status: RippleStatus | string;
+  coordinatorReadSeq?: number;
+  maxTurns: number;
+  totalTurns: number;
+  totalCostUsd: number;
+  stallTimeoutSec?: number;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  postCount?: number;
+  activeCount?: number;
+  waitingCount?: number;
+  pausedCount?: number;
+  retiredCount?: number;
+  latestPost?: RipplePost;
+  members?: BotTask[];
+}
+
 export interface TaskDiffResult {
   taskId: string;
   branch?: string;
@@ -742,7 +989,125 @@ export interface WorkspaceFileContent {
   truncated?: boolean;
 }
 
-export type StageKind = 'new' | 'files' | 'file' | 'desktop' | 'task' | 'browser' | 'artifact' | 'mcp-app' | string;
+export type StageKind =
+  | 'new'
+  | 'files'
+  | 'file'
+  | 'desktop'
+  | 'desktop_grid'
+  | 'task'
+  | 'ripple'
+  | 'browser'
+  | 'artifact'
+  | 'mcp-app'
+  | string;
+
+export interface DesktopMachineVirtualScreen {
+  id: string;
+  canonicalId?: string;
+  slot?: string;
+  name: string;
+  powerState?: string;
+  boundBotIds?: string[];
+  screen?: ScreenState;
+}
+
+export interface DesktopMachine {
+  machineId: string;
+  kind: 'host' | 'node' | string;
+  hostId?: string;
+  nodeId?: string;
+  priority?: number;
+  roleState?: string;
+  name: string;
+  os?: string;
+  arch?: string;
+  online: boolean;
+  powerState?: string;
+  capabilities?: string[];
+  primaryTargetId: string;
+  canonicalId?: string;
+  boundBotIds?: string[];
+  screen?: ScreenState;
+  virtualScreens?: DesktopMachineVirtualScreen[];
+}
+
+export interface ClusterBotBadge {
+  id: string;
+  name: string;
+  avatar?: string;
+  color?: string;
+  task?: string;
+}
+
+export interface ClusterHostView {
+  hostId: string;
+  name: string;
+  os?: string;
+  arch?: string;
+  priority: number;
+  rank: number;
+  isSelf: boolean;
+  roleState: string;
+  online: boolean;
+  lastSyncAt?: string;
+  allowPeerView: boolean;
+  allowPeerControl: boolean;
+  activeBots?: ClusterBotBadge[];
+}
+
+export interface ClusterNodeView {
+  id: string;
+  name: string;
+  os?: string;
+  arch?: string;
+  online: boolean;
+  permissions?: string[];
+  workspaces?: NodeWorkspace[];
+  maxPermissionMode?: string;
+  activeBots?: ClusterBotBadge[];
+}
+
+export interface ClusterMobileView {
+  deviceId: string;
+  name: string;
+  platform: string;
+  connectedHost?: string;
+  lastSeenAt?: string;
+}
+
+export interface SyncConflictDetail {
+  conflictId: string;
+  path: string;
+  localHost?: string;
+  remoteHost?: string;
+  winnerSha?: string;
+  conflictSha?: string;
+  conflictPath: string;
+  status: 'unresolved' | 'resolved' | string;
+  resolution?: string;
+  createdAt: string;
+  resolvedAt?: string;
+  localPreview?: string;
+  conflictPreview?: string;
+  localSize?: number;
+  conflictSize?: number;
+  localMtime?: string;
+  conflictMtime?: string;
+}
+
+export interface ClusterStatus {
+  selfHostId: string;
+  activeHostId: string;
+  roleState: string;
+  offline?: boolean;
+  hosts: ClusterHostView[];
+  nodes: ClusterNodeView[];
+  mobileClients: ClusterMobileView[];
+  conflicts: SyncConflictDetail[];
+  lastMergeSummary?: string;
+  lastMergedAt?: string;
+}
 
 export interface StageRef {
   id?: string;
@@ -754,6 +1119,7 @@ export interface StageRef {
   resourceUri?: string;
   target?: string;
   taskId?: string;
+  rippleId?: string;
   closable?: boolean;
   payload?: Record<string, unknown>;
   createdAt?: string;
@@ -770,6 +1136,7 @@ export interface StageTab {
   resourceUri?: string;
   target?: string;
   taskId?: string;
+  rippleId?: string;
   closable?: boolean;
 }
 
@@ -784,6 +1151,7 @@ export interface StageOpenEvent {
   resourceUri?: string;
   target?: string;
   taskId?: string;
+  rippleId?: string;
   closable?: boolean;
   autoOpen?: boolean;
   createdAt?: string;

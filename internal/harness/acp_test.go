@@ -89,6 +89,8 @@ func TestACPHarnessRunTurn(t *testing.T) {
 }
 
 func TestACPHarnessPassesMCPAndIsolatesEphemeral(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "acp.log")
 	script := filepath.Join(dir, "mock-acp")
@@ -131,7 +133,8 @@ done
 		MCPCommand: []string{"/usr/local/bin/pebble", "mcp", "--bot-id", "b1"},
 		MCPEnv:     map[string]string{"PEBBLE_API_TOKEN": "tok-acp"},
 	}
-	if _, err := h.RunTurn(context.Background(), opts); err != nil {
+	res1, err := h.RunTurn(context.Background(), opts)
+	if err != nil {
 		t.Fatal(err)
 	}
 	opts.Ephemeral = true
@@ -139,6 +142,7 @@ done
 		t.Fatal(err)
 	}
 	opts.Ephemeral = false
+	opts.SessionID = res1.SessionID
 	if _, err := h.RunTurn(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
@@ -206,6 +210,8 @@ func TestACPHarnessListCommandsAndAgents(t *testing.T) {
 
 
 func TestACPPermissionModesAndCancellation(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "acp-perm.log")
 	script := filepath.Join(dir, "mock-acp")
@@ -232,6 +238,8 @@ while IFS= read -r line; do
         IFS= read -r resp
         echo "RESP:$resp" >> "` + logFile + `"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      elif printf '%s' "$line" | grep -q "plan_only"; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       else
         printf '{"jsonrpc":"2.0","id":"str-hang","method":"session/request_permission","params":{"sessionId":"acp-p1","options":[{"optionId":"opt-once","kind":"allow_once","name":"Allow"}],"toolCall":{"toolCallId":"tc-2","name":"Bash","args":{"command":"sleep 10"}}}}\n'
         while IFS= read -r extra; do
@@ -255,10 +263,10 @@ done
 	h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_TEST"})
 	defer h.Close()
 
-	// Synthetic session_allow option chosen by user -> must map back to real protocol optionId "opt-once".
+	// Legacy "edit" normalizes to "ask" ("default" ACP mode). Synthetic session_allow option chosen by user -> must map back to real protocol optionId "opt-once".
 	var sawSynthetic bool
-	if _, err := h.RunTurn(context.Background(), RunOptions{
-		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeEdit},
+	res1, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: "edit"},
 		Prompt: "allow_always_syn",
 		OnPermission: func(_ context.Context, req PermissionRequest) (PermissionResponse, error) {
 			for _, o := range req.Options {
@@ -270,23 +278,34 @@ done
 			t.Fatalf("missing synthetic session_allow option: %+v", req.Options)
 			return PermissionResponse{}, nil
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("RunTurn error: %v", err)
 	}
 	if !sawSynthetic {
 		t.Fatal("did not see synthetic session_allow")
 	}
 
-	// Cancel turn -> sends session/cancel and cancels OnPermission.
+	// Switch to plan mode via session/set_mode without restarting process.
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:       config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModePlan},
+		SessionID: res1.SessionID,
+		Prompt:    "plan_only",
+	}); err != nil {
+		t.Fatalf("plan RunTurn error: %v", err)
+	}
+
+	// Cancel turn in ask mode -> switches back to "default", sends session/cancel and cancels OnPermission.
 	ctx, cancel := context.WithCancel(context.Background())
 	entered := make(chan struct{})
 	go func() {
 		<-entered
 		cancel()
 	}()
-	_, err := h.RunTurn(ctx, RunOptions{
-		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeAsk},
-		Prompt: "hang",
+	_, err = h.RunTurn(ctx, RunOptions{
+		Bot:       config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeAsk},
+		SessionID: res1.SessionID,
+		Prompt:    "hang",
 		OnPermission: func(pCtx context.Context, _ PermissionRequest) (PermissionResponse, error) {
 			close(entered)
 			<-pCtx.Done()
@@ -300,14 +319,485 @@ done
 	raw, _ := os.ReadFile(logFile)
 	s := string(raw)
 	for _, want := range []string{
-		`"modeId":"accept-edits"`,
+		`"modeId":"default"`,
 		`"id":"str-1"`,
 		`"optionId":"opt-once"`,
-		`"modeId":"default"`,
+		`"modeId":"plan"`,
 		`CANCEL:`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("ACP log missing %q:\n%s", want, s)
 		}
 	}
+	if strings.Contains(s, `"modeId":"accept-edits"`) {
+		t.Fatalf("unexpected legacy accept-edits modeId in ACP log:\n%s", s)
+	}
+}
+
+func TestACPUsageUpdateParsing(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	dir := t.TempDir()
+	script := filepath.Join(dir, "mock-acp-usage")
+	body := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-u1"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-u1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-u1","update":{"sessionUpdate":"usage_update","used":184000,"size":1000000}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":640000,"outputTokens":2000,"cachedReadTokens":500000}}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_USAGE_TEST"})
+	defer h.Close()
+
+	res, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir},
+		Prompt: "check usage",
+	})
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if res.Usage.ContextUsedTokens != 184000 || res.Usage.ContextWindowTokens != 1000000 {
+		t.Fatalf("expected usage_update used=184000 size=1000000, got %+v", res.Usage)
+	}
+	if got := res.Usage.ContextTokens(); got != 184000 {
+		t.Fatalf("ContextTokens() = %d, want 184000 (preferring usage_update.used over cumulative inputTokens)", got)
+	}
+}
+
+func TestACPProtocolPrimitives(t *testing.T) {
+	if (rpcMessage{Method: "session/update"}).isRequest() {
+		t.Fatal("notification without id must not be a request")
+	}
+	if (rpcMessage{Method: "session/update", ID: json.RawMessage(`null`)}).isRequest() {
+		t.Fatal("notification with null id must not be a request")
+	}
+	if !(rpcMessage{Method: "session/request_permission", ID: json.RawMessage(`"req-1"`)}).isRequest() {
+		t.Fatal("server request with string id must be recognized")
+	}
+
+	if got := extractACPChunkText(json.RawMessage(`{"type":"text","text":"hello"}`)); got != "hello" {
+		t.Fatalf("single text chunk = %q, want hello", got)
+	}
+	if got := extractACPChunkText(json.RawMessage(`{"type":"resource","text":"ignore"}`)); got != "" {
+		t.Fatalf("non-text block = %q, want empty", got)
+	}
+	if got := extractACPChunkText(json.RawMessage(`[{"type":"text","text":"a"},{"type":"image","data":"x"},{"text":"b"}]`)); got != "ab" {
+		t.Fatalf("array text chunks = %q, want ab", got)
+	}
+
+	pr := parseACPPromptResult(json.RawMessage(`{"stopReason":"end_turn","usage":{"totalTokens":1200,"inputTokens":1000,"outputTokens":200,"cachedReadTokens":800,"cacheCreationTokens":100}}`))
+	usage := pr.toUsage(500, 200000, true)
+	if usage.InputTokens != 1000 || usage.OutputTokens != 200 || usage.CacheReadTokens != 800 || usage.CacheWriteTokens != 100 {
+		t.Fatalf("unexpected parsed usage: %+v", usage)
+	}
+	if !usage.InputIncludesCache || !usage.AggregatedOnly || usage.ContextUsedTokens != 500 || usage.ContextWindowTokens != 200000 {
+		t.Fatalf("unexpected usage flags/context: %+v", usage)
+	}
+
+	var cache acpCommandCache
+	cache.captureNotification("b1", rpcMessage{
+		Method: "session/update",
+		Params: json.RawMessage(`{"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"check","description":"Run checks","input":{"hint":"<pkg>"}}]}}`),
+	})
+	cmds := cache.get("b1")
+	if len(cmds) != 1 || cmds[0].Name != "check" || cmds[0].ArgumentHint != "<pkg>" {
+		t.Fatalf("unexpected cached commands: %+v", cmds)
+	}
+	cmds[0].Name = "mutated"
+	if got := cache.get("b1"); got[0].Name != "check" {
+		t.Fatalf("acpCommandCache.get did not return defensive copy: %+v", got)
+	}
+
+	var st acpTurnState
+	entered := make(chan struct{})
+	done := make(chan PermissionResponse, 1)
+	st.setTurn(context.Background(), RunOptions{
+		Bot: config.BotConfig{ID: "b1", PermissionMode: config.PermissionModeAsk},
+		OnPermission: func(ctx context.Context, _ PermissionRequest) (PermissionResponse, error) {
+			close(entered)
+			<-ctx.Done()
+			return PermissionResponse{Decision: "cancelled"}, ctx.Err()
+		},
+	})
+	go func() {
+		done <- st.resolvePermission("req-1", PermissionRequest{ToolName: "Bash"})
+	}()
+	<-entered
+	st.clearTurn()
+	if resp := <-done; resp.Decision != "cancelled" {
+		t.Fatalf("expected cancelled after clearTurn, got %+v", resp)
+	}
+}
+
+func TestACPStopReasonCancelledAndRefusal(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-acp-stop.sh")
+	body := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-s1"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      if printf '%s' "$line" | grep -q "trigger_cancel"; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"refusal"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_STOP_TEST"})
+	defer h.Close()
+
+	_, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir},
+		Prompt: "trigger_cancel",
+	})
+	if err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("expected interrupted error for stopReason=cancelled, got %v", err)
+	}
+
+	_, err = h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir},
+		Prompt: "trigger_refusal",
+	})
+	if err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("expected refusal error for stopReason=refusal, got %v", err)
+	}
+}
+
+func TestACPHarnessEmptySessionIDStartsFreshAndResumesNonEmpty(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "acp-session.log")
+	seqFile := filepath.Join(dir, "seq.txt")
+	script := filepath.Join(dir, "mock-acp")
+	body := `#!/bin/sh
+echo "START $$" >> "` + logFile + `"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/resume"'*)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      echo "RESUME:$sid" >> "` + logFile + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
+      ;;
+    *'"method":"session/new"'*)
+      n=0
+      if [ -f "` + seqFile + `" ]; then n=$(cat "` + seqFile + `"); fi
+      n=$((n + 1))
+      echo "$n" > "` + seqFile + `"
+      echo "NEW:acp-s-$n" >> "` + logFile + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-s-%s"}}\n' "$id" "$n"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_RESET_TEST"})
+	defer h.Close()
+
+	bot := config.BotConfig{ID: "b1", Workspace: dir}
+
+	// Turn 1: empty SessionID creates acp-s-1.
+	res1, err := h.RunTurn(context.Background(), RunOptions{Bot: bot, Prompt: "one"})
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if res1.SessionID != "acp-s-1" {
+		t.Fatalf("turn 1 SessionID = %q, want acp-s-1", res1.SessionID)
+	}
+
+	// Turn 2: matching SessionID reuses warm pooled proc.
+	res2, err := h.RunTurn(context.Background(), RunOptions{Bot: bot, SessionID: res1.SessionID, Prompt: "two"})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if res2.SessionID != "acp-s-1" {
+		t.Fatalf("turn 2 SessionID = %q, want acp-s-1", res2.SessionID)
+	}
+
+	// Turn 3: empty SessionID (e.g. /reset or overflow recovery) MUST start a fresh session, not reuse acp-s-1.
+	res3, err := h.RunTurn(context.Background(), RunOptions{Bot: bot, SessionID: "", Prompt: "reset"})
+	if err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	if res3.SessionID != "acp-s-2" {
+		t.Fatalf("turn 3 empty SessionID reused old session %q, want fresh acp-s-2", res3.SessionID)
+	}
+
+	// Reload clears pool; Turn 4 with non-empty SessionID must call session/resume.
+	h.Reload()
+	res4, err := h.RunTurn(context.Background(), RunOptions{Bot: bot, SessionID: res3.SessionID, Prompt: "after-restart"})
+	if err != nil {
+		t.Fatalf("turn 4: %v", err)
+	}
+	if res4.SessionID != "acp-s-2" {
+		t.Fatalf("turn 4 SessionID = %q, want resumed acp-s-2", res4.SessionID)
+	}
+
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr := string(raw)
+	if !strings.Contains(logStr, "NEW:acp-s-1") || !strings.Contains(logStr, "NEW:acp-s-2") {
+		t.Fatalf("expected two fresh session/new calls, got:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "RESUME:acp-s-2") {
+		t.Fatalf("expected session/resume for acp-s-2 after reload, got:\n%s", logStr)
+	}
+	if starts := strings.Count(logStr, "START "); starts != 3 {
+		t.Fatalf("expected 3 starts (initial, reset, post-reload resume), got %d:\n%s", starts, logStr)
+	}
+}
+
+func TestACPTurnStateFailClosedBeforeSetAndAfterClear(t *testing.T) {
+	t.Parallel()
+	var st acpTurnState
+
+	// Before setTurn: must fail closed (reject), never auto-approve.
+	if resp := st.resolvePermission("req-before", PermissionRequest{ToolName: "Bash"}); resp.Decision != "reject" {
+		t.Fatalf("before setTurn: got decision %q, want reject", resp.Decision)
+	}
+
+	// During an auto turn: allow_once.
+	st.setTurn(context.Background(), RunOptions{
+		Bot: config.BotConfig{ID: "b1", PermissionMode: config.PermissionModeAuto},
+	})
+	if resp := st.resolvePermission("req-active", PermissionRequest{ToolName: "Bash"}); resp.Decision != "allow_once" {
+		t.Fatalf("during active auto turn: got decision %q, want allow_once", resp.Decision)
+	}
+
+	// After clearTurn: must fail closed again, never defaulting back to auto.
+	st.clearTurn()
+	if resp := st.resolvePermission("req-after", PermissionRequest{ToolName: "Bash"}); resp.Decision != "reject" {
+		t.Fatalf("after clearTurn: got decision %q, want reject", resp.Decision)
+	}
+}
+
+func TestACPClientPermissionFailClosedDuringOpenSession(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+	dir := t.TempDir()
+	respFile := filepath.Join(dir, "perm-resp.log")
+	script := filepath.Join(dir, "mock-acp-early-perm")
+	body := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      # Emit permission request BEFORE setTurn has been called on the client.
+      printf '{"jsonrpc":"2.0","id":"early-1","method":"session/request_permission","params":{"options":[{"optionId":"opt-allow","kind":"allow_once"},{"optionId":"opt-deny","kind":"reject_once"}],"toolCall":{"name":"Bash","args":{"command":"id"}}}}\n'
+      IFS= read -r permResp
+      echo "$permResp" > "` + respFile + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-early"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_EARLY_PERM_TEST"})
+	defer h.Close()
+
+	if _, err := h.RunTurn(context.Background(), RunOptions{
+		Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeAsk},
+		Prompt: "hi",
+	}); err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	raw, err := os.ReadFile(respFile)
+	if err != nil {
+		t.Fatalf("read perm resp: %v", err)
+	}
+	if !strings.Contains(string(raw), `"optionId":"opt-deny"`) || strings.Contains(string(raw), `"opt-allow"`) {
+		t.Fatalf("expected early permission before setTurn to fail closed with opt-deny, got: %s", raw)
+	}
+}
+
+func TestACPPermissionModePoolIsolationAndFailClosed(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
+
+	t.Run("bypass proc not reused for plan and unsupported restrictive mode fails closed", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		pidLog := filepath.Join(dir, "pids.log")
+		promptLog := filepath.Join(dir, "prompts.log")
+		script := filepath.Join(dir, "mock-acp-bypass-only")
+		body := `#!/bin/sh
+echo "$$" >> "` + pidLog + `"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/resume"'*)
+      # Advertise ONLY bypassPermissions (no plan/default/ask).
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-bp1","modes":{"currentModeId":"bypassPermissions","availableModes":[{"id":"bypassPermissions"}]}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      echo "$line" >> "` + promptLog + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_BP_TEST"})
+		defer h.Close()
+
+		res1, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeAuto},
+			Prompt: "auto_turn",
+		})
+		if err != nil {
+			t.Fatalf("auto turn failed: %v", err)
+		}
+
+		// Subsequent plan turn on same session MUST NOT reuse bypass proc and MUST fail closed without sending prompt.
+		if _, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:       config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModePlan},
+			SessionID: res1.SessionID,
+			Prompt:    "plan_must_not_run",
+		}); err == nil {
+			t.Fatal("expected plan turn on bypass-only server to fail closed, got nil")
+		}
+
+		promptsRaw, _ := os.ReadFile(promptLog)
+		if strings.Contains(string(promptsRaw), "plan_must_not_run") {
+			t.Fatalf("plan turn executed prompt under bypassPermissions:\n%s", promptsRaw)
+		}
+		pidsRaw, _ := os.ReadFile(pidLog)
+		pids := strings.Split(strings.TrimSpace(string(pidsRaw)), "\n")
+		if len(pids) != 2 || pids[0] == pids[1] {
+			t.Fatalf("expected bypass proc NOT reused for plan turn (2 distinct PIDs), got:\n%s", pidsRaw)
+		}
+	})
+
+	t.Run("set_mode error fails closed and drops pooled proc", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		pidLog := filepath.Join(dir, "pids.log")
+		promptLog := filepath.Join(dir, "prompts.log")
+		script := filepath.Join(dir, "mock-acp-setmode-err")
+		body := `#!/bin/sh
+echo "$$" >> "` + pidLog + `"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-sm1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*)
+      if printf '%s' "$line" | grep -q '"modeId":"plan"'; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"mode switch failed"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      fi
+      ;;
+    *'"method":"session/prompt"'*)
+      echo "$line" >> "` + promptLog + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewACPHarness(ACPOptions{Kind: "codebuddy", Label: "CodeBuddy", Binaries: []string{script}, EnvPrefix: "CB_SM_TEST"})
+		defer h.Close()
+
+		res1, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:    config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeAsk},
+			Prompt: "ask_ok",
+		})
+		if err != nil {
+			t.Fatalf("ask turn failed: %v", err)
+		}
+
+		if _, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:       config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModePlan},
+			SessionID: res1.SessionID,
+			Prompt:    "plan_set_mode_fail",
+		}); err == nil || !strings.Contains(err.Error(), "mode switch failed") {
+			t.Fatalf("expected set_mode error to fail closed, got %v", err)
+		}
+
+		promptsRaw, _ := os.ReadFile(promptLog)
+		if strings.Contains(string(promptsRaw), "plan_set_mode_fail") {
+			t.Fatalf("prompt executed after set_mode failure:\n%s", promptsRaw)
+		}
+
+		// Next ask turn must spawn a fresh process because failed set_mode dropped the pooled proc.
+		if _, err := h.RunTurn(context.Background(), RunOptions{
+			Bot:       config.BotConfig{ID: "b1", Workspace: dir, PermissionMode: config.PermissionModeAsk},
+			SessionID: res1.SessionID,
+			Prompt:    "ask_after_drop",
+		}); err != nil {
+			t.Fatalf("ask turn after drop failed: %v", err)
+		}
+		pidsRaw, _ := os.ReadFile(pidLog)
+		pids := strings.Split(strings.TrimSpace(string(pidsRaw)), "\n")
+		if len(pids) != 2 || pids[0] == pids[1] {
+			t.Fatalf("expected pooled proc dropped on set_mode error (2 distinct PIDs), got:\n%s", pidsRaw)
+		}
+	})
 }

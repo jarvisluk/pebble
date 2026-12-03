@@ -4,32 +4,88 @@ import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.BotTask
 import ai.pebble.android.data.BotTaskEvent
 import ai.pebble.android.data.BotsResp
+import ai.pebble.android.data.CANONICAL_PERMISSION_MODES
 import ai.pebble.android.data.CLIENT_PROTOCOL
+import ai.pebble.android.data.CacheProbeCancelResp
+import ai.pebble.android.data.CacheProbeJob
+import ai.pebble.android.data.CacheProfileDeleteResp
+import ai.pebble.android.data.CacheWindowProfile
+import ai.pebble.android.data.CacheWindowsResponse
+import ai.pebble.android.data.ChatMessage
+import ai.pebble.android.data.CompactModelDisplay
+import ai.pebble.android.data.ContextFillLevel
+import ai.pebble.android.data.ContextRotationRecord
+import ai.pebble.android.data.ContextStatsSummary
+import ai.pebble.android.data.DEFAULT_CONTEXT_WINDOW_TOKENS
 import ai.pebble.android.data.HarnessInfo
 import ai.pebble.android.data.HubJson
 import ai.pebble.android.data.NodeInfo
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.PendingApproval
+import ai.pebble.android.data.PendingChatInsert
 import ai.pebble.android.data.PendingQuestion
+import ai.pebble.android.data.PermissionCapabilities
 import ai.pebble.android.data.ServerInfo
+import ai.pebble.android.data.SessionContextConfig
+import ai.pebble.android.data.SessionRecord
+import ai.pebble.android.data.SettingsData
 import ai.pebble.android.data.StageKind
 import ai.pebble.android.data.StageOpenEvent
 import ai.pebble.android.data.StageRef
 import ai.pebble.android.data.TakeoverRequest
 import ai.pebble.android.data.TaskDiffResult
+import ai.pebble.android.data.applyBotSessionContextPatch
 import ai.pebble.android.data.buildPairingLink
+import ai.pebble.android.data.clampPermissionModeFor
+import ai.pebble.android.data.computeContextFillState
+import ai.pebble.android.data.computeContextThermal
 import ai.pebble.android.data.countToolCalls
+import ai.pebble.android.data.effectiveNewContextTokens
+import ai.pebble.android.data.effectiveSavedTokens
+import ai.pebble.android.data.findGroupedModel
+import ai.pebble.android.data.formatCacheBounds
+import ai.pebble.android.data.formatCacheDurationSec
+import ai.pebble.android.data.formatCacheTargetLabel
+import ai.pebble.android.data.formatCacheWindowTtl
+import ai.pebble.android.data.formatCompactModelName
+import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatDurationMs
+import ai.pebble.android.data.formatLastMessagePreview
+import ai.pebble.android.data.formatModelDisplayName
+import ai.pebble.android.data.formatPercent
+import ai.pebble.android.data.groupModelVariants
+import ai.pebble.android.data.humanizeModelSlug
+import ai.pebble.android.data.localizedRotationReason
+import ai.pebble.android.data.mapToJsonObject
 import ai.pebble.android.data.maskedPairingLink
 import ai.pebble.android.data.normalizeAddress
+import ai.pebble.android.data.normalizePermissionMode
+import ai.pebble.android.data.normalizeSupportedPermissionModes
+import ai.pebble.android.data.pickLastPreviewMessage
+import ai.pebble.android.data.pickModelVariant
 import ai.pebble.android.data.resolveDefaultModel
+import ai.pebble.android.data.resolveGroupDisplayName
+import ai.pebble.android.data.splitCompactModelDisplay
+import ai.pebble.android.data.splitThinkingLevelSuffix
+import ai.pebble.android.data.resolveEffectiveBotModel
+import ai.pebble.android.data.shouldSuppressAgentReplyPreview
 import ai.pebble.android.data.stripLinkFragment
+import ai.pebble.android.data.supportedPermissionModesFor
+import ai.pebble.android.ui.chat.buildChatSettingsPatch
+import ai.pebble.android.ui.chat.formatAgentReplyPillMeta
+import ai.pebble.android.ui.chat.formatContextFillText
+import ai.pebble.android.ui.chat.formatReplyContextMeta
+import ai.pebble.android.ui.chat.formatRotationSummary
+import kotlinx.serialization.encodeToString
+import java.time.Instant
 import ai.pebble.android.ui.desktop.BotStageState
 import ai.pebble.android.ui.desktop.StageStateOps
+import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.chat.MarkdownBlock
 import ai.pebble.android.ui.chat.MarkdownParser
 import ai.pebble.android.ui.chat.TableAlign
 import ai.pebble.android.ui.chat.buildInlineMarkdown
+import ai.pebble.android.ui.chat.parseChatError
 import ai.pebble.android.ui.chat.renderMathAnnotated
 import ai.pebble.android.ui.theme.PebblePalette
 import ai.pebble.android.ui.theme.botColorHex
@@ -360,5 +416,868 @@ class PebbleCoreTest {
             ),
         )
         assertEquals(listOf("t_run", "t_wait"), stripFiltered.map { it.id })
+    }
+
+    @Test
+    fun stageBotSwitchingStressPreservesPerBotTabsAndClearsUnread() {
+        val router = PebbleRouter()
+        router.translate = { it }
+        val bots = (1..8).map { "bot-$it" }
+
+        // Seed distinct stage tabs and unread stage markers for every bot.
+        bots.forEachIndexed { idx, botId ->
+            router.openStage(
+                botId = botId,
+                tab = StageStateOps.fileTab(path = "docs/$botId.md"),
+                replaceNew = false,
+            )
+            if (idx % 2 == 0) {
+                router.openStage(
+                    botId = botId,
+                    tab = StageStateOps.filesTab(title = "Files"),
+                    replaceNew = false,
+                )
+            }
+            router.handleStageOpen(
+                StageOpenEvent(
+                    id = "ev-$botId",
+                    botId = botId,
+                    kind = "file",
+                    path = "inbox/$botId.txt",
+                    autoOpen = false,
+                ),
+            )
+        }
+
+        // Open Stage on bot-1 and stress-switch 1,000 times across all 8 bots.
+        router.openBot("bot-1")
+        assertEquals("bot-1", router.desktop?.botId)
+        assertFalse(router.hasUnreadLatestStage("bot-1"))
+
+        for (step in 0 until 1000) {
+            val targetBot = bots[(step * 3 + 1) % bots.size]
+            router.openBot(targetBot)
+            assertEquals(targetBot, router.selectedBotId)
+            assertEquals(targetBot, router.desktop?.botId)
+            assertFalse("unread stage should clear on switch to $targetBot", router.hasUnreadLatestStage(targetBot))
+
+            if (step % 17 == 0) {
+                router.openStage(
+                    botId = targetBot,
+                    tab = StageStateOps.fileTab(path = "step/$targetBot-$step.md"),
+                    replaceNew = false,
+                )
+                assertEquals(targetBot, router.desktop?.botId)
+            }
+        }
+
+        // Verify strict per-bot tab isolation: no bot contains another bot's file tabs.
+        bots.forEach { botId ->
+            val st = router.botStages[botId]!!
+            assertTrue(st.tabs.isNotEmpty())
+            val otherBots = bots.filter { it != botId }
+            st.tabs.forEach { tab ->
+                val path = tab.path.orEmpty()
+                otherBots.forEach { other ->
+                    assertFalse("tab $path in $botId leaked from $other", path.contains(other))
+                }
+            }
+        }
+
+        // Verify PendingChatInsert bot scoping metadata.
+        val scopedInsert = PendingChatInsert(seq = 1, text = "@docs/bot-1.md ", botId = "bot-1")
+        assertEquals("bot-1", scopedInsert.botId)
+        assertEquals("@docs/bot-1.md ", scopedInsert.text)
+    }
+
+    @Test
+    fun sessionContextAndCacheWindowModelsAndHelpersWork() {
+        val settings = HubJson.decodeFromString<SettingsData>(
+            """
+            {
+              "defaultHarness": "claude",
+              "sessionContext": {
+                "autoRotate": true,
+                "recentMessages": 16,
+                "minRotateTokens": 24000,
+                "seedMaxChars": 28000,
+                "fallbackTtlSec": 300
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(true, settings.sessionContext?.autoRotate)
+        assertEquals(16, settings.sessionContext?.recentMessages)
+        assertEquals(24000, settings.sessionContext?.minRotateTokens)
+        assertEquals(28000, settings.sessionContext?.seedMaxChars)
+        assertEquals(300, settings.sessionContext?.fallbackTtlSec)
+
+        val bot = HubJson.decodeFromString<BotStatus>(
+            """
+            {
+              "id": "b1",
+              "sessionContext": {"recentMessages": 8},
+              "session": {
+                "sessionId": "s1",
+                "turnCount": 4,
+                "lastCacheReadTokens": 12000,
+                "lastCacheWriteTokens": 4000,
+                "lastContextTokens": 18000,
+                "lastCacheTouchAt": "2026-11-28T20:00:00Z",
+                "provider": "anthropic"
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(8, bot.sessionContext?.recentMessages)
+        assertEquals(12000, bot.session?.lastCacheReadTokens)
+        assertEquals(4000, bot.session?.lastCacheWriteTokens)
+        assertEquals(18000, bot.session?.lastContextTokens)
+        assertEquals("anthropic", bot.session?.provider)
+
+        val resp = HubJson.decodeFromString<CacheWindowsResponse>(
+            """
+            {
+              "profiles": [
+                {
+                  "profileKey": "pi::openrouter::anthropic/claude-sonnet-4-5",
+                  "harness": "pi",
+                  "provider": "openrouter",
+                  "model": "anthropic/claude-sonnet-4-5",
+                  "status": "probed",
+                  "lowerBoundSec": 270,
+                  "upperBoundSec": 315,
+                  "estimatedTtlSec": 300,
+                  "confidence": 0.92,
+                  "sampleCount": 7
+                }
+              ],
+              "activeProbes": [
+                {
+                  "profileKey": "claude::anthropic::claude-sonnet-4-5",
+                  "harness": "claude",
+                  "provider": "anthropic",
+                  "model": "claude-sonnet-4-5",
+                  "phase": "bracketing",
+                  "step": 2,
+                  "lowerBoundSec": 120,
+                  "upperBoundSec": 360,
+                  "startedAt": "2026-11-28T20:05:00Z",
+                  "message": "Waiting 360s anchor"
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(1, resp.profiles.size)
+        val prof = resp.profiles.single()
+        assertEquals("~5m (270\u2013315s)", formatCacheWindowTtl(prof))
+        assertEquals("openrouter / anthropic/claude-sonnet-4-5", formatCacheTargetLabel(prof.provider, prof.model))
+        assertEquals("5m", formatCacheDurationSec(300))
+        assertEquals("4m 30s", formatCacheDurationSec(270))
+        assertEquals("120\u2013360s", formatCacheBounds(120, 360))
+        assertEquals("\u22653960s", formatCacheBounds(3960, 0))
+        assertEquals("\u2014", formatCacheWindowTtl(CacheWindowProfile(profileKey = "k", status = "unsupported", estimatedTtlSec = 300)))
+
+        val job = resp.activeProbes.single()
+        assertFalse(job.isTerminal)
+        assertTrue(job.copy(phase = "done").isTerminal)
+        assertTrue(job.copy(phase = "error").isTerminal)
+        assertTrue(job.copy(phase = "cancelled").isTerminal)
+
+        assertTrue(HubJson.decodeFromString<CacheProbeCancelResp>("""{"cancelled":true}""").cancelled)
+        assertTrue(HubJson.decodeFromString<CacheProfileDeleteResp>("""{"deleted":true}""").deleted)
+
+        val setPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(setPayload, existing = null, recentMessagesInput = "24")
+        assertEquals(mapOf("recentMessages" to 24), setPayload["sessionContext"])
+        assertFalse(setPayload.containsKey("clearSessionContext"))
+
+        val zeroPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(zeroPayload, existing = null, recentMessagesInput = "0")
+        assertEquals(mapOf("recentMessages" to 0), zeroPayload["sessionContext"])
+
+        val clampedPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(clampedPayload, existing = null, recentMessagesInput = "250")
+        assertEquals(mapOf("recentMessages" to 100), clampedPayload["sessionContext"])
+
+        val clearPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(clearPayload, existing = SessionContextConfig(recentMessages = 8), recentMessagesInput = "")
+        assertEquals(true, clearPayload["clearSessionContext"])
+        assertFalse(clearPayload.containsKey("sessionContext"))
+
+        val noopPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(noopPayload, existing = null, recentMessagesInput = "  ")
+        assertTrue(noopPayload.isEmpty())
+    }
+
+    @Test
+    fun contextStatsRotationAndThermalHelpersWork() {
+        val settings = HubJson.decodeFromString<SettingsData>(
+            """
+            {
+              "sessionContext": {
+                "autoRotate": true,
+                "fallbackTtlSec": 300,
+                "showContextStats": true
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(true, settings.sessionContext?.showContextStats)
+
+        val summary = HubJson.decodeFromString<ContextStatsSummary>(
+            """
+            {
+              "days": 30,
+              "totalCacheHitRate": 0.87,
+              "cacheHitCount": 87,
+              "cacheEvalCount": 100,
+              "rotationCount": 4,
+              "completedRotationCount": 3,
+              "avgFirstTurnContextTokens": 10600,
+              "totalSavedTokens": 312000,
+              "recentRotations": [
+                {
+                  "id": "rot_1",
+                  "botId": "assistant",
+                  "oldSessionId": "s1",
+                  "newSessionId": "s2",
+                  "harness": "claude",
+                  "provider": "anthropic",
+                  "model": "claude-sonnet-4-5",
+                  "reason": "cache_expired",
+                  "idleSec": 420,
+                  "effectiveTtlSec": 300,
+                  "hitProb": 0.12,
+                  "prevContextTokens": 142000,
+                  "seedMessages": 16,
+                  "seedChars": 12400,
+                  "memorySnapshotChars": 3200,
+                  "estSeedTokens": 9800,
+                  "actualFirstTurnContextTokens": 10600,
+                  "savedTokens": 131400,
+                  "createdAt": "2026-11-29T20:00:00Z",
+                  "completedAt": "2026-11-29T20:00:12Z"
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(30, summary.days)
+        assertEquals(87, summary.cacheHitCount)
+        assertEquals(4, summary.rotationCount)
+        assertEquals(1, summary.recentRotations.size)
+        val rot = summary.recentRotations.single()
+        assertEquals(10600, rot.effectiveNewContextTokens())
+        assertEquals(131400, rot.effectiveSavedTokens())
+        val pendingRot = rot.copy(actualFirstTurnContextTokens = 0, savedTokens = 0)
+        assertEquals(9800, pendingRot.effectiveNewContextTokens())
+        // Pending Turn-0 rotations must NOT claim savings until actualFirstTurnContextTokens > 0.
+        assertEquals(0, pendingRot.effectiveSavedTokens())
+
+        val rotMsg = HubJson.decodeFromString<ChatMessage>(
+            """
+            {
+              "id": "m_rot",
+              "botId": "assistant",
+              "role": "context_rotation",
+              "rotation": {
+                "id": "rot_1",
+                "prevContextTokens": 142000,
+                "actualFirstTurnContextTokens": 10600,
+                "savedTokens": 131400
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals("context_rotation", rotMsg.role)
+        assertEquals(131400, rotMsg.rotation?.savedTokens)
+
+        val replyMsg = HubJson.decodeFromString<ChatMessage>(
+            """
+            {
+              "id": "m_1",
+              "role": "assistant",
+              "text": "Done",
+              "contextTokens": 18400,
+              "cacheReadTokens": 16744,
+              "cacheWriteTokens": 1656,
+              "cacheHitRate": 0.91
+            }
+            """.trimIndent(),
+        )
+        val fakeT: (String, Map<String, Any>) -> String = { k, vars ->
+            when (k) {
+                "msgCtxTokens" -> "${vars["tokens"]} ctx"
+                "msgCacheHit" -> "${vars["pct"]} cached"
+                "msgCacheCold" -> "cold"
+                else -> k
+            }
+        }
+        assertEquals(listOf("18.4K ctx", "91% cached"), formatReplyContextMeta(fakeT, replyMsg))
+        assertEquals(listOf("18.4K ctx", "cold"), formatReplyContextMeta(fakeT, replyMsg.copy(cacheHitRate = 0.0)))
+        // AggregatedOnly turns clear cacheHitRate on the server; client must NOT fabricate hit% from cacheReadTokens.
+        assertEquals(listOf("18.4K ctx"), formatReplyContextMeta(fakeT, replyMsg.copy(cacheHitRate = null)))
+
+        assertEquals("0", formatCompactTokens(0))
+        assertEquals("950", formatCompactTokens(950))
+        assertEquals("10.6K", formatCompactTokens(10600))
+        assertEquals("18.4K", formatCompactTokens(18400))
+        assertEquals("24K", formatCompactTokens(24000))
+        assertEquals("142K", formatCompactTokens(142000))
+        assertEquals("131K", formatCompactTokens(131400))
+        assertEquals("1.2M", formatCompactTokens(1_200_000))
+        assertEquals("91%", formatPercent(0.91))
+
+        val now = Instant.parse("2026-11-29T20:03:00Z")
+        val hotSession = HubJson.decodeFromString<SessionRecord>(
+            """
+            {
+              "lastContextTokens": 24000,
+              "lastCacheTouchAt": "2026-11-29T20:00:00Z",
+              "effectiveTtlSec": 300
+            }
+            """.trimIndent(),
+        )
+        val hotInfo = computeContextThermal(hotSession, fallbackTtlSec = 120, now = now)
+        assertTrue(hotInfo != null && hotInfo.isHot)
+        assertEquals(300, hotInfo?.ttlSec)
+        assertEquals(180L, hotInfo?.idleSec)
+
+        val coldInfo = computeContextThermal(hotSession.copy(effectiveTtlSec = 120), fallbackTtlSec = 300, now = now)
+        assertTrue(coldInfo != null && !coldInfo.isHot)
+
+        val fallbackHot = computeContextThermal(hotSession.copy(effectiveTtlSec = null), fallbackTtlSec = 300, now = now)
+        assertTrue(fallbackHot != null && fallbackHot.isHot)
+        assertEquals(300, fallbackHot?.ttlSec)
+
+        assertEquals(null, computeContextThermal(SessionRecord(lastContextTokens = 0), now = now))
+    }
+
+    @Test
+    fun parseChatErrorExtractsSummarySourceCodeAndDetails() {
+        val verbose =
+            "执行失败: opencode failed for bot \"assistant\": Acer: magpie knows no model \"antigravity-work/auto\"; did you mean trae-cn/doubao-for-auto, auto/glm-5.3-flash, auto/hy4free? Name a model as provider/model (as /v1/models lists it), a routing group's id or name; it has agy-cli/claude-opus-5-5, agy-cli/claude-sonnet-5-5 (HTTP 404, not_found_error)"
+        val p1 = parseChatError(verbose)
+        assertEquals("opencode", p1.source)
+        assertEquals("HTTP 404", p1.code)
+        assertEquals(
+            "Acer: magpie knows no model \"antigravity-work/auto\"; did you mean trae-cn/doubao-for-auto, auto/glm-5.3-flash, auto/hy4free?",
+            p1.summary,
+        )
+        assertTrue(p1.hasDetails)
+
+        val shortErr = parseChatError("Execution failed: context deadline exceeded")
+        assertEquals(null, shortErr.source)
+        assertEquals(null, shortErr.code)
+        assertEquals("context deadline exceeded", shortErr.summary)
+        assertFalse(shortErr.hasDetails)
+
+        val shortHarness = parseChatError("Execution failed: claude failed for bot \"coder\": Invalid API key (HTTP 401)")
+        assertEquals("claude", shortHarness.source)
+        assertEquals("HTTP 401", shortHarness.code)
+        assertEquals("Invalid API key", shortHarness.summary)
+        assertFalse(shortHarness.hasDetails)
+
+        val jsonErr = parseChatError(
+            "Execution failed: codex failed for bot \"dev\": HTTP 429: {\"error\":{\"message\":\"You exceeded your current quota.\",\"type\":\"insufficient_quota\"}}",
+        )
+        assertEquals("codex", jsonErr.source)
+        assertEquals("HTTP 429", jsonErr.code)
+        assertEquals("You exceeded your current quota.", jsonErr.summary)
+        assertTrue(jsonErr.hasDetails)
+
+        val multi = parseChatError("Execution failed: pi failed for bot \"a\": exit status 1\nError: ENOENT\n    at fs.js:1")
+        assertEquals("pi", multi.source)
+        assertEquals("Error: ENOENT", multi.summary)
+        assertTrue(multi.hasDetails)
+    }
+
+    @Test
+    fun contextFillStateAndAutoCompactModelsWork() {
+        assertEquals(300_000, DEFAULT_CONTEXT_WINDOW_TOKENS)
+        assertEquals(null, computeContextFillState(null))
+        assertEquals(null, computeContextFillState(SessionRecord(lastContextTokens = null)))
+        assertEquals(null, computeContextFillState(SessionRecord(lastContextTokens = 0)))
+        assertEquals(null, computeContextFillState(SessionRecord(lastContextTokens = -50)))
+
+        val normal = computeContextFillState(SessionRecord(lastContextTokens = 128_000))!!
+        assertEquals(128_000, normal.usedTokens)
+        assertEquals(300_000, normal.windowTokens)
+        assertEquals(43, normal.pct)
+        assertEquals(128_000f / 300_000f, normal.fillRatio, 0.0001f)
+        assertEquals(ContextFillLevel.NORMAL, normal.level)
+        assertEquals("128K / 300K \u00b7 43%", formatContextFillText(normal))
+
+        val warn = computeContextFillState(
+            SessionRecord(lastContextTokens = 195_000, contextWindowTokens = 300_000),
+            fallbackWindowTokens = 500_000,
+        )!!
+        assertEquals(300_000, warn.windowTokens)
+        assertEquals(65, warn.pct)
+        assertEquals(ContextFillLevel.WARN, warn.level)
+
+        val fallbackWindow = computeContextFillState(
+            SessionRecord(lastContextTokens = 160_000, contextWindowTokens = 0),
+            fallbackWindowTokens = 200_000,
+        )!!
+        assertEquals(200_000, fallbackWindow.windowTokens)
+        assertEquals(80, fallbackWindow.pct)
+        assertEquals(ContextFillLevel.HIGH, fallbackWindow.level)
+
+        val defaultFallback = computeContextFillState(
+            SessionRecord(lastContextTokens = 240_000, contextWindowTokens = null),
+            fallbackWindowTokens = 0,
+        )!!
+        assertEquals(300_000, defaultFallback.windowTokens)
+        assertEquals(80, defaultFallback.pct)
+        assertEquals(ContextFillLevel.HIGH, defaultFallback.level)
+
+        val overflow = computeContextFillState(
+            SessionRecord(lastContextTokens = 360_000, contextWindowTokens = 300_000),
+        )!!
+        assertEquals(120, overflow.pct)
+        assertEquals(1f, overflow.fillRatio, 0.0001f)
+        assertEquals(ContextFillLevel.HIGH, overflow.level)
+
+        val decodedSettings = HubJson.decodeFromString<SettingsData>(
+            """
+            {
+              "sessionContext": {
+                "contextWindowTokens": 200000,
+                "autoCompact": true,
+                "autoCompactThresholdPct": 80,
+                "autoCompactHarnesses": []
+              }
+            }
+            """.trimIndent(),
+        )
+        val sc = decodedSettings.sessionContext!!
+        assertEquals(200_000, sc.contextWindowTokens)
+        assertEquals(true, sc.autoCompact)
+        assertEquals(80, sc.autoCompactThresholdPct)
+        assertEquals(emptyList<String>(), sc.autoCompactHarnesses)
+
+        // Encoding explicit empty list must preserve "autoCompactHarnesses":[]
+        val encoded = HubJson.encodeToString(SessionContextConfig(autoCompactHarnesses = emptyList()))
+        assertTrue(encoded.contains("\"autoCompactHarnesses\":[]"))
+        val mapEncoded = mapToJsonObject(mapOf("autoCompactHarnesses" to emptyList<String>())).toString()
+        assertEquals("{\"autoCompactHarnesses\":[]}", mapEncoded)
+
+        val bot = HubJson.decodeFromString<BotStatus>(
+            """
+            {
+              "id": "b1",
+              "busy": true,
+              "compacting": true,
+              "session": {
+                "lastContextTokens": 232000,
+                "lastContextWindowTokens": 200000,
+                "contextWindowTokens": 200000
+              }
+            }
+            """.trimIndent(),
+        )
+        assertTrue(bot.compacting)
+        assertEquals(200_000, bot.session?.lastContextWindowTokens)
+        assertEquals(200_000, bot.session?.contextWindowTokens)
+        assertFalse(HubJson.decodeFromString<BotStatus>("""{"id":"b2"}""").compacting)
+
+        // Preserving per-bot auto-compact overrides in applyBotSessionContextPatch
+        val existingSc = SessionContextConfig(
+            recentMessages = 12,
+            contextWindowTokens = 250_000,
+            autoCompact = true,
+            autoCompactThresholdPct = 70,
+            autoCompactHarnesses = emptyList(),
+        )
+        val clearedRecentPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(clearedRecentPayload, existing = existingSc, recentMessagesInput = "")
+        assertFalse(clearedRecentPayload.containsKey("clearSessionContext"))
+        @Suppress("UNCHECKED_CAST")
+        val keptSc = clearedRecentPayload["sessionContext"] as Map<String, Any?>
+        assertEquals(250_000, keptSc["contextWindowTokens"])
+        assertEquals(true, keptSc["autoCompact"])
+        assertEquals(70, keptSc["autoCompactThresholdPct"])
+        assertEquals(emptyList<String>(), keptSc["autoCompactHarnesses"])
+
+        val updatedRecentPayload = mutableMapOf<String, Any?>()
+        applyBotSessionContextPatch(updatedRecentPayload, existing = existingSc, recentMessagesInput = "20")
+        @Suppress("UNCHECKED_CAST")
+        val updatedSc = updatedRecentPayload["sessionContext"] as Map<String, Any?>
+        assertEquals(20, updatedSc["recentMessages"])
+        assertEquals(250_000, updatedSc["contextWindowTokens"])
+        assertEquals(true, updatedSc["autoCompact"])
+        assertEquals(70, updatedSc["autoCompactThresholdPct"])
+        assertEquals(emptyList<String>(), updatedSc["autoCompactHarnesses"])
+
+        // Auto-compact divider summary formatting
+        val fakeT: (String) -> String = { key ->
+            when (key) {
+                "ctxRotAutoCompacted" -> "Auto-compacted"
+                "ctxRotCleanStart" -> "Clean start"
+                "ctxRotReason_auto_compact" -> "Auto-compact"
+                else -> key
+            }
+        }
+        assertEquals("Auto-compact", localizedRotationReason(fakeT, "auto_compact"))
+        val compactCompleted = ContextRotationRecord(
+            reason = "auto_compact",
+            prevContextTokens = 232_000,
+            actualFirstTurnContextTokens = 48_000,
+            savedTokens = 184_000,
+        )
+        val sumCompleted = formatRotationSummary(fakeT, compactCompleted)
+        assertTrue(sumCompleted.isAutoCompact)
+        assertEquals("Auto-compacted \u00b7 232K \u2192 48K", sumCompleted.headline)
+        assertEquals("232K \u2192 48K", sumCompleted.deltaText)
+        assertEquals(184_000, sumCompleted.savedTokens)
+
+        val compactPending = ContextRotationRecord(
+            reason = "auto_compact",
+            prevContextTokens = 232_000,
+            actualFirstTurnContextTokens = 0,
+            savedTokens = 0,
+        )
+        val sumPending = formatRotationSummary(fakeT, compactPending)
+        assertTrue(sumPending.isAutoCompact)
+        assertEquals("Auto-compacted \u00b7 232K", sumPending.headline)
+        assertEquals("232K", sumPending.deltaText)
+        assertEquals(0, sumPending.savedTokens)
+    }
+
+    @Test
+    fun agentReplyPreviewPrecedenceAndFormattingWork() {
+        val decoded = HubJson.decodeFromString<ChatMessage>(
+            """
+            {
+              "id": "m_ar_1",
+              "botId": "assistant",
+              "sessionId": "s1",
+              "turn": 2,
+              "role": "agent_reply",
+              "text": "**Summary** complete",
+              "tools": ["bash×2", "read_file"],
+              "durationMs": 4200
+            }
+            """.trimIndent(),
+        )
+        assertEquals("agent_reply", decoded.role)
+        assertEquals("s1", decoded.sessionId)
+        assertEquals(2, decoded.turn)
+
+        val userT1 = ChatMessage(id = "u1", sessionId = "s1", turn = 1, role = "user", text = "Hi")
+        val formalT1 = ChatMessage(id = "a1", sessionId = "s1", turn = 1, role = "assistant", text = "Formal reply")
+        val agentT1 = ChatMessage(id = "ar1", sessionId = "s1", turn = 1, role = "agent_reply", text = "Native wrap-up")
+        val rot = ChatMessage(id = "rot1", sessionId = "s2", turn = 0, role = "context_rotation")
+        val userT2 = ChatMessage(id = "u2", sessionId = "s1", turn = 2, role = "user", text = "Next")
+        val agentT2 = ChatMessage(id = "ar2", sessionId = "s1", turn = 2, role = "agent_reply", text = "Direct native answer")
+        val agentNewSessionT1 = ChatMessage(id = "ar_s2_1", sessionId = "s2", turn = 1, role = "agent_reply", text = "Fresh session reply")
+
+        // Same turn & session: formal assistant message wins over trailing agent_reply.
+        assertEquals(formalT1, pickLastPreviewMessage(listOf(userT1, formalT1, agentT1)))
+        assertEquals(formalT1, pickLastPreviewMessage(listOf(userT1, formalT1, agentT1, rot)))
+        assertTrue(shouldSuppressAgentReplyPreview(incoming = agentT1, currentLast = formalT1, history = listOf(userT1, formalT1)))
+        assertTrue(shouldSuppressAgentReplyPreview(incoming = agentT1, currentLast = formalT1, history = emptyList()))
+
+        // Same turn & session with intermediate stage card still suppresses agent_reply overwrite.
+        val stageT1 = ChatMessage(id = "st1", sessionId = "s1", turn = 1, role = "stage", stage = StageRef(id = "f1", kind = "file", title = "Report"))
+        assertTrue(shouldSuppressAgentReplyPreview(incoming = agentT1, currentLast = stageT1, history = listOf(userT1, formalT1, stageT1)))
+        assertEquals(stageT1, pickLastPreviewMessage(listOf(userT1, formalT1, stageT1, agentT1)))
+
+        // Turn without formal assistant message uses agent_reply as preview and is NOT suppressed.
+        assertEquals(agentT2, pickLastPreviewMessage(listOf(userT1, formalT1, agentT1, userT2, agentT2)))
+        assertFalse(shouldSuppressAgentReplyPreview(incoming = agentT2, currentLast = formalT1, history = listOf(userT1, formalT1, userT2)))
+
+        // Same turn number in a different session is NOT suppressed.
+        assertEquals(agentNewSessionT1, pickLastPreviewMessage(listOf(formalT1, rot, agentNewSessionT1)))
+        assertFalse(shouldSuppressAgentReplyPreview(incoming = agentNewSessionT1, currentLast = formalT1, history = listOf(formalT1)))
+
+        // Sidebar preview formatting.
+        val fakeT: (String) -> String = { key ->
+            when (key) {
+                "agentReplyLabel" -> "Agent reply"
+                "youPrefix" -> "You: "
+                "stageCardSubmitted" -> "Sent to Stage"
+                "stageLatestTab" -> "Stage"
+                "attachments" -> "Attachments"
+                else -> key
+            }
+        }
+        assertEquals("Agent reply: Summary complete", formatLastMessagePreview(decoded, fakeT))
+        assertEquals("Agent reply", formatLastMessagePreview(decoded.copy(text = "   "), fakeT))
+        assertEquals("Formal reply", formatLastMessagePreview(formalT1, fakeT))
+        assertEquals("You: Hi", formatLastMessagePreview(userT1, fakeT))
+        assertEquals("Sent to Stage: Report", formatLastMessagePreview(stageT1, fakeT))
+
+        // Collapsed pill metadata formatting.
+        val fakeTVars: (String, Map<String, Any>) -> String = { key, vars ->
+            when (key) {
+                "msgToolCalls" -> "${vars["count"]} calls"
+                else -> key
+            }
+        }
+        assertEquals("3 calls \u00b7 4.2s", formatAgentReplyPillMeta(fakeTVars, decoded))
+        assertEquals("3 calls", formatAgentReplyPillMeta(fakeTVars, decoded.copy(durationMs = 850.0)))
+        assertEquals("4.2s", formatAgentReplyPillMeta(fakeTVars, decoded.copy(tools = emptyList())))
+        assertEquals("", formatAgentReplyPillMeta(fakeTVars, decoded.copy(tools = null, durationMs = 500.0)))
+    }
+
+    @Test
+    fun effectiveBotModelFormattingAndChatSettingsPatchWork() {
+        val settings = SettingsData(
+            defaultHarness = "claude",
+            defaultModel = "openai/gpt-5-20250801",
+            defaultModels = mapOf("codex" to "gpt-5-codex"),
+            harnesses = listOf(
+                HarnessInfo(id = "claude", label = "Claude Code", defaultModel = "claude-sonnet-4-5-20250929"),
+                HarnessInfo(id = "codex", label = "Codex", defaultModel = "o3"),
+                HarnessInfo(id = "opencode", label = "OpenCode", defaultModel = "anthropic/claude-opus-4"),
+            ),
+        )
+
+        // Explicit bot model wins over settings defaults.
+        val explicitBot = BotStatus(
+            id = "b1",
+            harness = "claude",
+            model = "  claude-opus-4-20250514  ",
+            modelInherited = false,
+        )
+        assertEquals("claude-opus-4-20250514", resolveEffectiveBotModel(explicitBot, settings))
+        assertEquals("claude-opus-4", formatCompactModelName(resolveEffectiveBotModel(explicitBot, settings), "Default"))
+
+        // Inherited model already resolved on bot.model is used directly.
+        val inheritedPopulated = BotStatus(
+            id = "b2",
+            harness = "opencode",
+            model = "anthropic/claude-sonnet-4-5-20250929",
+            modelInherited = true,
+        )
+        assertEquals("anthropic/claude-sonnet-4-5-20250929", resolveEffectiveBotModel(inheritedPopulated, settings))
+        assertEquals("claude-sonnet-4-5", formatCompactModelName(resolveEffectiveBotModel(inheritedPopulated, settings), "Default"))
+
+        // Inherited bot with empty model falls back to per-harness defaultModels.
+        val inheritedPerHarness = BotStatus(id = "b3", harness = "codex", model = "", modelInherited = true)
+        assertEquals("gpt-5-codex", resolveEffectiveBotModel(inheritedPerHarness, settings))
+
+        // Provider-prefixed global default applies to opencode, but not claude.
+        val inheritedOpencode = BotStatus(id = "b4", harness = "opencode", model = "", modelInherited = true)
+        assertEquals("openai/gpt-5-20250801", resolveEffectiveBotModel(inheritedOpencode, settings))
+        assertEquals("gpt-5", formatCompactModelName(resolveEffectiveBotModel(inheritedOpencode, settings), "Default"))
+
+        // Claude skips provider-prefixed global default and falls back to harness defaultModel.
+        val inheritedClaude = BotStatus(id = "b5", harness = "claude", model = null, modelInherited = true)
+        assertEquals("claude-sonnet-4-5-20250929", resolveEffectiveBotModel(inheritedClaude, settings))
+        assertEquals("claude-sonnet-4-5", formatCompactModelName(resolveEffectiveBotModel(inheritedClaude, settings), "Default"))
+
+        // Blank harness falls back to settings.defaultHarness.
+        val blankHarnessBot = BotStatus(id = "b6", harness = "", model = "", modelInherited = true)
+        assertEquals("claude-sonnet-4-5-20250929", resolveEffectiveBotModel(blankHarnessBot, settings))
+
+        // Unconfigured settings returns empty and formats to fallback.
+        assertEquals("", resolveEffectiveBotModel(BotStatus(id = "b7", harness = "unknown"), null))
+        assertEquals("Default", formatCompactModelName("", "Default"))
+        assertEquals("Default", formatCompactModelName("   ", "Default"))
+        assertEquals("claude-sonnet-4-5", formatCompactModelName("anthropic/claude-sonnet-4-5-20250929", "Default"))
+        assertEquals("claude-opus-4", formatCompactModelName("openrouter/anthropic/claude-opus-4-20250514", "Default"))
+        assertEquals("gpt-4-0125", formatCompactModelName("gpt-4-0125", "Default"))
+        assertEquals("provider/", formatCompactModelName("provider/", "Default"))
+        assertEquals("Default", formatCompactModelName("-20250929", "Default"))
+
+        // ChatSettingsSheet minimal PATCH builder.
+        assertTrue(
+            buildChatSettingsPatch(
+                currentHarness = "claude",
+                currentExplicitModel = "claude-sonnet-4-5",
+                currentPermMode = "auto",
+                nextHarness = "claude",
+                nextModel = "claude-sonnet-4-5",
+                nextPermMode = "auto",
+            ).isEmpty(),
+        )
+        assertEquals(
+            mapOf("model" to ""),
+            buildChatSettingsPatch(
+                currentHarness = "claude",
+                currentExplicitModel = "claude-opus-4",
+                currentPermMode = "auto",
+                nextHarness = "claude",
+                nextModel = "",
+                nextPermMode = "auto",
+            ),
+        )
+        assertEquals(
+            mapOf("harness" to "codex", "model" to "gpt-5-codex", "permissionMode" to "plan"),
+            buildChatSettingsPatch(
+                currentHarness = "claude",
+                currentExplicitModel = "",
+                currentPermMode = "auto",
+                nextHarness = "codex",
+                nextModel = "gpt-5-codex",
+                nextPermMode = "plan",
+            ),
+        )
+    }
+
+    @Test
+    fun permissionModeNormalizationAndClampingUseThreeCanonicalTiers() {
+        assertEquals(listOf("auto", "ask", "plan"), CANONICAL_PERMISSION_MODES)
+
+        // Legacy "edit" normalizes to "ask"; canonical tiers stay intact.
+        assertEquals("ask", normalizePermissionMode("edit"))
+        assertEquals("ask", normalizePermissionMode("  edit  "))
+        assertEquals("ask", normalizePermissionMode("EDIT"))
+        assertEquals("auto", normalizePermissionMode("auto"))
+        assertEquals("ask", normalizePermissionMode("ask"))
+        assertEquals("plan", normalizePermissionMode("plan"))
+        assertEquals("", normalizePermissionMode(null))
+        assertEquals("", normalizePermissionMode("   "))
+
+        // Supported modes normalize legacy "edit" -> "ask", deduplicate preserving order, and default to 3 canonical tiers.
+        assertEquals(listOf("auto", "ask", "plan"), normalizeSupportedPermissionModes(null))
+        assertEquals(listOf("auto", "ask", "plan"), normalizeSupportedPermissionModes(emptyList()))
+        assertEquals(listOf("auto", "ask", "plan"), normalizeSupportedPermissionModes(listOf("", "  ")))
+        assertEquals(
+            listOf("auto", "ask", "plan"),
+            normalizeSupportedPermissionModes(listOf("auto", "edit", "ask", "plan")),
+        )
+        assertEquals(
+            listOf("auto", "ask", "plan"),
+            normalizeSupportedPermissionModes(listOf("auto", "edit", "plan")),
+        )
+        assertEquals(
+            listOf("ask", "auto"),
+            normalizeSupportedPermissionModes(listOf("edit", "ask", "auto")),
+        )
+        assertEquals(listOf("auto"), normalizeSupportedPermissionModes(listOf("auto")))
+
+        val settings = SettingsData(
+            harnesses = listOf(
+                HarnessInfo(
+                    id = "claude",
+                    permissions = PermissionCapabilities(modes = listOf("auto", "edit", "ask", "plan")),
+                ),
+                HarnessInfo(
+                    id = "codex",
+                    permissions = PermissionCapabilities(modes = listOf("auto", "edit")),
+                ),
+                HarnessInfo(
+                    id = "auto-only",
+                    permissions = PermissionCapabilities(modes = listOf("auto")),
+                ),
+                HarnessInfo(
+                    id = "plan-only",
+                    permissions = PermissionCapabilities(modes = listOf("plan")),
+                ),
+                HarnessInfo(id = "no-perms"),
+            ),
+        )
+
+        assertEquals(listOf("auto", "ask", "plan"), supportedPermissionModesFor(null, "claude"))
+        assertEquals(listOf("auto", "ask", "plan"), supportedPermissionModesFor(settings, null))
+        assertEquals(listOf("auto", "ask", "plan"), supportedPermissionModesFor(settings, "unknown"))
+        assertEquals(listOf("auto", "ask", "plan"), supportedPermissionModesFor(settings, "no-perms"))
+        assertEquals(listOf("auto", "ask", "plan"), supportedPermissionModesFor(settings, "claude"))
+        assertEquals(listOf("auto", "ask"), supportedPermissionModesFor(settings, "codex"))
+        assertEquals(listOf("auto"), supportedPermissionModesFor(settings, "auto-only"))
+        assertEquals(listOf("plan"), supportedPermissionModesFor(settings, "plan-only"))
+
+        // Clamping normalizes legacy "edit" -> "ask" before checking harness membership.
+        assertEquals("ask", clampPermissionModeFor("edit", settings, "claude"))
+        assertEquals("ask", clampPermissionModeFor(" edit ", settings, "claude"))
+        assertEquals("ask", clampPermissionModeFor("edit", settings, "codex"))
+        assertEquals("ask", clampPermissionModeFor("edit", null, "claude"))
+        assertEquals("plan", clampPermissionModeFor("plan", settings, "claude"))
+        assertEquals("auto", clampPermissionModeFor("plan", settings, "codex"))
+        assertEquals("auto", clampPermissionModeFor("edit", settings, "auto-only"))
+        assertEquals("plan", clampPermissionModeFor("edit", settings, "plan-only"))
+        assertEquals("auto", clampPermissionModeFor(null, settings, "claude"))
+        assertEquals("auto", clampPermissionModeFor("unknown", settings, "claude"))
+        assertEquals("plan", clampPermissionModeFor(null, settings, "plan-only"))
+    }
+
+    @Test
+    fun groupModelVariantsMergesThinkingLevelsAndPreservesSingletons() {
+        assertEquals("gemini-4-neon" to "xhigh", splitThinkingLevelSuffix("gemini-4-neon-xhigh"))
+        assertEquals("sonnet" to "high", splitThinkingLevelSuffix("sonnet:high"))
+        assertEquals(null, splitThinkingLevelSuffix("provider/high"))
+        assertEquals(null, splitThinkingLevelSuffix("gemini-pro-orchestrator-neon"))
+
+        val rawAgy = listOf(
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-pro-orchestrator-neon",
+            "claude-opus-5-5-low",
+            "claude-opus-5-5-medium",
+            "claude-opus-5-5-high",
+            "gpt-oss-120b-medium",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-max",
+        )
+
+        val grouped = groupModelVariants(rawAgy)
+        assertEquals(
+            listOf(
+                "gemini-4-neon",
+                "gemini-pro-orchestrator-neon",
+                "claude-opus-5-5",
+                "gpt-oss-120b-medium",
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-max",
+            ),
+            grouped.map { it.id },
+        )
+
+        val neon = grouped[0]
+        assertTrue(neon.hasVariants)
+        assertEquals(listOf("low", "medium", "high", "xhigh"), neon.variants.map { it.level })
+        assertEquals("gemini-4-neon-high", neon.defaultModelId)
+
+        val opus = grouped[2]
+        assertTrue(opus.hasVariants)
+        assertEquals(listOf("low", "medium", "high"), opus.variants.map { it.level })
+        assertEquals("claude-opus-5-5-high", opus.defaultModelId)
+        assertFalse(grouped[3].hasVariants)
+        assertFalse(grouped[5].hasVariants)
+
+        val hit = findGroupedModel(grouped, "gemini-4-neon-xhigh")
+        assertEquals("gemini-4-neon", hit?.group?.id)
+        assertEquals("xhigh", hit?.variant?.level)
+        assertEquals("claude-opus-5-5-medium", pickModelVariant(opus, "medium"))
+        assertEquals("claude-opus-5-5-high", pickModelVariant(opus, "xhigh"))
+        assertEquals("gemini-4-neon-xhigh", pickModelVariant(neon, "low", "xhigh"))
+
+        val agyNames = mapOf(
+            "gemini-4-neon-high" to "Gemini 4 Neon (High)",
+            "gemini-4-neon-xhigh" to "Gemini 4 Neon (XHigh)",
+            "gemini-pro-orchestrator-neon" to "Orchestrator (Neon)",
+            "gpt-oss-120b-medium" to "GPT-OSS 120B (Medium)",
+        )
+        assertEquals(
+            CompactModelDisplay("Gemini 4 Neon", "xhigh"),
+            splitCompactModelDisplay("gemini-4-neon-xhigh", rawAgy, "Default", agyNames),
+        )
+        assertEquals(
+            CompactModelDisplay("Orchestrator (Neon)", null),
+            splitCompactModelDisplay("gemini-pro-orchestrator-neon", rawAgy, "Default", agyNames),
+        )
+        assertEquals(
+            CompactModelDisplay("GPT-OSS 120B (Medium)", null),
+            splitCompactModelDisplay("gpt-oss-120b-medium", rawAgy, "Default", agyNames),
+        )
+
+        assertEquals("Gemini 4 Neon", humanizeModelSlug("gemini-4-neon"))
+        assertEquals("Claude Opus 5.5", humanizeModelSlug("claude-opus-5-5"))
+        assertEquals("GPT-5.3 Codex", humanizeModelSlug("gpt-5.3-codex"))
+        assertEquals("GPT-OSS 120B", humanizeModelSlug("gpt-oss-120b"))
+        assertEquals("DeepSeek V4.1 Flash", humanizeModelSlug("magpie/acer/auto/deepseek-v4.1-flash"))
+        assertEquals("Grok 4.7 (500K)", humanizeModelSlug("magpie/acer/grok/grok-4.7@500k"))
+        assertEquals("o3", humanizeModelSlug("o3"))
+        assertEquals("Gemini 4 Neon", formatModelDisplayName("gemini-4-neon-high", agyNames, stripThinking = true))
+        assertEquals("Gemini 4 Neon", resolveGroupDisplayName(neon, agyNames))
+        assertEquals("Claude Opus 5.5", resolveGroupDisplayName(opus, null))
     }
 }

@@ -17,15 +17,25 @@ final class PushManager {
     static let shared = PushManager()
 
     var authStatus: UNAuthorizationStatus = .notDetermined
+    var isAuthorized: Bool {
+        authStatus == .authorized || authStatus == .provisional || authStatus == .ephemeral
+    }
     var pushToken: String = ""
     var liveActivityStartToken: String = ""
     var serverStatus = PushStatusInfo()
     var lastError = ""
 
-    @ObservationIgnored var onDeepLink: ((URL) -> Void)?
+    @ObservationIgnored private var deepLinkBuffer = DeepLinkBuffer()
+    @ObservationIgnored var onDeepLink: ((URL) -> Void)? {
+        didSet { deepLinkBuffer.registerHandler(onDeepLink) }
+    }
     @ObservationIgnored var activeChatBotId: (() -> String?)?
     @ObservationIgnored private var apiBase = ""
     @ObservationIgnored private var apiToken = ""
+
+    func deliverDeepLink(_ url: URL) {
+        deepLinkBuffer.deliver(url)
+    }
 
     let deviceId: String
 
@@ -168,7 +178,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let userInfo = response.notification.request.content.userInfo
         if let raw = userInfo["deepLink"] as? String, let url = URL(string: raw) {
             await MainActor.run {
-                PushManager.shared.onDeepLink?(url)
+                PushManager.shared.deliverDeepLink(url)
             }
         }
     }
@@ -183,11 +193,21 @@ final class PushManager {
     static let shared = PushManager()
 
     var authStatus: UNAuthorizationStatus = .notDetermined
+    var isAuthorized: Bool {
+        authStatus == .authorized || authStatus == .provisional
+    }
     var serverStatus = PushStatusInfo()
     var lastError = ""
 
-    @ObservationIgnored var onDeepLink: ((URL) -> Void)?
+    @ObservationIgnored private var deepLinkBuffer = DeepLinkBuffer()
+    @ObservationIgnored var onDeepLink: ((URL) -> Void)? {
+        didSet { deepLinkBuffer.registerHandler(onDeepLink) }
+    }
     @ObservationIgnored var activeChatBotId: (() -> String?)?
+
+    func deliverDeepLink(_ url: URL) {
+        deepLinkBuffer.deliver(url)
+    }
 
     private init() {
         Task { await refreshAuthorizationStatus() }
@@ -234,6 +254,13 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         Task { @MainActor in
+            if let reg = RegressionLaunchConfig.fromProcessEnvironment() {
+                let effectiveTheme = reg.initialRoute?.theme
+                    ?? reg.theme
+                    ?? normalizeThemePref(UserDefaults.standard.string(forKey: "bothub.theme"))
+                PlatformAppearance.shared.apply(themePref: effectiveTheme)
+                return
+            }
             PlatformAppearance.shared.apply(themePref: normalizeThemePref(UserDefaults.standard.string(forKey: "bothub.theme")))
             DesktopHostManager.shared.startDaemonIfNeeded()
         }
@@ -282,7 +309,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
             await MainActor.run {
                 NSApp.activate(ignoringOtherApps: true)
                 onReopenWindow?()
-                PushManager.shared.onDeepLink?(url)
+                PushManager.shared.deliverDeepLink(url)
             }
         }
     }

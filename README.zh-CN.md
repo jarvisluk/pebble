@@ -42,8 +42,9 @@ pebble/
     ├── _shared/                  # 共享全局上下文（USER.md 与托管版 PEBBLE.md）
     └── assistant/                # 单个 Bot 的专属工作区
         ├── AGENTS.md             # 该 Bot 的角色定义与行为边界
-        ├── memory/               # 本地笔记（可选配合 Magpie Memory 使用）
+        ├── memory/               # 原生 Markdown 长期记忆（items/、daily/、dreams/）
         ├── _shared -> ../_shared # 自动创建的共享目录软链
+        ├── .pebble/context.json  # Hub 托管的 0600 本地 CLI/MCP 上下文（不参与同步、文件接口与 Git 备份）
         ├── .agents/skills/pebble-setup/SKILL.md # 自动下发的 Pebble 接口与配置 Skill
         └── opencode.json         # 自动注入的 pebble MCP 与 PEBBLE.md 指令
 ```
@@ -59,20 +60,44 @@ pebble/
 跨 Bot 调用自带 `hop <= 4` 防死循环保护，且双方的聊天时间线都会实时展示协作记录；你也可以在对话框里直接用 `/ask <bot> <消息>` 点名协作。
 
 <details>
-<summary><b>MCP 核心工具与全量 CLI：</b>运行时 MCP 原语 + 全量 <code>pebble</code> CLI</summary>
+<summary><b>MCP 核心工具与全量 CLI：</b>10 个核心 MCP 原语 + 全量 <code>pebble</code> CLI 超集</summary>
 
 <table>
   <tr>
-    <th align="left" width="160">MCP 工具</th>
+    <th align="left" width="160">MCP 核心工具</th>
     <th align="left" width="540">用途</th>
   </tr>
   <tr>
+    <td><code>send_message</code></td>
+    <td>向 Pebble 用户发送可见的 Markdown 文本、本地图片与文件（普通文本输出默认仅作内部 trace 隐藏）。</td>
+  </tr>
+  <tr>
     <td><code>message_bot</code></td>
-    <td>向目标 Bot 发送任务并同步获取回复，双方聊天记录同步留痕（最大跳数 <code>hop &lt;= 4</code>）。</td>
+    <td>向目标 Bot 发送任务并同步获取回复（或 <code>async=true</code> 异步派发为后台任务），双方聊天记录同步留痕（最大跳数 <code>hop &lt;= 4</code>）。</td>
+  </tr>
+  <tr>
+    <td><code>recall_memory</code></td>
+    <td>在 Pebble 原生 Markdown 记忆索引中执行混合检索（返回精简 L1 命中，可选融合历史对话）。</td>
+  </tr>
+  <tr>
+    <td><code>read_memory</code></td>
+    <td>按 ID 读取完整 L2 记忆条目，或按行切片读取工作区记忆文件。</td>
+  </tr>
+  <tr>
+    <td><code>save_memory</code></td>
+    <td>创建或更新长期记忆（<code>bot</code> 或 <code>global</code>），或追加当日工作日志（<code>daily=true</code>）。</td>
+  </tr>
+  <tr>
+    <td><code>search_history</code></td>
+    <td>跨轮转历史会话与当前会话执行全文检索，快速找回过往决策、命令或上下文细节。</td>
   </tr>
   <tr>
     <td><code>recall_session</code></td>
-    <td>按切片和单条长度保护读取历史会话（支持 <code>previous</code>、分页与单条全文提取）。</td>
+    <td>按切片和单条长度保护读取历史或当前会话（支持 <code>previous</code>、分页与单条全文提取）。</td>
+  </tr>
+  <tr>
+    <td><code>open_stage</code></td>
+    <td>在用户 Stage 侧栏提交标签页（<code>file</code>、<code>files</code>、<code>desktop</code>、<code>task</code>、<code>browser</code>、<code>artifact</code>、<code>mcp-app</code>）并在聊天中发送跳转卡片。</td>
   </tr>
   <tr>
     <td><code>desktop_task</code></td>
@@ -82,19 +107,13 @@ pebble/
     <td><code>request_takeover</code></td>
     <td>遇到扫码登录、2FA、验证码或支付确认时暂停自动化，通知用户到远程桌面页面处理并恢复。</td>
   </tr>
-  <tr>
-    <td><code>node_exec</code></td>
-    <td>在远端节点执行 Shell 命令（包括调用远端 <code>agent-desktop</code> / <code>agent-browser</code>）。</td>
-  </tr>
-  <tr>
-    <td><code>node_file</code></td>
-    <td>在远端节点读取、写入或列举文件。</td>
-  </tr>
 </table>
 
-<p><b>全量 <code>pebble</code> CLI</b>（自动从环境变量或工作区 MCP 配置识别当前 Bot 上下文，输出 JSON）：<code>pebble bot list|get|create|update|delete|message|send</code>、<code>pebble settings get|models|set</code>、<code>pebble session list|recall|rotate</code>、<code>pebble routine list|upsert|delete|run</code>、<code>pebble node list|exec|file</code>、<code>pebble desktop targets|task|takeover|setup|power</code>。</p>
+<p><b>MCP 工具集与角色策略：</b>默认（<code>PEBBLE_MCP_TOOLSET=core</code>）在 <code>tools/list</code> 中仅暴露上述 10 个核心运行时原语；设置 <code>PEBBLE_MCP_TOOLSET=full</code>（或 <code>pebble mcp --toolset full</code>）可展开全部 18 个工具（补充 <code>forget_memory</code>、<code>node_exec</code>、<code>node_file</code>、<code>task_spawn</code>、<code>task_status</code>、<code>task_read</code>、<code>task_send</code>、<code>task_cancel</code>，以及开启 <code>PEBBLE_COORDINATOR_CAN_APPROVE=1</code> 时的 <code>task_approve</code>）。在 <code>PEBBLE_MCP_ROLE=computer_use</code> 桌面执行角色下，MCP 与 CLI 均强制收敛为严格白名单（MCP 仅开放 <code>node_exec</code>、<code>node_file</code>、<code>request_takeover</code>；CLI 仅开放 <code>node exec</code>、<code>node file</code>、<code>desktop takeover</code>）。</p>
 
-<p>桌面与网页自动化直接复用 <code>agent-desktop</code> 与 <code>agent-browser</code> CLI（远端设备经 <code>node_exec</code> 调用）：浏览器优先用 <code>agent-browser --auto-connect --pin-tab</code> 接管正在运行的 Chromium 标签页，连不上时按需回退到无头模式或 <code>--headed --profile ~/.pebble/browsers/&lt;bot-id&gt;</code>。</p>
+<p><b>全量 <code>pebble</code> CLI 超集</b>（按参数、环境变量、<code>.pebble/context.json</code> 与兼容 MCP 配置自动识别当前 Bot 上下文，输出 JSON）：<code>pebble bot list|get|create|update|delete|message|send</code>、<code>pebble settings get|models|set</code>、<code>pebble session list|search|recall|rotate</code>、<code>pebble cache list|probe|cancel|delete</code>、<code>pebble memory search|list|get|save|forget|status|dream|reindex|embed</code>、<code>pebble stage open</code>、<code>pebble task list|get|spawn|read|send|cancel|approve|diff|rollback|land</code>、<code>pebble ripple start|list|status|add|post|read|model|land|retire|close</code>、<code>pebble routine list|upsert|delete|run</code>、<code>pebble node list|exec|file</code>、<code>pebble desktop focus|targets|task|takeover|setup|power</code>。</p>
+
+<p>桌面与网页自动化直接复用 <code>agent-desktop</code> 与 <code>agent-browser</code> CLI（远端设备经 <code>pebble node exec</code> / <code>node_exec</code> 调用）：浏览器优先用 <code>agent-browser --auto-connect --pin-tab</code> 接管正在运行的 Chromium 标签页，连不上时按需回退到无头模式或 <code>--headed --profile ~/.pebble/browsers/&lt;bot-id&gt;</code>。</p>
 
 </details>
 
@@ -248,7 +267,8 @@ macOS 桌面端采用「系统 `PATH` 优先、App 内置 `Contents/Resources/bi
 | `pebble chat [-config path] [bot]` | 在终端与指定 Bot 交互对话（支持 `/status`、`/reset`、`/bots`、`/ask`、`/exit`） |
 | `pebble status [-config path]` | 查看所有已配置 Bot、工作区路径与持久化 Session 统计 |
 | `pebble connect [-listen addr] <link>` | 通过 Tailcat 链接将远端 `pebble` 映射到本地地址（默认 `127.0.0.1:3790`） |
-| `pebble mcp [--hub-url url] [--bot-id id]` | 启动 stdio MCP 服务（由 Hub 自动为各 Bot 挂载，一般无需手动运行） |
+| `pebble mcp [--hub-url url] [--bot-id id] [--config path] [--toolset core\|full]` | 启动 stdio MCP 服务（默认暴露 10 个核心工具，`--toolset full` 或 `PEBBLE_MCP_TOOLSET=full` 暴露全量工具） |
+| `pebble <bot\|settings\|session\|cache\|memory\|stage\|task\|routine\|node\|desktop> ...` | 对接运行中 Hub API 的全量 JSON CLI 超集（自动发现 `.pebble/context.json`、环境变量或工作区 MCP 配置） |
 
 ### HTTP / SSE API（默认仅监听 `127.0.0.1:3789`）
 
@@ -266,7 +286,7 @@ macOS 桌面端采用「系统 `PATH` 优先、App 内置 `Contents/Resources/bi
 - `POST /api/bots/{id}/rotate`：立即或预约本轮结束后归档当前会话（支持 `handoffNote` / `defer`）
 - `GET  /api/sessions`、`GET /api/bots/{id}/sessions`：检索或列举历史与活跃会话（支持 `?query=&limit=`）
 - `GET  /api/sessions/{sessionId}`、`GET /api/bots/{id}/sessions/{sessionId}`：切片召回指定或 `previous` 会话内容
-- `GET  /api/memory`、`POST /api/memory`、`DELETE /api/memory/{id}`：可选 Magpie Memory 记忆透传管理（全局与单 Bot，未安装时自动降级）
+- `GET  /api/memory`、`POST /api/memory`、`GET/PATCH/DELETE /api/memory/{id}`、`GET/PUT /api/memory/index`、`GET /api/memory/status`：Pebble 原生 Markdown 长期记忆、混合检索、Dream 整理与本地/自定义向量管理（全局与单 Bot）
 - `GET  /api/settings`、`PUT /api/settings`：读取或更新默认执行后端、权限模式与默认模型
 - `GET  /api/models`：列出指定 `?harness=` 可选的原生模型列表
 - `POST /api/login`：用 `http.apiToken` 换取 `HttpOnly` 登录 Cookie（Web UI 使用）
@@ -299,7 +319,7 @@ macOS 桌面端采用「系统 `PATH` 优先、App 内置 `Contents/Resources/bi
 - **防跨站与防重绑定**：所有请求校验 `Origin`，拒绝跨站请求（防 CSRF）；仅监听回环地址时同时校验 `Host`（防 DNS rebinding）。
 - **令牌强校验**：`http.apiToken`（如 `${PEBBLE_API_TOKEN}`）启用后，`/api/*` 需要 `Authorization: Bearer <token>` 或 `SameSite=Strict` 的 `HttpOnly` 登录 Cookie；当 `host` 不是回环地址时必须设置 `apiToken`，否则拒绝启动。Bot 内的 `pebble mcp` 会自动携带令牌。
 - **Tailcat 隧道鉴权**：启用 `http.tailcat.enabled` 必须配合 `http.apiToken`，经隧道进入的所有请求一律强制校验令牌。连接链接内含服务端身份密钥，只应发给自己的设备；删除 `state/tailcat-identity.json` 并重启服务即可立即作废旧链接。默认使用 Tailscale 公共 DERP，也可通过 `derpMapURL` 指向自建 DERP。
-- **Webhook 签名与密钥保护**：配置 `http.webhookSecret` 后，`/hooks/{id}` 采用常量时间比对校验密钥；新建或修改 Bot 写回 `config/bots.json` 时始终保留原始 `${VAR}` 引用，密钥绝不以明文落盘。
+- **Webhook 签名与密钥保护**：配置 `http.webhookSecret` 后，`/hooks/{id}` 采用常量时间比对校验密钥；新建或修改 Bot 写回 `config/bots.json` 时始终保留原始 `${VAR}` 引用，密钥绝不以明文落盘。各工作区内的 `.pebble/context.json` 以 `0600` 权限写入，并被工作区文件接口、多主机同步、WebDAV 与 Git Checkpoint 屏蔽；`PEBBLE_MCP_ROLE=computer_use` 角色在 MCP 与 CLI 双端执行严格白名单限制。
 
 ## 致谢
 

@@ -232,7 +232,7 @@ object PebbleDimens {
     val cardRadius = 24.dp
     val rowRadius = 12.dp
     val bubbleRadius = 20.dp
-    val composerRadius = 26.dp
+    val composerRadius = 24.dp
     val cardShape = RoundedCornerShape(cardRadius)
     val rowShape = RoundedCornerShape(rowRadius)
     val bubbleShape = RoundedCornerShape(bubbleRadius)

@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestManagerCheckConfigAndPersistence(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/repos/jarvisluk/pebble/releases/latest" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -84,6 +86,7 @@ func TestManagerCheckConfigAndPersistence(t *testing.T) {
 }
 
 func TestManagerBackgroundStartAndStop(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"tag_name": "v0.2.0",
@@ -122,4 +125,56 @@ func TestManagerBackgroundStartAndStop(t *testing.T) {
 	}
 	cancel()
 	mgr.Wait()
+}
+
+func TestManagerCheckNowCoalescesConcurrentRequests(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	gate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-gate
+		_ = json.NewEncoder(w).Encode(Manifest{
+			SchemaVersion: 1,
+			Channels: map[string]*ReleaseInfo{
+				ChannelStable: {
+					Version: "0.9.0",
+					Tag:     "v0.9.0",
+					URL:     "https://github.com/jarvisluk/pebble/releases/tag/v0.9.0",
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(Options{
+		StateDir:       t.TempDir(),
+		CurrentVersion: "0.1.0",
+		ManifestURL:    srv.URL + "/update.json",
+	})
+
+	const callers = 12
+	results := make([]Status, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = mgr.CheckNow(context.Background(), "", "")
+		}(i)
+	}
+
+	// Wait briefly until all callers are coalesced behind the single in-flight request.
+	time.Sleep(40 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream request for %d concurrent CheckNow calls, got %d", callers, got)
+	}
+	for i, st := range results {
+		if !st.HasUpdate || st.Latest == nil || st.Latest.Version != "0.9.0" {
+			t.Fatalf("caller %d got unexpected status: %+v", i, st)
+		}
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -32,6 +33,12 @@ const (
 )
 
 var validNodeIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+// IsValidNodeID reports whether id is a valid non-traversal node identifier.
+func IsValidNodeID(id string) bool {
+	id = strings.TrimSpace(id)
+	return id != "" && id != "." && id != ".." && validNodeIDRe.MatchString(id)
+}
 
 // ValidPerms normalizes and filters permissions into canonical order.
 func ValidPerms(in []string) []string {
@@ -69,12 +76,12 @@ func RequiredPerm(action string) (string, error) {
 	switch action {
 	case "file_read", "file_write", "file_list":
 		return PermFiles, nil
-	case "exec":
+	case "exec", "osascript":
 		return PermExec, nil
-	case "screenshot", "osascript", "open",
+	case "screenshot", "open",
 		"desktop_status", "desktop_permissions", "desktop_permission_request",
 		"desktop_windows", "desktop_focus",
-		"desktop_frame", "desktop_input", "desktop_stream_offer",
+		"desktop_frame", "desktop_thumb", "desktop_input", "desktop_stream_offer",
 		"desktop_stream_close", "desktop_stream_set_input",
 		"desktop_setup", "desktop_power":
 		return PermDesktop, nil
@@ -85,16 +92,43 @@ func RequiredPerm(action string) (string, error) {
 	}
 }
 
+// RequiredPermForCall resolves the required permission scope for an action
+// taking its arguments and the local OS into account (for example, bare
+// executable launches via "open" require PermExec).
+func RequiredPermForCall(action string, rawArgs json.RawMessage) (string, error) {
+	return RequiredPermForCallOnOS(action, rawArgs, runtime.GOOS)
+}
+
+// RequiredPermForCallOnOS resolves the required permission scope for an action
+// targeting targetOS. Under PermDesktop, "open" is restricted strictly to
+// url.Parse-validated http/https/mailto URLs with app == ""; any local path,
+// explicit app launch, or other scheme requires PermExec.
+func RequiredPermForCallOnOS(action string, rawArgs json.RawMessage, _ string) (string, error) {
+	if action == "open" {
+		var args struct {
+			Target string `json:"target"`
+			App    string `json:"app"`
+		}
+		if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) == nil {
+			target := strings.TrimSpace(args.Target)
+			app := strings.TrimSpace(args.App)
+			if app == "" && isSafeDesktopOpenURL(target) {
+				return PermDesktop, nil
+			}
+		}
+		return PermExec, nil
+	}
+	return RequiredPerm(action)
+}
+
 func permissionRank(mode string) (int, bool) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case config.PermissionModePlan:
 		return 0, true
-	case config.PermissionModeAsk:
+	case config.PermissionModeAsk, "edit":
 		return 1, true
-	case config.PermissionModeEdit:
-		return 2, true
 	case config.PermissionModeAuto:
-		return 3, true
+		return 2, true
 	default:
 		return 0, false
 	}
@@ -102,14 +136,19 @@ func permissionRank(mode string) (int, bool) {
 
 // IntersectPermissionMode returns the stricter (less permissive) of requested
 // and ceiling, enforcing downward-only permission mode intersection.
+// Legacy "edit" is normalized to "ask".
 func IntersectPermissionMode(requested, ceiling string) string {
 	req := strings.ToLower(strings.TrimSpace(requested))
 	if req == "" {
 		req = config.PermissionModeAuto
+	} else if req == "edit" {
+		req = config.PermissionModeAsk
 	}
 	ceil := strings.ToLower(strings.TrimSpace(ceiling))
 	if ceil == "" {
 		ceil = config.PermissionModeAuto
+	} else if ceil == "edit" {
+		ceil = config.PermissionModeAsk
 	}
 	rRank, rOK := permissionRank(req)
 	if !rOK {
@@ -216,8 +255,18 @@ type Result struct {
 	SavedPath  string `json:"savedPath,omitempty"`
 }
 
+// NodeAuth carries the authenticated caller's credential binding for node
+// registration over WebSocket or long-polling. An empty TokenID represents a
+// master/admin credential.
+type NodeAuth struct {
+	TokenID          string
+	AllowedNodeID    string
+	ForbiddenNodeIDs map[string]bool
+}
+
 type nodeEntry struct {
 	info         NodeInfo
+	ownerTokenID string
 	lastSeen     time.Time
 	activePolls  int
 	connected    bool
@@ -250,15 +299,20 @@ type NodeAgentDispatcher interface {
 	StartAgentTask(ctx context.Context, nodeID string, req AgentStartRequest, cb AgentTaskCallbacks) error
 	SendAgentTask(ctx context.Context, nodeID string, req AgentSendRequest) error
 	CancelAgentTask(ctx context.Context, nodeID, taskID, reason string) error
+	CancelAgentTaskWithDispatch(ctx context.Context, nodeID, taskID string, dispatchSeq int64, reason string) error
 }
 
+const defaultMaxIdleAgentTasks = 64
+
 type agentTaskEntry struct {
-	nodeID  string
-	taskID  string
-	cb      AgentTaskCallbacks
-	running bool
-	ctx     context.Context
-	cancel  context.CancelFunc
+	nodeID      string
+	taskID      string
+	dispatchSeq int64
+	cb          AgentTaskCallbacks
+	running     bool
+	doneAt      time.Time
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
 
 var _ NodeAgentDispatcher = (*Registry)(nil)
@@ -268,9 +322,11 @@ var _ NodeAgentDispatcher = (*Registry)(nil)
 type Registry struct {
 	mu                    sync.Mutex
 	nodes                 map[string]*nodeEntry
+	tokenNode             map[string]string
 	pending               map[string]chan Result
 	pendingNode           map[string]string
 	agentTasks            map[string]*agentTaskEntry
+	maxIdleAgentTasks     int
 	disconnectGracePeriod time.Duration
 	hooks                 NodeLifecycleHooks
 	onChange              func()
@@ -281,11 +337,87 @@ type Registry struct {
 func NewRegistry(onChange func()) *Registry {
 	return &Registry{
 		nodes:                 make(map[string]*nodeEntry),
+		tokenNode:             make(map[string]string),
 		pending:               make(map[string]chan Result),
 		pendingNode:           make(map[string]string),
 		agentTasks:            make(map[string]*agentTaskEntry),
+		maxIdleAgentTasks:     defaultMaxIdleAgentTasks,
 		disconnectGracePeriod: defaultDisconnectGracePeriod,
 		onChange:              onChange,
+	}
+}
+
+// RemoveAgentTask removes taskID from the registry's tracked remote agent tasks
+// and cancels its prompt context if still active.
+func (r *Registry) RemoveAgentTask(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	r.mu.Lock()
+	task, ok := r.agentTasks[taskID]
+	var cancel context.CancelFunc
+	if ok {
+		delete(r.agentTasks, taskID)
+		if e, exists := r.nodes[task.nodeID]; exists {
+			delete(e.activeTasks, taskID)
+		}
+		task.running = false
+		cancel = task.cancel
+	}
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// NodeIDForToken returns the node ID currently bound to device tokenID.
+func (r *Registry) NodeIDForToken(tokenID string) (string, bool) {
+	tokID := strings.TrimSpace(tokenID)
+	if tokID == "" {
+		return "", false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id, ok := r.tokenNode[tokID]
+	return id, ok && id != ""
+}
+
+func (r *Registry) authorizeNodeBindingLocked(id string, e *nodeEntry, exists bool, _ time.Time, auth NodeAuth) error {
+	tokID := strings.TrimSpace(auth.TokenID)
+	if tokID == "" {
+		return nil
+	}
+	if allowed := strings.TrimSpace(auth.AllowedNodeID); allowed != "" && allowed != id {
+		return fmt.Errorf("device token is restricted to node %q and cannot claim %q", allowed, id)
+	}
+	if auth.ForbiddenNodeIDs != nil && auth.ForbiddenNodeIDs[id] {
+		return fmt.Errorf("node id %q belongs to another device credential", id)
+	}
+	if bound, ok := r.tokenNode[tokID]; ok && bound != id {
+		return fmt.Errorf("device token is bound to node %q and cannot claim %q", bound, id)
+	}
+	if exists {
+		if e.ownerTokenID == "" {
+			return fmt.Errorf("node id %q is owned by an admin credential and cannot be claimed by a device token", id)
+		}
+		if e.ownerTokenID != tokID {
+			return fmt.Errorf("node id %q is already owned by another device credential", id)
+		}
+	}
+	return nil
+}
+
+func (r *Registry) bindNodeOwnershipLocked(id string, e *nodeEntry, auth NodeAuth) {
+	tokID := strings.TrimSpace(auth.TokenID)
+	if tokID != "" {
+		e.ownerTokenID = tokID
+		r.tokenNode[tokID] = id
+		return
+	}
+	if e.ownerTokenID != "" {
+		delete(r.tokenNode, e.ownerTokenID)
+		e.ownerTokenID = ""
 	}
 }
 
@@ -380,8 +512,14 @@ func (r *Registry) Get(nodeID string) (NodeInfo, bool) {
 // Poll registers/refreshes a node and waits up to wait for a pending command.
 // Returning (nil, nil) indicates the long-poll timed out cleanly with no work.
 func (r *Registry) Poll(ctx context.Context, req PollRequest, wait time.Duration) (*Command, error) {
+	return r.PollWithAuth(ctx, req, wait, NodeAuth{})
+}
+
+// PollWithAuth registers/refreshes a node with credential ownership checks and
+// waits up to wait for a pending command.
+func (r *Registry) PollWithAuth(ctx context.Context, req PollRequest, wait time.Duration, auth NodeAuth) (*Command, error) {
 	id := strings.TrimSpace(req.ID)
-	if !validNodeIDRe.MatchString(id) {
+	if !IsValidNodeID(id) {
 		return nil, fmt.Errorf("invalid node id %q", req.ID)
 	}
 	name := strings.TrimSpace(req.Name)
@@ -396,9 +534,18 @@ func (r *Registry) Poll(ctx context.Context, req PollRequest, wait time.Duration
 
 	r.mu.Lock()
 	e, ok := r.nodes[id]
+	if err := r.authorizeNodeBindingLocked(id, e, ok, now, auth); err != nil {
+		r.mu.Unlock()
+		return nil, err
+	}
 	if !ok {
 		e = &nodeEntry{cmdCh: make(chan Command, 8), activeTasks: make(map[string]struct{})}
 		r.nodes[id] = e
+	}
+	r.bindNodeOwnershipLocked(id, e, auth)
+	maxPerm := strings.TrimSpace(req.MaxPermissionMode)
+	if norm, err := config.NormalizePermissionMode(maxPerm); err == nil {
+		maxPerm = norm
 	}
 	wasConnected := isConnectedLocked(e, now)
 	changed := !ok || !wasConnected ||
@@ -409,7 +556,7 @@ func (r *Registry) Poll(ctx context.Context, req PollRequest, wait time.Duration
 		e.info.HomeDir != req.HomeDir ||
 		e.info.ProtocolVersion != proto ||
 		e.info.Version != ver ||
-		e.info.MaxPermissionMode != req.MaxPermissionMode ||
+		e.info.MaxPermissionMode != maxPerm ||
 		!slices.Equal(e.info.Capabilities, caps) ||
 		!slices.Equal(e.info.Permissions, perms)
 
@@ -436,7 +583,7 @@ func (r *Registry) Poll(ctx context.Context, req PollRequest, wait time.Duration
 		Version:           ver,
 		Harnesses:         append([]NodeHarnessInfo(nil), req.Harnesses...),
 		Workspaces:        append([]NodeWorkspace(nil), req.Workspaces...),
-		MaxPermissionMode: strings.TrimSpace(req.MaxPermissionMode),
+		MaxPermissionMode: maxPerm,
 	}
 	e.connected = true
 	e.lastSeen = now
@@ -547,7 +694,7 @@ drained:
 	r.mu.Unlock()
 
 	if ws != nil {
-		ws.closeNormal("node disconnected")
+		go ws.closeNormal("node disconnected")
 	}
 	for _, w := range waiters {
 		select {
@@ -562,19 +709,27 @@ drained:
 }
 
 func (r *Registry) failNodeTasksLocked(e *nodeEntry) ([]*agentTaskEntry, func(string, []string)) {
-	if len(e.activeTasks) == 0 {
-		return nil, nil
-	}
-	lost := make([]*agentTaskEntry, 0, len(e.activeTasks))
-	for tid := range e.activeTasks {
-		if task, ok := r.agentTasks[tid]; ok && task.running {
+	nodeID := e.info.ID
+	var lost []*agentTaskEntry
+	for tid, task := range r.agentTasks {
+		if task.nodeID != nodeID {
+			continue
+		}
+		if task.running {
 			task.running = false
 			if task.cancel != nil {
 				task.cancel()
 			}
 			lost = append(lost, task)
 		}
+		delete(r.agentTasks, tid)
 		delete(e.activeTasks, tid)
+	}
+	for tid := range e.activeTasks {
+		delete(e.activeTasks, tid)
+	}
+	if len(lost) == 0 {
+		return nil, nil
 	}
 	return lost, r.hooks.OnNodeOffline
 }
@@ -588,9 +743,10 @@ func (r *Registry) notifyLostTasks(nodeID string, lost []*agentTaskEntry, offlin
 		lostIDs = append(lostIDs, task.taskID)
 		if task.cb.OnEvent != nil {
 			task.cb.OnEvent(AgentEvent{
-				TaskID: task.taskID,
-				Type:   AgentEventError,
-				Error:  reason,
+				TaskID:      task.taskID,
+				DispatchSeq: task.dispatchSeq,
+				Type:        AgentEventError,
+				Error:       reason,
 			})
 		}
 	}
@@ -603,17 +759,6 @@ func (r *Registry) notifyLostTasks(nodeID string, lost []*agentTaskEntry, offlin
 // Call dispatches an action to nodeID (or auto-selects the sole connected node
 // when nodeID is empty) and waits for its result.
 func (r *Registry) Call(ctx context.Context, nodeID, action string, args any, timeout time.Duration) (*Result, string, error) {
-	reqPerm, err := RequiredPerm(action)
-	if err != nil {
-		return nil, "", err
-	}
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
-	if timeout > 5*time.Minute {
-		timeout = 5 * time.Minute
-	}
-
 	var rawArgs json.RawMessage
 	if args != nil {
 		switch v := args.(type) {
@@ -629,10 +774,28 @@ func (r *Registry) Call(ctx context.Context, nodeID, action string, args any, ti
 			rawArgs = b
 		}
 	}
+	if _, err := RequiredPerm(action); err != nil {
+		return nil, "", err
+	}
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	if timeout > 5*time.Minute {
+		timeout = 5 * time.Minute
+	}
 
-	targetID, e, err := r.resolveConnectedNodeLocked(nodeID, reqPerm)
+	targetID, e, err := r.resolveConnectedNodeLocked(nodeID, "")
 	if err != nil {
 		return nil, targetID, err
+	}
+	reqPerm, permErr := RequiredPermForCallOnOS(action, rawArgs, e.info.OS)
+	if permErr != nil {
+		r.mu.Unlock()
+		return nil, targetID, permErr
+	}
+	if reqPerm != "" && !slices.Contains(e.info.Permissions, reqPerm) {
+		r.mu.Unlock()
+		return nil, targetID, fmt.Errorf("node %q does not have %q permission enabled", targetID, PermLabel(reqPerm))
 	}
 
 	callID := newCallID()
@@ -731,27 +894,42 @@ func (r *Registry) resolveConnectedNodeLocked(nodeID, reqPerm string) (string, *
 	return targetID, e, nil
 }
 
-// Deliver supplies a command Result from a node back to its waiting Call.
-func (r *Registry) Deliver(res Result) bool {
+// DeliverFromNode supplies a command Result from senderNodeID back to its
+// waiting Call, rejecting results whose sender does not match the node that
+// owns the pending call without consuming the call.
+func (r *Registry) DeliverFromNode(senderNodeID string, res Result) bool {
 	if res.CallID == "" {
 		return false
 	}
+	sender := strings.TrimSpace(senderNodeID)
 	r.mu.Lock()
 	ch, ok := r.pending[res.CallID]
-	if ok {
-		delete(r.pending, res.CallID)
-		delete(r.pendingNode, res.CallID)
-	}
-	r.mu.Unlock()
 	if !ok {
+		r.mu.Unlock()
 		return false
 	}
+	expectedNode := strings.TrimSpace(r.pendingNode[res.CallID])
+	if expectedNode != "" && sender != "" && expectedNode != sender {
+		r.mu.Unlock()
+		return false
+	}
+	if sender != "" {
+		res.NodeID = sender
+	}
+	delete(r.pending, res.CallID)
+	delete(r.pendingNode, res.CallID)
+	r.mu.Unlock()
 	select {
 	case ch <- res:
 		return true
 	default:
 		return false
 	}
+}
+
+// Deliver supplies a command Result from a node back to its waiting Call.
+func (r *Registry) Deliver(res Result) bool {
+	return r.DeliverFromNode(res.NodeID, res)
 }
 
 func newCallID() string {

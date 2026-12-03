@@ -1,17 +1,28 @@
-import React from 'react';
+import React, { useState } from 'react';
 import type {
   BotStatus,
+  BotTask,
   ChatMessage,
   PendingApproval,
   PendingQuestion,
   ResolvedLang,
+  Ripple,
   SettingsTab,
   TakeoverRequest,
 } from '../types';
+import { safeHttpsUrl } from '../lib/api';
 import { translate } from '../lib/i18n';
 import { formatShortTime, plainPreviewText } from '../lib/theme';
+import {
+  isSubBotRunning,
+  subBotAvatarSeed,
+  subBotLabel,
+  taskStatusTone,
+  visibleSubBotsForSidebar,
+} from '../lib/tasks';
 import type { ViewDir, ViewState } from '../lib/useViewTransition';
 import { BotAvatar } from './BotAvatar';
+import { StageIcon } from './stage/StageIcon';
 
 interface SidebarProps {
   open: boolean;
@@ -23,6 +34,11 @@ interface SidebarProps {
   settingsTab: SettingsTab;
   bots: BotStatus[];
   activeBotId: string | null;
+  tasksMap: Record<string, BotTask[]>;
+  ripplesMap: Record<string, Ripple[]>;
+  taskToolMap: Record<string, string>;
+  activeStageTaskId?: string;
+  activeStageRippleId?: string;
   lastMessages: Record<string, ChatMessage>;
   unread: Record<string, number>;
   toolUse: Record<string, string>;
@@ -38,6 +54,8 @@ interface SidebarProps {
   onDismissCompatNotice?: () => void;
   onDismissUpdateNotice?: () => void;
   onSelectBot: (id: string) => void;
+  onSelectSubBot: (botId: string, task: BotTask) => void;
+  onSelectRipple: (botId: string, ripple: Ripple) => void;
   onOpenCreate: () => void;
   onCollapse: () => void;
   onToggleSettings: () => void;
@@ -55,6 +73,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   settingsTab,
   bots,
   activeBotId,
+  tasksMap,
+  ripplesMap,
+  taskToolMap,
+  activeStageTaskId = '',
+  activeStageRippleId = '',
   lastMessages,
   unread,
   toolUse,
@@ -70,6 +93,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onDismissCompatNotice,
   onDismissUpdateNotice,
   onSelectBot,
+  onSelectSubBot,
+  onSelectRipple,
   onOpenCreate,
   onCollapse,
   onToggleSettings,
@@ -77,6 +102,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSwitchSettingsTab,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+  const safeUpdateUrl = safeHttpsUrl(updateNotice?.url);
+  const [collapsedTree, setCollapsedTree] = useState<Record<string, boolean>>({});
   const q = filter.toLowerCase();
   const filteredBots = bots.filter(
     (b) => !q || `${b.name} ${b.id} ${b.description || ''}`.toLowerCase().includes(q)
@@ -173,14 +200,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="compat-note-row">
                 <span>{updateNotice.text}</span>
                 <div className="row-inline-sm">
-                  <a
-                    className="mp go"
-                    href={updateNotice.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    {t('updateBannerView')}
-                  </a>
+                  {safeUpdateUrl && (
+                    <a
+                      className="mp go"
+                      href={safeUpdateUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {t('updateBannerView')}
+                    </a>
+                  )}
                   {onDismissUpdateNotice && (
                     <button type="button" className="mp" onClick={onDismissUpdateNotice}>
                       {t('dismiss')}
@@ -222,10 +251,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     {count > 0 && <i className="badge">{count}</i>}
                   </div>
                 );
-              } else if (b.busy) {
+              } else if (b.compacting || b.busy) {
                 previewNode = (
                   <div className="pv run">
-                    <span>{t('processing')}</span>
+                    <span>{b.compacting ? t('compactingContext') : t('processing')}</span>
                     {count > 0 && <i className="badge">{count}</i>}
                   </div>
                 );
@@ -259,7 +288,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           ? t('stageFilesTab')
                           : m.stage.kind)
                     : '';
-                const previewTxt = stagePreview || plainPreviewText(m.text, lang) || attPreview;
+                const basePreview = stagePreview || plainPreviewText(m.text, lang) || attPreview;
+                const previewTxt =
+                  m.role === 'agent_reply'
+                    ? basePreview
+                      ? t('agentReplyPreview', { text: basePreview })
+                      : t('agentReplyLabel')
+                    : basePreview;
                 previewNode = (
                   <div className="pv">
                     <span>
@@ -271,24 +306,126 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 );
               }
 
-              return (
-                <button
-                  key={b.id}
-                  type="button"
-                  className={`item${b.id === activeBotId ? ' on' : ''}`}
-                  data-bot={b.id}
-                  title={b.description || b.name}
-                  onClick={() => onSelectBot(b.id)}
-                >
-                  <BotAvatar id={b.id} bots={bots} busy={Boolean(b.busy)} />
-                  <div className="txt">
-                    <div className="nm">
-                      <span>{b.name}</span>
-                      <time>{formatShortTime(m?.createdAt, lang)}</time>
+              const botTasks = tasksMap[b.id] || [];
+              const botRipples = ripplesMap[b.id] || [];
+              const tree = visibleSubBotsForSidebar(botTasks, botRipples);
+              const totalSubCount =
+                tree.standalone.length +
+                tree.activeRipples.reduce(
+                  (sum, rp) => sum + (tree.tasksByRipple[rp.id]?.length || rp.members?.length || 0),
+                  0
+                );
+              const hasTree = tree.activeRipples.length > 0 || tree.standalone.length > 0;
+              const isExpanded = hasTree && !collapsedTree[b.id];
+              const parentSelected =
+                b.id === activeBotId && !activeStageTaskId && !activeStageRippleId;
+
+              const renderSubBotRow = (tk: BotTask) => {
+                const running = isSubBotRunning(tk.status);
+                const tone = taskStatusTone(tk.status);
+                const sKey = `taskStatus_${tk.status}`;
+                const sLbl = translate(lang, sKey) === sKey ? tk.status : t(sKey);
+                const liveTool = taskToolMap[tk.id] || '';
+                const subSelected = activeStageTaskId === tk.id;
+                const statusLine = liveTool && running ? t('taskRunningTool', { tool: liveTool }) : sLbl;
+                return (
+                  <button
+                    key={tk.id}
+                    type="button"
+                    className={`sub-item${subSelected ? ' on' : ''}`}
+                    title={tk.title || subBotLabel(tk)}
+                    onClick={() => onSelectSubBot(b.id, tk)}
+                  >
+                    <BotAvatar id={subBotAvatarSeed(tk)} bots={bots} busy={running} subBot parentBotId={b.id} />
+                    <div className="sub-txt">
+                      <div className="sub-nm">
+                        <span>{subBotLabel(tk)}</span>
+                        {tk.role && <em className="sub-role">{tk.role}</em>}
+                      </div>
+                      <div className={`sub-pv ${tone}`}>
+                        <span className="sub-dot" />
+                        <span>{statusLine}</span>
+                      </div>
                     </div>
-                    {previewNode}
+                  </button>
+                );
+              };
+
+              return (
+                <div key={b.id} className="bot-tree-group">
+                  <div className={`item-wrap${parentSelected ? ' on' : ''}${hasTree ? ' has-tree' : ''}`}>
+                    <button
+                      type="button"
+                      className={`item${parentSelected ? ' on' : ''}`}
+                      data-bot={b.id}
+                      title={b.description || b.name}
+                      onClick={() => onSelectBot(b.id)}
+                    >
+                      <BotAvatar id={b.id} bots={bots} busy={Boolean(b.busy || b.compacting)} />
+                      <div className="txt">
+                        <div className="nm">
+                          <span>{b.name}</span>
+                          <time>{formatShortTime(m?.createdAt, lang)}</time>
+                        </div>
+                        {previewNode}
+                      </div>
+                    </button>
+                    {hasTree && (
+                      <button
+                        type="button"
+                        className={`tree-toggle${isExpanded ? ' open' : ''}`}
+                        aria-expanded={isExpanded}
+                        aria-label={isExpanded ? t('subBotCollapse') : t('subBotExpand')}
+                        title={isExpanded ? t('subBotCollapse') : t('subBotExpand')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCollapsedTree((prev) => ({ ...prev, [b.id]: !prev[b.id] }));
+                        }}
+                      >
+                        {totalSubCount > 0 && <span className="tree-cnt">{totalSubCount}</span>}
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="m9 18 6-6-6-6" />
+                        </svg>
+                      </button>
+                    )}
                   </div>
-                </button>
+
+                  {isExpanded && (
+                    <div className="side-tree" role="group" aria-label={b.name}>
+                      {tree.activeRipples.map((rp) => {
+                        const members =
+                          tree.tasksByRipple[rp.id] && tree.tasksByRipple[rp.id].length > 0
+                            ? tree.tasksByRipple[rp.id]
+                            : rp.members || [];
+                        const rpSelected = activeStageRippleId === rp.id;
+                        return (
+                          <React.Fragment key={rp.id}>
+                            <button
+                              type="button"
+                              className={`sub-item is-ripple${rpSelected ? ' on' : ''}`}
+                              title={rp.title || rp.id}
+                              onClick={() => onSelectRipple(b.id, rp)}
+                            >
+                              <span className="sub-ripple-ico">
+                                <StageIcon kind="ripple" />
+                              </span>
+                              <div className="sub-txt">
+                                <div className="sub-nm">
+                                  <span>{rp.title || rp.id}</span>
+                                  <span className="sub-ripple-cnt">
+                                    {rp.activeCount || 0}/{members.length}
+                                  </span>
+                                </div>
+                              </div>
+                            </button>
+                            {members.map(renderSubBotRow)}
+                          </React.Fragment>
+                        );
+                      })}
+                      {tree.standalone.map(renderSubBotRow)}
+                    </div>
+                  )}
+                </div>
               );
             })
           )}
@@ -364,6 +501,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <path d="m2 17 10 5 10-5" />
             </svg>
             <span>{t('tabModels')}</span>
+          </button>
+          <button
+            type="button"
+            className={`snav-item${settingsTab === 'context' ? ' on' : ''}`}
+            role="tab"
+            aria-selected={settingsTab === 'context'}
+            data-stab="context"
+            onClick={() => onSwitchSettingsTab('context')}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M3 12a9 9 0 0 1 15-6.7L21 8" />
+              <path d="M21 3v5h-5" />
+              <path d="M21 12a9 9 0 0 1-15 6.7L3 16" />
+              <path d="M8 16H3v5" />
+            </svg>
+            <span>{t('tabContext')}</span>
           </button>
           <button
             type="button"

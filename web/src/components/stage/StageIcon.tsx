@@ -21,6 +21,15 @@ export const StageIcon: React.FC<StageIconProps> = ({ kind, className }) => {
           <path d="M14 3v5h5" />
         </svg>
       );
+    case 'desktop_grid':
+      return (
+        <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="3" width="7" height="7" rx="1.5" />
+          <rect x="14" y="3" width="7" height="7" rx="1.5" />
+          <rect x="3" y="14" width="7" height="7" rx="1.5" />
+          <rect x="14" y="14" width="7" height="7" rx="1.5" />
+        </svg>
+      );
     case 'desktop':
       return (
         <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
@@ -33,6 +42,14 @@ export const StageIcon: React.FC<StageIconProps> = ({ kind, className }) => {
         <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
           <rect x="3" y="4" width="18" height="16" rx="2.5" />
           <path d="m7.5 10 2.5 2-2.5 2M12.5 14h4" />
+        </svg>
+      );
+    case 'ripple':
+      return (
+        <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="12" cy="12" r="2.2" />
+          <circle cx="12" cy="12" r="5.8" />
+          <circle cx="12" cy="12" r="9.4" />
         </svg>
       );
     case 'browser':

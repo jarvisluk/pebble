@@ -6,6 +6,7 @@ import (
 	"bot-hub/internal/hub"
 	"bot-hub/internal/state"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -15,9 +16,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGuard(t *testing.T) {
+	t.Parallel()
 	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 
 	cases := []struct {
@@ -32,8 +35,10 @@ func TestGuard(t *testing.T) {
 	}{
 		{"same-origin ok", config.HTTPConfig{Host: "127.0.0.1"}, "POST", "/api/bots/a/message", "127.0.0.1:3789", "http://127.0.0.1:3789", "", 200},
 		{"cross-site POST blocked", config.HTTPConfig{Host: "127.0.0.1"}, "POST", "/api/bots/a/message", "127.0.0.1:3789", "https://evil.example", "", 403},
-		{"cross-site webhook blocked", config.HTTPConfig{Host: "127.0.0.1"}, "POST", "/hooks/a", "127.0.0.1:3789", "https://evil.example", "", 403},
-		{"webhook any host ok", config.HTTPConfig{Host: "127.0.0.1"}, "POST", "/hooks/a", "tunnel.example", "", "", 200},
+		{"cross-site webhook blocked", config.HTTPConfig{Host: "127.0.0.1", WebhookSecret: "wh-sec"}, "POST", "/hooks/a", "127.0.0.1:3789", "https://evil.example", "", 403},
+		{"webhook with secret any host ok", config.HTTPConfig{Host: "127.0.0.1", WebhookSecret: "wh-sec"}, "POST", "/hooks/a", "tunnel.example", "", "", 200},
+		{"webhook without secret dns rebinding blocked", config.HTTPConfig{Host: "127.0.0.1"}, "POST", "/hooks/a", "tunnel.example", "", "", 403},
+		{"webhook without secret requires auth when apiToken set", config.HTTPConfig{Host: "127.0.0.1", APIToken: "t"}, "POST", "/hooks/a", "127.0.0.1:3789", "", "", 401},
 		{"dns rebinding blocked", config.HTTPConfig{Host: "127.0.0.1"}, "GET", "/api/bots", "evil.example:3789", "", "", 403},
 		{"token missing", config.HTTPConfig{Host: "127.0.0.1", APIToken: "t"}, "GET", "/api/bots", "localhost:3789", "", "", 401},
 		{"token ok", config.HTTPConfig{Host: "127.0.0.1", APIToken: "t"}, "GET", "/api/bots", "localhost:3789", "", "Bearer t", 200},
@@ -60,6 +65,7 @@ func TestGuard(t *testing.T) {
 }
 
 func TestSessionRecallRotatePrivateAndMemoryRoutes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {
@@ -129,7 +135,7 @@ func TestSessionRecallRotatePrivateAndMemoryRoutes(t *testing.T) {
 		t.Fatalf("expected 403 for private bot session recall, got %d %s", forbRec.Code, forbRec.Body.String())
 	}
 
-	// Memory route gracefully answers even if magpie isn't installed or gateway offline.
+	// Memory route returns native Pebble memory items.
 	memReq := httptest.NewRequest(http.MethodGet, "/api/memory?scope=global", nil)
 	memReq.Host = "127.0.0.1:3789"
 	memRec := httptest.NewRecorder()
@@ -140,6 +146,7 @@ func TestSessionRecallRotatePrivateAndMemoryRoutes(t *testing.T) {
 }
 
 func TestOutboundCollabAndMediaEndpoints(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, _ := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	msgStore, _ := state.NewMessageStore(filepath.Join(tmp, "messages"))
@@ -284,6 +291,7 @@ func TestOutboundCollabAndMediaEndpoints(t *testing.T) {
 }
 
 func TestHTTPCommandsMentionsAndAttachmentUpload(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "a")
 	_ = os.MkdirAll(ws, 0o755)
@@ -363,6 +371,7 @@ func TestHTTPCommandsMentionsAndAttachmentUpload(t *testing.T) {
 }
 
 func TestHTTPPushEndpoints(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
 	if err != nil {
@@ -433,5 +442,157 @@ func TestHTTPPushEndpoints(t *testing.T) {
 
 	if rec := doReq(http.MethodDelete, "/api/push/devices/ios-1", ""); rec.Code != http.StatusOK {
 		t.Fatalf("DELETE /api/push/devices/ios-1 status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+type blockingTestHarness struct {
+	kind    string
+	started chan struct{}
+	release chan struct{}
+	done    chan error
+}
+
+func (b *blockingTestHarness) Kind() string                          { return b.kind }
+func (b *blockingTestHarness) Label() string                         { return b.kind }
+func (b *blockingTestHarness) Models(context.Context) ([]string, error) { return nil, nil }
+func (b *blockingTestHarness) Close()                                {}
+func (b *blockingTestHarness) RunTurn(ctx context.Context, opts harness.RunOptions) (*harness.TurnResult, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		if b.done != nil {
+			b.done <- nil
+		}
+		return &harness.TurnResult{BotID: opts.Bot.ID, SessionID: "ses-ok", Text: "completed reply"}, nil
+	case <-ctx.Done():
+		if b.done != nil {
+			b.done <- ctx.Err()
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func TestHTTPMessageDetachesFromRequestContextAndSupportsAsync(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := state.NewStore(filepath.Join(tmp, "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bh := &blockingTestHarness{
+		kind:    "opencode",
+		started: make(chan struct{}, 2),
+		release: make(chan struct{}, 2),
+		done:    make(chan error, 2),
+	}
+	reg := harness.NewRegistry()
+	reg.Register(bh)
+	cfg := &config.HubConfig{
+		ProjectRoot: tmp,
+		SharedDir:   filepath.Join(tmp, "workspaces", "_shared"),
+		StateFile:   filepath.Join(tmp, "sessions.json"),
+		Bots: []config.BotConfig{
+			{ID: "a", Name: "A", Workspace: filepath.Join(tmp, "workspaces", "a"), Harness: "opencode"},
+		},
+	}
+	h := hub.New(cfg, store, nil, reg)
+	defer h.Close()
+	srv := NewHTTPServer(h, config.HTTPConfig{Host: "127.0.0.1"})
+	defer srv.Shutdown(t.Context())
+
+	// 1. Sync POST /api/bots/a/message: cancelling r.Context() (e.g. 30s mobile timeout)
+	// must NOT cancel the running bot turn or persist a "Stopped" message.
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/api/bots/a/message", strings.NewReader(`{"message":"slow sync","source":"mobile"}`)).WithContext(reqCtx)
+	req.Host = "127.0.0.1:3789"
+	req.Header.Set("Origin", "http://127.0.0.1:3789")
+	rec := httptest.NewRecorder()
+	httpDone := make(chan struct{})
+	go func() {
+		srv.srv.Handler.ServeHTTP(rec, req)
+		close(httpDone)
+	}()
+
+	select {
+	case <-bh.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sync turn to start")
+	}
+
+	reqCancel()
+	select {
+	case <-httpDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("HTTP handler did not exit promptly after client disconnect")
+	}
+
+	// Turn must still be running, not canceled; releasing it finishes cleanly.
+	bh.release <- struct{}{}
+	select {
+	case turnErr := <-bh.done:
+		if turnErr != nil {
+			t.Fatalf("expected detached turn to succeed after client disconnect, got %v", turnErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for detached turn to finish")
+	}
+
+	// Wait briefly for message persistence after RunTurn returns.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs, _ := h.Messages("a", 20)
+		foundReply := false
+		for _, m := range msgs {
+			if m.Role == "system" && m.Text == "Stopped" {
+				t.Fatalf("unexpected Stopped message after client disconnect: %+v", msgs)
+			}
+			if m.Role == "agent_reply" && m.Text == "completed reply" {
+				foundReply = true
+			}
+		}
+		if foundReply {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 2. Async POST /api/bots/a/message returns 202 Accepted immediately while turn runs.
+	asyncReq := httptest.NewRequest(http.MethodPost, "/api/bots/a/message", strings.NewReader(`{"message":"hello async","source":"mobile","async":true}`))
+	asyncReq.Host = "127.0.0.1:3789"
+	asyncReq.Header.Set("Origin", "http://127.0.0.1:3789")
+	asyncRec := httptest.NewRecorder()
+	srv.srv.Handler.ServeHTTP(asyncRec, asyncReq)
+	if asyncRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for async user message, got %d %s", asyncRec.Code, asyncRec.Body.String())
+	}
+	if !strings.Contains(asyncRec.Body.String(), `"accepted":true`) || !strings.Contains(asyncRec.Body.String(), `"messageId"`) {
+		t.Fatalf("unexpected async response body: %s", asyncRec.Body.String())
+	}
+
+	select {
+	case <-bh.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async turn to start")
+	}
+	bh.release <- struct{}{}
+	select {
+	case turnErr := <-bh.done:
+		if turnErr != nil {
+			t.Fatalf("async turn failed: %v", turnErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async turn to finish")
+	}
+
+	// 3. Built-in instant commands (/status) with async=true still return 200 OK with text.
+	cmdReq := httptest.NewRequest(http.MethodPost, "/api/bots/a/message", strings.NewReader(`{"message":"/status","source":"mobile","async":true}`))
+	cmdReq.Host = "127.0.0.1:3789"
+	cmdReq.Header.Set("Origin", "http://127.0.0.1:3789")
+	cmdRec := httptest.NewRecorder()
+	srv.srv.Handler.ServeHTTP(cmdRec, cmdReq)
+	if cmdRec.Code != http.StatusOK || !strings.Contains(cmdRec.Body.String(), "Bot: A (a)") {
+		t.Fatalf("expected 200 OK instant /status response, got %d %s", cmdRec.Code, cmdRec.Body.String())
 	}
 }

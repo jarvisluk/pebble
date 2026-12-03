@@ -138,7 +138,7 @@ fun DesktopSettingsTab(
             deskTouched = false
             deskHarness = store.settings?.desktopHarness.orEmpty()
             deskModel = store.settings?.desktopModel.orEmpty()
-            router.settingsDirty = false
+            router.updateSettingsDirty(SettingsTab.DESKTOP, false)
             onSaved(store.t("deskWorkerSaved"))
             true
         } catch (e: Throwable) {
@@ -150,7 +150,7 @@ fun DesktopSettingsTab(
     }
 
     LaunchedEffect(deskDirty) {
-        router.settingsDirty = deskDirty
+        router.updateSettingsDirty(SettingsTab.DESKTOP, deskDirty)
     }
 
     LaunchedEffect(store.settings?.desktopHarness, store.settings?.desktopModel) {
@@ -170,16 +170,18 @@ fun DesktopSettingsTab(
     }
 
     DisposableEffect(Unit) {
-        router.settingsSaveAction = { saveWorker() }
-        router.settingsDiscardAction = {
-            deskTouched = false
-            deskHarness = store.settings?.desktopHarness.orEmpty()
-            deskModel = store.settings?.desktopModel.orEmpty()
-        }
+        router.registerSettingsHandlers(
+            tab = SettingsTab.DESKTOP,
+            dirty = deskDirty,
+            save = { saveWorker() },
+            discard = {
+                deskTouched = false
+                deskHarness = store.settings?.desktopHarness.orEmpty()
+                deskModel = store.settings?.desktopModel.orEmpty()
+            },
+        )
         onDispose {
-            router.settingsDirty = false
-            router.settingsSaveAction = null
-            router.settingsDiscardAction = null
+            router.clearSettingsHandlers(SettingsTab.DESKTOP)
         }
     }
 

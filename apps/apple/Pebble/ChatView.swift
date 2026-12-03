@@ -41,6 +41,12 @@ struct ChatView: View {
     private var timelineEntries: [TimelineEntry] {
         var entries: [TimelineEntry] = []
         for m in list {
+            if m.role == "context_rotation" {
+                if hub.showContextStatsInChat(for: botId) || m.rotation?.reason == "auto_compact" {
+                    entries.append(.message(m))
+                }
+                continue
+            }
             if m.role == "bot_out" || m.role == "bot_in" {
                 let rawPeer = (m.role == "bot_out" ? (m.to ?? "") : (m.from ?? ""))
                 let peerId = rawPeer.hasPrefix("bot:") ? String(rawPeer.dropFirst(4)) : rawPeer
@@ -68,14 +74,10 @@ struct ChatView: View {
         let base = VStack(spacing: 0) {
             if inDesktopSidebar {
                 HStack(spacing: 8) {
-                    if hub.bots.count > 1 {
+                    if compact, onSelectBot != nil, !hub.bots.isEmpty {
                         Menu {
-                            ForEach(hub.bots) { b in
-                                Button {
-                                    onSelectBot?(b.id)
-                                } label: {
-                                    Label(b.displayName, systemImage: b.id == botId ? "checkmark" : "bubble.left")
-                                }
+                            StageBotSwitcherMenuContent(selectedBotId: botId) { nextId in
+                                onSelectBot?(nextId)
                             }
                         } label: {
                             HStack(spacing: 6) {
@@ -85,6 +87,7 @@ struct ChatView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .menuIndicator(.hidden)
                         .buttonStyle(.plain)
                     } else {
                         sidebarTitleView
@@ -107,30 +110,36 @@ struct ChatView: View {
             }
             topBanners(pal)
             thread(pal)
-            if !inDesktopSidebar {
-                BotChatTaskStrip(botId: botId, pal: pal) { task in
-                    router.openTask(botId: botId, task: task)
+                .hubSafeAreaBar(edge: .bottom, fadeColor: inDesktopSidebar ? p.card : p.page) {
+                    VStack(spacing: 0) {
+                        if !inDesktopSidebar {
+                            BotChatTaskStrip(
+                                botId: botId,
+                                pal: pal,
+                                onSelectTask: { task in
+                                    router.openTask(botId: botId, task: task)
+                                },
+                                onSelectRipple: { ripple in
+                                    router.openRipple(botId: botId, ripple: ripple)
+                                }
+                            )
+                        }
+                        ChatComposerView(
+                            botId: botId,
+                            name: name,
+                            isBusy: bot?.isBusy ?? false,
+                            inDesktopSidebar: inDesktopSidebar,
+                            pal: pal,
+                            commands: commands,
+                            pendingDrop: pendingDrop,
+                            sendErr: $sendErr
+                        )
+                    }
                 }
-            }
-            ChatComposerView(
-                botId: botId,
-                name: name,
-                isBusy: bot?.isBusy ?? false,
-                inDesktopSidebar: inDesktopSidebar,
-                pal: pal,
-                commands: commands,
-                pendingDrop: pendingDrop,
-                sendErr: $sendErr
-            )
-            .background(inDesktopSidebar ? Color.clear : p.page)
-            .overlay(alignment: .top) {
-                if inDesktopSidebar {
-                    Rectangle().fill(p.s2).frame(height: 0.5)
-                }
-            }
         }
             .task(id: botId) {
-                if let list = try? await hub.fetchCommands(botId) {
+                commands = []
+                if let list = try? await hub.fetchCommands(botId), !Task.isCancelled {
                     commands = list
                 }
             }
@@ -157,8 +166,9 @@ struct ChatView: View {
                 hub.setActiveChat(botId)
                 try? await hub.loadMessages(botId)
                 _ = try? await hub.fetchBotTasks(botId)
+                _ = try? await hub.fetchBotRipples(botId)
             }
-            .onDisappear { hub.setActiveChat(nil) }
+            .onDisappear { hub.clearActiveChat(ifMatching: botId) }
             .onChange(of: hub.bots.map(\.id)) { _, ids in
                 if !inDesktopSidebar, !ids.isEmpty, !ids.contains(botId) {
                     router.closeBot()
@@ -288,10 +298,21 @@ struct ChatView: View {
     private var titleView: some View {
         HStack(spacing: 8) {
             BotAvatar(id: botId, size: 28, index: index, avatar: bot?.avatar, color: bot?.color, busy: bot?.isBusy ?? false)
-            Text(name).font(.system(size: AppFont.cardTitle, weight: .bold)).lineLimit(1)
+            if compact {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name)
+                        .font(.system(size: AppFont.cardTitle, weight: .bold))
+                        .foregroundStyle(p.text)
+                        .lineLimit(1)
+                    ContextFillBadgeView(session: bot?.session, botId: botId, compactMode: true)
+                }
+            } else {
+                Text(name).font(.system(size: AppFont.cardTitle, weight: .bold)).lineLimit(1)
+                ContextFillBadgeView(session: bot?.session, botId: botId, compactMode: false)
+            }
         }
         .padding(.horizontal, 6)
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize(horizontal: !compact, vertical: false)
     }
 
     private var sidebarTitleView: some View {
@@ -301,13 +322,14 @@ struct ChatView: View {
                 .font(.system(size: AppFont.cardTitle, weight: .semibold))
                 .foregroundStyle(p.text)
                 .lineLimit(1)
+            ContextFillBadgeView(session: bot?.session, botId: botId, compactMode: true)
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize(horizontal: false, vertical: false)
     }
 
     @ViewBuilder
     private func thread(_ pal: (accent: Color, text: Color, soft: Color)) -> some View {
-        if list.isEmpty && bot?.isBusy != true && botQuestions.isEmpty && sendErr.isEmpty {
+        if timelineEntries.isEmpty && bot?.isBusy != true && bot?.isCompacting != true && botQuestions.isEmpty && sendErr.isEmpty {
             emptyState(pal)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 24)
@@ -315,6 +337,7 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
+                        Color.clear.frame(height: 1).id("top")
                         ForEach(Array(timelineEntries.enumerated()), id: \.element.id) { i, entry in
                             let prevAt = i > 0 ? timelineEntries[i - 1].createdAt : nil
                             if showStamp(entry.createdAt, prevAt) {
@@ -347,10 +370,10 @@ struct ChatView: View {
                                 MessageBubble(msg: m, soft: pal.soft, botId: botId, inSidebar: inDesktopSidebar, onPreviewMedia: { previewMedia = $0 })
                             }
                         }
-                        if bot?.isBusy == true {
+                        if bot?.isBusy == true || bot?.isCompacting == true {
                             HStack(spacing: 8) {
                                 BotAvatar(id: botId, size: 24, index: index, avatar: bot?.avatar, color: bot?.color, busy: true)
-                                Text(hub.t("processing"))
+                                Text(hub.t(bot?.isCompacting == true ? "ctxCompactingStatus" : "processing"))
                                     .font(.system(size: AppFont.body)).foregroundStyle(p.busy)
                             }
                             .padding(.vertical, 6)
@@ -371,11 +394,34 @@ struct ChatView: View {
                 }
                 .defaultScrollAnchor(.bottom)
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: list.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                .onAppear {
+                    applyPendingChatScroll(proxy: proxy)
+                }
+                .onChange(of: router.pendingChatScroll) { _, _ in
+                    applyPendingChatScroll(proxy: proxy)
+                }
+                .onChange(of: list.count) { _, _ in
+                    if let req = router.pendingChatScroll, req.botId == botId {
+                        applyPendingChatScroll(proxy: proxy)
+                    } else {
+                        withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
+                }
                 .onChange(of: botApprovals.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: botQuestions.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: bot?.isBusy) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                .onChange(of: bot?.isCompacting) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
             }
+        }
+    }
+
+    private func applyPendingChatScroll(proxy: ScrollViewProxy) {
+        guard let req = router.pendingChatScroll, req.botId == botId, !list.isEmpty else { return }
+        router.pendingChatScroll = nil
+        let targetId = req.position == "top" ? "top" : "bottom"
+        let anchor: UnitPoint = req.position == "top" ? .top : .bottom
+        Task { @MainActor in
+            proxy.scrollTo(targetId, anchor: anchor)
         }
     }
 

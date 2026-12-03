@@ -13,6 +13,7 @@ import (
 )
 
 func TestStreamlineOutputAndMedia(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "hub.db"))
 	if err != nil {
@@ -51,6 +52,12 @@ func TestStreamlineOutputAndMedia(t *testing.T) {
 	reg := harness.NewRegistry()
 	fh := &questionTestHarness{
 		run: func(_ context.Context, opts harness.RunOptions) (*harness.TurnResult, error) {
+			if strings.Contains(opts.Prompt, "USE_TOOL_DUP") {
+				if _, err := h.SendOutboundMessage(opts.Bot.ID, "exact same reply", nil); err != nil {
+					return nil, err
+				}
+				return &harness.TurnResult{Text: "  exact same reply  "}, nil
+			}
 			if strings.Contains(opts.Prompt, "USE_TOOL") {
 				if _, err := h.SendOutboundMessage(opts.Bot.ID, "formal reply", []OutboundImage{{Path: "chart.png", Alt: "chart"}}); err != nil {
 					return nil, err
@@ -67,13 +74,15 @@ func TestStreamlineOutputAndMedia(t *testing.T) {
 	h = New(cfg, store, nil, reg)
 	defer h.Close()
 
-	// 1. Explicit send_message hides raw res.Text as internal.
+	// 1. Explicit send_message renders assistant bubble, while non-identical raw res.Text is kept as collapsible agent_reply.
 	if _, err := h.Send(context.Background(), "alpha", "USE_TOOL", SendOptions{Source: "web"}); err != nil {
 		t.Fatal(err)
 	}
 	msgs, _ := h.Messages("alpha", 50)
-	if len(msgs) != 2 || msgs[1].Text != "formal reply" || len(msgs[1].Media) != 1 {
-		t.Fatalf("expected only user + formal outbound message with media, got %+v", msgs)
+	if len(msgs) != 3 ||
+		msgs[1].Role != "assistant" || msgs[1].Text != "formal reply" || len(msgs[1].Media) != 1 ||
+		msgs[2].Role != "agent_reply" || msgs[2].Text != "raw thinking trace" {
+		t.Fatalf("expected user + formal outbound assistant + collapsible agent_reply, got %+v", msgs)
 	}
 	if _, _, err := h.ResolveMediaFile(msgs[1].Media[0].ID); err != nil {
 		t.Fatalf("expected media file resolvable: %v", err)
@@ -82,22 +91,31 @@ func TestStreamlineOutputAndMedia(t *testing.T) {
 		t.Fatalf("expected path traversal media id rejected")
 	}
 
-	// 2. Background webhook without send_message stays silent.
+	// 1b. Exact duplicate res.Text matching message_user is deduplicated (no redundant agent_reply).
+	if _, err := h.Send(context.Background(), "alpha", "USE_TOOL_DUP", SendOptions{Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ = h.Messages("alpha", 50)
+	if len(msgs) != 5 || msgs[4].Role != "assistant" || msgs[4].Text != "exact same reply" {
+		t.Fatalf("expected duplicate res.Text to be skipped, got %+v", msgs)
+	}
+
+	// 2. Background webhook without send_message stays silent (internal only, no agent_reply).
 	if _, err := h.Send(context.Background(), "alpha", "BG_CHECK", SendOptions{Source: "webhook"}); err != nil {
 		t.Fatal(err)
 	}
 	msgs, _ = h.Messages("alpha", 50)
-	if len(msgs) != 3 {
-		t.Fatalf("expected silent webhook turn (only user/webhook input added), got %d msgs", len(msgs))
+	if len(msgs) != 6 {
+		t.Fatalf("expected silent webhook turn (only user/webhook input added), got %d msgs: %+v", len(msgs), msgs)
 	}
 
-	// 3. Direct user turn without send_message falls back to showing res.Text.
+	// 3. Direct user turn without send_message stores native res.Text as collapsed agent_reply (not assistant bubble).
 	if _, err := h.Send(context.Background(), "alpha", "DIRECT_CHAT", SendOptions{Source: "web"}); err != nil {
 		t.Fatal(err)
 	}
 	msgs, _ = h.Messages("alpha", 50)
-	if len(msgs) != 5 || msgs[4].Role != "assistant" || msgs[4].Text != "fallback or silent" {
-		t.Fatalf("expected user direct fallback assistant message, got %+v", msgs)
+	if len(msgs) != 8 || msgs[7].Role != "agent_reply" || msgs[7].Text != "fallback or silent" {
+		t.Fatalf("expected direct turn without message_user to emit agent_reply, got %+v", msgs)
 	}
 
 	// 4. MessageBot records bidirectional bot_out/bot_in on both bots without assistant bubble on beta.
@@ -130,6 +148,7 @@ func TestStreamlineOutputAndMedia(t *testing.T) {
 }
 
 func TestSendOutboundMessageBackfillsMeta(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	store, err := state.NewStore(filepath.Join(tmp, "hub.db"))
 	if err != nil {
@@ -219,6 +238,7 @@ func (f *fakeCmdHarness) ListCommands(_ context.Context, _ config.BotConfig) ([]
 }
 
 func TestSlashPassthroughCommandsMentionsAndAttachments(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws-alpha")
 	shared := filepath.Join(tmp, "_shared")

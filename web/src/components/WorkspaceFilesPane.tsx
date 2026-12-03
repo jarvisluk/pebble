@@ -34,6 +34,7 @@ export const WorkspaceFilesPane: React.FC<WorkspaceFilesPaneProps> = ({
   const [listLoading, setListLoading] = useState(false);
   const [listErr, setListErr] = useState('');
   const listSeqRef = useRef(0);
+  const prevScopeRef = useRef('');
 
   const loadDir = useCallback(
     async (targetPath: string, hidden: boolean) => {
@@ -48,17 +49,31 @@ export const WorkspaceFilesPane: React.FC<WorkspaceFilesPaneProps> = ({
         setDirPath(res.path || '');
       } catch (e) {
         if (seq !== listSeqRef.current) return;
-        setListErr(e instanceof Error ? e.message : t('opFailed'));
+        setListErr(e instanceof Error ? e.message : translate(lang, 'failed'));
       } finally {
         if (seq === listSeqRef.current) setListLoading(false);
       }
     },
-    [botId]
+    [botId, lang]
   );
 
   useEffect(() => {
-    if (!botId) return;
+    const scope = `${botId}\0${initialDir}`;
+    if (prevScopeRef.current !== scope) {
+      prevScopeRef.current = scope;
+      setListData(null);
+      setDirPath(initialDir);
+      setListErr('');
+    }
+    if (!botId) {
+      listSeqRef.current += 1;
+      setListLoading(false);
+      return;
+    }
     void loadDir(initialDir, showHidden);
+    return () => {
+      listSeqRef.current += 1;
+    };
   }, [botId, initialDir, openSeq]);
 
   const handleToggleHidden = () => {
@@ -145,7 +160,7 @@ export const WorkspaceFilesPane: React.FC<WorkspaceFilesPaneProps> = ({
                 className="btn ws-retry-btn"
                 onClick={() => void loadDir(dirPath, showHidden)}
               >
-                {t('retry')}
+                {t('refresh')}
               </button>
             </div>
           ) : !listData?.entries?.length ? (

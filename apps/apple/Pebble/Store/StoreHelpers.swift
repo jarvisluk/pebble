@@ -23,6 +23,381 @@ func resolveDefaultModel(_ g: String, _ h: String) -> String {
     return h.isEmpty || h == "opencode" || h == "pi" ? g : ""
 }
 
+private let compactModelDateRegex = try? NSRegularExpression(pattern: "-\\d{8}$")
+
+func resolveHarnessDefaultModel(_ harnessId: String, settings: SettingsData?) -> String {
+    let harness = harnessId.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !harness.isEmpty {
+        let perHarness = (settings?.defaultModels?[harness] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !perHarness.isEmpty { return perHarness }
+    }
+    let globalResolved = resolveDefaultModel(
+        (settings?.defaultModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+        harness
+    )
+    if !globalResolved.isEmpty { return globalResolved }
+    if !harness.isEmpty,
+       let harnessDefault = settings?.harnesses?.first(where: { $0.id == harness })?.defaultModel?
+           .trimmingCharacters(in: .whitespacesAndNewlines),
+       !harnessDefault.isEmpty {
+        return harnessDefault
+    }
+    return ""
+}
+
+func resolveEffectiveBotModel(_ bot: BotStatus, settings: SettingsData?) -> String {
+    let explicit = bot.modelInherited == true
+        ? ""
+        : (bot.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !explicit.isEmpty { return explicit }
+    let inherited = (bot.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !inherited.isEmpty { return inherited }
+    return resolveHarnessDefaultModel(bot.harness ?? "", settings: settings)
+}
+
+func formatCompactModelName(_ rawModel: String, fallback: String) -> String {
+    var s = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.isEmpty { return fallback }
+    if let slashIdx = s.lastIndex(of: "/") {
+        let tail = String(s[s.index(after: slashIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            s = tail
+        }
+    }
+    if let re = compactModelDateRegex {
+        let stripped = re.stringByReplacingMatches(
+            in: s,
+            range: NSRange(s.startIndex..., in: s),
+            withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stripped.isEmpty {
+            s = stripped
+        }
+    }
+    return s.isEmpty ? fallback : s
+}
+
+let thinkingLevelOrder = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+private let thinkingLevelSet = Set(thinkingLevelOrder)
+private let thinkingLevelDefaultPreference = ["high", "medium", "low", "xhigh", "max", "minimal", "off"]
+
+struct ModelVariant: Equatable, Hashable {
+    let level: String
+    let modelId: String
+}
+
+struct GroupedModel: Identifiable, Equatable {
+    let id: String
+    let hasVariants: Bool
+    let variants: [ModelVariant]
+    let defaultModelId: String
+}
+
+func splitThinkingLevelSuffix(_ rawModel: String) -> (base: String, level: String)? {
+    let s = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return nil }
+    let dashIdx = s.lastIndex(of: "-")
+    let colonIdx = s.lastIndex(of: ":")
+    let sepIdx: String.Index
+    switch (dashIdx, colonIdx) {
+    case let (d?, c?): sepIdx = d > c ? d : c
+    case let (d?, nil): sepIdx = d
+    case let (nil, c?): sepIdx = c
+    case (nil, nil): return nil
+    }
+    let nextIdx = s.index(after: sepIdx)
+    guard sepIdx > s.startIndex, nextIdx < s.endIndex else { return nil }
+    let base = String(s[..<sepIdx])
+    guard !base.isEmpty, !base.hasSuffix("/") else { return nil }
+    let suffix = String(s[nextIdx...]).lowercased()
+    guard thinkingLevelSet.contains(suffix) else { return nil }
+    return (base: base, level: suffix)
+}
+
+func groupModelVariants(_ rawModels: [String]) -> [GroupedModel] {
+    var unique: [String] = []
+    var seen: Set<String> = []
+    for raw in rawModels {
+        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !id.isEmpty, seen.insert(id).inserted {
+            unique.append(id)
+        }
+    }
+    if unique.isEmpty { return [] }
+
+    var suffixedByBase: [String: [String: String]] = [:]
+    var firstRawByBase: [String: String] = [:]
+    for id in unique {
+        guard let split = splitThinkingLevelSuffix(id) else { continue }
+        if suffixedByBase[split.base] == nil {
+            suffixedByBase[split.base] = [:]
+            firstRawByBase[split.base] = id
+        }
+        if suffixedByBase[split.base]?[split.level] == nil {
+            suffixedByBase[split.base]?[split.level] = id
+        }
+    }
+
+    var mergedBases: Set<String> = []
+    for (base, levelMap) in suffixedByBase where levelMap.count >= 2 {
+        mergedBases.insert(base)
+    }
+
+    var out: [GroupedModel] = []
+    var emittedBases: Set<String> = []
+
+    for id in unique {
+        let split = splitThinkingLevelSuffix(id)
+        let mergedBase: String?
+        if mergedBases.contains(id) {
+            mergedBase = id
+        } else if let split, mergedBases.contains(split.base) {
+            mergedBase = split.base
+        } else {
+            mergedBase = nil
+        }
+
+        if let mergedBase {
+            if !emittedBases.insert(mergedBase).inserted { continue }
+            let levelMap = suffixedByBase[mergedBase] ?? [:]
+            var variants: [ModelVariant] = []
+            if seen.contains(mergedBase) {
+                variants.append(ModelVariant(level: "", modelId: mergedBase))
+            }
+            for lvl in thinkingLevelOrder {
+                if let modelId = levelMap[lvl] {
+                    variants.append(ModelVariant(level: lvl, modelId: modelId))
+                }
+            }
+            var defaultId = firstRawByBase[mergedBase] ?? variants.first?.modelId ?? mergedBase
+            for pref in thinkingLevelDefaultPreference {
+                if let hit = levelMap[pref] {
+                    defaultId = hit
+                    break
+                }
+            }
+            out.append(GroupedModel(
+                id: mergedBase,
+                hasVariants: true,
+                variants: variants,
+                defaultModelId: defaultId
+            ))
+            continue
+        }
+
+        out.append(GroupedModel(
+            id: id,
+            hasVariants: false,
+            variants: [ModelVariant(level: "", modelId: id)],
+            defaultModelId: id
+        ))
+    }
+
+    return out
+}
+
+func findGroupedModel(_ groups: [GroupedModel], rawModel: String) -> (group: GroupedModel, variant: ModelVariant)? {
+    let target = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !target.isEmpty else { return nil }
+    for group in groups {
+        if let variant = group.variants.first(where: { $0.modelId == target }) {
+            return (group, variant)
+        }
+    }
+    for group in groups where group.id == target {
+        if let def = group.variants.first(where: { $0.modelId == group.defaultModelId }) ?? group.variants.first {
+            return (group, def)
+        }
+    }
+    return nil
+}
+
+func pickModelVariant(_ group: GroupedModel, preferredLevel: String?, query: String = "") -> String {
+    guard group.hasVariants else { return group.defaultModelId }
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !q.isEmpty {
+        let exactMatches = group.variants.filter {
+            $0.modelId.lowercased().contains(q) && !group.id.lowercased().contains(q)
+        }
+        if exactMatches.count == 1 {
+            return exactMatches[0].modelId
+        }
+    }
+    if let preferredLevel, !preferredLevel.isEmpty,
+       let matched = group.variants.first(where: { $0.level == preferredLevel }) {
+        return matched.modelId
+    }
+    return group.defaultModelId
+}
+
+func splitCompactModelDisplay(
+    _ rawModel: String,
+    catalogModels: [String]?,
+    displayNames: [String: String]? = nil,
+    fallback: String
+) -> (label: String, thinkingLevel: String?) {
+    let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return (fallback, nil) }
+    if let catalogModels, !catalogModels.isEmpty {
+        let groups = groupModelVariants(catalogModels)
+        if let match = findGroupedModel(groups, rawModel: trimmed),
+           match.group.hasVariants,
+           !match.variant.level.isEmpty {
+            let label = resolveGroupDisplayName(match.group, displayNames: displayNames)
+            return (label.isEmpty ? fallback : label, match.variant.level)
+        }
+    }
+    let label = formatModelDisplayName(trimmed, displayNames: displayNames, stripThinking: false)
+    return (label.isEmpty ? fallback : label, nil)
+}
+
+private let parenThinkingRegex = try? NSRegularExpression(
+    pattern: "\\s*\\((?:off|minimal|low|medium|high|xhigh|extra|max)\\)\\s*$",
+    options: .caseInsensitive
+)
+private let sizeTokenRegex = try? NSRegularExpression(pattern: "^\\d+(?:\\.\\d+)?[bkmt]$", options: .caseInsensitive)
+private let versionPrefixTokenRegex = try? NSRegularExpression(pattern: "^[vmrk]\\d+(?:\\.\\d+)*$", options: .caseInsensitive)
+private let shortIntTokenRegex = try? NSRegularExpression(pattern: "^\\d{1,2}$")
+private let modelBrandTokens: [String: String] = [
+    "gpt": "GPT",
+    "oss": "OSS",
+    "glm": "GLM",
+    "deepseek": "DeepSeek",
+    "minimax": "MiniMax",
+    "chatgpt": "ChatGPT",
+    "openai": "OpenAI",
+    "ai": "AI",
+    "it": "IT",
+    "vl": "VL",
+    "o1": "o1",
+    "o3": "o3",
+    "o4": "o4",
+    "xhigh": "Extra",
+]
+
+private func matchesRegex(_ re: NSRegularExpression?, _ s: String) -> Bool {
+    guard let re else { return false }
+    return re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+}
+
+func stripParenthesizedThinkingLevel(_ label: String) -> String {
+    let s = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let re = parenThinkingRegex else { return s }
+    let stripped = re.stringByReplacingMatches(
+        in: s,
+        range: NSRange(s.startIndex..., in: s),
+        withTemplate: ""
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    return stripped.isEmpty ? s : stripped
+}
+
+func splitModelRoutePrefix(_ rawModel: String) -> (prefix: String, tail: String) {
+    let s = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let slashIdx = s.lastIndex(of: "/"), slashIdx > s.startIndex, s.index(after: slashIdx) < s.endIndex else {
+        return ("", s)
+    }
+    return (
+        String(s[..<slashIdx]).trimmingCharacters(in: .whitespacesAndNewlines),
+        String(s[s.index(after: slashIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    )
+}
+
+func humanizeModelSlug(_ rawModel: String) -> String {
+    let tail = splitModelRoutePrefix(rawModel).tail
+    guard !tail.isEmpty else { return "" }
+    var core = tail
+    if let re = compactModelDateRegex {
+        core = re.stringByReplacingMatches(
+            in: core,
+            range: NSRange(core.startIndex..., in: core),
+            withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var ctxSuffix = ""
+    if let atIdx = core.firstIndex(of: "@"), atIdx > core.startIndex, core.index(after: atIdx) < core.endIndex {
+        ctxSuffix = String(core[core.index(after: atIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        core = String(core[..<atIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let rawTokens = core.split { $0 == "-" || $0 == "_" }.map(String.init).filter { !$0.isEmpty }
+    guard !rawTokens.isEmpty else { return tail }
+
+    func formatToken(_ tok: String) -> String {
+        let low = tok.lowercased()
+        if let mapped = modelBrandTokens[low] { return mapped }
+        if matchesRegex(sizeTokenRegex, tok) { return tok.uppercased() }
+        if matchesRegex(versionPrefixTokenRegex, tok) {
+            return tok.prefix(1).uppercased() + tok.dropFirst()
+        }
+        if tok.contains(where: { $0.isUppercase }) { return tok }
+        return tok.prefix(1).uppercased() + tok.dropFirst()
+    }
+
+    var out = ""
+    var prevLow = ""
+    var i = 0
+    while i < rawTokens.count {
+        var tok = rawTokens[i]
+        let low = tok.lowercased()
+        if matchesRegex(shortIntTokenRegex, tok),
+           i + 1 < rawTokens.count,
+           matchesRegex(shortIntTokenRegex, rawTokens[i + 1]),
+           prevLow != "gpt",
+           prevLow != "glm" {
+            tok = "\(tok).\(rawTokens[i + 1])"
+            i += 1
+        }
+        let formatted = formatToken(tok)
+        if out.isEmpty {
+            out = formatted
+        } else if (prevLow == "gpt" && ((tok.first?.isNumber == true) || low == "oss"))
+            || (prevLow == "glm" && (tok.first?.isNumber == true))
+            || ((prevLow == "o1" || prevLow == "o3" || prevLow == "o4") && (low == "mini" || low == "pro")) {
+            out += "-" + formatted
+        } else {
+            out += " " + formatted
+        }
+        prevLow = low
+        i += 1
+    }
+
+    if !ctxSuffix.isEmpty {
+        out += " (\(ctxSuffix.uppercased()))"
+    }
+    return out.isEmpty ? tail : out
+}
+
+func formatModelDisplayName(
+    _ rawModel: String,
+    displayNames: [String: String]? = nil,
+    stripThinking: Bool = false
+) -> String {
+    let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    if let direct = displayNames?[trimmed]?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+        return stripThinking ? stripParenthesizedThinkingLevel(direct) : direct
+    }
+    return humanizeModelSlug(trimmed)
+}
+
+func resolveGroupDisplayName(_ group: GroupedModel, displayNames: [String: String]? = nil) -> String {
+    if let displayNames {
+        if let direct = displayNames[group.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+            return group.hasVariants ? stripParenthesizedThinkingLevel(direct) : direct
+        }
+        if group.hasVariants {
+            if let defName = displayNames[group.defaultModelId]?.trimmingCharacters(in: .whitespacesAndNewlines), !defName.isEmpty {
+                return stripParenthesizedThinkingLevel(defName)
+            }
+            for v in group.variants {
+                if let vn = displayNames[v.modelId]?.trimmingCharacters(in: .whitespacesAndNewlines), !vn.isEmpty {
+                    return stripParenthesizedThinkingLevel(vn)
+                }
+            }
+        }
+    }
+    return humanizeModelSlug(group.id)
+}
+
 private let isoLock = NSLock()
 private let isoFracFormatter: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
@@ -128,4 +503,34 @@ func formatDurationMs(_ ms: Double?) -> String {
         rem = 0
     }
     return "\(mins)m \(rem)s"
+}
+
+func isSameTurnAssistant(_ candidate: ChatMessage, for agentReply: ChatMessage) -> Bool {
+    guard agentReply.role == "agent_reply", candidate.role == "assistant" else { return false }
+    guard let turn = agentReply.turn, turn > 0, candidate.turn == turn else { return false }
+    let sidA = (agentReply.sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let sidB = (candidate.sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !sidA.isEmpty || !sidB.isEmpty {
+        return sidA == sidB
+    }
+    return true
+}
+
+func isRedundantAgentReply(_ msg: ChatMessage, in list: [ChatMessage], currentLast: ChatMessage? = nil) -> Bool {
+    guard msg.role == "agent_reply" else { return false }
+    if let currentLast, isSameTurnAssistant(currentLast, for: msg) {
+        return true
+    }
+    return list.contains(where: { isSameTurnAssistant($0, for: msg) })
+}
+
+func pickLastPreviewMessage(from list: [ChatMessage]) -> ChatMessage? {
+    if let m = list.last(where: { msg in
+        if msg.role == "context_rotation" || msg.role == "system" { return false }
+        if isRedundantAgentReply(msg, in: list) { return false }
+        return true
+    }) {
+        return m
+    }
+    return list.last(where: { $0.role != "context_rotation" }) ?? list.last
 }

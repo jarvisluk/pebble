@@ -12,15 +12,22 @@ import type {
   PendingQuestion,
   PermissionMode,
   ResolvedLang,
+  Ripple,
+  SettingsData,
   StageRef,
   TakeoverRequest,
 } from '../types';
 import { uploadBotAttachment } from '../lib/api';
+import { clampPermissionMode, resolveHarnessPermissionModes } from '../lib/composerModel';
+import { DEFAULT_CONTEXT_WINDOW_TOKENS } from '../lib/contextStats';
+import type { HashRouteScrollRequest } from '../lib/hashRoute';
 import { translate } from '../lib/i18n';
+import { insertImageTokens, removeImageTokenFromDraft } from '../lib/inlineImages';
 import { botColor, contrastText } from '../lib/theme';
 import type { ViewDir, ViewState } from '../lib/useViewTransition';
 
 import { ChatComposer } from './chat/ChatComposer';
+import type { BotRuntimePatch } from './chat/ChatSettingsPopover';
 import { ChatHeader } from './chat/ChatHeader';
 import { ChatMessageList, type TimelineEntry } from './chat/ChatMessageList';
 import { TaskStrip } from './chat/TaskStrip';
@@ -38,6 +45,7 @@ interface ChatViewProps {
   activeBot: BotStatus | undefined;
   messages: ChatMessage[];
   tasks?: BotTask[];
+  ripples?: Ripple[];
   taskToolMap?: Record<string, string>;
   nodes?: NodeInfo[];
   seenIds: Set<string>;
@@ -46,13 +54,21 @@ interface ChatViewProps {
   activeDeskTarget?: ActiveDesktopTarget;
   approvals: PendingApproval[];
   questions: PendingQuestion[];
+  settings?: SettingsData | null;
   harnesses?: HarnessInfo[];
+  models?: Record<string, string[]>;
+  modelNames?: Record<string, Record<string, string>>;
+  showContextStats?: boolean;
+  fallbackCacheTtlSec?: number;
+  contextWindowTokens?: number;
   deskOpen: boolean;
   hasUnreadLatestStage?: boolean;
   inDesktopSidebar?: boolean;
   lang: ResolvedLang;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
-  pendingInsert?: { seq: number; text: string } | null;
+  scrollRequest?: HashRouteScrollRequest | null;
+  pendingInsert?: { seq: number; botId?: string; text: string } | null;
+  onConsumePendingInsert?: (seq: number) => void;
   onOpenMenu: () => void;
   onToggleDesktop: () => void;
   onOpenStage?: () => void;
@@ -68,13 +84,16 @@ interface ChatViewProps {
   ) => Promise<void>;
   onReplyQuestion: (id: string, answers: Record<string, unknown>, cancelled: boolean) => Promise<void>;
   onChangePermissionMode?: (botId: string, mode: PermissionMode) => Promise<void>;
+  onLoadModels?: (harness: string, force?: boolean) => Promise<string[]>;
+  onUpdateBotRuntime?: (botId: string, patch: BotRuntimePatch) => Promise<boolean>;
   onOpenDetail: () => void;
   onInspectTask?: (taskId: string) => void;
+  onInspectRipple?: (rippleId: string) => void;
   onOpenCollab?: (peerId: string) => void;
   onOpenCreate: () => void;
   onSelectBot?: (id: string) => void;
   onCloseDesktopChat?: () => void;
-  onSendMessage: (text: string, mediaIds?: string[]) => Promise<void>;
+  onSendMessage: (text: string, mediaIds?: string[]) => Promise<boolean | void>;
   onInterrupt: () => Promise<void>;
 }
 
@@ -87,6 +106,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   activeBot,
   messages,
   tasks = [],
+  ripples = [],
   taskToolMap = {},
   nodes = [],
   seenIds,
@@ -95,13 +115,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
   activeDeskTarget,
   approvals,
   questions,
+  settings,
   harnesses,
+  models,
+  modelNames,
+  showContextStats = false,
+  fallbackCacheTtlSec = 300,
+  contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
   deskOpen,
   hasUnreadLatestStage = false,
   inDesktopSidebar = false,
   lang,
   inputRef,
+  scrollRequest,
   pendingInsert,
+  onConsumePendingInsert,
   onOpenMenu,
   onToggleDesktop,
   onOpenStage,
@@ -112,8 +140,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onReplyApproval,
   onReplyQuestion,
   onChangePermissionMode,
+  onLoadModels,
+  onUpdateBotRuntime,
   onOpenDetail,
   onInspectTask,
+  onInspectRipple,
   onOpenCollab,
   onOpenCreate,
   onSelectBot,
@@ -146,15 +177,37 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setCursorPos,
   });
   const [previewImg, setPreviewImg] = useState<MessageMedia | null>(null);
+  const [sendingByBot, setSendingByBot] = useState<Record<string, number>>({});
+  const sending = Boolean(activeBot?.id && (sendingByBot[activeBot.id] ?? 0) > 0);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const appliedScrollSeqRef = useRef(0);
+  const suppressAutoBottomUntilRef = useRef(0);
   const chatColRef = useRef<HTMLDivElement>(null);
   const composerWrapRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const attachmentsRef = useRef<PendingAttachment[]>(attachments);
+  const activeBotIdRef = useRef<string | undefined>(activeBot?.id);
+  const mountedRef = useRef(true);
 
+  attachmentsRef.current = attachments;
+  activeBotIdRef.current = activeBot?.id;
 
   const acListLen = acContext?.kind === 'slash' ? filteredCommands.length : mentionItems.length;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      attachmentsRef.current.forEach((a) => {
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      });
+    };
+  }, []);
+
+  useEffect(() => {
+    setDraft('');
+    setCursorPos(0);
+    setAcDismissed(false);
     setPreviewImg(null);
     setAttachments((prev) => {
       prev.forEach((a) => {
@@ -209,32 +262,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
+      const target = e.target as Node | null;
       if (!target) return;
-      if (!target.closest('.ac-pop, #input')) {
+      if (!acRef.current?.contains(target) && !inputRef.current?.contains(target)) {
         setAcDismissed(true);
-      }
-      const copyBtn = target.closest<HTMLElement>('[data-copy]');
-      if (copyBtn && copyBtn.closest('#thread')) {
-        const code = copyBtn.closest('.code')?.querySelector('code')?.textContent || copyBtn.dataset.copy || '';
-        navigator.clipboard?.writeText(code).then(() => {
-          copyBtn.textContent = t('copied');
-          setTimeout(() => {
-            copyBtn.textContent = t('copy');
-          }, 1200);
-        });
       }
     };
     document.addEventListener('click', onDocClick);
     return () => document.removeEventListener('click', onDocClick);
-  }, [lang]);
+  }, [acRef, inputRef, setAcDismissed]);
 
   useLayoutEffect(() => {
     const ta = inputRef.current;
     if (!ta) return;
     ta.style.height = 'auto';
     if (draft) {
-      ta.style.height = `${Math.min(ta.scrollHeight, 220)}px`;
+      ta.style.height = `${Math.min(ta.scrollHeight, 200)}px`;
     }
   }, [draft, inputRef]);
 
@@ -260,26 +303,56 @@ export const ChatView: React.FC<ChatViewProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!scrollRequest || (hidden && !inDesktopSidebar)) return;
+    if (scrollRequest.botId !== activeBot?.id) return;
+    if (appliedScrollSeqRef.current === scrollRequest.seq) return;
+    appliedScrollSeqRef.current = scrollRequest.seq;
+    suppressAutoBottomUntilRef.current =
+      scrollRequest.position === 'top' ? Date.now() + 1000 : 0;
+
+    const rafId = window.requestAnimationFrame(() => {
+      const sc = scrollRef.current;
+      if (!sc) return;
+      const top = scrollRequest.position === 'top' ? 0 : sc.scrollHeight;
+      if (typeof sc.scrollTo === 'function') {
+        sc.scrollTo({ top, behavior: 'smooth' });
+      } else {
+        sc.scrollTop = top;
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [scrollRequest, activeBot?.id, hidden, inDesktopSidebar]);
+
+  useEffect(() => {
     const sc = scrollRef.current;
     if (!sc) return;
     const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;
-    if (nearBottom) {
+    if (nearBottom && Date.now() > suppressAutoBottomUntilRef.current) {
       sc.scrollTop = sc.scrollHeight;
     }
     messages.forEach((m) => seenIds.add(m.id));
-  }, [messages, approvals.length, questions.length, activeBot?.id, activeBot?.busy, toolName, seenIds]);
+  }, [
+    messages,
+    approvals.length,
+    questions.length,
+    activeBot?.id,
+    activeBot?.busy,
+    activeBot?.compacting,
+    toolName,
+    seenIds,
+  ]);
 
-  const availableModes = useMemo<PermissionMode[]>(() => {
-    const hInfo = harnesses?.find((h) => h.id === activeBot?.harness);
-    const modes = hInfo?.permissions?.modes;
-    if (modes && modes.length > 0) return modes;
-    return ['auto', 'edit', 'ask', 'plan'];
-  }, [harnesses, activeBot?.harness]);
+  const effectiveHarnesses = harnesses ?? settings?.harnesses;
 
-  const currentMode: PermissionMode =
-    activeBot?.permissionMode && availableModes.includes(activeBot.permissionMode)
-      ? activeBot.permissionMode
-      : availableModes[0] || 'auto';
+  const availableModes = useMemo<PermissionMode[]>(
+    () => resolveHarnessPermissionModes(activeBot?.harness, effectiveHarnesses),
+    [effectiveHarnesses, activeBot?.harness]
+  );
+
+  const currentMode: PermissionMode = clampPermissionMode(
+    activeBot?.permissionMode,
+    availableModes
+  );
 
   const [modeBusy, setModeBusy] = useState(false);
 
@@ -298,6 +371,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const botId = activeBot?.id;
     if (!botId) return;
     const files = Array.from(fileList);
+    const existingImages = attachments.filter((a) => a.kind === 'image').length;
+    const addedImages = files.filter((f) => f.type.startsWith('image/')).length;
+    if (addedImages > 0) {
+      const pos = inputRef.current?.selectionStart ?? cursorPos;
+      const { nextDraft, nextCursor } = insertImageTokens(draft, pos, existingImages + 1, addedImages);
+      setDraft(nextDraft);
+      setCursorPos(nextCursor);
+      window.requestAnimationFrame(() => {
+        const ta = inputRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    }
     for (const file of files) {
       const localId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const isImg = file.type.startsWith('image/');
@@ -314,6 +402,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       ]);
       void uploadBotAttachment(botId, file)
         .then((res) => {
+          if (!mountedRef.current || activeBotIdRef.current !== botId) return;
           setAttachments((prev) =>
             prev.map((a) =>
               a.id === localId
@@ -329,6 +418,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           );
         })
         .catch((err) => {
+          if (!mountedRef.current || activeBotIdRef.current !== botId) return;
           setAttachments((prev) =>
             prev.map((a) =>
               a.id === localId
@@ -345,48 +435,100 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const removeAttachment = (id: string) => {
+    const target = attachments.find((a) => a.id === id);
+    if (target?.kind === 'image') {
+      const imgList = attachments.filter((a) => a.kind === 'image');
+      const removedIdx = imgList.findIndex((a) => a.id === id) + 1;
+      if (removedIdx > 0) {
+        setDraft((prev) => removeImageTokenFromDraft(prev, removedIdx));
+      }
+    }
     setAttachments((prev) => {
-      const target = prev.find((a) => a.id === id);
-      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      const found = prev.find((a) => a.id === id);
+      if (found?.previewUrl) URL.revokeObjectURL(found.previewUrl);
       return prev.filter((a) => a.id !== id);
     });
   };
 
-  const readyMediaIds = attachments.filter((a) => a.media?.id && !a.uploading && !a.error).map((a) => a.media!.id);
+  const readyAttachments = attachments.filter((a) => a.media?.id && !a.uploading && !a.error);
+  const readyMediaIds = readyAttachments.map((a) => a.media!.id);
   const hasUploading = attachments.some((a) => a.uploading);
   const hasContent = Boolean(draft.trim()) || readyMediaIds.length > 0;
-  const stopMode = Boolean(activeBot?.busy) && !hasContent;
-  const canSend = stopMode || (hasContent && !hasUploading && Boolean(activeBot));
+  const stopMode = Boolean(activeBot?.busy || activeBot?.compacting) && !hasContent;
+  const canSend = stopMode || (hasContent && !hasUploading && !sending && Boolean(activeBot));
 
   const handleSend = async () => {
     if (stopMode) {
       await onInterrupt();
       return;
     }
-    const text = draft.trim();
-    if ((!text && readyMediaIds.length === 0) || hasUploading || !activeBot) return;
+    const rawDraft = draft;
+    const text = rawDraft.trim();
+    if ((!text && readyMediaIds.length === 0) || hasUploading || sending || !activeBot) return;
+    const sendBotId = activeBot.id;
     const sentMediaIds = [...readyMediaIds];
-    setDraft('');
+    const sentAttIds = new Set(readyAttachments.map((a) => a.id));
+    setSendingByBot((prev) => ({ ...prev, [sendBotId]: (prev[sendBotId] ?? 0) + 1 }));
+    let ok = false;
+    try {
+      const res = await onSendMessage(text, sentMediaIds);
+      ok = res !== false;
+    } catch {
+      ok = false;
+    } finally {
+      if (mountedRef.current) {
+        setSendingByBot((prev) => {
+          const nextCount = (prev[sendBotId] ?? 1) - 1;
+          if (nextCount <= 0) {
+            if (!(sendBotId in prev)) return prev;
+            const next = { ...prev };
+            delete next[sendBotId];
+            return next;
+          }
+          return { ...prev, [sendBotId]: nextCount };
+        });
+      }
+    }
+    if (!ok || !mountedRef.current || activeBotIdRef.current !== sendBotId) return;
+    setDraft((cur) => (cur === rawDraft ? '' : cur));
     setCursorPos(0);
     setAcDismissed(false);
     setAttachments((prev) => {
-      prev.forEach((a) => {
-        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-      });
-      return [];
+      const kept: PendingAttachment[] = [];
+      for (const a of prev) {
+        if (sentAttIds.has(a.id)) {
+          if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+        } else {
+          kept.push(a);
+        }
+      }
+      return kept;
     });
-    await onSendMessage(text, sentMediaIds);
   };
 
   useEffect(() => {
     if (!pendingInsert || !pendingInsert.text) return;
+    if (pendingInsert.botId && pendingInsert.botId !== activeBot?.id) return;
     setDraft((prev) => {
       const needsSpace = prev.length > 0 && !/\s$/.test(prev);
       return prev + (needsSpace ? ' ' : '') + pendingInsert.text;
     });
+    onConsumePendingInsert?.(pendingInsert.seq);
     window.requestAnimationFrame(() => inputRef.current?.focus());
-  }, [pendingInsert?.seq]);
+  }, [pendingInsert?.seq, activeBot?.id]);
 
+
+  const effectiveShowContextStats =
+    activeBot?.sessionContext?.showContextStats ?? showContextStats;
+  const effectiveFallbackCacheTtlSec =
+    activeBot?.sessionContext?.fallbackTtlSec && activeBot.sessionContext.fallbackTtlSec > 0
+      ? activeBot.sessionContext.fallbackTtlSec
+      : fallbackCacheTtlSec;
+  const effectiveContextWindowTokens =
+    activeBot?.sessionContext?.contextWindowTokens &&
+    activeBot.sessionContext.contextWindowTokens > 0
+      ? activeBot.sessionContext.contextWindowTokens
+      : contextWindowTokens;
 
   return (
     <div
@@ -407,6 +549,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         activeDeskTarget={activeDeskTarget}
         deskOpen={deskOpen}
         hasUnreadLatestStage={hasUnreadLatestStage}
+        showContextStats={effectiveShowContextStats}
+        fallbackCacheTtlSec={effectiveFallbackCacheTtlSec}
+        contextWindowTokens={effectiveContextWindowTokens}
         lang={lang}
         onOpenMenu={onOpenMenu}
         onToggleDesktop={onToggleDesktop}
@@ -431,6 +576,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             seenIds={seenIds}
             approvals={approvals}
             questions={questions}
+            showContextStats={effectiveShowContextStats}
             lang={lang}
             onOpenCreate={onOpenCreate}
             onOpenCollab={onOpenCollab}
@@ -444,11 +590,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
             topDock={
               !inDesktopSidebar && activeBot && onInspectTask ? (
                 <TaskStrip
+                  bots={bots}
                   tasks={tasks}
+                  ripples={ripples}
                   taskToolMap={taskToolMap}
                   nodes={nodes}
                   lang={lang}
                   onInspectTask={onInspectTask}
+                  onInspectRipple={onInspectRipple}
                 />
               ) : null
             }
@@ -458,6 +607,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
             acRef={acRef}
             inDesktopSidebar={inDesktopSidebar}
             activeBot={activeBot}
+            settings={settings}
+            harnesses={effectiveHarnesses}
+            models={models}
+            modelNames={modelNames}
             lang={lang}
             draft={draft}
             dragging={dragging}
@@ -483,6 +636,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
             onRemoveAttachment={removeAttachment}
             onSend={handleSend}
             onSwitchMode={switchMode}
+            onLoadModels={onLoadModels}
+            onUpdateBotRuntime={onUpdateBotRuntime}
             onApplySlashCommand={applySlashCommand}
             onApplyMention={applyMention}
           />

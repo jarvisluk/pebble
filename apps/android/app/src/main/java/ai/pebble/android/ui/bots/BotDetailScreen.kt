@@ -63,6 +63,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import ai.pebble.android.ui.theme.pebbleTopAppBarColors
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -85,13 +87,17 @@ import ai.pebble.android.data.MemoryItem
 import ai.pebble.android.data.MemoryList
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.RoutineItem
+import ai.pebble.android.data.computeContextFillState
 import ai.pebble.android.data.errText
 import ai.pebble.android.data.resolveDefaultModel
 import ai.pebble.android.ui.settings.ModelInputWithMenu
 import ai.pebble.android.ui.settings.localizedMemoryKind
 import ai.pebble.android.ui.settings.settingsHarnessList
 import ai.pebble.android.ui.chat.BotTasksBlock
-import ai.pebble.android.ui.desktop.H264SurfaceView
+import ai.pebble.android.ui.chat.ContextUsageDetailBlock
+import ai.pebble.android.ui.chat.rememberContextThermal
+import ai.pebble.android.ui.desktop.DesktopGridClient
+import ai.pebble.android.ui.desktop.DesktopStreamHub
 import ai.pebble.android.ui.theme.BotAppearancePicker
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.BotAvatar
@@ -121,25 +127,28 @@ import ai.pebble.android.ui.theme.PebbleIcons
 fun BotDetailScreen(
     store: PebbleStore,
     botId: String,
+    desktopStream: DesktopStreamHub = remember { DesktopStreamHub() },
+    showClose: Boolean = true,
     onClose: () -> Unit,
     onOpenDesktop: (String) -> Unit,
+    onOpenAllScreens: (() -> Unit)? = null,
     onOpenTask: (BotTask) -> Unit,
 ) {
     val p = LocalPalette.current
+    val scope = rememberCoroutineScope()
 
     var err by remember(botId) { mutableStateOf("") }
-    var previewConnected by remember(botId) { mutableStateOf(false) }
-    var previewError by remember(botId) { mutableStateOf("") }
-    var previewUseFrame by remember(botId) { mutableStateOf(false) }
-    var previewBitmap by remember(botId) { mutableStateOf<ImageBitmap?>(null) }
+    val previewGridClient = remember(botId) { DesktopGridClient() }
+    var previewFallbackBitmap by remember(botId) { mutableStateOf<ImageBitmap?>(null) }
     var previewFrameError by remember(botId) { mutableStateOf("") }
+    var selectedPreviewTarget by remember(botId) { mutableStateOf<String?>(null) }
+    var targetMenuOpen by remember(botId) { mutableStateOf(false) }
+    val viewerClientId = remember { "android-side-${java.util.UUID.randomUUID().toString().take(8)}" }
     var editingRoutine by remember(botId) { mutableStateOf<RoutineItem?>(null) }
     var creatingRoutine by remember(botId) { mutableStateOf(false) }
 
     LaunchedEffect(botId) {
-        if (store.desktopTargets.isEmpty()) {
-            runCatching { store.refreshDesktopTargets() }
-        }
+        runCatching { store.refreshDesktopTargets() }
         runCatching { store.fetchBotTasks(botId) }
         runCatching { store.fetchRoutines(botId) }
     }
@@ -165,15 +174,15 @@ fun BotDetailScreen(
         }
     }
 
-    val previewTarget = store.takeovers.firstOrNull { it.botId == botId }?.target?.takeIf { it.isNotEmpty() }
+    val previewTarget = selectedPreviewTarget?.takeIf { it.isNotEmpty() }
+        ?: store.takeovers.firstOrNull { it.botId == botId }?.target?.takeIf { it.isNotEmpty() }
         ?: store.bots.firstOrNull { it.id == botId }?.desktopTarget?.takeIf { it.isNotEmpty() }
         ?: store.activeDesktopTarget.target.takeIf { it.isNotEmpty() }
         ?: "local"
     val previewBadgeLabel = store.desktopTargets.firstOrNull { it.id == previewTarget }?.name?.takeIf { it.isNotEmpty() }
         ?: previewTarget
-    val shouldUsePreviewFrame = !PebbleStore.isLocalDesktopTarget(previewTarget) || !store.supports("desktop.ws_h264") || previewUseFrame
-    val previewCodec = if (store.supports("desktop.ws_hevc")) "hevc" else "h264"
-    val previewWsUrl = store.makeDesktopWsUrl(previewTarget, preset = "preview", codec = previewCodec).orEmpty()
+    val previewGridWsUrl = store.makeDesktopGridWsUrl()
+    val useGridPreview = !previewGridWsUrl.isNullOrBlank()
     val lifecycleOwner = LocalLifecycleOwner.current
     var isStarted by remember(lifecycleOwner) {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
@@ -186,28 +195,62 @@ fun BotDetailScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
+    LaunchedEffect(botId, previewTarget, previewBadgeLabel, store.isConnected, isStarted) {
+        if (!store.isConnected || !isStarted) return@LaunchedEffect
+        while (isActive) {
+            store.reportViewerFocus(
+                clientId = viewerClientId,
+                botId = botId,
+                mode = "single",
+                target = previewTarget,
+                name = previewBadgeLabel,
+            )
+            delay(45_000L)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            previewGridClient.dispose()
+            store.scope.launch { store.reportViewerFocus(clientId = viewerClientId, clear = true) }
+        }
+    }
+
+    // Lightweight single-target `/api/desktop/grid/ws` preview (maxDim=640, maxFps=2):
+    // zero MediaCodec slots and zero contention with Stage DesktopStreamHub!
+    LaunchedEffect(store.isConnected, isStarted, previewGridWsUrl, store.authToken, previewTarget, store.serverInfo) {
+        previewGridClient.sync(
+            url = previewGridWsUrl,
+            token = store.authToken,
+            targets = listOf(previewTarget),
+            active = store.isConnected && isStarted && useGridPreview,
+            fps = 2,
+            maxDim = 640,
+            expectAppPong = store.supports("desktop.v2"),
+        )
+    }
+
     LaunchedEffect(previewTarget) {
-        previewUseFrame = false
-        previewConnected = false
-        previewError = ""
-        previewBitmap = null
+        previewFallbackBitmap = desktopStream.cachedFallback(previewTarget)?.first
         previewFrameError = ""
     }
 
-    LaunchedEffect(botId, previewTarget, store.isConnected, isStarted, shouldUsePreviewFrame) {
-        if (!store.isConnected || !isStarted || !shouldUsePreviewFrame) return@LaunchedEffect
-        while (isActive && store.isConnected && isStarted && shouldUsePreviewFrame) {
+    // Fallback HTTP polling ONLY when grid WS URL is unavailable.
+    LaunchedEffect(botId, previewTarget, store.isConnected, isStarted, useGridPreview) {
+        if (!store.isConnected || !isStarted || useGridPreview) return@LaunchedEffect
+        while (isActive && store.isConnected && isStarted && !useGridPreview) {
             runCatching {
                 val fr = store.fetchDesktopFrame(previewTarget)
-                withContext(Dispatchers.IO) {
+                val bmp = withContext(Dispatchers.IO) {
                     if (fr.jpegBase64.isEmpty()) return@withContext null
                     val raw = Base64.decode(fr.jpegBase64, Base64.DEFAULT)
                     BitmapFactory.decodeByteArray(raw, 0, raw.size)?.asImageBitmap()
                 }
+                bmp
             }.onSuccess { bmp ->
                 if (!isActive || !isStarted) return@onSuccess
                 if (bmp != null) {
-                    previewBitmap = bmp
+                    previewFallbackBitmap = bmp
                     if (previewFrameError.isNotEmpty()) previewFrameError = ""
                 }
             }.onFailure { err ->
@@ -216,7 +259,7 @@ fun BotDetailScreen(
                     previewFrameError = store.t("deskScreenRecordingDenied")
                     return@LaunchedEffect
                 }
-                if (previewBitmap == null) {
+                if (previewFallbackBitmap == null) {
                     previewFrameError = errText(err, store.t("connFailed"))
                 }
             }
@@ -224,17 +267,20 @@ fun BotDetailScreen(
         }
     }
 
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = p.page,
         topBar = {
             TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = p.page,
-                    titleContentColor = p.text,
-                ),
+                scrollBehavior = scrollBehavior,
+                colors = pebbleTopAppBarColors(containerColor = p.page, scrolledContainerColor = p.card),
                 navigationIcon = {
-                    IconButton(onClick = onClose) {
-                        Icon(painterResource(PebbleIcons.Close), contentDescription = store.t("close"), tint = p.text)
+                    if (showClose) {
+                        IconButton(onClick = onClose) {
+                            Icon(painterResource(PebbleIcons.Close), contentDescription = store.t("close"), tint = p.text)
+                        }
                     }
                 },
                 title = {
@@ -261,48 +307,76 @@ fun BotDetailScreen(
                 }
             }
 
-            // Borderless Live Remote Desktop Thumbnail Preview
-            if (store.isConnected && (shouldUsePreviewFrame || previewWsUrl.isNotEmpty())) {
-                val hasPreview = previewConnected || (shouldUsePreviewFrame && previewBitmap != null)
-                val displayPreviewErr = if (shouldUsePreviewFrame) previewFrameError else previewError
+            val detailBot = store.bots.firstOrNull { it.id == botId }
+            val detailFill = computeContextFillState(
+                session = detailBot?.session,
+                fallbackWindowTokens = store.effectiveContextWindowTokensFor(botId, detailBot?.sessionContext),
+            )
+            val detailThermal = if (store.showContextStatsInChatFor(botId, detailBot?.sessionContext)) {
+                rememberContextThermal(
+                    session = detailBot?.session,
+                    fallbackTtlSec = store.effectiveFallbackTtlSecFor(botId, detailBot?.sessionContext),
+                )
+            } else {
+                null
+            }
+            if (detailFill != null) {
+                SectionCard {
+                    ContextUsageDetailBlock(
+                        store = store,
+                        fill = detailFill,
+                        thermal = detailThermal,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    )
+                }
+            }
+
+            // Borderless Live Remote Desktop Thumbnail Preview (single-target grid/ws)
+            if (store.isConnected) {
+                val previewThumb = if (useGridPreview) {
+                    previewGridClient.thumbs[previewTarget] ?: previewFallbackBitmap
+                } else {
+                    previewFallbackBitmap
+                }
+                val liveGridState = previewGridClient.targetStates[previewTarget]
+                val displayPreviewErr = when {
+                    liveGridState == "permission_denied" -> store.t("deskScreenRecordingDenied")
+                    liveGridState == "frozen" || liveGridState == "stopped" -> store.t("screenStatusAsleep")
+                    liveGridState == "offline" -> store.t("deskTargetOffline")
+                    else -> previewFrameError
+                }
+                val hasPreview = previewThumb != null &&
+                    liveGridState != "permission_denied" &&
+                    liveGridState != "offline" &&
+                    liveGridState != "frozen" &&
+                    liveGridState != "stopped"
+                val cardSurface = if (p.dark) Color(0xFF1C1C1E) else p.s1
+                val cardBorder = if (p.dark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f)
+                val previewRatio = run {
+                    val raw = if (previewThumb != null && previewThumb.width > 0 && previewThumb.height > 0) {
+                        previewThumb.width.toFloat() / previewThumb.height.toFloat()
+                    } else {
+                        16f / 10f
+                    }
+                    raw.coerceIn(1.25f, 2.2f)
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(16f / 10f)
+                        .aspectRatio(previewRatio)
                         .clip(PebbleDimens.cardShape)
-                        .background(Color.Black)
+                        .background(if (hasPreview) Color.Black else cardSurface)
+                        .border(0.5.dp, cardBorder, PebbleDimens.cardShape)
                         .clickable { onOpenDesktop(previewTarget) },
                 ) {
-                    if (shouldUsePreviewFrame) {
-                        previewBitmap?.let { bmp ->
-                            Image(
-                                bitmap = bmp,
-                                contentDescription = null,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
+                    if (hasPreview) {
+                        Image(
+                            bitmap = previewThumb,
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     } else {
-                        key(previewTarget, previewCodec) {
-                            H264SurfaceView(
-                                url = previewWsUrl,
-                                token = store.authToken,
-                                preset = "preview",
-                                active = isStarted,
-                                trackFps = false,
-                                onStatus = { connected, _ -> previewConnected = connected },
-                                onStreamError = { code, msg ->
-                                    if (!previewConnected && code != "screen_recording_denied") {
-                                        previewUseFrame = true
-                                    } else {
-                                        previewError = msg
-                                    }
-                                },
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                    }
-                    if (!hasPreview) {
                         Column(
                             modifier = Modifier
                                 .align(Alignment.Center)
@@ -311,14 +385,78 @@ fun BotDetailScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             if (displayPreviewErr.isNotEmpty()) {
-                                Icon(painterResource(PebbleIcons.DesktopWindows), contentDescription = null, tint = Color.White.copy(alpha = 0.6f))
-                                Text(displayPreviewErr, color = Color.White.copy(alpha = 0.7f), fontSize = PebbleFont.caption, textAlign = TextAlign.Center, maxLines = 2)
+                                Icon(painterResource(PebbleIcons.DesktopWindows), contentDescription = null, tint = p.mute)
+                                Text(displayPreviewErr, color = p.mute, fontSize = PebbleFont.caption, textAlign = TextAlign.Center, maxLines = 2)
                             } else {
-                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = Color.White)
+                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = if (p.dark) Color.White else p.text)
                             }
                         }
                     }
-                    if (previewTarget != "local") {
+                    if (store.desktopTargets.size > 1) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.60f))
+                                    .clickable { targetMenuOpen = true }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = previewBadgeLabel,
+                                    color = Color.White,
+                                    fontSize = PebbleFont.caption,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    painter = painterResource(PebbleIcons.ArrowDropDown),
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = targetMenuOpen,
+                                onDismissRequest = { targetMenuOpen = false },
+                                containerColor = p.card,
+                            ) {
+                                store.desktopTargets.forEach { tr ->
+                                    DropdownMenuItem(
+                                        text = { Text(tr.displayName, color = p.text, fontSize = PebbleFont.secondary) },
+                                        trailingIcon = {
+                                            if (previewTarget == tr.id) {
+                                                Icon(painterResource(PebbleIcons.Check), contentDescription = null, tint = p.text, modifier = Modifier.size(16.dp))
+                                            }
+                                        },
+                                        onClick = {
+                                            selectedPreviewTarget = tr.id
+                                            targetMenuOpen = false
+                                        },
+                                    )
+                                }
+                                if (onOpenAllScreens != null) {
+                                    HorizontalDivider(color = p.s2)
+                                    DropdownMenuItem(
+                                        text = { Text(store.t("stageAllScreens"), color = p.text, fontSize = PebbleFont.secondary) },
+                                        leadingIcon = {
+                                            Icon(painterResource(PebbleIcons.Devices), contentDescription = null, tint = p.text2, modifier = Modifier.size(16.dp))
+                                        },
+                                        onClick = {
+                                            targetMenuOpen = false
+                                            onOpenAllScreens()
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    } else if (previewTarget != "local") {
                         Text(
                             text = previewBadgeLabel,
                             color = Color.White,
@@ -328,7 +466,7 @@ fun BotDetailScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
-                                .padding(12.dp)
+                                .padding(8.dp)
                                 .clip(CircleShape)
                                 .background(Color.Black.copy(alpha = 0.60f))
                                 .padding(horizontal = 9.dp, vertical = 4.dp),
@@ -337,13 +475,14 @@ fun BotDetailScreen(
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(12.dp)
-                            .size(30.dp)
+                            .padding(8.dp)
+                            .size(28.dp)
                             .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.55f)),
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(painterResource(PebbleIcons.OpenInFull), contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                        Icon(painterResource(PebbleIcons.OpenInFull), contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
                     }
                 }
             }

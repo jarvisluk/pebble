@@ -65,14 +65,16 @@ struct SettingsDesktopTab: View {
                 registerHandlers()
             }
             .onDisappear {
-                router.settingsDirty = false
-                router.settingsSaveAction = nil
-                router.settingsDiscardAction = nil
+                router.clearSettingsHandlers(for: .desktop)
             }
             .onChange(of: hub.settings?.desktopHarness) { _, _ in syncWorker() }
             .onChange(of: hub.settings?.desktopModel) { _, _ in syncWorker() }
             .onChange(of: deskDirty) { _, dirty in
-                router.settingsDirty = dirty
+                if dirty {
+                    registerHandlers()
+                } else {
+                    router.updateSettingsDirty(for: .desktop, dirty: false)
+                }
             }
     }
 
@@ -239,13 +241,16 @@ struct SettingsDesktopTab: View {
     }
 
     private func registerHandlers() {
-        router.settingsDirty = deskDirty
-        router.settingsSaveAction = { await saveWorker() }
-        router.settingsDiscardAction = {
-            deskTouched = false
-            deskHarness = hub.settings?.desktopHarness ?? ""
-            deskModel = hub.settings?.desktopModel ?? ""
-        }
+        router.registerSettingsHandlers(
+            for: .desktop,
+            dirty: deskDirty,
+            save: { await saveWorker() },
+            discard: {
+                deskTouched = false
+                deskHarness = hub.settings?.desktopHarness ?? ""
+                deskModel = hub.settings?.desktopModel ?? ""
+            }
+        )
     }
 
     private func saveWorker() async -> Bool {
@@ -258,7 +263,7 @@ struct SettingsDesktopTab: View {
             deskTouched = false
             deskHarness = hub.settings?.desktopHarness ?? ""
             deskModel = hub.settings?.desktopModel ?? ""
-            router.settingsDirty = false
+            router.updateSettingsDirty(for: .desktop, dirty: false)
             saved = hub.t("deskWorkerSaved")
             return true
         } catch {

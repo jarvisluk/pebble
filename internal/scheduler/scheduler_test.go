@@ -92,6 +92,7 @@ func newTestSchedulerHub(t *testing.T, fh *fakeRoutineHarness) (*hub.Hub, *state
 }
 
 func TestSchedulerSilentReceiptNotifyNoneAndOverlap(t *testing.T) {
+	t.Parallel()
 	fh := &fakeRoutineHarness{reply: "`NO_REPLY`"}
 	h, store := newTestSchedulerHub(t, fh)
 	s := New(h)
@@ -221,6 +222,7 @@ func TestSchedulerSilentReceiptNotifyNoneAndOverlap(t *testing.T) {
 }
 
 func TestNextDailyTimeAndDuplicateProtection(t *testing.T) {
+	t.Parallel()
 	loc := time.Local
 	now := time.Date(2026, 11, 21, 9, 0, 15, 0, loc)
 	// Within the 09:00 minute and hasn't run today -> fire immediately.
@@ -245,6 +247,7 @@ func strPtr(s string) *string { return &s }
 var _ = atomic.Bool{}
 
 func TestSchedulerCronSecondsAndWebhooks(t *testing.T) {
+	t.Parallel()
 	var received []map[string]any
 	var recMu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -326,6 +329,7 @@ func TestSchedulerCronSecondsAndWebhooks(t *testing.T) {
 
 
 func TestRoutinePermissionModeForwarding(t *testing.T) {
+	t.Parallel()
 	fh := &fakeRoutineHarness{reply: "checked"}
 	h, _ := newTestSchedulerHub(t, fh)
 	s := New(h)

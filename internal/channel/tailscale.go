@@ -71,6 +71,9 @@ func (s *HTTPServer) startTailscale(handler http.Handler) {
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return s.serverBaseContext()
+		},
 		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
 			return context.WithValue(ctx, viaTailscaleKey, true)
 		},
@@ -118,7 +121,9 @@ func (ts *tailscaleServe) shutdown(ctx context.Context) {
 	ts.node, ts.srv, ts.err = nil, nil, ""
 	ts.mu.Unlock()
 	if srv != nil {
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 	if node != nil {
 		_ = node.Close()
@@ -131,7 +136,9 @@ func (ts *tailscaleServe) logout(ctx context.Context) error {
 	ts.node, ts.srv, ts.err = nil, nil, ""
 	ts.mu.Unlock()
 	if srv != nil {
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 	if node != nil {
 		return node.Logout(ctx)
@@ -215,6 +222,18 @@ func (s *HTTPServer) handleSetTailscale(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	req.APIToken = strings.TrimSpace(req.APIToken)
+	if req.APIToken != "" && config.ContainsEnvRef(req.APIToken) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "apiToken cannot contain ${VAR} environment references via API; edit config/bots.json or .env directly"})
+		return
+	}
+	if req.AuthKey != nil && config.ContainsEnvRef(strings.TrimSpace(*req.AuthKey)) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "authKey cannot contain ${VAR} environment references via API; edit config/bots.json or .env directly"})
+		return
+	}
+	if req.ControlURL != nil && config.ContainsEnvRef(strings.TrimSpace(*req.ControlURL)) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "controlUrl cannot contain ${VAR} environment references via API; edit config/bots.json or .env directly"})
+		return
+	}
 
 	var cfgPath string
 	if s.hub != nil {
@@ -292,10 +311,14 @@ func (s *HTTPServer) handleSetTailscale(w http.ResponseWriter, r *http.Request) 
 			}
 			raw.HTTP.Tailscale.Enabled = enable
 			if req.Hostname != nil {
-				raw.HTTP.Tailscale.Hostname = nextTS.Hostname
+				if !(nextTS.Hostname == prevTS.Hostname && config.ContainsEnvRef(raw.HTTP.Tailscale.Hostname)) {
+					raw.HTTP.Tailscale.Hostname = nextTS.Hostname
+				}
 			}
 			if req.ControlURL != nil {
-				raw.HTTP.Tailscale.ControlURL = nextTS.ControlURL
+				if !(nextTS.ControlURL == prevTS.ControlURL && config.ContainsEnvRef(raw.HTTP.Tailscale.ControlURL)) {
+					raw.HTTP.Tailscale.ControlURL = nextTS.ControlURL
+				}
 			}
 			if req.Logout {
 				if config.RawTailscaleAuthKeyEnvRef(cfgPath) == "" {

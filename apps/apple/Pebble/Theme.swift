@@ -1,6 +1,6 @@
 import SwiftUI
 
-// 颜色 Token 与 DESIGN.md / apps/mobile/src/theme.ts 保持一致。
+// 颜色 Token 与 DESIGN.md 保持一致。
 
 extension Color {
     init(hex: String) {

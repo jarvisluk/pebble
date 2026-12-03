@@ -30,8 +30,7 @@ export function normalizeStageKind(kind: StageKind, path?: string): StageKind {
 }
 
 export function createNewTab(t: TranslateFn, idSuffix?: string): StageTab {
-  newTabCounter += 1;
-  const suffix = idSuffix || `${Date.now()}_${newTabCounter}`;
+  const suffix = idSuffix || `${Date.now()}_${++newTabCounter}`;
   return {
     id: `new:${suffix}`,
     kind: 'new',
@@ -58,6 +57,15 @@ export function createFileTab(path: string, title?: string): StageTab {
     title: (title || '').trim() || base,
     subtitle: clean,
     path: clean,
+    closable: true,
+  };
+}
+
+export function createDesktopGridTab(t: TranslateFn): StageTab {
+  return {
+    id: 'desktop_grid',
+    kind: 'desktop_grid',
+    title: t('stageAllScreens'),
     closable: true,
   };
 }
@@ -94,6 +102,22 @@ export function createTaskTab(
   };
 }
 
+export function createRippleTab(
+  ripple: { id: string; title?: string; goal?: string; botId?: string; status?: string },
+  t?: TranslateFn
+): StageTab {
+  const title = (ripple.title || '').trim() || (t ? t('stageRippleTab') : ripple.id);
+  return {
+    id: `ripple:${ripple.id}`,
+    kind: 'ripple',
+    title,
+    subtitle: (ripple.goal || '').trim() || ripple.status || undefined,
+    botId: ripple.botId,
+    rippleId: ripple.id,
+    closable: true,
+  };
+}
+
 export function stageTabFromRef(ref: StageRef, t: TranslateFn, botId?: string): StageTab {
   const kind = normalizeStageKind(ref.kind, ref.path);
   if (kind === 'file') {
@@ -114,6 +138,16 @@ export function stageTabFromRef(ref: StageRef, t: TranslateFn, botId?: string): 
       id: (ref.id || '').trim() || 'files',
       kind: 'files',
       title: (ref.title || '').trim() || t('stageFilesTab'),
+      subtitle: (ref.subtitle || '').trim() || undefined,
+      botId,
+      closable: ref.closable !== false,
+    };
+  }
+  if (kind === 'desktop_grid') {
+    return {
+      id: (ref.id || '').trim() || 'desktop_grid',
+      kind: 'desktop_grid',
+      title: (ref.title || '').trim() || t('stageAllScreens'),
       subtitle: (ref.subtitle || '').trim() || undefined,
       botId,
       closable: ref.closable !== false,
@@ -143,6 +177,21 @@ export function stageTabFromRef(ref: StageRef, t: TranslateFn, botId?: string): 
       subtitle: (ref.subtitle || '').trim() || undefined,
       botId,
       taskId: taskId || undefined,
+      closable: ref.closable !== false,
+    };
+  }
+  if (kind === 'ripple') {
+    const rawId = (ref.id || '').trim();
+    const rippleId =
+      (ref.rippleId || '').trim() ||
+      (rawId.startsWith('ripple:') ? rawId.slice('ripple:'.length) : rawId);
+    return {
+      id: rawId || (rippleId ? `ripple:${rippleId}` : `ripple:${Date.now()}`),
+      kind: 'ripple',
+      title: (ref.title || '').trim() || t('stageRippleTab'),
+      subtitle: (ref.subtitle || '').trim() || undefined,
+      botId,
+      rippleId: rippleId || undefined,
       closable: ref.closable !== false,
     };
   }
@@ -223,7 +272,7 @@ export function ensureNonEmptyStageState(state: BotStageState | undefined, t: Tr
     if (state.tabs.some((x) => x.id === state.activeTabId)) return state;
     return { ...state, activeTabId: state.tabs[0].id };
   }
-  const fresh = createNewTab(t);
+  const fresh = createNewTab(t, 'default');
   return {
     tabs: [fresh],
     activeTabId: fresh.id,

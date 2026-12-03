@@ -17,6 +17,10 @@ func (s *HTTPServer) handleListBotTasks(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	botID := r.PathValue("id")
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped && s.hub.IsPrivateFor(botID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot tasks are private"})
+		return
+	}
 	q := r.URL.Query()
 	limit := 50
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
@@ -25,9 +29,10 @@ func (s *HTTPServer) handleListBotTasks(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	tasks, err := s.hub.ListTasks(botID, state.TaskListFilter{
-		Kind:   q.Get("kind"),
-		Status: q.Get("status"),
-		Limit:  limit,
+		Kind:     q.Get("kind"),
+		Status:   q.Get("status"),
+		RippleID: q.Get("rippleId"),
+		Limit:    limit,
 	})
 	if err != nil {
 		writeHubErr(w, err)
@@ -45,19 +50,75 @@ func (s *HTTPServer) handleSpawnTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	botID := r.PathValue("id")
+	p := authPrincipalFromRequest(r)
+	if p.Kind == principalScoped {
+		if p.BotID == "" || p.BotID != botID {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "scoped bot token cannot spawn tasks on another bot"})
+			return
+		}
+		if s.hub.IsPrivateFor(botID, p.BotID) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot tasks are private"})
+			return
+		}
+	}
 	var req hub.TaskSpawnRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
 	req.BotID = botID
+	ctx := r.Context()
+	if p.Kind == principalScoped {
+		req.CallerBotID = p.BotID
+		ctx = hub.WithCallerBotID(ctx, p.BotID)
+		if p.TaskID != "" {
+			ctx = hub.WithCallerTaskID(ctx, p.TaskID)
+			if strings.TrimSpace(req.ParentTaskID) == "" {
+				req.ParentTaskID = p.TaskID
+			}
+		}
+	} else if req.CallerBotID != "" {
+		ctx = hub.WithCallerBotID(ctx, req.CallerBotID)
+	}
 
-	task, err := s.hub.SpawnTask(r.Context(), req)
+	task, err := s.hub.SpawnTask(ctx, req)
 	if err != nil {
 		writeHubErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, task)
+}
+
+func (s *HTTPServer) ensureTaskAccessible(w http.ResponseWriter, r *http.Request, taskID string) bool {
+	p := authPrincipalFromRequest(r)
+	if p.Kind != principalScoped || p.BotID == "" {
+		return true
+	}
+	task, err := s.hub.GetTask(taskID)
+	if err != nil {
+		return true
+	}
+	if s.hub.IsPrivateFor(task.BotID, p.BotID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "bot task is private"})
+		return false
+	}
+	return true
+}
+
+func (s *HTTPServer) ensureTaskOwned(w http.ResponseWriter, r *http.Request, taskID string) bool {
+	p := authPrincipalFromRequest(r)
+	if p.Kind != principalScoped {
+		return true
+	}
+	task, err := s.hub.GetTask(taskID)
+	if err != nil {
+		return true
+	}
+	if p.BotID == "" || task.BotID != p.BotID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "scoped bot token cannot control another bot's task"})
+		return false
+	}
+	return true
 }
 
 func (s *HTTPServer) handleGetTask(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +127,9 @@ func (s *HTTPServer) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID := r.PathValue("taskId")
+	if !s.ensureTaskAccessible(w, r, taskID) {
+		return
+	}
 	task, err := s.hub.GetTask(taskID)
 	if err != nil {
 		writeHubErr(w, err)
@@ -80,6 +144,9 @@ func (s *HTTPServer) handleListTaskEvents(w http.ResponseWriter, r *http.Request
 		return
 	}
 	taskID := r.PathValue("taskId")
+	if !s.ensureTaskAccessible(w, r, taskID) {
+		return
+	}
 	q := r.URL.Query()
 	var afterSeq int64
 	if raw := strings.TrimSpace(q.Get("afterSeq")); raw != "" {
@@ -113,14 +180,63 @@ func (s *HTTPServer) handleSendToTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID := r.PathValue("taskId")
+	if !s.ensureTaskOwned(w, r, taskID) {
+		return
+	}
 	var body struct {
-		Message string `json:"message"`
+		Message  string   `json:"message"`
+		MediaIDs []string `json:"mediaIds"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}
-	task, err := s.hub.SendToTask(r.Context(), taskID, body.Message)
+	ctx := r.Context()
+	if p := authPrincipalFromRequest(r); p.Kind == principalScoped {
+		if p.BotID != "" {
+			ctx = hub.WithCallerBotID(ctx, p.BotID)
+		}
+		if p.TaskID != "" {
+			ctx = hub.WithCallerTaskID(ctx, p.TaskID)
+		}
+	}
+	task, err := s.hub.SendToTaskWithOptions(ctx, taskID, body.Message, hub.TaskSendOptions{
+		MediaIDs: body.MediaIDs,
+	})
+	if err != nil {
+		if errors.Is(err, state.ErrTaskNotFound) {
+			writeHubErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+func (s *HTTPServer) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
+	if s.hub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "hub unavailable"})
+		return
+	}
+	taskID := r.PathValue("taskId")
+	if !s.ensureTaskOwned(w, r, taskID) {
+		return
+	}
+	var body struct {
+		Harness        *string `json:"harness"`
+		Model          *string `json:"model"`
+		PermissionMode *string `json:"permissionMode"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
+		return
+	}
+	task, err := s.hub.UpdateTask(r.Context(), taskID, hub.TaskUpdate{
+		Harness:        body.Harness,
+		Model:          body.Model,
+		PermissionMode: body.PermissionMode,
+	})
 	if err != nil {
 		if errors.Is(err, state.ErrTaskNotFound) {
 			writeHubErr(w, err)
@@ -138,6 +254,9 @@ func (s *HTTPServer) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID := r.PathValue("taskId")
+	if !s.ensureTaskOwned(w, r, taskID) {
+		return
+	}
 	task, err := s.hub.CancelTask(taskID)
 	if err != nil {
 		writeHubErr(w, err)
@@ -152,6 +271,9 @@ func (s *HTTPServer) handleTaskDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID := r.PathValue("taskId")
+	if !s.ensureTaskAccessible(w, r, taskID) {
+		return
+	}
 	diff, err := s.hub.GetTaskDiff(r.Context(), taskID)
 	if err != nil {
 		writeHubErr(w, err)
@@ -166,6 +288,9 @@ func (s *HTTPServer) handleTaskRollback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	taskID := r.PathValue("taskId")
+	if !s.ensureTaskOwned(w, r, taskID) {
+		return
+	}
 	var body struct {
 		RemoveWorktree bool `json:"removeWorktree"`
 	}
@@ -180,6 +305,39 @@ func (s *HTTPServer) handleTaskRollback(w http.ResponseWriter, r *http.Request) 
 	}
 	res, err := s.hub.RollbackTask(r.Context(), taskID, body.RemoveWorktree)
 	if err != nil {
+		writeHubErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *HTTPServer) handleTaskLand(w http.ResponseWriter, r *http.Request) {
+	if s.hub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "hub unavailable"})
+		return
+	}
+	taskID := r.PathValue("taskId")
+	if !s.ensureTaskOwned(w, r, taskID) {
+		return
+	}
+	var body struct {
+		RemoveWorktree bool `json:"removeWorktree"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
+			return
+		}
+	}
+	if !body.RemoveWorktree && queryBool(r, "removeWorktree") {
+		body.RemoveWorktree = true
+	}
+	res, err := s.hub.LandTask(r.Context(), taskID, body.RemoveWorktree)
+	if err != nil {
+		if errors.Is(err, hub.ErrLandConflict) && res != nil {
+			writeJSON(w, http.StatusConflict, res)
+			return
+		}
 		writeHubErr(w, err)
 		return
 	}

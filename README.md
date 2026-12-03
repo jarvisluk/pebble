@@ -42,8 +42,9 @@ pebble/
     ├── _shared/                  # Global context (USER.md + hub-managed PEBBLE.md)
     └── assistant/                # Dedicated workspace for one bot
         ├── AGENTS.md             # Role definition and workspace rules
-        ├── memory/               # Durable local notes (optional Magpie Memory backend)
+        ├── memory/               # Durable local Markdown memory (items/, daily/, dreams/)
         ├── _shared -> ../_shared # Automatic symlink to shared context
+        ├── .pebble/context.json  # Hub-managed 0600 local CLI/MCP context (excluded from sync/files API)
         ├── .agents/skills/pebble-setup/SKILL.md # Managed Pebble setup/CLI skill
         └── opencode.json         # Auto-wired local pebble MCP & PEBBLE.md instructions
 ```
@@ -59,20 +60,44 @@ Every bot automatically receives the built-in `pebble mcp` server (stdio JSON-RP
 Bot-to-bot calls enforce `hop <= 4` loop protection and appear live in **both** bots' chat timelines. You can also delegate directly from any chat input with `/ask <bot> <message>`.
 
 <details>
-<summary><b>MCP core tools &amp; full CLI:</b> runtime MCP primitives + full <code>pebble</code> CLI</summary>
+<summary><b>MCP core tools &amp; full CLI:</b> 10 core MCP primitives + full <code>pebble</code> CLI superset</summary>
 
 <table>
   <tr>
-    <th align="left" width="160">MCP Tool</th>
+    <th align="left" width="160">MCP Core Tool</th>
     <th align="left" width="540">What it does</th>
   </tr>
   <tr>
+    <td><code>send_message</code></td>
+    <td>Sends visible Markdown text, local images, and/or files to the user in Pebble (ordinary text output stays internal).</td>
+  </tr>
+  <tr>
     <td><code>message_bot</code></td>
-    <td>Sends a task to another bot and returns its reply, recording the exchange in both timelines (capped at <code>hop &lt;= 4</code>).</td>
+    <td>Sends a task to another bot and returns its reply (or dispatches asynchronously with <code>async=true</code>), recording the exchange in both timelines (capped at <code>hop &lt;= 4</code>).</td>
+  </tr>
+  <tr>
+    <td><code>recall_memory</code></td>
+    <td>Hybrid search over Pebble's native Markdown memory index (returns compact L1 hits; optionally fuses past sessions).</td>
+  </tr>
+  <tr>
+    <td><code>read_memory</code></td>
+    <td>Reads a full L2 memory item by ID or a line-sliced workspace memory file.</td>
+  </tr>
+  <tr>
+    <td><code>save_memory</code></td>
+    <td>Creates or updates a durable memory item (<code>bot</code> or <code>global</code>) or appends to today's daily log (<code>daily=true</code>).</td>
+  </tr>
+  <tr>
+    <td><code>search_history</code></td>
+    <td>Full-text search across rotated and active conversation sessions to retrieve older decisions, commands, or details.</td>
   </tr>
   <tr>
     <td><code>recall_session</code></td>
-    <td>Fetches sliced messages from a prior or active session with per-message truncation and single-message full fetch.</td>
+    <td>Fetches sliced messages from a prior (<code>previous</code>) or active session with per-message truncation and single-message full fetch.</td>
+  </tr>
+  <tr>
+    <td><code>open_stage</code></td>
+    <td>Submits a side tab in the user's Stage UI (<code>file</code>, <code>files</code>, <code>desktop</code>, <code>task</code>, <code>browser</code>, <code>artifact</code>, <code>mcp-app</code>) and posts a jump card in chat.</td>
   </tr>
   <tr>
     <td><code>desktop_task</code></td>
@@ -82,19 +107,13 @@ Bot-to-bot calls enforce `hop <= 4` loop protection and appear live in **both** 
     <td><code>request_takeover</code></td>
     <td>Pauses automation and asks the user to complete QR login, 2FA, CAPTCHA, or payment in the Remote Desktop view until resumed.</td>
   </tr>
-  <tr>
-    <td><code>node_exec</code></td>
-    <td>Runs a shell command on a connected remote node (including remote <code>agent-desktop</code> / <code>agent-browser</code> calls).</td>
-  </tr>
-  <tr>
-    <td><code>node_file</code></td>
-    <td>Reads, writes, or lists files on a connected remote node.</td>
-  </tr>
 </table>
 
-<p><b>Full <code>pebble</code> CLI</b> (auto-detects current bot context from env or workspace MCP config, outputs JSON): <code>pebble bot list|get|create|update|delete|message|send</code>, <code>pebble settings get|models|set</code>, <code>pebble session list|recall|rotate</code>, <code>pebble routine list|upsert|delete|run</code>, <code>pebble node list|exec|file</code>, <code>pebble desktop targets|task|takeover|setup|power</code>.</p>
+<p><b>MCP toolset &amp; role policy:</b> By default (<code>PEBBLE_MCP_TOOLSET=core</code>), <code>tools/list</code> exposes the 10 core runtime primitives above. Set <code>PEBBLE_MCP_TOOLSET=full</code> (or run <code>pebble mcp --toolset full</code>) to expose all 18 tools (adding <code>forget_memory</code>, <code>node_exec</code>, <code>node_file</code>, <code>task_spawn</code>, <code>task_status</code>, <code>task_read</code>, <code>task_send</code>, <code>task_cancel</code>, plus conditional <code>task_approve</code> when <code>PEBBLE_COORDINATOR_CAN_APPROVE=1</code>). Inside computer-use workers (<code>PEBBLE_MCP_ROLE=computer_use</code>), both MCP and CLI enforce a strict allowlist (MCP: <code>node_exec</code>, <code>node_file</code>, <code>request_takeover</code>; CLI: <code>node exec</code>, <code>node file</code>, <code>desktop takeover</code>).</p>
 
-<p>For GUI and web automation, bots call <code>agent-desktop</code> and <code>agent-browser</code> directly via shell (or via <code>node_exec</code> on remote nodes), preferring <code>agent-browser --auto-connect --pin-tab</code> to attach to the running Chromium browser before falling back to headless or headed isolated profiles.</p>
+<p><b>Full <code>pebble</code> CLI superset</b> (auto-discovers bot context from flags, env vars, <code>.pebble/context.json</code>, or legacy workspace MCP configs, outputs JSON): <code>pebble bot list|get|create|update|delete|message|send</code>, <code>pebble settings get|models|set</code>, <code>pebble session list|search|recall|rotate</code>, <code>pebble cache list|probe|cancel|delete</code>, <code>pebble memory search|list|get|save|forget|status|dream|reindex|embed</code>, <code>pebble stage open</code>, <code>pebble task list|get|spawn|read|send|cancel|approve|diff|rollback|land</code>, <code>pebble ripple start|list|status|add|post|read|model|land|retire|close</code>, <code>pebble routine list|upsert|delete|run</code>, <code>pebble node list|exec|file</code>, <code>pebble desktop focus|targets|task|takeover|setup|power</code>.</p>
+
+<p>For GUI and web automation, bots call <code>agent-desktop</code> and <code>agent-browser</code> directly via shell (or via <code>pebble node exec</code> / <code>node_exec</code> on remote nodes), preferring <code>agent-browser --auto-connect --pin-tab</code> to attach to the running Chromium browser before falling back to headless or headed isolated profiles.</p>
 
 </details>
 
@@ -177,7 +196,7 @@ Bots do not just wait in a browser tab. Built-in `schedules` wake a bot up at a 
 
 ### More features
 
-- **Account-free remote access (Tailcat):** Built-in [tailcat](https://github.com/tailscale/tailcat) punches through NAT over WireGuard + DERP without a Tailscale account, login, or system-wide VPN on either machine. Open **远程访问** in the Web UI to copy the `tailcat://` link or scan the QR code.
+- **Account-free remote access (Tailcat):** Built-in [tailcat](https://github.com/tailscale/tailcat) punches through NAT over WireGuard + DERP without a Tailscale account, login, or system-wide VPN on either machine. Open **Remote Access** in the Web UI to copy the `tailcat://` link or scan the QR code.
 - **Native desktop app:** Lives in the system menu bar / tray and switches cleanly between **Run on this computer** and **Connect to remote Pebble**.
 - **Single-file embedded Web UI:** Ships inside the binary (`internal/web/index.html`) with zero frontend frameworks, CDNs, or web fonts—instant to load offline or over a tunnel, with light and pure-black dark modes, live SSE streaming, tool-call indicators, and slash commands (`/status`, `/reset`, `/bots`, `/ask`).
 - **Terminal CLI & cost tracking:** Chat directly from a shell with `pebble chat` and track per-bot session turns, latency, and cumulative USD cost with `pebble status`.
@@ -230,7 +249,7 @@ On macOS, the desktop app keeps system `PATH` binaries first and appends `Conten
 To reach a `pebble` hub running at home or in the office from your laptop:
 
 1. Set `PEBBLE_API_TOKEN` and `"tailcat": { "enabled": true }` on the server, then start `./bin/pebble serve`.
-2. Click **远程访问** in the server's Web UI and copy the `tailcat://connect/...` link.
+2. Click **Remote Access** in the server's Web UI and copy the `tailcat://connect/...` link.
 3. Paste the link into the Desktop App on your second machine, or forward it to a local port via CLI:
 
 ```bash
@@ -248,7 +267,8 @@ To reach a `pebble` hub running at home or in the office from your laptop:
 | `pebble chat [-config path] [bot]` | Interactive terminal chat (`/status`, `/reset`, `/bots`, `/ask`, `/exit`) |
 | `pebble status [-config path]` | Show configured bots, workspaces, and persisted session stats |
 | `pebble connect [-listen addr] <link>` | Expose a remote Pebble hub over Tailcat on a local address (default `127.0.0.1:3790`) |
-| `pebble mcp [--hub-url url] [--bot-id id]` | Run stdio MCP server (auto-wired into bots by the hub) |
+| `pebble mcp [--hub-url url] [--bot-id id] [--config path] [--toolset core\|full]` | Run stdio MCP server (defaults to 10 core tools; `--toolset full` or `PEBBLE_MCP_TOOLSET=full` exposes all tools) |
+| `pebble <bot\|settings\|session\|cache\|memory\|stage\|task\|routine\|node\|desktop> ...` | Full JSON CLI superset talking to the running Hub API (auto-discovers `.pebble/context.json`, env vars, or workspace MCP config) |
 
 ### HTTP / SSE API (listens on `127.0.0.1:3789` by default)
 
@@ -266,8 +286,8 @@ To reach a `pebble` hub running at home or in the office from your laptop:
 - `POST /api/bots/{id}/rotate` — Archive active session immediately or after current turn (`handoffNote`, `defer`)
 - `GET  /api/sessions`, `GET /api/bots/{id}/sessions` — List or search archived and active sessions (`?query=&limit=`)
 - `GET  /api/sessions/{sessionId}`, `GET /api/bots/{id}/sessions/{sessionId}` — Sliced session transcript recall (`previous` supported)
-- `GET  /api/memory`, `POST /api/memory`, `DELETE /api/memory/{id}` — Optional Magpie Memory pass-through (global & bot-scoped, gracefully disabled if absent)
-- `GET  /api/settings`, `PUT /api/settings` — Read or update default harness, permission mode, and default models
+- `GET  /api/memory`, `POST /api/memory`, `GET/PATCH/DELETE /api/memory/{id}`, `GET/PUT /api/memory/index`, `GET /api/memory/status` — Pebble native file-first Markdown memory, hybrid search, Dream consolidation, and local/custom embeddings (global & bot-scoped)
+- `GET  /api/settings`, `PUT /api/settings` — Read or update default harness, permission mode (`auto`, `ask`, or `plan`), and default models
 - `GET  /api/models` — List available native model IDs for `?harness=`
 - `POST /api/login` — Exchange `http.apiToken` for an `HttpOnly` session cookie (used by Web UI)
 - `GET  /api/tailcat`, `GET /api/tailcat/qr.png` — Tailcat tunnel status, link, and QR code
@@ -303,7 +323,7 @@ To reach a `pebble` hub running at home or in the office from your laptop:
 - **CSRF & DNS-rebinding protection:** Every request checks `Origin` and rejects cross-origin calls; when bound to a loopback address, the server also validates `Host` against loopback names.
 - **API token enforcement:** When `http.apiToken` (e.g. `${PEBBLE_API_TOKEN}`) is set, `/api/*` requires `Authorization: Bearer <token>` or a `SameSite=Strict`, `HttpOnly` login cookie. Binding to a non-loopback `host` without `http.apiToken` refuses to start. Bots' `pebble mcp` subprocesses receive the token automatically.
 - **Authenticated Tailcat tunnel:** Enabling `http.tailcat.enabled` requires `http.apiToken`, and every tunneled request must present the token. The `tailcat://` link embeds the server identity key—share it only with your own devices; delete `state/tailcat-identity.json` and restart to revoke old links immediately. Tailscale's public DERP map is used by default, or point `derpMapURL` at a self-hosted DERP server.
-- **Webhook & secret hygiene:** `http.webhookSecret` is verified in constant time on `/hooks/{id}`. Creating or updating bots rewrites `config/bots.json` from the unexpanded source so `${VAR}` references never turn into plaintext secrets on disk.
+- **Webhook & secret hygiene:** `http.webhookSecret` is verified in constant time on `/hooks/{id}`. Creating or updating bots rewrites `config/bots.json` from the unexpanded source so `${VAR}` references never turn into plaintext secrets on disk. Per-bot `.pebble/context.json` is written `0600` and blocked from workspace file APIs, multi-host sync, WebDAV, and Git checkpoints. Computer-use workers (`PEBBLE_MCP_ROLE=computer_use`) are restricted to a strict allowlist across both MCP and CLI.
 
 ## Acknowledgements
 

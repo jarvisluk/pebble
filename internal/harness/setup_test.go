@@ -4,11 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestInstallWhitelistValidation(t *testing.T) {
+	t.Parallel()
 	if _, err := StartInstall("unknown-agent"); err == nil {
 		t.Fatal("expected error for unsupported install target")
 	}
@@ -18,21 +20,40 @@ func TestInstallWhitelistValidation(t *testing.T) {
 }
 
 func TestStartLoginExtractsURLAndVerifiesAuth(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("OPENAI_API_KEY", "")
+
 	origLookPath := lookPathFunc
 	origOpen := openBrowserFunc
 	origAuthCheck := runAuthCheckFunc
 	t.Cleanup(func() {
+		key := taskKey("codex", "login")
+		setupMu.Lock()
+		ent := setupTasks[key]
+		var (
+			cancel context.CancelFunc
+			done   <-chan struct{}
+		)
+		if ent != nil {
+			cancel = ent.cancel
+			done = ent.done
+		}
+		setupMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			<-done
+		}
+
+		setupMu.Lock()
+		delete(setupTasks, key)
+		setupMu.Unlock()
 		lookPathFunc = origLookPath
 		openBrowserFunc = origOpen
 		runAuthCheckFunc = origAuthCheck
-		setupMu.Lock()
-		delete(setupTasks, taskKey("codex", "login"))
-		setupMu.Unlock()
 	})
-
-	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
-	t.Setenv("OPENAI_API_KEY", "")
 
 	binDir := filepath.Join(fakeHome, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -57,9 +78,12 @@ sleep 5
 		return 1, "not logged in", os.ErrNotExist
 	}
 
-	var openedURL string
+	openedCh := make(chan string, 1)
 	openBrowserFunc = func(u string) error {
-		openedURL = u
+		select {
+		case openedCh <- u:
+		default:
+		}
 		return nil
 	}
 
@@ -71,15 +95,14 @@ sleep 5
 		t.Fatalf("initial state = %q, want running", task.State)
 	}
 
-	// Wait for URL extraction.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		st := GetLoginStatus(context.Background(), "codex")
-		if st.LoginURL != "" {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+	// Wait deterministically for URL extraction and browser-open callback.
+	var openedURL string
+	select {
+	case openedURL = <-openedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for openBrowserFunc")
 	}
+
 	st := GetLoginStatus(context.Background(), "codex")
 	if st.LoginURL != "https://auth.openai.com/device?code=XYZ" {
 		t.Fatalf("LoginURL = %q", st.LoginURL)
@@ -100,5 +123,146 @@ sleep 5
 	st = GetLoginStatus(context.Background(), "codex")
 	if st.State != "done" || st.AuthStatus != "ready" {
 		t.Fatalf("expected done+ready after auth.json, got %+v", st)
+	}
+}
+
+func TestStartInstallLongLineNoDeadlock(t *testing.T) {
+	origInstallCmd := installCommandFunc
+	origLookPath := lookPathFunc
+	key := taskKey("claude", "install")
+	t.Cleanup(func() {
+		setupMu.Lock()
+		ent := setupTasks[key]
+		setupMu.Unlock()
+		if ent != nil && ent.done != nil {
+			<-ent.done
+		}
+		setupMu.Lock()
+		delete(setupTasks, key)
+		setupMu.Unlock()
+		installCommandFunc = origInstallCmd
+		lookPathFunc = origLookPath
+	})
+
+	// Emit a >160 KiB single line (exceeding bufio.Scanner's 64 KiB token limit),
+	// followed by CR progress frames and a final completion line.
+	tmp := t.TempDir()
+	installer := filepath.Join(tmp, "big-install.sh")
+	script := `#!/bin/sh
+awk 'BEGIN { for (i=0; i<165000; i++) printf "x"; printf "\n" }'
+printf 'progress 10%%\rprogress 50%%\rprogress 100%%\n'
+echo 'install completed ok'
+`
+	if err := os.WriteFile(installer, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installCommandFunc = func(kind string) ([]string, error) {
+		return []string{installer}, nil
+	}
+	lookPathFunc = func(bin string) (string, error) {
+		if bin == "claude" {
+			return "/usr/local/bin/claude", nil
+		}
+		return "", os.ErrNotExist
+	}
+
+	if _, err := StartInstall("claude"); err != nil {
+		t.Fatalf("StartInstall failed: %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st := GetInstallStatus("claude")
+		if st.State != "running" {
+			if st.State != "done" {
+				t.Fatalf("StartInstall state = %q err=%q logs=%v, want done", st.State, st.Error, st.Logs)
+			}
+			joined := strings.Join(st.Logs, "\n")
+			if !strings.Contains(joined, "install completed ok") {
+				t.Fatalf("expected final line captured after >160 KiB line, got logs: %v", st.Logs)
+			}
+			for _, line := range st.Logs {
+				if len(line) > maxSetupLineBytes {
+					t.Fatalf("expected truncated setup line <= %d bytes, got %d", maxSetupLineBytes, len(line))
+				}
+			}
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("StartInstall deadlocked on >128 KiB output line")
+}
+
+func TestStartLoginLongLineExtractsTrailingURL(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("OPENAI_API_KEY", "")
+
+	origLookPath := lookPathFunc
+	origOpen := openBrowserFunc
+	origAuthCheck := runAuthCheckFunc
+	key := taskKey("codex", "login")
+	t.Cleanup(func() {
+		setupMu.Lock()
+		ent := setupTasks[key]
+		var (
+			cancel context.CancelFunc
+			done   <-chan struct{}
+		)
+		if ent != nil {
+			cancel = ent.cancel
+			done = ent.done
+		}
+		setupMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			<-done
+		}
+		setupMu.Lock()
+		delete(setupTasks, key)
+		setupMu.Unlock()
+		lookPathFunc = origLookPath
+		openBrowserFunc = origOpen
+		runAuthCheckFunc = origAuthCheck
+	})
+
+	mockCodex := filepath.Join(fakeHome, "codex-big")
+	script := `#!/bin/sh
+awk 'BEGIN { for (i=0; i<140000; i++) printf "y"; printf "\n" }'
+echo "Visit https://auth.openai.com/device?code=LONGOK"
+`
+	if err := os.WriteFile(mockCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lookPathFunc = func(bin string) (string, error) {
+		if bin == "codex" {
+			return mockCodex, nil
+		}
+		return "", os.ErrNotExist
+	}
+	runAuthCheckFunc = func(context.Context, string, ...string) (int, string, error) {
+		return 1, "not logged in", os.ErrNotExist
+	}
+	openedCh := make(chan string, 1)
+	openBrowserFunc = func(u string) error {
+		select {
+		case openedCh <- u:
+		default:
+		}
+		return nil
+	}
+
+	if _, err := StartLogin("codex"); err != nil {
+		t.Fatalf("StartLogin failed: %v", err)
+	}
+	select {
+	case u := <-openedCh:
+		if u != "https://auth.openai.com/device?code=LONGOK" {
+			t.Fatalf("opened URL = %q", u)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("StartLogin deadlocked on >128 KiB line before URL")
 	}
 }

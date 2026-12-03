@@ -5,16 +5,19 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -35,53 +38,75 @@ import (
 
 // Main runs a pebble command; args excludes the program name.
 func Main(args []string) {
+	cwd, _ := os.Getwd()
+	if code := runMain(args, cwd, os.Stdin, os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runMain(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) < 1 {
-		printUsage()
-		os.Exit(1)
+		fmt.Fprintln(stdout, usageText())
+		return 1
 	}
 
 	sub := args[0]
+	if sub == "help" || sub == "-h" || sub == "--help" {
+		fmt.Fprintln(stdout, usageText())
+		return 0
+	}
 	if sub == "version" || sub == "--version" || sub == "-v" {
-		runVersion(args[1:])
-		return
+		return runVersion(args[1:], stdout, stderr)
 	}
 	if sub == "mcp" {
-		runMCP(args[1:])
-		return
+		return runMCP(args[1:], cwd, stdin, stdout, stderr)
 	}
 	if sub == "connect" {
 		runConnect(args[1:])
-		return
+		return 0
 	}
 	if sub == "host-daemon" {
 		runHostDaemon(args[1:])
-		return
+		return 0
 	}
 	switch sub {
-	case "bot", "settings", "session", "routine", "task", "memory", "node", "desktop", "update":
-		cwd, _ := os.Getwd()
-		os.Exit(runCommand(context.Background(), args, cwd, os.Stdout, os.Stderr))
+	case "bot", "stage", "settings", "session", "cache", "routine", "task", "ripple", "memory", "node", "desktop", "update":
+		return runCommand(context.Background(), args, cwd, stdout, stderr)
+	case "serve", "chat", "status":
+		// Validated before flag parsing and load() so unknown subcommands never mutate CWD.
+	default:
+		fmt.Fprintf(stderr, "unknown command: %s\n", sub)
+		fmt.Fprintln(stdout, usageText())
+		return 1
 	}
 
-	fs := flag.NewFlagSet(sub, flag.ExitOnError)
+	fs := flag.NewFlagSet(sub, flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	cfgFlag := fs.String("config", "", "path to bots.json config file")
 	var autoDesktop *bool
 	if sub == "serve" {
 		autoDesktop = fs.Bool("auto-desktop", false, "auto install headless Linux virtual desktop dependencies if missing")
 	}
-	_ = fs.Parse(args[1:])
+	if err := fs.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 	rest := fs.Args()
 
-	cwd, err := os.Getwd()
-	if err != nil {
-		log.Fatalf("getwd: %v", err)
+	if cwd == "" {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			log.Fatalf("getwd: %v", err)
+		}
 	}
 
 	h, cfgPath, err := load(cwd, *cfgFlag)
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer h.Close()
 
 	switch sub {
 	case "serve":
@@ -90,49 +115,72 @@ func Main(args []string) {
 		if (autoDesktop != nil && *autoDesktop) || h.Config().Desktop.AutoInstall {
 			go maybeAutoSetupDesktop(ctx, h.LocalDesktop())
 		}
-		if err := runServe(ctx, h, cfgPath); err != nil {
+		restartReq, err := runServe(ctx, h, cfgPath)
+		h.Close()
+		if err != nil {
 			log.Fatal(err)
 		}
+		if restartReq != nil && restartReq.Exec != nil {
+			log.Printf("[update] restarting pebble into v%s", restartReq.NewVersion)
+			if execErr := restartReq.Exec(); execErr != nil {
+				log.Fatalf("[update] restart failed: %v", execErr)
+			}
+		}
 	case "chat":
+		defer h.Close()
 		botID := h.Config().Bots[0].ID
 		if len(rest) > 0 {
 			botID = rest[0]
 		}
 		runChat(h, botID)
 	case "status":
+		defer h.Close()
 		runStatus(h, cfgPath)
-	default:
-		printUsage()
-		os.Exit(1)
 	}
+	return 0
 }
 
-func printUsage() {
-	fmt.Println(`Usage:
+func usageText() string {
+	return `Usage:
   pebble serve  [-config path] [-auto-desktop]                   Start Web UI, HTTP API, and scheduler
   pebble chat   [-config path] [bot]                             Interactive terminal chat with a bot
   pebble status [-config path]                                   Show configured bots and persisted sessions
-  pebble mcp     [--hub-url url] [--bot-id id] [--config path]   Run stdio MCP server exposing core runtime primitives
+  pebble mcp     [--hub-url url] [--bot-id id] [--config path] [--toolset core|full] Run stdio MCP server exposing core runtime primitives
   pebble connect [-listen addr] [-node] <tailcat-link>           Reach a remote Pebble hub over Tailcat (optionally register as a node)
   pebble bot      <list|get|create|update|delete|message|send> [flags] Manage bots or send messages via running Hub API
+  pebble stage    <open> [flags]                                 Submit a Stage side tab and chat jump card
   pebble settings <get|models|set> [flags]                       Read or update global Pebble settings and list available models
-  pebble session  <list|recall|rotate> [flags]                   Inspect, recall, or rotate bot sessions
+  pebble session  <list|recall|rotate|search> [flags]            Inspect, recall, rotate, or search bot sessions
+  pebble cache    <list|probe|cancel|delete> [flags]             Inspect or manually probe prompt cache TTL windows
   pebble routine  <list|upsert|delete|run> [flags]               Manage and trigger scheduled routines
-  pebble task     <list|get|spawn|read|send|cancel|approve>      Manage durable background bot tasks
-  pebble memory   <search|list|get|save|forget|status|dream|reindex|import-magpie> [flags] Manage native Pebble memories
+  pebble task     <list|get|spawn|read|send|cancel|approve|diff|rollback|land> [flags] Manage durable background bot tasks
+  pebble ripple   <start|list|status|add|post|read|model|land|retire|close> [flags] Coordinate parallel named sub-sessions over a shared board
+  pebble memory   <search|list|get|save|forget|status|dream|reindex|import-magpie|embed> [flags] Manage native Pebble memories
   pebble node     <list|exec|file> [flags]                       List or invoke remote computer nodes
-  pebble desktop  <task|takeover|setup|power|targets> [flags]    Delegate desktop GUI tasks, list targets, setup virtual desktop, or control power
-  pebble update   [check|auto|channel|proxy] [flags]             Check GitHub Releases for newer versions and configure update checks
-  pebble version  [--json]                                       Print Pebble version and build metadata`)
+  pebble desktop  <task|takeover|setup|power|targets|focus> [flags] Delegate desktop GUI tasks, inspect viewer focus/targets, setup, or power
+  pebble update   [check|apply|cancel|status|auto|channel|proxy] [flags] Check, apply (graceful drain + restart), and configure updates
+  pebble version  [--json]                                       Print Pebble version and build metadata`
 }
 
-func runVersion(args []string) {
-	fs := flag.NewFlagSet("version", flag.ExitOnError)
+func printUsage() {
+	fmt.Println(usageText())
+}
+
+func runVersion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	jsonFlag := fs.Bool("json", false, "output version info as JSON")
-	_ = fs.Parse(args)
-	if err := writeVersion(os.Stdout, *jsonFlag); err != nil {
-		log.Fatal(err)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
 	}
+	if err := writeVersion(stdout, *jsonFlag); err != nil {
+		fmt.Fprintf(stderr, "version error: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func writeVersion(w io.Writer, jsonOut bool) error {
@@ -186,10 +234,77 @@ func runHostDaemon(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := desktophost.RunDaemon(ctx, desktophost.DaemonOptions{
-		Dir:        dir,
-		ServeLocal: Serve,
+		Dir:                   dir,
+		ServeLocal:            Serve,
+		ServeLocalWithRestart: ServeWithRestart,
 	}); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func isLoopbackHost(hostport string) bool {
+	host := strings.TrimSpace(hostport)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.ToLower(host)
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func requireLoopbackHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"invalid host"}`))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func newConnectProxyHandler(tr http.RoundTripper) http.Handler {
+	rp := &httputil.ReverseProxy{
+		Transport:     tr,
+		FlushInterval: -1,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = pr.In.Host
+			pr.Out.Host = pr.In.Host
+		},
+	}
+	return requireLoopbackHost(rp)
+}
+
+func serveConnectProxy(ctx context.Context, ln net.Listener, tr http.RoundTripper) error {
+	srv := &http.Server{
+		Handler:           newConnectProxyHandler(tr),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+	select {
+	case <-ctx.Done():
+		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(sctx); err != nil {
+			_ = srv.Close()
+		}
+		<-errCh
+		return ctx.Err()
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return ctx.Err()
+		}
+		return err
 	}
 }
 
@@ -206,26 +321,18 @@ func runConnect(args []string) {
 		os.Exit(1)
 	}
 	link, linkTok := tunnel.ExtractTokenFromLink(fs.Arg(0))
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	log.Printf("[tailcat] connecting...")
-	if !*asNode {
-		err := tunnel.Forward(ctx, link, *listen, func(u string) { log.Printf("[tailcat] connected: open %s", u) })
-		if err != nil && ctx.Err() == nil {
-			log.Fatalf("%v", err)
-		}
-		return
-	}
-
 	if _, _, err := tunnel.ParseLink(link); err != nil {
 		log.Fatal(err)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	log.Printf("[tailcat] connecting...")
+
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer ln.Close()
-	go func() { <-ctx.Done(); ln.Close() }()
 
 	dial, closeClient, err := tunnel.Connect(ctx, link)
 	if err != nil {
@@ -233,47 +340,87 @@ func runConnect(args []string) {
 	}
 	defer closeClient()
 
-	tok := strings.TrimSpace(*token)
-	if tok == "" {
-		tok = config.LookupEnv("PEBBLE_API_TOKEN", "BOT_HUB_API_TOKEN")
-	}
-	if tok == "" {
-		tok = linkTok
-	}
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) { return dial(dctx) },
 	}
 	defer tr.CloseIdleConnections()
 
-	agent := node.NewAgent(node.AgentOptions{
-		NodeID:      *nodeID,
-		BaseURL:     "http://" + ln.Addr().String(),
-		Token:       tok,
-		Permissions: node.ValidPerms(strings.Split(*perms, ",")),
-		Enabled:     true,
-		HTTPClient:  &http.Client{Transport: tr},
-		OnState:     nil,
-	})
-	defer agent.Close()
-	st := agent.Status()
-	log.Printf("[tailcat] connected: open http://%s (node=%s perms=%v)", ln.Addr().String(), st.NodeID, st.Permissions)
-	if err := tunnel.ServeForward(ctx, ln, dial); err != nil && ctx.Err() == nil {
+	if *asNode {
+		tok := strings.TrimSpace(*token)
+		if tok == "" {
+			tok = config.LookupEnv("PEBBLE_API_TOKEN", "BOT_HUB_API_TOKEN")
+		}
+		if tok == "" {
+			tok = linkTok
+		}
+		agent := node.NewAgent(node.AgentOptions{
+			NodeID:      *nodeID,
+			BaseURL:     "http://" + ln.Addr().String(),
+			Token:       tok,
+			Permissions: node.ValidPerms(strings.Split(*perms, ",")),
+			Enabled:     true,
+			HTTPClient:  &http.Client{Transport: tr},
+			OnState:     nil,
+		})
+		defer agent.Close()
+		st := agent.Status()
+		log.Printf("[tailcat] connected: open http://%s (node=%s perms=%v)", ln.Addr().String(), st.NodeID, st.Permissions)
+	} else {
+		log.Printf("[tailcat] connected: open http://%s", ln.Addr().String())
+	}
+
+	if err := serveConnectProxy(ctx, ln, tr); err != nil && ctx.Err() == nil {
 		log.Fatalf("%v", err)
 	}
 }
 
-func runMCP(args []string) {
-	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	hubURL := fs.String("hub-url", "http://127.0.0.1:3789", "running Pebble HTTP base URL")
+func parseMCPServerOptions(args []string, cwd string, errOut io.Writer) (mcp.ServerOptions, error) {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	if errOut != nil {
+		fs.SetOutput(errOut)
+	}
+	hubURL := fs.String("hub-url", "", "running Pebble HTTP base URL (defaults to env, .pebble/context.json, or http://127.0.0.1:3789)")
 	botID := fs.String("bot-id", "", "caller bot ID")
 	cfgPath := fs.String("config", "", "path to bots.json config file")
-	_ = fs.Parse(args)
-
-	srv := mcp.NewServerWithConfig(*hubURL, *botID, *cfgPath)
-	if err := srv.ServeStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
-		fmt.Fprintf(os.Stderr, "mcp server error: %v\n", err)
-		os.Exit(1)
+	token := fs.String("token", "", "pebble API token")
+	toolset := fs.String("toolset", "", "MCP toolset preset: core (default) or full")
+	if err := fs.Parse(args); err != nil {
+		return mcp.ServerOptions{}, err
 	}
+	return mcp.ServerOptions{
+		HubURL:     *hubURL,
+		SelfBotID:  *botID,
+		ConfigPath: *cfgPath,
+		Token:      *token,
+		Cwd:        cwd,
+		Toolset:    *toolset,
+	}, nil
+}
+
+func runMCPWithContext(ctx context.Context, args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
+	opts, err := parseMCPServerOptions(args, cwd, stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	srv := mcp.NewServerWithOptions(opts)
+	if err := srv.ServeStdio(ctx, stdin, stdout); err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "mcp server error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runMCP(args []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runMCPWithContext(ctx, args, cwd, stdin, stdout, stderr)
 }
 
 func load(root, cfgFlag string) (*hub.Hub, string, error) {
@@ -301,12 +448,30 @@ func load(root, cfgFlag string) (*hub.Hub, string, error) {
 
 // Serve runs the hub rooted at root (config/, state/, workspaces/) until ctx is done.
 func Serve(ctx context.Context, root string) error {
+	return ServeWithRestart(ctx, root, nil)
+}
+
+// ServeWithRestart runs the hub rooted at root and invokes onRestart (after cleanly
+// shutting down HTTP, scheduler, and Hub) if a drained self-update requests a restart.
+func ServeWithRestart(ctx context.Context, root string, onRestart func(update.RestartRequest)) error {
 	h, cfgPath, err := load(root, "")
 	if err != nil {
 		return err
 	}
-	defer h.Close()
-	return runServe(ctx, h, cfgPath)
+	restartReq, serveErr := runServe(ctx, h, cfgPath)
+	h.Close()
+	if serveErr != nil {
+		return serveErr
+	}
+	if restartReq != nil {
+		if onRestart != nil {
+			onRestart(*restartReq)
+		} else if restartReq.Exec != nil {
+			log.Printf("[update] restarting pebble into v%s", restartReq.NewVersion)
+			return restartReq.Exec()
+		}
+	}
+	return nil
 }
 
 func maybeAutoSetupDesktop(ctx context.Context, eng *desktop.Engine) {
@@ -332,7 +497,7 @@ func maybeAutoSetupDesktop(ctx context.Context, eng *desktop.Engine) {
 	log.Printf("[desktop] virtual desktop dependencies ready")
 }
 
-func runServe(parent context.Context, h *hub.Hub, cfgPath string) error {
+func runServe(parent context.Context, h *hub.Hub, cfgPath string) (*update.RestartRequest, error) {
 	ensurePebbleInPath(h.Config().ProjectRoot)
 
 	ctx, stop := context.WithCancel(parent)
@@ -347,9 +512,56 @@ func runServe(parent context.Context, h *hub.Hub, cfgPath string) error {
 	h.SetOnSchedulesChanged(sched.Sync)
 	sched.Start(ctx)
 
+	var (
+		restartMu  sync.Mutex
+		restartReq *update.RestartRequest
+	)
 	upd := update.NewManager(update.Options{
 		StateDir:       filepath.Dir(h.Config().StateFile),
 		CurrentVersion: protocol.AppVersion,
+		Drain: &update.DrainHooks{
+			BeginDrain: func(reason string) update.DrainStatus {
+				a := h.BeginDrain(reason)
+				return update.DrainStatus{
+					ActiveTurns:   a.ActiveTurns,
+					QueuedTurns:   a.QueuedTurns,
+					ActiveTasks:   a.ActiveTasks,
+					PendingInputs: a.PendingInputs,
+				}
+			},
+			EndDrain: h.EndDrain,
+			WaitDrained: func(wctx context.Context, onChange func(update.DrainStatus)) error {
+				return h.WaitDrained(wctx, func(a hub.DrainActivity) {
+					if onChange != nil {
+						onChange(update.DrainStatus{
+							ActiveTurns:   a.ActiveTurns,
+							QueuedTurns:   a.QueuedTurns,
+							ActiveTasks:   a.ActiveTasks,
+							PendingInputs: a.PendingInputs,
+						})
+					}
+				})
+			},
+			WaitIdle: func(wctx context.Context, quiet time.Duration, onChange func(update.DrainStatus)) error {
+				return h.WaitIdle(wctx, quiet, func(a hub.DrainActivity) {
+					if onChange != nil {
+						onChange(update.DrainStatus{
+							ActiveTurns:   a.ActiveTurns,
+							QueuedTurns:   a.QueuedTurns,
+							ActiveTasks:   a.ActiveTasks,
+							PendingInputs: a.PendingInputs,
+						})
+					}
+				})
+			},
+		},
+		OnRestart: func(req update.RestartRequest) {
+			restartMu.Lock()
+			cp := req
+			restartReq = &cp
+			restartMu.Unlock()
+			stop()
+		},
 		OnChange: func(st update.Status) {
 			h.BroadcastUpdateStatus(st)
 		},
@@ -374,6 +586,13 @@ func runServe(parent context.Context, h *hub.Hub, cfgPath string) error {
 	<-ctx.Done()
 	log.Printf("[hub] shutting down...")
 
+	restartMu.Lock()
+	pendingRestart := restartReq
+	restartMu.Unlock()
+	if pendingRestart == nil {
+		_, _ = upd.CancelApply()
+	}
+
 	if httpSrv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = httpSrv.Shutdown(shutCtx)
@@ -384,9 +603,9 @@ func runServe(parent context.Context, h *hub.Hub, cfgPath string) error {
 	log.Printf("[hub] stopped")
 	select {
 	case err := <-httpErr:
-		return err
+		return nil, err
 	default:
-		return nil
+		return pendingRestart, nil
 	}
 }
 

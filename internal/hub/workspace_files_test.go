@@ -22,6 +22,7 @@ func newWorkspaceTestHub(t *testing.T) (*Hub, string, string) {
 		filepath.Join(wsDir, "memory"),
 		filepath.Join(wsDir, ".git"),
 		filepath.Join(wsDir, ".hidden_dir"),
+		filepath.Join(wsDir, ".pebble"),
 		sharedDir,
 		outsideDir,
 	} {
@@ -37,6 +38,9 @@ func newWorkspaceTestHub(t *testing.T) (*Hub, string, string) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(wsDir, ".env"), []byte("SECRET=123"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, ".pebble", "context.json"), []byte(`{"version":1,"apiToken":"secret-token"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(wsDir, ".gitignore"), []byte("*.tmp\n"), 0o644); err != nil {
@@ -77,6 +81,7 @@ func newWorkspaceTestHub(t *testing.T) (*Hub, string, string) {
 }
 
 func TestListWorkspaceFilesAndSandbox(t *testing.T) {
+	t.Parallel()
 	h, _, _ := newWorkspaceTestHub(t)
 
 	// Default listing hides dotfiles, .git, .env, and escaping symlinks.
@@ -94,13 +99,13 @@ func TestListWorkspaceFilesAndSandbox(t *testing.T) {
 	if e, ok := names["_shared"]; !ok || !e.IsDir || !e.IsShared {
 		t.Fatalf("expected _shared dir marked shared, got %+v", names["_shared"])
 	}
-	for _, hidden := range []string{".env", ".gitignore", ".git", ".hidden_dir", "escape.txt"} {
+	for _, hidden := range []string{".env", ".pebble", ".gitignore", ".git", ".hidden_dir", "escape.txt"} {
 		if _, ok := names[hidden]; ok {
 			t.Fatalf("expected %q to be filtered out, got %+v", hidden, res.Entries)
 		}
 	}
 
-	// showHidden reveals .gitignore and .hidden_dir, but still blocks .env and escape.txt.
+	// showHidden reveals .gitignore and .hidden_dir, but still blocks .env, .pebble, and escape.txt.
 	resHidden, err := h.ListWorkspaceFiles("helper", "", true)
 	if err != nil {
 		t.Fatalf("ListWorkspaceFiles(showHidden): %v", err)
@@ -112,8 +117,8 @@ func TestListWorkspaceFilesAndSandbox(t *testing.T) {
 	if !hiddenNames[".gitignore"] || !hiddenNames[".hidden_dir"] {
 		t.Fatalf("expected hidden non-secret files when showHidden=true, got %+v", resHidden.Entries)
 	}
-	if hiddenNames[".env"] || hiddenNames["escape.txt"] {
-		t.Fatalf("expected .env and escape.txt to remain blocked, got %+v", resHidden.Entries)
+	if hiddenNames[".env"] || hiddenNames[".pebble"] || hiddenNames["escape.txt"] {
+		t.Fatalf("expected .env, .pebble, and escape.txt to remain blocked, got %+v", resHidden.Entries)
 	}
 
 	// _shared traversal works.
@@ -125,15 +130,22 @@ func TestListWorkspaceFilesAndSandbox(t *testing.T) {
 		t.Fatalf("unexpected _shared entries: %+v", sharedRes.Entries)
 	}
 
-	// Traversal & symlink escape blocked.
-	for _, bad := range []string{"../outside", "memory/../../outside", "/etc/passwd", ".env", "escape.txt"} {
+	// Traversal, symlink escape, and .pebble workspace context paths are blocked.
+	for _, bad := range []string{"../outside", "memory/../../outside", "/etc/passwd", ".env", ".pebble", ".pebble/context.json", "memory/.pebble/context.json", "escape.txt"} {
 		if _, _, _, err := h.ResolveWorkspacePath("helper", bad); err == nil {
 			t.Fatalf("expected error for blocked path %q", bad)
 		}
 	}
+	if _, err := h.ListWorkspaceFiles("helper", ".pebble", true); err == nil {
+		t.Fatalf("expected ListWorkspaceFiles(.pebble) to be blocked")
+	}
+	if _, err := h.ReadWorkspaceFile("helper", ".pebble/context.json", 0); err == nil {
+		t.Fatalf("expected ReadWorkspaceFile(.pebble/context.json) to be blocked")
+	}
 }
 
 func TestReadWorkspaceFileAndOpenStage(t *testing.T) {
+	t.Parallel()
 	h, _, _ := newWorkspaceTestHub(t)
 
 	md, err := h.ReadWorkspaceFile("helper", "memory/notes.md", 0)
@@ -227,6 +239,7 @@ func TestReadWorkspaceFileAndOpenStage(t *testing.T) {
 }
 
 func TestOpenBotStageTask(t *testing.T) {
+	t.Parallel()
 	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)

@@ -7,15 +7,31 @@ extension HubStore {
         guard !baseURL.isEmpty else { return }
         let d: BotsResp = try await callAPI("/api/bots")
         serverInfo = d.server
-        bots = d.bots ?? []
+        let list = d.bots ?? []
+        bots = list
+        Task { [weak self] in
+            guard let self else { return }
+            await withTaskGroup(of: Void.self) { group in
+                for bot in list {
+                    let bid = bot.id
+                    group.addTask {
+                        _ = try? await self.fetchBotTasks(bid, limit: 30)
+                        _ = try? await self.fetchBotRipples(bid, limit: 20)
+                    }
+                }
+            }
+        }
     }
 
     func loadMessages(_ botId: String) async throws {
         guard !baseURL.isEmpty else { return }
+        let seq = (messageLoadSeq[botId] ?? 0) + 1
+        messageLoadSeq[botId] = seq
         let d: MessagesResp = try await callAPI("/api/bots/\(enc(botId))/messages?limit=200")
+        guard messageLoadSeq[botId] == seq, !Task.isCancelled else { return }
         let list = d.messages ?? []
         msgs[botId] = list
-        if let m = list.last { last[botId] = m }
+        if let m = pickLastPreviewMessage(from: list) { last[botId] = m }
     }
 
     func loadCollabMessages(_ botId: String, peerId: String, limit: Int = 200) async throws -> [ChatMessage] {
@@ -25,11 +41,12 @@ extension HubStore {
     }
 
     func fetchMediaData(_ path: String) async throws -> Data {
-        let key = (baseURL + path) as NSString
+        let target = try api.resolveRequestTarget(path, requireSameOrigin: true)
+        let key = target.url.absoluteString as NSString
         if let cached = mediaCache.object(forKey: key) {
             return Data(referencing: cached)
         }
-        let data = try await rawAPI(path)
+        let data = try await rawAPI(path, requireSameOrigin: true)
         mediaCache.setObject(data as NSData, forKey: key)
         return data
     }
@@ -40,8 +57,7 @@ extension HubStore {
     }
 
     func fetchMentions(_ botId: String, query: String) async throws -> [MentionCandidate] {
-        let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-        let resp: MentionsResp = try await callAPI("/api/bots/\(enc(botId))/mentions?q=\(q)")
+        let resp: MentionsResp = try await callAPI("/api/bots/\(enc(botId))/mentions?q=\(enc(query))")
         return resp.items ?? []
     }
 
@@ -50,11 +66,13 @@ extension HubStore {
     }
 
     func sendMessage(_ botId: String, _ text: String, mediaIds: [String] = []) async throws {
-        var body: [String: Any] = ["message": text, "source": "mobile"]
+        var body: [String: Any] = ["message": text, "source": "mobile", "async": true]
         if !mediaIds.isEmpty {
             body["mediaIds"] = mediaIds
         }
-        let d: TextResp = try await callAPI("/api/bots/\(enc(botId))/message", method: "POST", body: body)
+        // Keep a long fallback timeout in case we are connected to an older hub
+        // that ignores async=true for user messages and blocks until completion.
+        let d: TextResp = try await callAPI("/api/bots/\(enc(botId))/message", method: "POST", body: body, timeout: 3600)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if (["/bots", "/status", "/reset", "/mode"].contains(trimmed) || trimmed.hasPrefix("/mode ")),
            let out = d.text, !out.isEmpty {
@@ -86,8 +104,30 @@ extension HubStore {
     }
 
     @discardableResult
-    func updateBot(_ botId: String, _ body: [String: Any]) async throws -> BotStatus {
-        let st: BotStatus = try await callAPI("/api/bots/\(enc(botId))", method: "PATCH", body: body)
+    func updateBot(
+        _ botId: String,
+        _ body: [String: Any],
+        sessionContext: SessionContextConfig? = nil,
+        clearSessionContext: Bool = false
+    ) async throws -> BotStatus {
+        var payload = body
+        if clearSessionContext {
+            payload["clearSessionContext"] = true
+        } else if let sc = sessionContext {
+            var scDict: [String: Any] = [:]
+            if let autoRotate = sc.autoRotate { scDict["autoRotate"] = autoRotate }
+            if let recentMessages = sc.recentMessages { scDict["recentMessages"] = recentMessages }
+            if let minRotateTokens = sc.minRotateTokens { scDict["minRotateTokens"] = minRotateTokens }
+            if let seedMaxChars = sc.seedMaxChars { scDict["seedMaxChars"] = seedMaxChars }
+            if let fallbackTtlSec = sc.fallbackTtlSec { scDict["fallbackTtlSec"] = fallbackTtlSec }
+            if let showContextStats = sc.showContextStats { scDict["showContextStats"] = showContextStats }
+            if let contextWindowTokens = sc.contextWindowTokens { scDict["contextWindowTokens"] = contextWindowTokens }
+            if let autoCompact = sc.autoCompact { scDict["autoCompact"] = autoCompact }
+            if let autoCompactThresholdPct = sc.autoCompactThresholdPct { scDict["autoCompactThresholdPct"] = autoCompactThresholdPct }
+            if let autoCompactHarnesses = sc.autoCompactHarnesses { scDict["autoCompactHarnesses"] = autoCompactHarnesses }
+            payload["sessionContext"] = scDict
+        }
+        let st: BotStatus = try await callAPI("/api/bots/\(enc(botId))", method: "PATCH", body: payload)
         if let i = bots.firstIndex(where: { $0.id == st.id }) { bots[i] = st }
         return st
     }
@@ -146,6 +186,12 @@ extension HubStore {
 
     @discardableResult
     func fetchBotTasks(_ botId: String, kind: String? = nil, status: String? = nil, limit: Int = 50) async throws -> [BotTask] {
+        let isUnfiltered = (kind ?? "").isEmpty && (status ?? "").isEmpty
+        var seq = 0
+        if isUnfiltered {
+            seq = (taskLoadSeq[botId] ?? 0) + 1
+            taskLoadSeq[botId] = seq
+        }
         var items = [URLQueryItem(name: "limit", value: "\(limit)")]
         if let kind, !kind.isEmpty { items.append(URLQueryItem(name: "kind", value: kind)) }
         if let status, !status.isEmpty { items.append(URLQueryItem(name: "status", value: status)) }
@@ -154,7 +200,7 @@ extension HubStore {
         let qs = comps.percentEncodedQuery.map { "?\($0)" } ?? ""
         let r: TasksResp = try await callAPI("/api/bots/\(enc(botId))/tasks\(qs)")
         let list = r.tasks ?? []
-        if (kind ?? "").isEmpty && (status ?? "").isEmpty {
+        if isUnfiltered, taskLoadSeq[botId] == seq, !Task.isCancelled {
             tasks[botId] = list
             LiveActivityManager.shared.handleTasks(botId: botId, tasks: list)
         }
@@ -223,8 +269,19 @@ extension HubStore {
     }
 
     @discardableResult
-    func sendToTask(_ taskId: String, message: String) async throws -> BotTask {
-        let updated: BotTask = try await callAPI("/api/tasks/\(enc(taskId))/send", method: "POST", body: ["message": message])
+    func sendToTask(_ taskId: String, message: String, mediaIds: [String] = []) async throws -> BotTask {
+        var body: [String: Any] = ["message": message]
+        if !mediaIds.isEmpty {
+            body["mediaIds"] = mediaIds
+        }
+        let updated: BotTask = try await callAPI("/api/tasks/\(enc(taskId))/send", method: "POST", body: body)
+        upsertBotTask(updated)
+        return updated
+    }
+
+    @discardableResult
+    func updateTask(_ taskId: String, _ patch: [String: Any]) async throws -> BotTask {
+        let updated: BotTask = try await callAPI("/api/tasks/\(enc(taskId))", method: "PATCH", body: patch)
         upsertBotTask(updated)
         return updated
     }
@@ -246,6 +303,130 @@ extension HubStore {
         try await callAPI("/api/tasks/\(enc(taskId))/rollback", method: "POST", body: ["removeWorktree": removeWorktree])
     }
 
+    @discardableResult
+    func landTask(_ taskId: String, removeWorktree: Bool = false) async throws -> TaskLandResult {
+        try await callAPI("/api/tasks/\(enc(taskId))/land", method: "POST", body: ["removeWorktree": removeWorktree])
+    }
+
+    // MARK: Ripple
+
+    func upsertRipple(_ ripple: Ripple) {
+        var list = ripples[ripple.botId] ?? []
+        if let idx = list.firstIndex(where: { $0.id == ripple.id }) {
+            list[idx] = ripple
+        } else {
+            list.insert(ripple, at: 0)
+        }
+        ripples[ripple.botId] = list
+    }
+
+    @discardableResult
+    func fetchBotRipples(_ botId: String, status: String? = nil, limit: Int = 30) async throws -> [Ripple] {
+        let isUnfiltered = (status ?? "").isEmpty
+        var seq = 0
+        if isUnfiltered {
+            seq = (rippleLoadSeq[botId] ?? 0) + 1
+            rippleLoadSeq[botId] = seq
+        }
+        var items = [URLQueryItem(name: "limit", value: "\(limit)")]
+        if let status, !status.isEmpty { items.append(URLQueryItem(name: "status", value: status)) }
+        var comps = URLComponents()
+        comps.queryItems = items
+        let qs = comps.percentEncodedQuery.map { "?\($0)" } ?? ""
+        let r: RipplesResp = try await callAPI("/api/bots/\(enc(botId))/ripples\(qs)")
+        let list = r.ripples ?? []
+        if isUnfiltered, rippleLoadSeq[botId] == seq, !Task.isCancelled {
+            ripples[botId] = list
+        }
+        return list
+    }
+
+    @discardableResult
+    func fetchRipple(_ rippleId: String) async throws -> Ripple {
+        let r: Ripple = try await callAPI("/api/ripples/\(enc(rippleId))")
+        upsertRipple(r)
+        return r
+    }
+
+    @discardableResult
+    func updateRipple(_ rippleId: String, title: String? = nil, status: String? = nil) async throws -> Ripple {
+        var body: [String: Any] = [:]
+        if let title { body["title"] = title }
+        if let status { body["status"] = status }
+        let updated: Ripple = try await callAPI("/api/ripples/\(enc(rippleId))", method: "PATCH", body: body)
+        upsertRipple(updated)
+        return updated
+    }
+
+    @discardableResult
+    func addRippleMembers(_ rippleId: String, _ body: [String: Any]) async throws -> [BotTask] {
+        let resp: RippleMembersResp = try await callAPI("/api/ripples/\(enc(rippleId))/members", method: "POST", body: body)
+        let list = resp.members ?? []
+        for m in list { upsertBotTask(m) }
+        return list
+    }
+
+    @discardableResult
+    func fetchRipplePosts(_ rippleId: String, afterSeq: Int64 = 0, limit: Int = 300) async throws -> [RipplePost] {
+        var qs = "?limit=\(limit)"
+        if afterSeq > 0 { qs += "&afterSeq=\(afterSeq)" }
+        let r: RipplePostsResp = try await callAPI("/api/ripples/\(enc(rippleId))/posts\(qs)")
+        let incoming = r.posts ?? []
+        if afterSeq <= 0 {
+            ripplePosts[rippleId] = incoming
+            return incoming
+        }
+        if !incoming.isEmpty {
+            var existing = ripplePosts[rippleId] ?? []
+            let seen = Set(existing.map(\.seq))
+            for p in incoming where !seen.contains(p.seq) {
+                existing.append(p)
+            }
+            existing.sort { $0.seq < $1.seq }
+            ripplePosts[rippleId] = existing
+        }
+        return ripplePosts[rippleId] ?? []
+    }
+
+    @discardableResult
+    func postRippleBoard(_ rippleId: String, body: String, authorKind: String = "user", authorAlias: String = "user") async throws -> RipplePost {
+        let post: RipplePost = try await callAPI(
+            "/api/ripples/\(enc(rippleId))/posts",
+            method: "POST",
+            body: ["authorKind": authorKind, "authorAlias": authorAlias, "body": body]
+        )
+        var existing = ripplePosts[rippleId] ?? []
+        if !existing.contains(where: { $0.seq == post.seq }) {
+            existing.append(post)
+            existing.sort { $0.seq < $1.seq }
+            ripplePosts[rippleId] = existing
+        }
+        return post
+    }
+
+    @discardableResult
+    func switchRippleMemberModel(_ rippleId: String, alias: String, harness: String? = nil, model: String? = nil, reason: String? = nil) async throws -> BotTask {
+        var body: [String: Any] = [:]
+        if let harness = harness?.trimmingCharacters(in: .whitespacesAndNewlines), !harness.isEmpty { body["harness"] = harness }
+        if let model = model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty { body["model"] = model }
+        if let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty { body["reason"] = reason }
+        let updated: BotTask = try await callAPI("/api/ripples/\(enc(rippleId))/members/\(enc(alias))/model", method: "POST", body: body)
+        upsertBotTask(updated)
+        return updated
+    }
+
+    @discardableResult
+    func landRippleMember(_ rippleId: String, alias: String, removeWorktree: Bool = false) async throws -> TaskLandResult {
+        try await callAPI("/api/ripples/\(enc(rippleId))/members/\(enc(alias))/land", method: "POST", body: ["removeWorktree": removeWorktree])
+    }
+
+    @discardableResult
+    func retireRippleMember(_ rippleId: String, alias: String, force: Bool = false) async throws -> BotTask {
+        let updated: BotTask = try await callAPI("/api/ripples/\(enc(rippleId))/members/\(enc(alias))/retire", method: "POST", body: ["force": force])
+        upsertBotTask(updated)
+        return updated
+    }
+
     // MARK: 工作区文件
 
     func listWorkspaceFiles(botId: String, path: String = "", showHidden: Bool = false) async throws -> WorkspaceListResult {
@@ -265,8 +446,14 @@ extension HubStore {
         try await performAPI { try await $0.downloadWorkspaceFileToTemp(botId: botId, path: path, fileName: fileName) }
     }
 
-    func insertIntoChat(_ text: String) {
+    func insertIntoChat(_ text: String, botId: String? = nil) {
         let nextSeq = (pendingChatInsert?.seq ?? 0) + 1
-        pendingChatInsert = PendingChatInsert(seq: nextSeq, text: text)
+        pendingChatInsert = PendingChatInsert(seq: nextSeq, text: text, botId: botId)
+    }
+
+    func consumePendingChatInsert(seq: Int) {
+        if pendingChatInsert?.seq == seq {
+            pendingChatInsert = nil
+        }
     }
 }

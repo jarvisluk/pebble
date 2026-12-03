@@ -1,6 +1,7 @@
 package ai.pebble.android.data
 
 import ai.pebble.android.i18n.L
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -15,6 +16,339 @@ fun resolveDefaultModel(g: String, h: String): String {
     if (g.isEmpty()) return ""
     if (!g.contains("/")) return g
     return if (h.isEmpty() || h == "opencode" || h == "pi") g else ""
+}
+
+private val modelDateSuffixRegex = Regex("-\\d{8}$")
+
+fun resolveHarnessDefaultModel(harness: String, settings: SettingsData?): String {
+    val h = harness.trim()
+    val perHarness = if (h.isNotEmpty()) settings?.defaultModels?.get(h).orEmpty().trim() else ""
+    if (perHarness.isNotEmpty()) return perHarness
+    val global = resolveDefaultModel(settings?.defaultModel.orEmpty().trim(), h)
+    if (global.isNotEmpty()) return global
+    val harnessInfo = if (h.isNotEmpty()) settings?.harnesses?.firstOrNull { it.id == h } else null
+    return harnessInfo?.defaultModel.orEmpty().trim()
+}
+
+fun resolveEffectiveBotModel(bot: BotStatus?, settings: SettingsData?): String {
+    val explicit = if (bot?.modelInherited == true) "" else bot?.model.orEmpty().trim()
+    if (explicit.isNotEmpty()) return explicit
+    val inherited = bot?.model.orEmpty().trim()
+    if (inherited.isNotEmpty()) return inherited
+    val harness = bot?.harness.orEmpty().trim().ifEmpty { settings?.defaultHarness.orEmpty().trim() }
+    return resolveHarnessDefaultModel(harness, settings)
+}
+
+fun formatCompactModelName(rawModel: String, fallback: String): String {
+    val trimmed = rawModel.trim()
+    if (trimmed.isEmpty()) return fallback
+    val slashIdx = trimmed.lastIndexOf('/')
+    val withoutProvider = if (slashIdx >= 0) {
+        trimmed.substring(slashIdx + 1).trim().ifEmpty { trimmed }
+    } else {
+        trimmed
+    }
+    val stripped = withoutProvider.replace(modelDateSuffixRegex, "").trim()
+    return stripped.ifEmpty { fallback }
+}
+
+val THINKING_LEVEL_ORDER = listOf("off", "minimal", "low", "medium", "high", "xhigh", "max")
+private val THINKING_LEVEL_SET = THINKING_LEVEL_ORDER.toSet()
+private val THINKING_LEVEL_DEFAULT_PREFERENCE = listOf("high", "medium", "low", "xhigh", "max", "minimal", "off")
+
+data class ModelVariant(
+    val level: String,
+    val modelId: String,
+)
+
+data class GroupedModel(
+    val id: String,
+    val hasVariants: Boolean,
+    val variants: List<ModelVariant>,
+    val defaultModelId: String,
+)
+
+data class MatchedModelVariant(
+    val group: GroupedModel,
+    val variant: ModelVariant,
+)
+
+data class CompactModelDisplay(
+    val label: String,
+    val thinkingLevel: String?,
+)
+
+fun splitThinkingLevelSuffix(rawModel: String?): Pair<String, String>? {
+    val s = rawModel.orEmpty().trim()
+    if (s.isEmpty()) return null
+    val sepIdx = maxOf(s.lastIndexOf('-'), s.lastIndexOf(':'))
+    if (sepIdx <= 0 || sepIdx >= s.length - 1) return null
+    val base = s.substring(0, sepIdx)
+    if (base.isEmpty() || base.endsWith('/')) return null
+    val suffix = s.substring(sepIdx + 1).lowercase(Locale.ROOT)
+    if (suffix !in THINKING_LEVEL_SET) return null
+    return base to suffix
+}
+
+fun groupModelVariants(rawModels: List<String>?): List<GroupedModel> {
+    if (rawModels.isNullOrEmpty()) return emptyList()
+    val unique = ArrayList<String>(rawModels.size)
+    val seen = HashSet<String>(rawModels.size)
+    for (raw in rawModels) {
+        val id = raw.trim()
+        if (id.isNotEmpty() && seen.add(id)) {
+            unique.add(id)
+        }
+    }
+    if (unique.isEmpty()) return emptyList()
+
+    val suffixedByBase = HashMap<String, MutableMap<String, String>>()
+    val firstRawByBase = HashMap<String, String>()
+    for (id in unique) {
+        val split = splitThinkingLevelSuffix(id) ?: continue
+        val levelMap = suffixedByBase.getOrPut(split.first) {
+            firstRawByBase[split.first] = id
+            LinkedHashMap()
+        }
+        levelMap.putIfAbsent(split.second, id)
+    }
+
+    val mergedBases = suffixedByBase.filterValues { it.size >= 2 }.keys
+
+    val out = ArrayList<GroupedModel>(unique.size)
+    val emittedBases = HashSet<String>()
+    for (id in unique) {
+        val split = splitThinkingLevelSuffix(id)
+        val mergedBase = when {
+            id in mergedBases -> id
+            split != null && split.first in mergedBases -> split.first
+            else -> null
+        }
+        if (mergedBase != null) {
+            if (!emittedBases.add(mergedBase)) continue
+            val levelMap = suffixedByBase[mergedBase].orEmpty()
+            val variants = ArrayList<ModelVariant>(levelMap.size + 1)
+            if (mergedBase in seen) {
+                variants.add(ModelVariant(level = "", modelId = mergedBase))
+            }
+            for (lvl in THINKING_LEVEL_ORDER) {
+                val modelId = levelMap[lvl]
+                if (modelId != null) {
+                    variants.add(ModelVariant(level = lvl, modelId = modelId))
+                }
+            }
+            var defaultId = firstRawByBase[mergedBase] ?: variants.firstOrNull()?.modelId ?: mergedBase
+            for (pref in THINKING_LEVEL_DEFAULT_PREFERENCE) {
+                val hit = levelMap[pref]
+                if (hit != null) {
+                    defaultId = hit
+                    break
+                }
+            }
+            out.add(
+                GroupedModel(
+                    id = mergedBase,
+                    hasVariants = true,
+                    variants = variants,
+                    defaultModelId = defaultId,
+                ),
+            )
+            continue
+        }
+        out.add(
+            GroupedModel(
+                id = id,
+                hasVariants = false,
+                variants = listOf(ModelVariant(level = "", modelId = id)),
+                defaultModelId = id,
+            ),
+        )
+    }
+    return out
+}
+
+fun findGroupedModel(groups: List<GroupedModel>, rawModel: String?): MatchedModelVariant? {
+    val target = rawModel.orEmpty().trim()
+    if (target.isEmpty()) return null
+    for (group in groups) {
+        val variant = group.variants.firstOrNull { it.modelId == target }
+        if (variant != null) return MatchedModelVariant(group, variant)
+    }
+    for (group in groups) {
+        if (group.id == target) {
+            val def = group.variants.firstOrNull { it.modelId == group.defaultModelId } ?: group.variants.first()
+            return MatchedModelVariant(group, def)
+        }
+    }
+    return null
+}
+
+fun pickModelVariant(group: GroupedModel, preferredLevel: String?, query: String = ""): String {
+    if (!group.hasVariants) return group.defaultModelId
+    val q = query.trim().lowercase(Locale.ROOT)
+    if (q.isNotEmpty()) {
+        val exactMatches = group.variants.filter {
+            it.modelId.lowercase(Locale.ROOT).contains(q) && !group.id.lowercase(Locale.ROOT).contains(q)
+        }
+        if (exactMatches.size == 1) return exactMatches[0].modelId
+    }
+    if (!preferredLevel.isNullOrEmpty()) {
+        val matched = group.variants.firstOrNull { it.level == preferredLevel }
+        if (matched != null) return matched.modelId
+    }
+    return group.defaultModelId
+}
+
+fun splitCompactModelDisplay(
+    rawModel: String?,
+    catalogModels: List<String>?,
+    fallback: String,
+    displayNames: Map<String, String>? = null,
+): CompactModelDisplay {
+    val trimmed = rawModel.orEmpty().trim()
+    if (trimmed.isEmpty()) return CompactModelDisplay(fallback, null)
+    if (!catalogModels.isNullOrEmpty()) {
+        val groups = groupModelVariants(catalogModels)
+        val matched = findGroupedModel(groups, trimmed)
+        if (matched != null && matched.group.hasVariants && matched.variant.level.isNotEmpty()) {
+            val label = resolveGroupDisplayName(matched.group, displayNames).ifEmpty { fallback }
+            return CompactModelDisplay(
+                label = label,
+                thinkingLevel = matched.variant.level,
+            )
+        }
+    }
+    val label = formatModelDisplayName(trimmed, displayNames, stripThinking = false).ifEmpty { fallback }
+    return CompactModelDisplay(label, null)
+}
+
+private val parenThinkingRegex = Regex("\\s*\\((?:off|minimal|low|medium|high|xhigh|extra|max)\\)\\s*$", RegexOption.IGNORE_CASE)
+private val sizeTokenRegex = Regex("^\\d+(?:\\.\\d+)?[bkmt]$", RegexOption.IGNORE_CASE)
+private val versionPrefixTokenRegex = Regex("^[vmrk]\\d+(?:\\.\\d+)*$", RegexOption.IGNORE_CASE)
+private val shortIntTokenRegex = Regex("^\\d{1,2}$")
+private val modelBrandTokens = mapOf(
+    "gpt" to "GPT",
+    "oss" to "OSS",
+    "glm" to "GLM",
+    "deepseek" to "DeepSeek",
+    "minimax" to "MiniMax",
+    "chatgpt" to "ChatGPT",
+    "openai" to "OpenAI",
+    "ai" to "AI",
+    "it" to "IT",
+    "vl" to "VL",
+    "o1" to "o1",
+    "o3" to "o3",
+    "o4" to "o4",
+    "xhigh" to "Extra",
+)
+
+fun stripParenthesizedThinkingLevel(label: String): String {
+    val s = label.trim()
+    val stripped = s.replace(parenThinkingRegex, "").trim()
+    return stripped.ifEmpty { s }
+}
+
+fun splitModelRoutePrefix(rawModel: String?): Pair<String, String> {
+    val s = rawModel.orEmpty().trim()
+    val slashIdx = s.lastIndexOf('/')
+    if (slashIdx <= 0 || slashIdx >= s.length - 1) return "" to s
+    return s.substring(0, slashIdx).trim() to s.substring(slashIdx + 1).trim()
+}
+
+fun humanizeModelSlug(rawModel: String?): String {
+    val (_, tail) = splitModelRoutePrefix(rawModel)
+    if (tail.isEmpty()) return ""
+    var core = tail.replace(modelDateSuffixRegex, "").trim()
+    var ctxSuffix = ""
+    val atIdx = core.indexOf('@')
+    if (atIdx > 0 && atIdx < core.length - 1) {
+        ctxSuffix = core.substring(atIdx + 1).trim()
+        core = core.substring(0, atIdx).trim()
+    }
+    val rawTokens = core.split('-', '_').filter { it.isNotEmpty() }
+    if (rawTokens.isEmpty()) return tail
+
+    fun formatToken(tok: String): String {
+        val low = tok.lowercase(Locale.ROOT)
+        modelBrandTokens[low]?.let { return it }
+        if (sizeTokenRegex.matches(tok)) return tok.uppercase(Locale.ROOT)
+        if (versionPrefixTokenRegex.matches(tok)) {
+            return tok.substring(0, 1).uppercase(Locale.ROOT) + tok.substring(1)
+        }
+        if (tok.any { it.isUpperCase() }) return tok
+        return tok.substring(0, 1).uppercase(Locale.ROOT) + tok.substring(1)
+    }
+
+    val sb = StringBuilder()
+    var prevLow = ""
+    var i = 0
+    while (i < rawTokens.size) {
+        var tok = rawTokens[i]
+        val low = tok.lowercase(Locale.ROOT)
+        if (shortIntTokenRegex.matches(tok) &&
+            i + 1 < rawTokens.size &&
+            shortIntTokenRegex.matches(rawTokens[i + 1]) &&
+            prevLow != "gpt" &&
+            prevLow != "glm"
+        ) {
+            tok = "$tok.${rawTokens[i + 1]}"
+            i += 1
+        }
+        val formatted = formatToken(tok)
+        if (sb.isEmpty()) {
+            sb.append(formatted)
+        } else if ((prevLow == "gpt" && (tok.first().isDigit() || low == "oss")) ||
+            (prevLow == "glm" && tok.first().isDigit()) ||
+            ((prevLow == "o1" || prevLow == "o3" || prevLow == "o4") && (low == "mini" || low == "pro"))
+        ) {
+            sb.append('-').append(formatted)
+        } else {
+            sb.append(' ').append(formatted)
+        }
+        prevLow = low
+        i += 1
+    }
+
+    if (ctxSuffix.isNotEmpty()) {
+        sb.append(" (").append(ctxSuffix.uppercase(Locale.ROOT)).append(')')
+    }
+    return sb.toString().ifEmpty { tail }
+}
+
+fun formatModelDisplayName(
+    rawModel: String?,
+    displayNames: Map<String, String>? = null,
+    stripThinking: Boolean = false,
+): String {
+    val trimmed = rawModel.orEmpty().trim()
+    if (trimmed.isEmpty()) return ""
+    val direct = displayNames?.get(trimmed)?.trim()
+    if (!direct.isNullOrEmpty()) {
+        return if (stripThinking) stripParenthesizedThinkingLevel(direct) else direct
+    }
+    return humanizeModelSlug(trimmed)
+}
+
+fun resolveGroupDisplayName(
+    group: GroupedModel,
+    displayNames: Map<String, String>? = null,
+): String {
+    if (displayNames != null) {
+        val direct = displayNames[group.id]?.trim()
+        if (!direct.isNullOrEmpty()) {
+            return if (group.hasVariants) stripParenthesizedThinkingLevel(direct) else direct
+        }
+        if (group.hasVariants) {
+            val defName = displayNames[group.defaultModelId]?.trim()
+            if (!defName.isNullOrEmpty()) return stripParenthesizedThinkingLevel(defName)
+            for (v in group.variants) {
+                val vn = displayNames[v.modelId]?.trim()
+                if (!vn.isNullOrEmpty()) return stripParenthesizedThinkingLevel(vn)
+            }
+        }
+    }
+    return humanizeModelSlug(group.id)
 }
 
 fun parseIsoInstant(s: String?): Instant? {
@@ -71,6 +405,30 @@ fun plainPreview(s: String): String {
     return out.trim()
 }
 
+fun formatLastMessagePreview(
+    msg: ChatMessage,
+    t: (String) -> String,
+): String = when (msg.role) {
+    "stage" -> {
+        val st = msg.stage
+        val label = st?.title?.takeIf { it.isNotBlank() }
+            ?: st?.path?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: t("stageLatestTab")
+        "${t("stageCardSubmitted")}: $label"
+    }
+    "agent_reply" -> {
+        val snippet = plainPreview(msg.body)
+        val label = t("agentReplyLabel")
+        if (snippet.isNotEmpty()) "$label: $snippet" else label
+    }
+    else -> {
+        val prefix = if (msg.role == "user") t("youPrefix") else ""
+        val txt = plainPreview(msg.body)
+        val display = if (txt.isEmpty() && !msg.media.isNullOrEmpty()) "[${t("attachments")}]" else txt
+        "$prefix$display"
+    }
+}
+
 fun countToolCalls(tools: List<String>?): Int {
     if (tools.isNullOrEmpty()) return 0
     var total = 0
@@ -93,4 +451,160 @@ fun formatDurationMs(ms: Double?): String {
         rem = 0
     }
     return "${mins}m ${rem}s"
+}
+
+fun formatCacheDurationSec(sec: Int): String {
+    if (sec <= 0) return ""
+    if (sec < 60) return "${sec}s"
+    val mins = sec / 60
+    val rem = sec % 60
+    return if (rem == 0) "${mins}m" else "${mins}m ${rem}s"
+}
+
+fun formatCacheBounds(lowerSec: Int, upperSec: Int): String = when {
+    lowerSec > 0 && upperSec > 0 -> "${lowerSec}\u2013${upperSec}s"
+    lowerSec > 0 -> "\u2265${lowerSec}s"
+    upperSec > 0 -> "\u2264${upperSec}s"
+    else -> ""
+}
+
+fun formatCacheWindowTtl(profile: CacheWindowProfile): String {
+    if (profile.status == "unsupported") return "\u2014"
+    val est = formatCacheDurationSec(profile.estimatedTtlSec)
+    val bounds = formatCacheBounds(profile.lowerBoundSec, profile.upperBoundSec)
+    return when {
+        est.isNotEmpty() && bounds.isNotEmpty() -> "~$est ($bounds)"
+        est.isNotEmpty() -> "~$est"
+        bounds.isNotEmpty() -> bounds
+        else -> "\u2014"
+    }
+}
+
+fun formatCacheTargetLabel(provider: String, model: String): String {
+    val p = provider.trim()
+    val m = model.trim()
+    return when {
+        p.isNotEmpty() && m.isNotEmpty() -> "$p / $m"
+        m.isNotEmpty() -> m
+        p.isNotEmpty() -> p
+        else -> "\u2014"
+    }
+}
+
+fun formatCompactTokens(tokens: Int): String {
+    if (tokens <= 0) return "0"
+    if (tokens < 1_000) return "$tokens"
+    if (tokens < 100_000) {
+        val raw = String.format(Locale.US, "%.1f", tokens / 1_000.0)
+        return "${raw.removeSuffix(".0")}K"
+    }
+    if (tokens < 1_000_000) {
+        return "${(tokens / 1_000.0).roundToInt()}K"
+    }
+    val raw = String.format(Locale.US, "%.1f", tokens / 1_000_000.0)
+    return "${raw.removeSuffix(".0")}M"
+}
+
+fun formatPercent(rate: Double): String {
+    val pct = if (rate > 1.0) {
+        rate.roundToInt().coerceIn(0, 100)
+    } else {
+        (rate.coerceIn(0.0, 1.0) * 100.0).roundToInt()
+    }
+    return "$pct%"
+}
+
+fun ContextRotationRecord.effectiveNewContextTokens(): Int =
+    if (actualFirstTurnContextTokens > 0) actualFirstTurnContextTokens else estSeedTokens
+
+fun ContextRotationRecord.effectiveSavedTokens(): Int {
+    if (actualFirstTurnContextTokens <= 0) return 0
+    if (savedTokens != 0) return savedTokens
+    return if (prevContextTokens > 0) prevContextTokens - actualFirstTurnContextTokens else 0
+}
+
+const val DEFAULT_CONTEXT_WINDOW_TOKENS = 300_000
+const val MIN_CONTEXT_WINDOW_TOKENS = 16_000
+const val MAX_CONTEXT_WINDOW_TOKENS = 4_000_000
+const val DEFAULT_AUTO_COMPACT_THRESHOLD_PCT = 75
+const val MIN_AUTO_COMPACT_THRESHOLD_PCT = 50
+const val MAX_AUTO_COMPACT_THRESHOLD_PCT = 95
+
+enum class ContextFillLevel { NORMAL, WARN, HIGH }
+
+data class ContextFillState(
+    val usedTokens: Int,
+    val windowTokens: Int,
+    val pct: Int,
+    val fillRatio: Float,
+    val level: ContextFillLevel,
+)
+
+fun computeContextFillState(
+    session: SessionRecord?,
+    fallbackWindowTokens: Int = DEFAULT_CONTEXT_WINDOW_TOKENS,
+): ContextFillState? {
+    val used = session?.lastContextTokens ?: 0
+    if (used <= 0) return null
+    val window = session?.contextWindowTokens?.takeIf { it > 0 }
+        ?: fallbackWindowTokens.takeIf { it > 0 }
+        ?: DEFAULT_CONTEXT_WINDOW_TOKENS
+    val pct = ((used.toDouble() / window.toDouble()) * 100.0).roundToInt()
+    val fillRatio = (used.toFloat() / window.toFloat()).coerceIn(0f, 1f)
+    val level = when {
+        pct >= 80 -> ContextFillLevel.HIGH
+        pct >= 65 -> ContextFillLevel.WARN
+        else -> ContextFillLevel.NORMAL
+    }
+    return ContextFillState(
+        usedTokens = used,
+        windowTokens = window,
+        pct = pct,
+        fillRatio = fillRatio,
+        level = level,
+    )
+}
+
+data class ContextThermalInfo(
+    val contextTokens: Int,
+    val isHot: Boolean,
+    val idleSec: Long,
+    val ttlSec: Int,
+)
+
+fun computeContextThermal(
+    session: SessionRecord?,
+    fallbackTtlSec: Int = 300,
+    now: Instant = Instant.now(),
+): ContextThermalInfo? {
+    val ctxTokens = session?.lastContextTokens ?: 0
+    if (ctxTokens <= 0) return null
+    val ttl = (session?.effectiveTtlSec?.takeIf { it > 0 } ?: fallbackTtlSec).coerceAtLeast(1)
+    val touchAt = parseIsoInstant(session?.lastCacheTouchAt)
+    val idleSec = if (touchAt != null) {
+        Duration.between(touchAt, now).seconds.coerceAtLeast(0L)
+    } else {
+        Long.MAX_VALUE
+    }
+    val isHot = touchAt != null && idleSec < ttl.toLong()
+    return ContextThermalInfo(
+        contextTokens = ctxTokens,
+        isHot = isHot,
+        idleSec = idleSec,
+        ttlSec = ttl,
+    )
+}
+
+fun localizedRotationReason(t: (String) -> String, reason: String): String {
+    val clean = reason.trim().lowercase(Locale.US)
+    return when (clean) {
+        "cache_expired", "ttl_expired", "cold_cache" -> t("ctxRotReason_cache_expired")
+        "low_hit_prob", "cost_optimal_uncertain_zone", "cost_saving" -> t("ctxRotReason_low_hit_prob")
+        "context_limit", "context_full", "max_tokens" -> t("ctxRotReason_context_limit")
+        "auto_compact" -> t("ctxRotReason_auto_compact")
+        "manual" -> t("ctxRotReason_manual")
+        "auto" -> t("ctxRotReason_auto")
+        "" -> t("ctxRotCleanStart")
+        else -> reason.trim().replace('_', ' ')
+    }
 }

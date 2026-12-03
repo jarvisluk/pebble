@@ -13,6 +13,7 @@ import (
 )
 
 func TestClassifyError(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		err       error
@@ -110,14 +111,15 @@ func (minimalHarness) Models(context.Context) ([]string, error) { return nil, ni
 func (minimalHarness) Close()                                   {}
 
 func TestHarnessCapabilitiesOf(t *testing.T) {
+	t.Parallel()
 	cl := NewClaudeHarness()
 	defer cl.Close()
 	cCaps := HarnessCapabilitiesOf(cl)
 	if !cCaps.Streaming || !cCaps.Interrupt || !cCaps.SessionResume || !cCaps.UsageLimitAware {
 		t.Fatalf("unexpected Claude capabilities: %+v", cCaps)
 	}
-	if len(cCaps.PermissionModes) < 4 {
-		t.Fatalf("expected all 4 permission modes for Claude, got %v", cCaps.PermissionModes)
+	if len(cCaps.PermissionModes) != 3 {
+		t.Fatalf("expected all 3 permission modes for Claude, got %v", cCaps.PermissionModes)
 	}
 
 	acp := NewCodeBuddyHarness()
@@ -139,6 +141,8 @@ func TestHarnessCapabilitiesOf(t *testing.T) {
 }
 
 func TestReplayACPStreamFixtures(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -289,6 +293,8 @@ done
 }
 
 func TestReplayClaudeStreamJSONFixtures(t *testing.T) {
+	t.Parallel()
+	acquireShellSlot(t)
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {

@@ -2,6 +2,8 @@ import Foundation
 import Security
 #if os(iOS)
 import PebbleTunnelC
+#else
+import Darwin
 #endif
 
 struct HubError: LocalizedError {
@@ -16,7 +18,13 @@ struct HubError: LocalizedError {
 }
 
 func errText(_ error: Error, _ fallback: String) -> String {
-    if let e = error as? HubError { return e.message.isEmpty ? fallback : e.message }
+    if let e = error as? HubError {
+        if !e.code.isEmpty, let i18nKey = DesktopV2ErrorMapper.i18nKey(for: e.code) {
+            let localized = L.t(i18nKey)
+            if localized != i18nKey { return localized }
+        }
+        return e.message.isEmpty ? fallback : e.message
+    }
     // 系统网络错误的文案语言跟随系统，不一定与 App 语言一致，统一用自己的文案。
     if let u = error as? URLError {
         switch u.code {
@@ -110,8 +118,53 @@ let hubAPISession: URLSession = {
     cfg.httpShouldSetCookies = false
     cfg.httpCookieAcceptPolicy = .never
     cfg.httpCookieStorage = nil
+    cfg.timeoutIntervalForRequest = 3600
     return URLSession(configuration: cfg)
 }()
+
+/// 独立的 Ephemeral WebSocket 会话，不读写共享 Cookie、缓存与凭据存储。
+let hubWebSocketSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.httpShouldSetCookies = false
+    cfg.httpCookieAcceptPolicy = .never
+    cfg.httpCookieStorage = nil
+    cfg.urlCache = nil
+    cfg.urlCredentialStorage = nil
+    return URLSession(configuration: cfg)
+}()
+
+/// Lightweight per-task delegate so WebSocket clients observe HTTP 101 open and close events
+/// immediately for exact 5s connect / 4s first-frame watchdogs.
+final class HubWebSocketTaskDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let onOpenHandler: @Sendable () -> Void
+    private let onCloseHandler: (@Sendable (URLSessionWebSocketTask.CloseCode, String?) -> Void)?
+
+    init(
+        onOpen: @escaping @Sendable () -> Void,
+        onClose: (@Sendable (URLSessionWebSocketTask.CloseCode, String?) -> Void)? = nil
+    ) {
+        self.onOpenHandler = onOpen
+        self.onCloseHandler = onClose
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        onOpenHandler()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        let reasonStr = reason.flatMap { String(data: $0, encoding: .utf8) }
+        onCloseHandler?(closeCode, reasonStr)
+    }
+}
 
 struct APIClient {
     var base: String
@@ -127,17 +180,35 @@ struct APIClient {
         req.setValue(appVersion, forHTTPHeaderField: "X-Pebble-Version")
     }
 
-    func raw(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Data {
-        guard let url = URL(string: base + path) else { throw HubError(message: L.t("enterValidAddr")) }
-        var req = URLRequest(url: url)
+    func resolveRequestTarget(_ path: String, requireSameOrigin: Bool = false) throws -> ResolvedAPIRequestTarget {
+        switch resolveAPIRequestTarget(base: base, path: path, requireSameOrigin: requireSameOrigin) {
+        case .success(let target):
+            return target
+        case .failure(.crossOriginRejected):
+            throw HubError(message: "Cross-origin URL rejected", status: 403, code: "cross_origin_rejected")
+        case .failure(.invalidAddress):
+            throw HubError(message: L.t("enterValidAddr"))
+        }
+    }
+
+    func buildRequest(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, requireSameOrigin: Bool = false) throws -> URLRequest {
+        let target = try resolveRequestTarget(path, requireSameOrigin: requireSameOrigin)
+        var req = URLRequest(url: target.url)
         req.httpMethod = method
-        req.timeoutInterval = 30
+        req.timeoutInterval = timeout
         Self.attachClientHeaders(&req)
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if !token.isEmpty && target.attachAuth {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    func raw(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, requireSameOrigin: Bool = false) async throws -> Data {
+        let req = try buildRequest(path, method: method, body: body, timeout: timeout, requireSameOrigin: requireSameOrigin)
         let (data, resp) = try await hubAPISession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw HubError(message: L.t("invalidTokenErr"), unauthorized: true, status: 401) }
@@ -152,20 +223,22 @@ struct APIClient {
         return data
     }
 
-    func call<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, as: T.Type = T.self) async throws -> T {
-        let data = try await raw(path, method: method, body: body)
+    func call<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 45, as: T.Type = T.self) async throws -> T {
+        let data = try await raw(path, method: method, body: body, timeout: timeout)
         return try JSONDecoder().decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
     }
 
     func uploadAttachment(_ path: String, data: Data, filename: String, mimeType: String) async throws -> InboundAttachmentResponse {
-        guard let url = URL(string: base + path) else { throw HubError(message: L.t("enterValidAddr")) }
+        let target = try resolveRequestTarget(path, requireSameOrigin: true)
         let boundary = "Boundary-\(UUID().uuidString)"
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: target.url)
         req.httpMethod = "POST"
         req.timeoutInterval = 60
         Self.attachClientHeaders(&req)
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if !token.isEmpty && target.attachAuth {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
 
         var body = Data()
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
@@ -217,20 +290,67 @@ struct APIClient {
         guard let url = workspaceFileRawURL(botId: botId, path: path, ticket: tk.ticket, download: true) else {
             throw HubError(message: L.t("downloadFailed"))
         }
-        let (tmpURL, resp) = try await hubAPISession.download(from: url)
+        let target = try resolveRequestTarget(url.absoluteString, requireSameOrigin: true)
+        let (tmpURL, resp) = try await hubAPISession.download(from: target.url)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if !(200..<300).contains(code) {
             throw HubError(message: "HTTP \(code)", status: code)
         }
         let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("pebble-files", isDirectory: true)
         try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-        let safeName = fileName.replacingOccurrences(of: "/", with: "_")
-        let dest = destDir.appendingPathComponent(safeName)
+        let safeName = sanitizeTempFileName(fileName, fallback: "download")
+        let dest = destDir.appendingPathComponent(safeName, isDirectory: false)
+        let stdDir = destDir.standardizedFileURL.path
+        let stdDest = dest.standardizedFileURL.path
+        guard stdDest.hasPrefix(stdDir + "/") else {
+            throw HubError(message: L.t("downloadFailed"))
+        }
         if FileManager.default.fileExists(atPath: dest.path) {
             try? FileManager.default.removeItem(at: dest)
         }
         try FileManager.default.moveItem(at: tmpURL, to: dest)
         return dest
+    }
+
+    func loadCacheWindows() async throws -> CacheWindowsResponse {
+        try await call("/api/cache-windows")
+    }
+
+    func startCacheWindowProbe(harness: String, provider: String = "", model: String, botId: String? = nil) async throws -> CacheProbeJob {
+        var body: [String: Any] = [
+            "harness": harness.trimmingCharacters(in: .whitespacesAndNewlines),
+            "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        let prov = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prov.isEmpty {
+            body["provider"] = prov
+        }
+        if let botId = botId?.trimmingCharacters(in: .whitespacesAndNewlines), !botId.isEmpty {
+            body["botId"] = botId
+        }
+        return try await call("/api/cache-windows/probe", method: "POST", body: body)
+    }
+
+    func cancelCacheWindowProbe(profileKey: String) async throws -> CacheProbeCancelResp {
+        try await call("/api/cache-windows/probe/cancel", method: "POST", body: ["profileKey": profileKey])
+    }
+
+    func deleteCacheWindowProfile(profileKey: String) async throws -> CacheProfileDeleteResp {
+        try await call("/api/cache-windows/profile/delete", method: "POST", body: ["profileKey": profileKey])
+    }
+
+    func loadContextStats(botId: String? = nil, days: Int = 30, limit: Int = 20) async throws -> ContextStatsSummary {
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "days", value: "\(days)"),
+            URLQueryItem(name: "limit", value: "\(limit)"),
+        ]
+        if let botId = botId?.trimmingCharacters(in: .whitespacesAndNewlines), !botId.isEmpty {
+            items.insert(URLQueryItem(name: "botId", value: botId), at: 0)
+        }
+        var comps = URLComponents()
+        comps.queryItems = items
+        let qs = comps.percentEncodedQuery.map { "?\($0)" } ?? ""
+        return try await call("/api/context-stats\(qs)")
     }
 }
 
@@ -245,59 +365,63 @@ final class EventStream {
         stop()
         task = Task.detached {
             var delay = 1.0
-            var lastSeq: UInt64 = 0
+            var lastEventId = ""
             while !Task.isCancelled {
                 do {
-                    let eventPath = lastSeq > 0 ? "/api/events?since=\(lastSeq)" : "/api/events"
+                    let eventPath = lastEventId.isEmpty ? "/api/events" : "/api/events?since=\(enc(lastEventId))"
                     guard let url = URL(string: base + eventPath) else { return }
                     var req = URLRequest(url: url)
                     req.timeoutInterval = 70
                     APIClient.attachClientHeaders(&req)
                     req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    if lastSeq > 0 {
-                        req.setValue("\(lastSeq)", forHTTPHeaderField: "Last-Event-ID")
+                    if !lastEventId.isEmpty {
+                        req.setValue(lastEventId, forHTTPHeaderField: "Last-Event-ID")
                     }
                     if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
                     let (bytes, resp) = try await hubAPISession.bytes(for: req)
                     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                     if code == 401 {
+                        if Task.isCancelled { return }
                         await onStatus(false)
+                        if Task.isCancelled { return }
                         await onUnauthorized()
                         return
                     }
                     if code != 200 { throw HubError(message: "HTTP \(code)") }
                     var buf: [UInt8] = []
                     var event = "message"
-                    var eventId: UInt64 = 0
+                    var eventId = ""
                     var dataLines: [String] = []
                     for try await byte in bytes {
+                        if Task.isCancelled { return }
                         if byte != 10 { buf.append(byte); continue }
                         var line = String(decoding: buf, as: UTF8.self)
                         buf.removeAll(keepingCapacity: true)
                         if line.hasSuffix("\r") { line.removeLast() }
                         if line.isEmpty {
+                            if Task.isCancelled { return }
                             if event == "ready" {
                                 delay = 1
                                 await onStatus(true)
                             } else if !dataLines.isEmpty,
                                       let obj = try? JSONSerialization.jsonObject(with: Data(dataLines.joined(separator: "\n").utf8)) as? [String: Any] {
-                                if eventId > 0 {
-                                    lastSeq = eventId
+                                if !eventId.isEmpty {
+                                    lastEventId = eventId
                                 } else if let seqNum = obj["seq"] as? NSNumber, seqNum.uint64Value > 0 {
-                                    lastSeq = seqNum.uint64Value
+                                    lastEventId = "\(seqNum.uint64Value)"
                                 }
                                 let payload = (obj["payload"] as? [String: Any]) ?? obj
                                 await onEvent(event, payload)
                             }
                             event = "message"
-                            eventId = 0
+                            eventId = ""
                             dataLines = []
                         } else if line.hasPrefix(":") {
                             continue
                         } else if line.hasPrefix("id:") {
                             let rawId = line.dropFirst(3).trimmingCharacters(in: .whitespaces)
-                            if let parsed = UInt64(rawId), parsed > 0 {
-                                eventId = parsed
+                            if !rawId.isEmpty {
+                                eventId = rawId
                             }
                         } else if line.hasPrefix("event:") {
                             event = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
@@ -308,6 +432,7 @@ final class EventStream {
                 } catch {
                     if Task.isCancelled { return }
                 }
+                if Task.isCancelled { return }
                 await onStatus(false)
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 delay = min(delay * 1.8, 12)
@@ -449,6 +574,7 @@ enum SecureStore {
             dir = pebbleDir
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         let safeKey = key.replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
         return dir.appendingPathComponent("apple-\(safeKey).json")
     }
@@ -458,11 +584,47 @@ enum SecureStore {
         return try? Data(contentsOf: url)
     }
 
+    private static func writeAtomicPrivate(_ data: Data, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        let tmpName = ".\(url.lastPathComponent).\(UUID().uuidString).tmp"
+        let tmpURL = dir.appendingPathComponent(tmpName)
+        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var succeeded = false
+        defer {
+            close(fd)
+            if !succeeded {
+                unlink(tmpURL.path)
+            }
+        }
+        _ = fchmod(fd, mode_t(0o600))
+        try data.withUnsafeBytes { rawBuf in
+            guard let basePtr = rawBuf.baseAddress else { return }
+            var remaining = rawBuf.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, basePtr.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+        _ = fsync(fd)
+        guard rename(tmpURL.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        succeeded = true
+    }
+
     static func write(_ key: String, _ data: Data?) {
         guard let url = fileURL(key) else { return }
         if let data {
-            try? data.write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try? writeAtomicPrivate(data, to: url)
         } else {
             try? FileManager.default.removeItem(at: url)
         }

@@ -10,26 +10,61 @@ struct StageTaskView: View {
     var inWideStage: Bool = false
 
     @State private var fallbackTask: BotTask?
-    @State private var followUp = ""
-    @State private var sending = false
+    @State private var commands: [SlashCommandItem] = []
+    @State private var pendingDrop: (seq: Int, urls: [URL])?
     @State private var cancelling = false
     @State private var resolvingTakeover = false
     @State private var diff: TaskDiffResult?
     @State private var diffLoading = false
     @State private var diffErr = ""
     @State private var rollingBack = false
+    @State private var landing = false
+    @State private var landMsg = ""
     @State private var patchOpen = false
+    @State private var inspectorOpen = false
+    @State private var expandedSteps: Set<String> = []
+    @State private var previewMedia: MessageMedia?
+    @State private var copiedId: String?
+    @State private var openSettingsTrigger = 0
     @State private var confirm: ConfirmItem?
     @State private var err = ""
 
     private var botIndex: Int { hub.bots.firstIndex { $0.id == botId } ?? -1 }
     private var bot: BotStatus? { botIndex >= 0 ? hub.bots[botIndex] : nil }
-    private var pal: (accent: Color, text: Color, soft: Color) {
+    private var parentPal: (accent: Color, text: Color, soft: Color) {
         p.bot(botId, max(0, botIndex), custom: bot?.color)
     }
 
     private var task: BotTask? {
         hub.tasks[botId]?.first(where: { $0.id == taskId }) ?? fallbackTask
+    }
+
+    private var avatarSeed: String {
+        if let t = task { return subBotAvatarSeed(t) }
+        return taskId
+    }
+
+    private var parentColorHex: String {
+        parentBotColorHex(botId, bots: hub.bots)
+    }
+
+    private var subPal: (accent: Color, text: Color, soft: Color) {
+        let idx = hub.bots.firstIndex(where: { $0.id == botId }) ?? -1
+        let custom = idx >= 0 ? hub.bots[idx].color : nil
+        return p.bot(botId, idx, custom: custom)
+    }
+
+    private var runtimeOverride: ChatRuntimeOverride? {
+        guard let t = task else { return nil }
+        let explicitModel = (t.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let inheritedModel = explicitModel.isEmpty ? (bot?.model ?? "") : explicitModel
+        return ChatRuntimeOverride(
+            id: t.id,
+            harness: (t.harness ?? "").isEmpty ? bot?.harness : t.harness,
+            model: inheritedModel,
+            modelInherited: explicitModel.isEmpty,
+            permissionMode: (t.permissionMode ?? "").isEmpty ? bot?.permissionMode : t.permissionMode
+        )
     }
 
     private var matchingApproval: PendingApproval? {
@@ -55,158 +90,571 @@ struct StageTaskView: View {
         return t.isolation == "worktree" || !(t.checkpointRef ?? "").isEmpty || !(t.worktreePath ?? "").isEmpty
     }
 
-    private var liveOutputText: String {
-        let streamed = hub.taskStreamText[taskId] ?? ""
-        let persisted = task?.output ?? ""
-        if let t = task, t.isActive {
-            if !streamed.isEmpty { return streamed }
-            return persisted
-        }
-        return !persisted.isEmpty ? persisted : streamed
+    private var canLand: Bool {
+        guard let t = task else { return false }
+        let ready = t.status == "waiting" || t.status == "completed" || t.status == "paused_quota"
+        let hasWt = t.isolation == "worktree" || !(t.worktreePath ?? "").isEmpty
+        return ready && hasWt
     }
 
-    private struct TimelineRow: Identifiable {
+    private struct StepEntry: Identifiable {
         let id: String
-        let eventType: String
-        let summary: String
-        let detail: String?
+        let toolName: String?
+        let text: String
         let createdAt: String?
     }
 
-    private var timelineRows: [TimelineRow] {
-        let events = hub.taskEvents[taskId] ?? []
-        var rows: [TimelineRow] = []
-        var chunkBuffer = ""
-        var chunkStartSeq: Int64 = 0
-        var chunkTime: String?
+    private enum StreamItem: Identifiable {
+        case user(id: String, text: String, media: [MessageMedia], createdAt: String?, delegated: Bool)
+        case assistant(id: String, text: String, media: [MessageMedia], createdAt: String?)
+        case steps(id: String, tools: [String], entries: [StepEntry], createdAt: String?)
+        case error(id: String, text: String, createdAt: String?)
 
-        func flushChunks() {
-            let trimmed = chunkBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                rows.append(TimelineRow(
-                    id: "chunk_\(chunkStartSeq)",
-                    eventType: "chunk",
-                    summary: trimmed,
-                    detail: nil,
-                    createdAt: chunkTime
-                ))
+        var id: String {
+            switch self {
+            case let .user(id, _, _, _, _): return id
+            case let .assistant(id, _, _, _): return id
+            case let .steps(id, _, _, _): return id
+            case let .error(id, _, _): return id
             }
-            chunkBuffer = ""
-            chunkStartSeq = 0
-            chunkTime = nil
+        }
+
+        var createdAt: String? {
+            switch self {
+            case let .user(_, _, _, ts, _): return ts
+            case let .assistant(_, _, _, ts): return ts
+            case let .steps(_, _, _, ts): return ts
+            case let .error(_, _, ts): return ts
+            }
+        }
+    }
+
+    private var streamItems: [StreamItem] {
+        guard let t = task else { return [] }
+        let events = hub.taskEvents[taskId] ?? []
+        var items: [StreamItem] = []
+        var pendingSteps: [StepEntry] = []
+        var hasAssistantMsg = false
+
+        func flushSteps() {
+            guard !pendingSteps.isEmpty else { return }
+            let tools = pendingSteps.compactMap(\.toolName)
+            let gid = "steps_\(pendingSteps.first!.id)_\(pendingSteps.last!.id)"
+            items.append(.steps(id: gid, tools: tools, entries: pendingSteps, createdAt: pendingSteps.first?.createdAt))
+            pendingSteps = []
+        }
+
+        let trimmedPrompt = t.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstMsg = events.first(where: { $0.eventType == "message" })
+        let firstIsDupPrompt: Bool = {
+            guard let fm = firstMsg else { return false }
+            let role = eventField(fm.payload, "role") ?? ""
+            let txt = (eventField(fm.payload, "text") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return role == "user" && txt == trimmedPrompt
+        }()
+
+        if !trimmedPrompt.isEmpty && !firstIsDupPrompt {
+            items.append(.user(id: "prompt_\(t.id)", text: trimmedPrompt, media: [], createdAt: t.createdAt, delegated: true))
         }
 
         for ev in events {
-            if ev.eventType == "chunk" {
-                let piece = eventField(ev.payload, "chunk") ?? ""
-                if chunkStartSeq == 0 {
-                    chunkStartSeq = ev.seq
-                    chunkTime = ev.createdAt
+            if ev.eventType == "chunk" { continue }
+            if ev.eventType == "message" {
+                flushSteps()
+                let role = eventField(ev.payload, "role") ?? "assistant"
+                let txt = (eventField(ev.payload, "text") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let media = parseEventMedia(ev.payload)
+                guard !txt.isEmpty || !media.isEmpty else { continue }
+                if role == "user" {
+                    items.append(.user(id: "msg_\(ev.seq)", text: txt, media: media, createdAt: ev.createdAt, delegated: false))
+                } else {
+                    hasAssistantMsg = true
+                    items.append(.assistant(id: "msg_\(ev.seq)", text: txt, media: media, createdAt: ev.createdAt))
                 }
-                chunkBuffer += piece
                 continue
             }
-            flushChunks()
-            rows.append(formatEventRow(ev))
+            if ev.eventType == "error" {
+                flushSteps()
+                let msg = eventField(ev.payload, "error") ?? hub.t("opFailed")
+                items.append(.error(id: "err_\(ev.seq)", text: msg, createdAt: ev.createdAt))
+                continue
+            }
+            let (txt, toolName) = formatStep(ev)
+            pendingSteps.append(StepEntry(id: "\(ev.seq)", toolName: toolName, text: txt, createdAt: ev.createdAt))
         }
-        flushChunks()
-        return rows
+
+        flushSteps()
+
+        if !hasAssistantMsg, let out = t.output?.trimmingCharacters(in: .whitespacesAndNewlines), !out.isEmpty {
+            items.append(.assistant(id: "out_\(t.id)", text: out, media: [], createdAt: t.finishedAt ?? t.startedAt))
+        }
+
+        return items
+    }
+
+    private func stampText(at index: Int, in items: [StreamItem]) -> String? {
+        guard let curISO = items[index].createdAt, let curDate = parseISO(curISO) else { return nil }
+        if index == 0 {
+            let lbl = formatStamp(curISO)
+            return lbl.isEmpty ? nil : lbl
+        }
+        var prevDate: Date?
+        for i in stride(from: index - 1, through: 0, by: -1) {
+            if let iso = items[i].createdAt, let d = parseISO(iso) {
+                prevDate = d
+                break
+            }
+        }
+        if let prevDate, curDate.timeIntervalSince(prevDate) <= 300 {
+            return nil
+        }
+        let lbl = formatStamp(curISO)
+        return lbl.isEmpty ? nil : lbl
     }
 
     var body: some View {
         let t = task
-        let sectionFill = inWideStage ? p.s1 : p.card
-        let cardContent = VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(alignment: .center, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(t?.displayTitle ?? taskId)
-                                .font(.system(size: AppFont.title, weight: .semibold))
-                                .foregroundStyle(p.text)
-                                .lineLimit(2)
-                            if let t {
-                                let dev = taskDeviceLabel(t.deviceId, nodes: hub.nodes) ?? hub.t("taskDeviceLocal")
-                                let meta = [taskKindText(t.kind, hub: hub), dev, t.harness]
-                                    .compactMap { $0 }
-                                    .filter { !$0.isEmpty }
-                                    .joined(separator: " · ")
-                                if !meta.isEmpty {
-                                    Text(meta)
-                                        .font(.system(size: AppFont.caption))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
+        let running = t.map { isSubBotRunning($0.status) } ?? false
+        let cardFill = inWideStage ? p.s1 : p.card
+        let displayName = t.map { subBotLabel($0) } ?? taskId
+        let liveTool = running ? (hub.taskTools[taskId] ?? "") : ""
+        let liveStream = hub.taskStreamText[taskId] ?? ""
+        let diffCount = diff?.files.count ?? 0
+        let items = streamItems
 
-                        Spacer(minLength: 8)
+        VStack(spacing: 0) {
+            // Compact Sub-bot header (single row when wide, 2 rows when narrow)
+            let identityView = HStack(spacing: 10) {
+                BotAvatar(id: avatarSeed, size: 28, color: parentColorHex, busy: running, subBot: true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(displayName)
+                            .font(.system(size: AppFont.cardTitle, weight: .semibold))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
 
                         if let t {
                             let vis = taskStatusVisual(t.status, palette: p)
                             Tag(text: taskStatusText(t.status, hub: hub), bg: vis.bg, fg: vis.fg)
-                            if t.isActive {
-                                Button(hub.t("taskCancelBtn"), role: .destructive) {
-                                    cancelCurrentTask()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(cancelling)
-                            }
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                    }
-                    .padding(.bottom, 2)
-
-                    if !err.isEmpty {
-                        StatusText(text: err)
                     }
 
                     if let t {
-                        summaryCard(t, fill: sectionFill)
+                        let dev = taskDeviceLabel(t.deviceId, nodes: hub.nodes)
+                        let subtitle = !liveTool.isEmpty
+                            ? hub.t("taskRunningTool", ["tool": liveTool])
+                            : [t.role ?? taskKindText(t.kind, hub: hub), t.model ?? t.harness, dev]
+                                .compactMap { $0 }
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " · ")
+                        if !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.system(size: AppFont.caption))
+                                .foregroundStyle(!liveTool.isEmpty ? p.busy : p.mute)
+                                .lineLimit(1)
+                        }
                     }
-
-                    if let apr = matchingApproval {
-                        ApprovalCardView(approval: apr, pal: pal)
-                    }
-
-                    if let q = matchingQuestion {
-                        QuestionCardView(question: q, pal: pal)
-                    }
-
-                    if let to = matchingTakeover {
-                        takeoverActionCard(to, fill: sectionFill)
-                    }
-
-                    outputCard(fill: sectionFill)
-
-                    if hasWorktreeInfo, let t {
-                        diffCard(t, fill: sectionFill)
-                    }
-
-                    timelineCard(fill: sectionFill)
                 }
-                .frame(maxWidth: 760, alignment: .leading)
-                .padding(16)
-                .frame(maxWidth: .infinity)
             }
-            .scrollDismissesKeyboard(.interactively)
 
-            if t?.status != "cancelled" {
-                followUpBar
+            let actionPills = HStack(spacing: 6) {
+                if let t {
+                    if let rid = t.rippleId, !rid.isEmpty {
+                        Button(hub.t("subBotOpenRipple")) {
+                            router.openRipple(botId: botId, rippleId: rid)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    if hasWorktreeInfo {
+                        Button(diffCount > 0 ? hub.t("subBotChangesCount", ["n": diffCount]) : hub.t("subBotChangesBtn")) {
+                            inspectorOpen = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    if canLand {
+                        Button(hub.t("taskLandBtn")) {
+                            confirm = ConfirmItem(
+                                title: hub.t("taskLandConfirmTitle", ["title": displayName]),
+                                message: hub.t("taskLandConfirmDesc"),
+                                destructive: false
+                            ) {
+                                await performLand()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(subPal.accent)
+                        .controlSize(.small)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(landing)
+                    }
+
+                    if t.isActive && t.status != "waiting" {
+                        Button(hub.t("taskCancelBtn"), role: .destructive) {
+                            cancelCurrentTask()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(cancelling)
+                    }
+                }
+            }
+
+            let detailsBtn = Button {
+                inspectorOpen = true
+            } label: {
+                Image(systemName: "info.circle")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize()
+            .accessibilityLabel(hub.t("subBotDetailsBtn"))
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    identityView
+                    Spacer(minLength: 8)
+                    if t != nil {
+                        actionPills
+                        detailsBtn
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        identityView
+                        Spacer(minLength: 4)
+                        if t != nil {
+                            detailsBtn
+                        }
+                    }
+                    if let t,
+                       (t.rippleId?.isEmpty == false || hasWorktreeInfo || canLand || (t.isActive && t.status != "waiting")) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            actionPills
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(p.s2).frame(height: 0.5)
+            }
+
+            // Bubble-less standard AI session stream
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if !err.isEmpty {
+                            StatusText(text: err)
+                        }
+                        if !landMsg.isEmpty {
+                            Text(landMsg)
+                                .font(.system(size: AppFont.caption, weight: .semibold))
+                                .foregroundStyle(p.sageInk)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(p.sage, in: Capsule())
+                        }
+
+                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                            if let stamp = stampText(at: idx, in: items) {
+                                Text(stamp)
+                                    .font(.system(size: AppFont.caption))
+                                    .foregroundStyle(p.mute)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 3)
+                                    .background(cardFill, in: Capsule())
+                                    .frame(maxWidth: .infinity)
+                            }
+
+                            switch item {
+                            case let .user(_, text, media, createdAt, delegated):
+                                let userImages = media.filter(\.isImage)
+                                let userFiles = media.filter { !$0.isImage }
+                                let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                let showBox = hasText || !userFiles.isEmpty
+                                let linkInk = p.botCollab(botId, max(0, botIndex), custom: bot?.color).ink
+                                let clock = formatShortTime(createdAt)
+                                let who = delegated ? hub.t("subBotRoleDelegated") : hub.t("subBotYou")
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if !userImages.isEmpty {
+                                        UserImageThumbStrip(
+                                            images: userImages,
+                                            alignment: .leading,
+                                            onPreviewMedia: { previewMedia = $0 }
+                                        )
+                                    }
+
+                                    if showBox {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack(spacing: 6) {
+                                                Text(who)
+                                                    .font(.system(size: AppFont.caption, weight: .semibold))
+                                                    .foregroundStyle(p.text2)
+                                                Spacer(minLength: 8)
+                                                if !clock.isEmpty {
+                                                    Text(clock)
+                                                        .font(.system(size: AppFont.caption))
+                                                        .foregroundStyle(p.mute)
+                                                }
+                                            }
+
+                                            if hasText {
+                                                if !userImages.isEmpty {
+                                                    UserMessageInlineText(
+                                                        text: text,
+                                                        images: userImages,
+                                                        linkColor: linkInk,
+                                                        onPreviewMedia: { previewMedia = $0 }
+                                                    )
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                } else {
+                                                    Text(text)
+                                                        .font(.system(size: AppFont.body))
+                                                        .foregroundStyle(p.text)
+                                                        .textSelection(.enabled)
+                                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                                }
+                                            }
+
+                                            if !userFiles.isEmpty {
+                                                MessageMediaGrid(media: userFiles, hideImages: true, onPreviewMedia: { previewMedia = $0 })
+                                            }
+                                        }
+                                        .padding(12)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(p.s1, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    } else {
+                                        Text(clock.isEmpty ? who : "\(who) · \(clock)")
+                                            .font(.system(size: AppFont.caption))
+                                            .foregroundStyle(p.mute)
+                                    }
+                                }
+
+                            case let .steps(gid, tools, entries, _):
+                                let uniqTools = Array(NSOrderedSet(array: tools).compactMap { $0 as? String })
+                                let summary = !uniqTools.isEmpty
+                                    ? hub.t("subBotToolsSummary", [
+                                        "n": tools.count,
+                                        "preview": uniqTools.prefix(3).joined(separator: ", "),
+                                    ])
+                                    : hub.t("subBotStepsSummary", ["n": entries.count])
+                                DisclosureGroup(
+                                    isExpanded: Binding(
+                                        get: { expandedSteps.contains(gid) },
+                                        set: { open in
+                                            if open { expandedSteps.insert(gid) } else { expandedSteps.remove(gid) }
+                                        }
+                                    )
+                                ) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        ForEach(entries) { entry in
+                                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                                Text(entry.text)
+                                                    .font(.system(size: AppFont.caption))
+                                                    .foregroundStyle(p.text2)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                if let ts = entry.createdAt, !ts.isEmpty {
+                                                    Text(formatShortTime(ts))
+                                                        .font(.system(size: AppFont.caption, design: .monospaced))
+                                                        .foregroundStyle(p.mute)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(.leading, 10)
+                                    .padding(.top, 6)
+                                    .overlay(alignment: .leading) {
+                                        Rectangle()
+                                            .fill(p.s2)
+                                            .frame(width: 2)
+                                            .padding(.top, 6)
+                                    }
+                                } label: {
+                                    Text(summary)
+                                        .font(.system(size: AppFont.caption, weight: .medium))
+                                        .foregroundStyle(p.mute)
+                                        .lineLimit(1)
+                                }
+                                .tint(p.mute)
+
+                            case let .assistant(aid, text, media, createdAt):
+                                VStack(alignment: .leading, spacing: 8) {
+                                    if !text.isEmpty {
+                                        MarkdownText(text: text)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+
+                                    if !media.isEmpty {
+                                        MessageMediaGrid(media: media, onPreviewMedia: { previewMedia = $0 })
+                                    }
+
+                                    let clock = formatShortTime(createdAt)
+                                    if !clock.isEmpty || !text.isEmpty {
+                                        HStack(spacing: 10) {
+                                            if !clock.isEmpty {
+                                                Text(clock)
+                                                    .font(.system(size: AppFont.caption))
+                                                    .foregroundStyle(p.mute)
+                                            }
+                                            if !text.isEmpty {
+                                                Button(copiedId == aid ? hub.t("copied") : hub.t("copy")) {
+                                                    copyToClipboard(text)
+                                                    copiedId = aid
+                                                    Task {
+                                                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                                                        if copiedId == aid { copiedId = nil }
+                                                    }
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .font(.system(size: AppFont.caption))
+                                                .foregroundStyle(p.mute)
+                                            }
+                                        }
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            case let .error(_, text, _):
+                                StatusText(text: text)
+                            }
+                        }
+
+                        if running {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    BotAvatar(id: avatarSeed, size: 20, color: parentColorHex, busy: true, subBot: true)
+                                    Text(!liveTool.isEmpty ? hub.t("taskRunningTool", ["tool": liveTool]) : hub.t("subBotWorking"))
+                                        .font(.system(size: AppFont.secondary, weight: .semibold))
+                                        .foregroundStyle(p.busy)
+                                }
+                                if !liveStream.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    MarkdownText(text: liveStream)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        if let apr = matchingApproval {
+                            ApprovalCardView(approval: apr, pal: parentPal)
+                        }
+
+                        if let q = matchingQuestion {
+                            QuestionCardView(question: q, pal: parentPal)
+                        }
+
+                        if let to = matchingTakeover {
+                            takeoverActionCard(to)
+                        }
+
+                        if let t, t.status == "paused_quota" {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text((t.error ?? "").isEmpty ? hub.t("subBotQuotaPausedHint") : t.error!)
+                                    .font(.system(size: AppFont.secondary, weight: .medium))
+                                    .foregroundStyle(p.pinkInk)
+                                Button(hub.t("subBotSwitchModelBtn")) {
+                                    openSettingsTrigger += 1
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(subPal.accent)
+                                .controlSize(.small)
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(p.pink, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        } else if let t, let e = t.error, !e.isEmpty,
+                                  !items.contains(where: { if case let .error(_, txt, _) = $0 { return txt == e } else { return false } }) {
+                            StatusText(text: e)
+                        }
+
+                        Color.clear.frame(height: 1).id("__subchat_bottom__")
+                    }
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .padding(16)
+                    .frame(maxWidth: .infinity)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: items.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("__subchat_bottom__", anchor: .bottom)
+                    }
+                }
+                .onChange(of: liveStream) { _, _ in
+                    proxy.scrollTo("__subchat_bottom__", anchor: .bottom)
+                }
+                .hubSafeAreaBar(edge: .bottom, fadeColor: inWideStage ? p.card : p.page) {
+                    if t?.status != "cancelled" {
+                        ChatComposerView(
+                            botId: botId,
+                            name: displayName,
+                            isBusy: running,
+                            inDesktopSidebar: inWideStage,
+                            pal: subPal,
+                            commands: commands,
+                            pendingDrop: pendingDrop,
+                            sendErr: $err,
+                            runtimeOverride: runtimeOverride,
+                            placeholderOverride: hub.t("subBotComposerPh", ["name": displayName]),
+                            openSettingsTrigger: openSettingsTrigger,
+                            onCustomSend: { text, mediaIds in
+                                let updated = try await hub.sendToTask(taskId, message: text, mediaIds: mediaIds)
+                                fallbackTask = updated
+                                await refreshEventsIncremental()
+                            },
+                            onCustomStop: {
+                                let updated = try await hub.cancelTask(taskId)
+                                fallbackTask = updated
+                                await refreshEventsIncremental()
+                            },
+                            onCustomUpdateRuntime: { patch in
+                                let updated = try await hub.updateTask(taskId, patch)
+                                fallbackTask = updated
+                            }
+                        )
+                    }
+                }
             }
         }
-
-        cardContent
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(inWideStage ? p.card : p.page)
-            .confirmAlert($confirm)
-        .task(id: taskId) {
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(inWideStage ? p.card : p.page)
+        .hubDropFileURLs { urls in
+            let seq = (pendingDrop?.seq ?? 0) + 1
+            pendingDrop = (seq, urls)
+        }
+        .confirmAlert($confirm)
+        .sheet(isPresented: $inspectorOpen) {
+            if let t = task {
+                inspectorSheet(t)
+            }
+        }
+        .sheet(item: $previewMedia) { media in
+            MediaPreviewSheet(media: media)
+        }
+        .task(id: "\(botId)|\(taskId)") {
             await loadInspectorData()
+            if let list = try? await hub.fetchCommands(botId), !Task.isCancelled {
+                commands = list
+            }
         }
         .onChange(of: task?.status) { _, _ in
             Task {
                 await refreshEventsIncremental()
-                if hasWorktreeInfo && (task?.isTerminal ?? false) {
+                if hasWorktreeInfo && !(task.map { isSubBotRunning($0.status) } ?? false) {
                     await loadDiff()
                 }
             }
@@ -216,301 +664,184 @@ struct StageTaskView: View {
         }
     }
 
-    private func summaryCard(_ t: BotTask, fill: Color) -> some View {
-        let activeTool = t.status == "running" ? (hub.taskTools[t.id] ?? "") : ""
-        let dur = formatDurationMs(t.durationMs)
-        let details = [
-            (t.model ?? "").isEmpty ? nil : t.model!,
-            (t.permissionMode ?? "").isEmpty ? nil : t.permissionMode!,
-            (t.isolation ?? "").isEmpty ? nil : t.isolation!,
-            (diff?.branch ?? t.branch ?? "").isEmpty ? nil : (diff?.branch ?? t.branch!),
-            dur.isEmpty ? nil : dur,
-            (t.costUsd ?? 0) > 0 ? String(format: "$%.4f", t.costUsd!) : nil,
-        ].compactMap { $0 }
-
-        return VStack(alignment: .leading, spacing: 8) {
-            if !details.isEmpty {
-                Text(details.joined(separator: " · "))
-                    .font(.system(size: AppFont.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-
-            if let wd = t.workdir, !wd.isEmpty {
-                Text(wd)
-                    .font(.system(size: AppFont.caption, design: .monospaced))
-                    .foregroundStyle(p.mute)
-                    .lineLimit(2)
-                    .textSelection(.enabled)
-            }
-
-            if !activeTool.isEmpty {
-                Text(hub.t("callingTool", ["tool": activeTool]))
-                    .font(.system(size: AppFont.secondary, design: .monospaced))
-                    .foregroundStyle(p.busy)
-            }
-
-            if !t.prompt.isEmpty {
-                Text(t.prompt)
-                    .font(.system(size: AppFont.secondary))
-                    .foregroundStyle(p.text2)
-                    .textSelection(.enabled)
-            }
-
-            if let e = t.error, !e.isEmpty {
-                StatusText(text: e)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func takeoverActionCard(_ to: TakeoverRequest, fill: Color) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(hub.t("taskWaitingTakeoverTitle"))
-                    .font(.system(size: AppFont.cardTitle, weight: .bold))
-                    .foregroundStyle(p.text)
-                Spacer()
-                Tag(text: hub.t("takeoverWaitingBadge"), bg: p.pink, fg: p.pinkInk)
-            }
-
-            if let reason = to.reason, !reason.isEmpty {
-                Text(reason)
-                    .font(.system(size: AppFont.body))
-                    .foregroundStyle(p.text2)
-            }
-
+    private func takeoverActionCard(_ to: TakeoverRequest) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(to.reason ?? hub.t("taskWaitingTakeoverTitle"), systemImage: "hand.raised.fill")
+                .font(.system(size: AppFont.body, weight: .medium))
+                .foregroundStyle(p.pinkInk)
             HStack(spacing: 8) {
-                Spacer()
-                Button(hub.t("resumeShort")) {
+                Button(hub.t("taskOpenTakeover")) {
+                    let target = to.target ?? task?.deviceId ?? "local"
+                    router.openStage(botId: botId, tab: StageStateOps.desktopTab(target: target, title: hub.t("stageDesktopTab")))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(hub.t("resumeAI")) {
                     guard !resolvingTakeover else { return }
                     resolvingTakeover = true
                     Task {
                         defer { resolvingTakeover = false }
-                        do {
-                            try await hub.resolveTakeover(to.id)
-                        } catch {
-                            err = errText(error, hub.t("opFailed"))
-                        }
+                        try? await hub.resolveTakeover(to.id)
                     }
-                }
-                .buttonStyle(.bordered)
-                .disabled(resolvingTakeover)
-
-                Button(hub.t("taskOpenTakeover")) {
-                    let target = (to.target ?? "").isEmpty ? "local" : to.target!
-                    router.openDesktop(target, botId: botId)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(pal.accent)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func outputCard(fill: Color) -> some View {
-        let out = liveOutputText
-        return VStack(alignment: .leading, spacing: 8) {
-            Text(hub.t("taskOutputTitle"))
-                .font(.system(size: AppFont.secondary, weight: .semibold))
-                .foregroundStyle(p.mute)
-
-            if out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(hub.t("taskOutputEmpty"))
-                    .font(.system(size: AppFont.secondary))
-                    .foregroundStyle(.secondary)
-            } else {
-                MarkdownText(text: out)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func diffCard(_ t: BotTask, fill: Color) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(hub.t("taskDiffTitle"))
-                    .font(.system(size: AppFont.secondary, weight: .semibold))
-                    .foregroundStyle(p.mute)
-                Spacer()
-                Button(hub.t("taskDiffRefresh")) {
-                    Task { await loadDiff() }
-                }
-                .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(diffLoading)
-
-                if t.isTerminal, !(diff?.checkpointRef ?? t.checkpointRef ?? "").isEmpty {
-                    Button(hub.t("taskRollbackBtn"), role: .destructive) {
-                        confirm = ConfirmItem(
-                            title: hub.t("taskRollbackConfirmTitle", ["title": t.displayTitle]),
-                            message: hub.t("taskRollbackConfirmDesc")
-                        ) {
-                            await performRollback()
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(rollingBack)
-                }
-            }
-
-            if !diffErr.isEmpty {
-                StatusText(text: diffErr)
-            } else if diffLoading && diff == nil {
-                ProgressView().controlSize(.small)
-            } else if let diff, !diff.files.isEmpty || !diff.patch.isEmpty {
-                ForEach(diff.files) { file in
-                    HStack(spacing: 8) {
-                        Text(file.status ?? "M")
-                            .font(.system(size: AppFont.caption, weight: .bold, design: .monospaced))
-                            .foregroundStyle(p.text2)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(inWideStage ? p.card : p.s1, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        Text(file.path)
-                            .font(.system(size: AppFont.caption, design: .monospaced))
-                            .foregroundStyle(p.text)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        let adds = file.additions ?? 0
-                        let dels = file.deletions ?? 0
-                        if adds > 0 || dels > 0 {
-                            Text("+\(adds) -\(dels)")
-                                .font(.system(size: AppFont.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                if !diff.patch.isEmpty {
-                    Button(hub.t(patchOpen ? "taskDiffHidePatch" : "taskDiffShowPatch")) {
-                        patchOpen.toggle()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    if patchOpen {
-                        ScrollView(.horizontal, showsIndicators: true) {
-                            Text(diff.patch)
-                                .font(.system(size: AppFont.caption, design: .monospaced))
-                                .foregroundStyle(p.text)
-                                .textSelection(.enabled)
-                                .padding(10)
-                        }
-                        .background(inWideStage ? p.card : p.s1, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                }
-            } else {
-                Text(hub.t("taskDiffEmpty"))
-                    .font(.system(size: AppFont.secondary))
-                    .foregroundStyle(.secondary)
+                .disabled(resolvingTakeover)
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(p.pink.opacity(0.65), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private func timelineCard(fill: Color) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(hub.t("taskTimelineTitle"))
-                .font(.system(size: AppFont.secondary, weight: .semibold))
-                .foregroundStyle(p.mute)
+    // MARK: Native Inspector & Changes Sheet
 
-            if timelineRows.isEmpty {
-                Text(hub.t("taskTimelineEmpty"))
-                    .font(.system(size: AppFont.secondary))
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(Array(timelineRows.enumerated()), id: \.element.id) { idx, row in
-                    if idx > 0 {
-                        Rectangle()
-                            .fill(Color.primary.opacity(p.dark ? 0.10 : 0.08))
-                            .frame(height: 0.5)
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(eventTypeLabel(row.eventType))
-                                .font(.system(size: AppFont.caption, weight: .semibold))
-                                .foregroundStyle(row.eventType == "error" ? p.danger : p.text2)
-                            Spacer()
-                            let clk = formatClockTime(row.createdAt)
-                            if !clk.isEmpty {
-                                Text(clk)
-                                    .font(.system(size: AppFont.caption))
-                                    .foregroundStyle(p.mute)
+    private func inspectorSheet(_ t: BotTask) -> some View {
+        let dev = taskDeviceLabel(t.deviceId, nodes: hub.nodes) ?? hub.t("taskDeviceLocal")
+        let files = diff?.files ?? []
+        let patch = diff?.patch ?? ""
+
+        return HubSheetScaffold(
+            title: hub.t("subBotDetailsTitle"),
+            onClose: { inspectorOpen = false }
+        ) {
+            Form {
+                if hasWorktreeInfo {
+                    Section(hub.t("taskDiffTitle")) {
+                        if !diffErr.isEmpty {
+                            StatusText(text: diffErr)
+                        }
+                        if diffLoading && diff == nil {
+                            ProgressView()
+                        } else if files.isEmpty && patch.isEmpty {
+                            Text(hub.t("taskDiffEmpty"))
+                                .font(.system(size: AppFont.secondary))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(files) { f in
+                                let st = f.status ?? ""
+                                HStack(spacing: 8) {
+                                    Text(st.isEmpty ? "M" : st)
+                                        .font(.system(size: AppFont.caption, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(p.text2)
+                                        .frame(width: 20)
+                                    Text(f.path)
+                                        .font(.system(size: AppFont.caption, design: .monospaced))
+                                        .foregroundStyle(p.text)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    if (f.additions ?? 0) > 0 || (f.deletions ?? 0) > 0 {
+                                        Text("+\(f.additions ?? 0) -\(f.deletions ?? 0)")
+                                            .font(.system(size: AppFont.caption, design: .monospaced))
+                                            .foregroundStyle(p.mute)
+                                    }
+                                }
+                            }
+                            if !patch.isEmpty {
+                                DisclosureGroup(hub.t(patchOpen ? "taskDiffHidePatch" : "taskDiffShowPatch"), isExpanded: $patchOpen) {
+                                    ScrollView(.horizontal) {
+                                        Text(patch)
+                                            .font(.system(size: AppFont.caption, design: .monospaced))
+                                            .textSelection(.enabled)
+                                    }
+                                    .frame(maxHeight: 280)
+                                }
                             }
                         }
-                        Text(row.summary)
-                            .font(.system(size: AppFont.secondary, design: row.eventType == "tool_use" ? .monospaced : .default))
-                            .foregroundStyle(row.eventType == "error" ? p.danger : p.text)
-                            .lineLimit(row.eventType == "chunk" ? 4 : 6)
-                            .textSelection(.enabled)
-                        if let detail = row.detail, !detail.isEmpty {
-                            Text(detail)
-                                .font(.system(size: AppFont.caption))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(3)
+
+                        HStack(spacing: 8) {
+                            Button(hub.t("taskDiffRefresh")) {
+                                Task { await loadDiff() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(diffLoading)
+
+                            if canLand {
+                                Button(hub.t("taskLandBtn")) {
+                                    Task { await performLand() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(subPal.accent)
+                                .controlSize(.small)
+                                .disabled(landing)
+                            }
+
+                            if !t.isActive && (!(diff?.checkpointRef ?? "").isEmpty || !(t.checkpointRef ?? "").isEmpty) {
+                                Button(hub.t("taskRollbackBtn"), role: .destructive) {
+                                    Task { await performRollback() }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(rollingBack)
+                            }
                         }
                     }
-                    .padding(.vertical, 4)
-                }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private var followUpBar: some View {
-        HStack(spacing: 8) {
-            TextField(hub.t("taskSendPlaceholder"), text: $followUp, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(.system(size: AppFont.body))
-                .lineLimit(1...4)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(inWideStage ? p.s1 : p.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .hubSubmitOnReturn(disabled: sending || followUp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
-                    sendFollowUp()
                 }
 
-            Button {
-                sendFollowUp()
-            } label: {
-                if sending {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Text(hub.t("taskSendBtn"))
+                Section(hub.t("subBotDetailsBtn")) {
+                    LabeledContent(hub.t("taskDeviceLabel"), value: dev)
+                    if let h = t.harness, !h.isEmpty {
+                        LabeledContent(hub.t("taskHarnessLabel"), value: h)
+                    }
+                    if let m = t.model, !m.isEmpty {
+                        LabeledContent(hub.t("taskModelLabel"), value: m)
+                    }
+                    if let pm = t.permissionMode, !pm.isEmpty {
+                        let norm = hub.clampPermissionMode(pm, harnessId: t.harness ?? "")
+                        LabeledContent(hub.t("permMode"), value: hub.t("permMode_\(norm)"))
+                    }
+                    if let iso = t.isolation, !iso.isEmpty {
+                        LabeledContent("Isolation", value: iso)
+                    }
+                    if let br = diff?.branch ?? t.branch, !br.isEmpty {
+                        LabeledContent("Branch", value: br)
+                    }
+                    if let wd = t.workdir, !wd.isEmpty {
+                        LabeledContent(hub.t("taskWorkdirLabel"), value: wd)
+                    }
+                    if let d = t.delivery, !d.isEmpty {
+                        LabeledContent(hub.t("taskDeliveryLabel"), value: d)
+                    }
+                    if let cost = t.costUsd, cost > 0 {
+                        LabeledContent("Cost", value: String(format: "$%.4f", cost))
+                    }
+                    if (t.inputTokens ?? 0) > 0 || (t.outputTokens ?? 0) > 0 {
+                        LabeledContent("Tokens", value: "\(t.inputTokens ?? 0) / \(t.outputTokens ?? 0)")
+                    }
                 }
             }
-            .buttonStyle(HubPrimaryButtonStyle())
-            .disabled(sending || followUp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .overlay(alignment: .top) {
-            Rectangle().fill(p.s2).frame(height: 0.5)
+            .hubForm()
         }
     }
+
+    // MARK: Actions & Data Loading
 
     private func loadInspectorData() async {
-        fallbackTask = nil
-        diff = nil
-        diffErr = ""
-        patchOpen = false
         err = ""
-        if let fetched: BotTask = try? await hub.callAPI("/api/tasks/\(enc(taskId))") {
-            fallbackTask = fetched
-            hub.upsertBotTask(fetched)
+        diffErr = ""
+        landMsg = ""
+        patchOpen = false
+        if task == nil {
+            do {
+                let fetched: BotTask = try await hub.callAPI("/api/tasks/\(taskId)")
+                fallbackTask = fetched
+                hub.upsertBotTask(fetched)
+            } catch is CancellationError {
+                return
+            } catch {
+                err = errText(error, hub.t("opFailed"))
+            }
         }
-        _ = try? await hub.fetchTaskEvents(taskId)
+        do {
+            _ = try await hub.fetchTaskEvents(taskId)
+        } catch is CancellationError {
+            return
+        } catch {
+            // Non-fatal
+        }
         if hasWorktreeInfo {
             await loadDiff()
         }
@@ -522,6 +853,8 @@ struct StageTaskView: View {
         do {
             diff = try await hub.fetchTaskDiff(taskId)
             diffErr = ""
+        } catch is CancellationError {
+            return
         } catch {
             diffErr = errText(error, hub.t("opFailed"))
         }
@@ -532,35 +865,30 @@ struct StageTaskView: View {
         defer { rollingBack = false }
         do {
             _ = try await hub.rollbackTask(taskId, removeWorktree: false)
-            diffErr = ""
             await loadDiff()
         } catch {
             diffErr = errText(error, hub.t("opFailed"))
         }
     }
 
+    private func performLand() async {
+        landing = true
+        defer { landing = false }
+        do {
+            let res = try await hub.landTask(taskId, removeWorktree: false)
+            diffErr = ""
+            let n = res.files?.count ?? 0
+            landMsg = hub.t("taskLandDone", ["n": n])
+            await loadDiff()
+        } catch {
+            landMsg = ""
+            diffErr = errText(error, hub.t("taskLandFailed"))
+        }
+    }
+
     private func refreshEventsIncremental() async {
         let lastSeq = hub.taskEvents[taskId]?.last?.seq ?? 0
         _ = try? await hub.fetchTaskEvents(taskId, afterSeq: lastSeq)
-    }
-
-    private func sendFollowUp() {
-        let msg = followUp.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !msg.isEmpty, !sending else { return }
-        followUp = ""
-        err = ""
-        sending = true
-        Task {
-            defer { sending = false }
-            do {
-                let updated = try await hub.sendToTask(taskId, message: msg)
-                fallbackTask = updated
-                await refreshEventsIncremental()
-            } catch {
-                followUp = msg
-                err = errText(error, hub.t("taskSendFailed"))
-            }
-        }
     }
 
     private func cancelCurrentTask() {
@@ -579,87 +907,58 @@ struct StageTaskView: View {
         }
     }
 
-    private func eventTypeLabel(_ type: String) -> String {
-        let key = "taskEvent_\(type)"
-        let val = hub.t(key)
-        return val == key ? type : val
-    }
-
     private func eventField(_ payload: JSONValue?, _ key: String) -> String? {
         guard case let .object(dict) = payload else { return nil }
         return dict[key]?.stringValue
     }
 
-    private func formatEventRow(_ ev: BotTaskEvent) -> TimelineRow {
+    private func parseEventMedia(_ payload: JSONValue?) -> [MessageMedia] {
+        guard case let .object(dict) = payload,
+              case let .array(arr) = dict["media"] else { return [] }
+        var out: [MessageMedia] = []
+        for item in arr {
+            guard case let .object(m) = item else { continue }
+            let id = m["id"]?.stringValue ?? ""
+            let url = m["url"]?.stringValue ?? ""
+            guard !id.isEmpty || !url.isEmpty else { continue }
+            let sizeVal: Int64? = {
+                if case let .number(n) = m["size"] { return Int64(n) }
+                return nil
+            }()
+            out.append(
+                MessageMedia(
+                    id: id.isEmpty ? url : id,
+                    kind: m["kind"]?.stringValue,
+                    url: url.isEmpty ? "/api/media/\(id)" : url,
+                    mimeType: m["mimeType"]?.stringValue,
+                    name: m["name"]?.stringValue,
+                    alt: m["alt"]?.stringValue,
+                    size: sizeVal
+                )
+            )
+        }
+        return out
+    }
+
+    private func formatStep(_ ev: BotTaskEvent) -> (String, String?) {
         switch ev.eventType {
         case "status":
             let st = eventField(ev.payload, "status") ?? ""
-            return TimelineRow(
-                id: "ev_\(ev.seq)",
-                eventType: ev.eventType,
-                summary: taskStatusText(st, hub: hub),
-                detail: eventField(ev.payload, "error"),
-                createdAt: ev.createdAt
-            )
+            return ("\(hub.t("taskEvent_status")): \(taskStatusText(st, hub: hub))", nil)
         case "tool_use":
-            return TimelineRow(
-                id: "ev_\(ev.seq)",
-                eventType: ev.eventType,
-                summary: eventField(ev.payload, "tool") ?? "",
-                detail: nil,
-                createdAt: ev.createdAt
-            )
-        case "message":
-            let role = eventField(ev.payload, "role") ?? ""
-            let text = eventField(ev.payload, "text") ?? ""
-            return TimelineRow(
-                id: "ev_\(ev.seq)",
-                eventType: ev.eventType,
-                summary: role.isEmpty ? text : "[\(role)] \(text)",
-                detail: nil,
-                createdAt: ev.createdAt
-            )
+            let tool = eventField(ev.payload, "tool") ?? "tool"
+            return ("\(hub.t("taskEvent_tool_use")): \(tool)", tool)
         case "approval":
             let tool = eventField(ev.payload, "toolName") ?? eventField(ev.payload, "title") ?? ""
-            return TimelineRow(
-                id: "ev_\(ev.seq)",
-                eventType: ev.eventType,
-                summary: tool.isEmpty ? hub.t("approvalTitle") : tool,
-                detail: eventField(ev.payload, "summary"),
-                createdAt: ev.createdAt
-            )
+            return ("\(hub.t("taskEvent_approval")): \(tool.isEmpty ? hub.t("approvalTitle") : tool)", nil)
         case "question":
-            return TimelineRow(
-                id: "ev_\(ev.seq)",
-                eventType: ev.eventType,
-                summary: eventField(ev.payload, "title") ?? hub.t("questionTitle"),
-                detail: nil,
-                createdAt: ev.createdAt
-            )
+            let title = eventField(ev.payload, "title") ?? hub.t("questionTitle")
+            return ("\(hub.t("taskEvent_question")): \(title)", nil)
         case "takeover":
-            return TimelineRow(
-                id: "ev_\(ev.seq)",
-                eventType: ev.eventType,
-                summary: eventField(ev.payload, "target") ?? "local",
-                detail: eventField(ev.payload, "state"),
-                createdAt: ev.createdAt
-            )
-        case "error":
-            return TimelineRow(
-                id: "ev_\(ev.seq)",
-                eventType: ev.eventType,
-                summary: eventField(ev.payload, "error") ?? hub.t("opFailed"),
-                detail: nil,
-                createdAt: ev.createdAt
-            )
+            let target = eventField(ev.payload, "target") ?? "local"
+            return ("\(hub.t("taskEvent_takeover")): \(target)", nil)
         default:
-            return TimelineRow(
-                id: "ev_\(ev.seq)",
-                eventType: ev.eventType,
-                summary: ev.eventType,
-                detail: nil,
-                createdAt: ev.createdAt
-            )
+            return (ev.eventType, nil)
         }
     }
 }

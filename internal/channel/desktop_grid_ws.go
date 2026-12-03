@@ -1,0 +1,409 @@
+package channel
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"bot-hub/internal/desktop"
+)
+
+const (
+	wsGridFrameJPEG byte = 0x10
+	wsSoloFrameJPEG byte = 0x11
+)
+
+type gridClientMsg struct {
+	Type    string   `json:"type"` // subscribe | pause | resume
+	Targets []string `json:"targets,omitempty"`
+	MaxDim  int      `json:"maxDim,omitempty"`
+	MaxFPS  float64  `json:"maxFps,omitempty"`
+}
+
+type gridTargetSlot struct {
+	idx         uint8
+	target      string
+	lastHash    string
+	lastState   string
+	staticCount int
+	nextPollAt  time.Time
+}
+
+// handleDesktopGridWS serves a single multiplexed WebSocket for the Multi-Screen Overview Grid.
+// It uses lightweight hash-deduped JPEG thumbnails (0 hardware H.264/HEVC encoder slots),
+// drops immediately to 0 FPS when paused, and never wakes frozen/stopped virtual screens.
+func (s *HTTPServer) handleDesktopGridWS(w http.ResponseWriter, r *http.Request) {
+	if !s.enforceClientProtocol(w, r) {
+		return
+	}
+	resetCh := s.sseResetChan()
+	select {
+	case <-resetCh:
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "token rotated"})
+		return
+	default:
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true, // Origin verified by s.guard.
+	})
+	if err != nil {
+		return
+	}
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
+	defer conn.CloseNow()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	// Tear down this Grid WebSocket immediately if the API token is rotated or the server shuts down.
+	go func() {
+		select {
+		case <-resetCh:
+			cancel()
+			_ = conn.Close(websocket.StatusPolicyViolation, "token rotated")
+		case <-ctx.Done():
+		}
+	}()
+
+	var (
+		mu       sync.Mutex
+		slots    []*gridTargetSlot
+		maxDim   = 640
+		maxFPS   = 2.0
+		paused   = false
+		subVer   uint64
+		writeMu  sync.Mutex
+		frameSeq atomic.Uint32
+	)
+	wakeCh := make(chan struct{}, 1)
+	triggerWake := func() {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	}
+
+	writeText := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		wctx, wcancel := context.WithTimeout(ctx, 3*time.Second)
+		defer wcancel()
+		return conn.Write(wctx, websocket.MessageText, b)
+	}
+
+	writeBinaryFrame := func(targetIdx uint8, seq uint32, flags byte, jpegBytes []byte) error {
+		pkt := make([]byte, 7+len(jpegBytes))
+		pkt[0] = wsGridFrameJPEG
+		pkt[1] = targetIdx
+		binary.BigEndian.PutUint32(pkt[2:6], seq)
+		pkt[6] = flags
+		copy(pkt[7:], jpegBytes)
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		wctx, wcancel := context.WithTimeout(ctx, 3*time.Second)
+		defer wcancel()
+		return conn.Write(wctx, websocket.MessageBinary, pkt)
+	}
+
+	// Reader goroutine for subscribe / pause / resume commands.
+	go func() {
+		defer cancel()
+		for {
+			_, data, rerr := conn.Read(ctx)
+			if rerr != nil {
+				return
+			}
+			var msg gridClientMsg
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(msg.Type)) {
+			case "subscribe":
+				clean := make([]*gridTargetSlot, 0, len(msg.Targets))
+				seen := make(map[string]bool)
+				for _, raw := range msg.Targets {
+					t := desktop.NormalizeTarget(raw)
+					if t == "" || seen[t] {
+						continue
+					}
+					seen[t] = true
+					if len(clean) >= 16 {
+						break
+					}
+					clean = append(clean, &gridTargetSlot{
+						idx:    uint8(len(clean)),
+						target: t,
+					})
+				}
+				mu.Lock()
+				slots = clean
+				if msg.MaxDim >= 240 && msg.MaxDim <= 1280 {
+					maxDim = msg.MaxDim
+				}
+				if msg.MaxFPS > 0 && msg.MaxFPS <= 4 {
+					maxFPS = msg.MaxFPS
+				}
+				paused = false
+				subVer++
+				ver := subVer
+				snapDim := maxDim
+				snapFPS := maxFPS
+				targetList := make([]string, len(clean))
+				for i, sl := range clean {
+					targetList[i] = sl.target
+				}
+				mu.Unlock()
+				_ = writeText(map[string]any{
+					"type":    "subscribed",
+					"version": ver,
+					"targets": targetList,
+					"maxDim":  snapDim,
+					"maxFps":  snapFPS,
+				})
+				triggerWake()
+			case "pause":
+				mu.Lock()
+				paused = true
+				mu.Unlock()
+			case "resume":
+				mu.Lock()
+				paused = false
+				for _, sl := range slots {
+					sl.nextPollAt = time.Time{}
+				}
+				mu.Unlock()
+				triggerWake()
+			}
+		}
+	}()
+
+	selfHostID := s.selfHostID()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wakeCh:
+		case <-ticker.C:
+		}
+
+		mu.Lock()
+		isPaused := paused
+		curDim := maxDim
+		curFPS := maxFPS
+		curVer := subVer
+		curSlots := append([]*gridTargetSlot(nil), slots...)
+		mu.Unlock()
+
+		if isPaused || len(curSlots) == 0 {
+			continue
+		}
+
+		baseInterval := time.Duration(float64(time.Second) / curFPS)
+		if baseInterval < 250*time.Millisecond {
+			baseInterval = 250 * time.Millisecond
+		}
+		now := time.Now()
+		var wg sync.WaitGroup
+
+		for _, sl := range curSlots {
+			mu.Lock()
+			skip := !sl.nextPollAt.IsZero() && now.Before(sl.nextPollAt)
+			prevHash := sl.lastHash
+			mu.Unlock()
+			if skip {
+				continue
+			}
+			wg.Add(1)
+			go func(slot *gridTargetSlot, ifNoneMatch string) {
+				defer wg.Done()
+				fctx, fcancel := context.WithTimeout(ctx, 4*time.Second)
+				defer fcancel()
+
+				jpegBytes, hash, stateStr, unchanged, ferr := s.fetchGridThumb(fctx, selfHostID, slot.target, curDim, 62, ifNoneMatch)
+
+				// Ensure subscription did not change while capturing and update slot fields under mu.
+				mu.Lock()
+				if subVer != curVer || paused || ctx.Err() != nil {
+					mu.Unlock()
+					return
+				}
+				stateChanged := false
+				if stateStr != "" && stateStr != slot.lastState {
+					slot.lastState = stateStr
+					stateChanged = true
+				}
+				sendFrame := false
+				switch {
+				case ferr != nil:
+					slot.nextPollAt = time.Now().Add(3 * time.Second)
+				case stateStr == "frozen" || stateStr == "stopped" || stateStr == "offline" || stateStr == "permission_denied":
+					slot.nextPollAt = time.Now().Add(3 * time.Second)
+				case unchanged || len(jpegBytes) == 0:
+					slot.staticCount++
+					// Back off static idle screens down to 0.33 FPS (3s) so idle grid consumes near-zero CPU/bandwidth.
+					delay := baseInterval
+					if slot.staticCount >= 4 {
+						delay = 3 * time.Second
+					} else if slot.staticCount >= 2 {
+						delay = 1500 * time.Millisecond
+					}
+					slot.nextPollAt = time.Now().Add(delay)
+				default:
+					slot.staticCount = 0
+					slot.lastHash = hash
+					slot.nextPollAt = time.Now().Add(baseInterval)
+					sendFrame = true
+				}
+				mu.Unlock()
+
+				if stateChanged {
+					_ = writeText(map[string]any{
+						"type":   "target_state",
+						"target": slot.target,
+						"idx":    slot.idx,
+						"state":  stateStr,
+					})
+				}
+				if sendFrame {
+					seq := frameSeq.Add(1)
+					if err := writeBinaryFrame(slot.idx, seq, 0, jpegBytes); err != nil {
+						cancel()
+					}
+				}
+			}(sl, prevHash)
+		}
+		wg.Wait()
+	}
+}
+
+func (s *HTTPServer) fetchGridThumb(
+	ctx context.Context,
+	selfHostID string,
+	target string,
+	maxDim, quality int,
+	ifNoneMatchHash string,
+) (jpegBytes []byte, hash string, stateStr string, unchanged bool, err error) {
+	spec := desktop.ParseTarget(target)
+	if spec.IsLocalFor(selfHostID) {
+		eng, eerr := s.localDeskPool().ForSlot(spec.VirtualSlot)
+		if eerr != nil {
+			return nil, "", "offline", false, eerr
+		}
+		fr, h, pState, ferr := eng.FrameIfAwake(ctx, maxDim, quality)
+		if errors.Is(ferr, desktop.ErrVirtualScreenAsleep) {
+			st := string(pState)
+			if st == "" {
+				st = "frozen"
+			}
+			return nil, "", st, false, nil
+		}
+		if ferr != nil {
+			if desktop.IsScreenRecordingDeniedError(ferr) {
+				return nil, "", "permission_denied", false, ferr
+			}
+			return nil, "", "offline", false, ferr
+		}
+		if ifNoneMatchHash != "" && h == ifNoneMatchHash {
+			return nil, h, "live", true, nil
+		}
+		raw, derr := desktop.DecodeFrameBytes(fr)
+		if derr != nil {
+			return nil, "", "live", false, derr
+		}
+		return raw, h, "live", false, nil
+	}
+
+	if spec.IsPeerHost(selfHostID) {
+		// Peer host relay via configured sync peer URL (if reachable).
+		return s.fetchPeerGridThumb(ctx, spec.HostID, spec.VirtualSlot, maxDim, quality, ifNoneMatchHash)
+	}
+
+	// Execution node target: prefer lightweight non-waking desktop_thumb, falling back to desktop_frame.
+	n, found := s.nodes().Get(spec.NodeID)
+	if !found || !n.Connected {
+		return nil, "", "offline", false, nil
+	}
+	var thumbResp struct {
+		Asleep     bool   `json:"asleep"`
+		Unchanged  bool   `json:"unchanged"`
+		PowerState string `json:"powerState"`
+		Hash       string `json:"hash"`
+		JPEGBase64 string `json:"jpegBase64"`
+	}
+	rerr := s.callRemoteDesktop(ctx, spec.NodeID, "desktop_thumb", withSlotArg(map[string]any{
+		"maxDim":          maxDim,
+		"quality":         quality,
+		"ifNoneMatchHash": ifNoneMatchHash,
+	}, spec.VirtualSlot), 3500*time.Millisecond, &thumbResp)
+	if rerr != nil {
+		// Backward compatibility for older nodes that don't implement desktop_thumb yet.
+		errLower := strings.ToLower(rerr.Error())
+		if strings.Contains(errLower, "unknown desktop action") ||
+			strings.Contains(errLower, "unsupported node action") ||
+			strings.Contains(errLower, "unsupported action") {
+			var fr desktop.FrameResult
+			if ferr := s.callRemoteDesktop(ctx, spec.NodeID, "desktop_frame", withSlotArg(map[string]any{
+				"maxDim":  maxDim,
+				"quality": quality,
+			}, spec.VirtualSlot), 3500*time.Millisecond, &fr); ferr != nil {
+				if desktop.IsScreenRecordingDeniedError(ferr) {
+					return nil, "", "permission_denied", false, ferr
+				}
+				return nil, "", "offline", false, ferr
+			}
+			h := desktop.FrameHash(fr.JPEGBase64)
+			if ifNoneMatchHash != "" && h == ifNoneMatchHash {
+				return nil, h, "live", true, nil
+			}
+			raw, derr := desktop.DecodeFrameBytes(&fr)
+			if derr != nil {
+				return nil, "", "live", false, derr
+			}
+			return raw, h, "live", false, nil
+		}
+		if desktop.IsScreenRecordingDeniedError(rerr) {
+			return nil, "", "permission_denied", false, rerr
+		}
+		return nil, "", "offline", false, rerr
+	}
+	if thumbResp.Asleep {
+		st := thumbResp.PowerState
+		if st == "" {
+			st = "frozen"
+		}
+		return nil, "", st, false, nil
+	}
+	if thumbResp.Unchanged {
+		return nil, thumbResp.Hash, "live", true, nil
+	}
+	if thumbResp.JPEGBase64 == "" {
+		return nil, thumbResp.Hash, "live", true, nil
+	}
+	raw, derr := base64.StdEncoding.DecodeString(thumbResp.JPEGBase64)
+	if derr != nil {
+		return nil, "", "live", false, derr
+	}
+	h := thumbResp.Hash
+	if h == "" {
+		h = desktop.FrameBytesHash(raw)
+	}
+	return raw, h, "live", false, nil
+}

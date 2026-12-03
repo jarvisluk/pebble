@@ -39,9 +39,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import ai.pebble.android.ui.theme.pebbleTopAppBarColors
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.ui.nav.PebbleRouter
 import ai.pebble.android.ui.theme.CardDivider
@@ -59,17 +61,19 @@ import kotlinx.coroutines.launch
 
 enum class SettingsGroup(val titleKey: String, val tabs: List<SettingsTab>) {
     APP("settingsGroupApp", listOf(SettingsTab.GENERAL)),
-    HOST("settingsGroupHost", listOf(SettingsTab.MODELS, SettingsTab.MEMORY, SettingsTab.DESKTOP, SettingsTab.REMOTE)),
+    HOST("settingsGroupHost", listOf(SettingsTab.MODELS, SettingsTab.CONTEXT, SettingsTab.MEMORY, SettingsTab.DESKTOP, SettingsTab.REMOTE)),
 }
 
 enum class SettingsTab(val titleKey: String, @DrawableRes val icon: Int) {
     GENERAL("tabGeneral", PebbleIcons.Settings),
     MODELS("tabModels", PebbleIcons.Memory),
+    CONTEXT("tabContext", PebbleIcons.Tune),
     MEMORY("tabMemory", PebbleIcons.Psychology),
     DESKTOP("tabDesktop", PebbleIcons.DesktopWindows),
     REMOTE("tabRemote", PebbleIcons.Devices),
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsSidebar(
     store: PebbleStore,
@@ -79,18 +83,18 @@ fun SettingsSidebar(
     onBack: () -> Unit,
 ) {
     val p = LocalPalette.current
+    val baseColor = if (compact) p.page else p.card
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (compact) p.page else p.card),
+            .background(baseColor)
+            .nestedScroll(scrollBehavior.nestedScrollConnection),
     ) {
-        @OptIn(ExperimentalMaterial3Api::class)
         TopAppBar(
-            colors = TopAppBarDefaults.topAppBarColors(
-                containerColor = if (compact) p.page else p.card,
-                titleContentColor = p.text,
-            ),
+            scrollBehavior = scrollBehavior,
+            colors = pebbleTopAppBarColors(containerColor = baseColor),
             navigationIcon = {
                 IconButton(onClick = onBack) {
                     Icon(painterResource(PebbleIcons.ArrowBack), contentDescription = store.t("backToChat"), tint = p.text)
@@ -110,30 +114,53 @@ fun SettingsSidebar(
         ) {
             SettingsGroup.entries.forEach { group ->
                 SectionHeader(store.t(group.titleKey))
-                SectionCard {
-                    group.tabs.forEachIndexed { idx, tab ->
-                        if (idx > 0) CardDivider()
-                        val active = !compact && selectedTab == tab
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(PebbleDimens.rowShape)
-                                .background(if (active) p.sel else p.card)
-                                .clickable { onSelectTab(tab) }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Icon(painterResource(tab.icon), contentDescription = null, tint = if (active) p.text else p.text2, modifier = Modifier.size(20.dp))
-                            Text(
-                                text = store.t(tab.titleKey),
-                                color = if (active) p.text else p.text2,
-                                fontSize = PebbleFont.cardTitle,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (compact) {
+                if (compact) {
+                    SectionCard {
+                        group.tabs.forEachIndexed { idx, tab ->
+                            if (idx > 0) CardDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(PebbleDimens.rowShape)
+                                    .clickable { onSelectTab(tab) }
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(painterResource(tab.icon), contentDescription = null, tint = p.text2, modifier = Modifier.size(20.dp))
+                                Text(
+                                    text = store.t(tab.titleKey),
+                                    color = p.text2,
+                                    fontSize = PebbleFont.cardTitle,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
                                 Icon(painterResource(PebbleIcons.ChevronRight), contentDescription = null, tint = p.mute, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        group.tabs.forEach { tab ->
+                            val active = selectedTab == tab
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(PebbleDimens.rowShape)
+                                    .background(if (active) p.sel else androidx.compose.ui.graphics.Color.Transparent)
+                                    .clickable { onSelectTab(tab) }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(painterResource(tab.icon), contentDescription = null, tint = if (active) p.text else p.text2, modifier = Modifier.size(20.dp))
+                                Text(
+                                    text = store.t(tab.titleKey),
+                                    color = if (active) p.text else p.text2,
+                                    fontSize = PebbleFont.cardTitle,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
                         }
                     }
@@ -157,11 +184,13 @@ fun SettingsDetailScreen(
 ) {
     val p = LocalPalette.current
     val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
 
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var saved by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf<ConfirmItem?>(null) }
+    var saveErrorDialog by remember { mutableStateOf<String?>(null) }
 
     var showUnsavedAlert by remember { mutableStateOf(false) }
     var alertTargetTab by remember { mutableStateOf<SettingsTab?>(null) }
@@ -178,9 +207,26 @@ fun SettingsDetailScreen(
         router.pendingBackToSidebar = false
     }
 
+    suspend fun runSaveAction(): Boolean {
+        saving = true
+        router.settingsSaving = true
+        return try {
+            router.settingsSaveAction?.invoke() ?: true
+        } finally {
+            saving = false
+            router.settingsSaving = false
+        }
+    }
+
+    suspend fun showSaveError() {
+        saveErrorDialog = error.trim().ifEmpty { store.t("saveFailed") }
+        scrollState.animateScrollTo(0)
+    }
+
     LaunchedEffect(tab) {
         error = ""
         saved = ""
+        saveErrorDialog = null
     }
 
     DisposableEffect(Unit) {
@@ -189,25 +235,42 @@ fun SettingsDetailScreen(
 
     LaunchedEffect(router.requestLeaveSettings) {
         if (router.requestLeaveSettings) {
-            alertToSidebarOnly = router.pendingBackToSidebar
-            alertLeaveRequested = true
-            alertTargetTab = null
+            val toSidebar = router.pendingBackToSidebar
             router.requestLeaveSettings = false
             router.pendingBackToSidebar = false
+            if (saving) return@LaunchedEffect
+            alertToSidebarOnly = toSidebar
+            alertLeaveRequested = true
+            alertTargetTab = null
             showUnsavedAlert = true
         }
     }
 
     LaunchedEffect(router.pendingSettingsTab) {
         val next = router.pendingSettingsTab ?: return@LaunchedEffect
+        router.pendingSettingsTab = null
+        if (saving) return@LaunchedEffect
         alertTargetTab = next
         alertLeaveRequested = false
         alertToSidebarOnly = false
-        router.pendingSettingsTab = null
         showUnsavedAlert = true
     }
 
     ConfirmAlertDialog(item = confirm, onDismiss = { confirm = null })
+
+    saveErrorDialog?.let { errMsg ->
+        AlertDialog(
+            onDismissRequest = { saveErrorDialog = null },
+            containerColor = p.card,
+            title = { Text(store.t("saveFailed"), color = p.text, fontSize = PebbleFont.title, fontWeight = FontWeight.Bold) },
+            text = { Text(errMsg, color = p.text2, fontSize = PebbleFont.body) },
+            confirmButton = {
+                TextButton(onClick = { saveErrorDialog = null }) {
+                    Text(store.t("close"), color = p.accent, fontSize = PebbleFont.body, fontWeight = FontWeight.SemiBold)
+                }
+            },
+        )
+    }
 
     if (showUnsavedAlert) {
         AlertDialog(
@@ -219,25 +282,30 @@ fun SettingsDetailScreen(
                 val target = alertTargetTab
                 val leaving = alertLeaveRequested
                 val sidebarOnly = alertToSidebarOnly
-                TextButton(onClick = {
-                    clearUnsavedPrompt()
-                    scope.launch {
-                        saving = true
-                        val ok = router.settingsSaveAction?.invoke() ?: true
-                        saving = false
-                        if (!ok) return@launch
-                        if (target != null) {
-                            router.settingsTab = target
-                        } else if (leaving) {
-                            if (sidebarOnly) {
-                                router.settingsDirty = false
-                                router.settingsTab = null
-                            } else {
-                                router.leaveSettings()
+                TextButton(
+                    enabled = !saving,
+                    onClick = {
+                        if (saving) return@TextButton
+                        clearUnsavedPrompt()
+                        scope.launch {
+                            val ok = runSaveAction()
+                            if (!ok) {
+                                showSaveError()
+                                return@launch
+                            }
+                            if (target != null) {
+                                router.settingsTab = target
+                            } else if (leaving) {
+                                if (sidebarOnly) {
+                                    router.settingsDirty = false
+                                    router.settingsTab = null
+                                } else {
+                                    router.leaveSettings()
+                                }
                             }
                         }
-                    }
-                }) {
+                    },
+                ) {
                     Text(
                         text = store.t(if (target != null) "saveAndSwitch" else "saveAndLeave"),
                         color = p.accent,
@@ -275,17 +343,18 @@ fun SettingsDetailScreen(
         )
     }
 
+    val detailScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+
     Scaffold(
+        modifier = Modifier.nestedScroll(detailScrollBehavior.nestedScrollConnection),
         containerColor = p.page,
         topBar = {
             TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = p.page,
-                    titleContentColor = p.text,
-                ),
+                scrollBehavior = detailScrollBehavior,
+                colors = pebbleTopAppBarColors(containerColor = p.page, scrolledContainerColor = p.card),
                 navigationIcon = {
                     if (compact) {
-                        IconButton(onClick = onBack) {
+                        IconButton(onClick = onBack, enabled = !saving) {
                             Icon(painterResource(PebbleIcons.ArrowBack), contentDescription = store.t("back"), tint = p.text)
                         }
                     }
@@ -294,13 +363,13 @@ fun SettingsDetailScreen(
                     Text(store.t(tab.titleKey), fontSize = PebbleFont.title, fontWeight = FontWeight.Bold)
                 },
                 actions = {
-                    if (tab == SettingsTab.MODELS && store.isConnected) {
+                    if ((tab == SettingsTab.MODELS || tab == SettingsTab.CONTEXT) && store.isConnected) {
                         TextButton(
                             onClick = {
+                                if (saving) return@TextButton
                                 scope.launch {
-                                    saving = true
-                                    router.settingsSaveAction?.invoke()
-                                    saving = false
+                                    val ok = runSaveAction()
+                                    if (!ok) showSaveError()
                                 }
                             },
                             enabled = router.settingsDirty && !saving,
@@ -330,20 +399,16 @@ fun SettingsDetailScreen(
                 modifier = Modifier
                     .widthIn(max = 680.dp)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState)
                     .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (error.isNotEmpty()) {
-                    SectionCard {
-                        Box(modifier = Modifier.padding(14.dp)) { StatusTextBanner(error, error = true) }
-                    }
+                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { StatusTextBanner(error, error = true) }
                 }
                 if (saved.isNotEmpty()) {
-                    SectionCard {
-                        Box(modifier = Modifier.padding(14.dp)) { StatusTextBanner(saved, error = false) }
-                    }
+                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) { StatusTextBanner(saved, error = false) }
                 }
 
                 key(tab) {
@@ -353,6 +418,14 @@ fun SettingsDetailScreen(
                             store = store,
                             router = router,
                             onOpenCreateBot = onOpenCreateBot,
+                            onError = { error = it },
+                            onSaved = { saved = it },
+                        )
+                        SettingsTab.CONTEXT -> ContextSettingsTab(
+                            store = store,
+                            router = router,
+                            saving = saving,
+                            onSavingChange = { saving = it },
                             onError = { error = it },
                             onSaved = { saved = it },
                             onConfirm = { confirm = it },

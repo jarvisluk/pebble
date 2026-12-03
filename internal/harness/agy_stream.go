@@ -4,6 +4,7 @@ import (
 	"bot-hub/internal/config"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -20,7 +21,10 @@ func (h *AgyHarness) proc(bin string, opts RunOptions) (*agyProc, func(), error)
 	return h.pool.acquire(
 		bot.ID,
 		func(p *agyProc) bool {
-			return p.model == bot.Model &&
+			return p.binary == bin &&
+				p.workspace == bot.Workspace &&
+				p.model == bot.Model &&
+				opts.SessionID != "" &&
 				p.sessionID == opts.SessionID &&
 				p.permissionMode == mode
 		},
@@ -30,22 +34,27 @@ func (h *AgyHarness) proc(bin string, opts RunOptions) (*agyProc, func(), error)
 	)
 }
 
-func agyStreamModeArgs(mode string) []string {
+func agyStreamModeArgs(mode string) ([]string, error) {
+	if norm, err := config.NormalizePermissionMode(mode); err == nil && norm != "" {
+		mode = norm
+	}
 	switch mode {
-	case config.PermissionModeEdit:
-		return []string{"--mode", "accept-edits"}
 	case config.PermissionModePlan:
-		return []string{"--mode", "plan"}
+		return []string{"--mode", "plan"}, nil
 	case config.PermissionModeAsk:
-		return []string{"--mode", "auto"}
+		return nil, errors.New("agy legacy stream-json does not support interactive ask permission mode; upgrade agy for ACP support or use auto/plan mode")
 	default:
-		return []string{"--dangerously-skip-permissions"}
+		return []string{"--dangerously-skip-permissions"}, nil
 	}
 }
 
 func (h *AgyHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*agyProc, error) {
 	bot := opts.Bot
 	mode := EffectivePermissionMode(opts)
+	modeArgs, err := agyStreamModeArgs(mode)
+	if err != nil {
+		return nil, err
+	}
 	if err := writeAgyWorkspaceFiles(bot.Workspace, opts); err != nil {
 		return nil, err
 	}
@@ -57,7 +66,7 @@ func (h *AgyHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*ag
 	if !ephemeral && opts.SessionID != "" {
 		args = append(args, "--conversation", opts.SessionID)
 	}
-	args = append(args, agyStreamModeArgs(mode)...)
+	args = append(args, modeArgs...)
 
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = bot.Workspace
@@ -69,6 +78,8 @@ func (h *AgyHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*ag
 	}
 	return &agyProc{
 		lineProc:       lp,
+		binary:         bin,
+		workspace:      bot.Workspace,
 		model:          bot.Model,
 		sessionID:      opts.SessionID,
 		permissionMode: mode,
@@ -77,18 +88,24 @@ func (h *AgyHarness) startProc(bin string, opts RunOptions, ephemeral bool) (*ag
 
 func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOptions, started time.Time) (*TurnResult, error) {
 	bot := opts.Bot
+	if _, err := agyStreamModeArgs(EffectivePermissionMode(opts)); err != nil {
+		return nil, err
+	}
 	var (
-		p   *agyProc
-		err error
+		p        *agyProc
+		release  func()
+		err      error
+		unpooled = opts.Ephemeral || opts.NoPool
 	)
-	if opts.Ephemeral {
-		p, err = h.startProc(bin, opts, true)
+	if unpooled {
+		p, release, err = h.pool.acquireUnpooled(func() (*agyProc, error) {
+			return h.startProc(bin, opts, opts.Ephemeral)
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer p.kill()
+		defer release()
 	} else {
-		var release func()
 		p, release, err = h.proc(bin, opts)
 		if err != nil {
 			return nil, err
@@ -96,8 +113,8 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 		defer release()
 	}
 	dropProc := func() {
-		if opts.Ephemeral {
-			p.kill()
+		if unpooled {
+			release()
 		} else {
 			h.drop(bot.ID, p)
 		}
@@ -112,9 +129,21 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 		return nil, fmt.Errorf("agy process: %w", err)
 	}
 
-	partial := &TurnResult{BotID: bot.ID, SessionID: opts.SessionID}
+	partial := &TurnResult{
+		BotID:     bot.ID,
+		SessionID: opts.SessionID,
+		Provider:  inferAgyProvider(bot.Model),
+		Model:     strings.TrimSpace(bot.Model),
+	}
 	var textBuf strings.Builder
 	seenToolSteps := make(map[int]bool)
+	sawTool := false
+	// If we resumed an existing session on a brand-new process (e.g. hub restart
+	// or NoPool probe), p.prev* counters start at 0 while agy may emit cumulative
+	// conversation usage. Mark AggregatedOnly so stale cumulative cacheRead cannot
+	// be mistaken for a single-step cache HIT.
+	resumedWithoutBaseline := strings.TrimSpace(opts.SessionID) != "" &&
+		p.prevInput == 0 && p.prevOutput == 0 && p.prevCacheRead == 0 && p.prevCacheWrite == 0
 
 	for {
 		select {
@@ -156,6 +185,7 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 						}
 					}
 				case "tool":
+					sawTool = true
 					if su.ToolName != "" && !seenToolSteps[su.StepIndex] {
 						seenToolSteps[su.StepIndex] = true
 						if opts.OnToolUse != nil {
@@ -178,17 +208,26 @@ func (h *AgyHarness) runStreamTurn(ctx context.Context, bin string, opts RunOpti
 						msg = res.Status
 					}
 					partial.Text = strings.TrimSpace(textBuf.String())
+					dropProc()
 					return partial, fmt.Errorf("agy failed for bot %q: %s", bot.ID, msg)
 				}
 				text := strings.TrimSpace(res.Response)
 				if text == "" {
 					text = strings.TrimSpace(textBuf.String())
 				}
+				if m := strings.TrimSpace(res.Model); m != "" {
+					partial.Model = m
+					partial.Provider = inferAgyProvider(m)
+				}
 				var usage Usage
 				if res.Usage != nil {
 					usage.InputTokens = deltaCounter(res.Usage.InputTokens, &p.prevInput)
 					usage.OutputTokens = deltaCounter(res.Usage.OutputTokens, &p.prevOutput)
 					usage.CacheReadTokens = deltaCounter(res.Usage.CacheReadTokens, &p.prevCacheRead)
+					usage.CacheWriteTokens = deltaCounter(res.Usage.CacheWriteTokens, &p.prevCacheWrite)
+				}
+				if (sawTool || len(seenToolSteps) > 0 || resumedWithoutBaseline) && usage.FirstStep == nil {
+					usage.AggregatedOnly = true
 				}
 				return finish(partial, text, usage, started), nil
 			}

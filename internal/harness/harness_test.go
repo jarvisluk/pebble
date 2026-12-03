@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,16 @@ import (
 
 	"bot-hub/internal/config"
 )
+
+// shellTestSem bounds concurrent #!/bin/sh mock harness tests so parallel runs
+// speed up internal/harness without saturating macOS exec/syspolicyd across sibling packages.
+var shellTestSem = make(chan struct{}, 4)
+
+func acquireShellSlot(t *testing.T) {
+	t.Helper()
+	shellTestSem <- struct{}{}
+	t.Cleanup(func() { <-shellTestSem })
+}
 
 func TestScanSkillDirsFollowsSymlinksAndSharedSkills(t *testing.T) {
 	home := t.TempDir()
@@ -38,6 +49,7 @@ func TestScanSkillDirsFollowsSymlinksAndSharedSkills(t *testing.T) {
 }
 
 func TestScanAgentsDirMarkdownAndTOML(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "Explore.md"), []byte("---\nname: Explore\ndescription: 代码检索\n---\nbody\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -268,5 +280,41 @@ func TestClaudeHarnessMigratesLegacyClaudeMD(t *testing.T) {
 	}
 	if string(gotCustom) != customContent {
 		t.Fatalf("expected custom CLAUDE.md untouched, got %q", gotCustom)
+	}
+}
+
+func TestClassifyError429Boundary(t *testing.T) {
+	t.Parallel()
+
+	// Arbitrary occurrences of "429" must NOT be misclassified as usage_limit.
+	nonLimit := []string{
+		"syntax error on line 429 of server.go",
+		"processed 429 items before crash",
+		"received 429000 tokens in response",
+		"offset 1429 out of range",
+		"listen tcp :4290: bind: address already in use",
+		"query returned 429 rows with null field",
+	}
+	for _, msg := range nonLimit {
+		c := ClassifyError(errors.New(msg), "")
+		if c.Kind != ErrorKindRuntime {
+			t.Fatalf("ClassifyError(%q) = %q, want %q (false 429 match)", msg, c.Kind, ErrorKindRuntime)
+		}
+	}
+
+	// Genuine HTTP/API 429 signals MUST classify as ErrorKindUsageLimit.
+	limit := []string{
+		"HTTP/2 429",
+		"upstream returned status_code=429",
+		`{"error":{"status":429,"message":"slow down"}}`,
+		"request failed (429)",
+		"API error 429: try again later",
+		"429 Too Many Requests",
+	}
+	for _, msg := range limit {
+		c := ClassifyError(errors.New(msg), "")
+		if c.Kind != ErrorKindUsageLimit || !c.Retryable {
+			t.Fatalf("ClassifyError(%q) = %+v, want retryable usage_limit", msg, c)
+		}
 	}
 }

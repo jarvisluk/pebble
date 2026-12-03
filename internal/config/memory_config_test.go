@@ -11,10 +11,14 @@ func TestMemoryConfigDefaultsValidationAndEnvRefs(t *testing.T) {
 	var nilMem *MemoryConfig
 	if !nilMem.IsEnabled() || nilMem.EffectiveCoexistence() != MemoryCoexistenceAuto ||
 		nilMem.EffectiveSnapshotMaxChars() != DefaultMemorySnapshotMaxChars ||
-		!nilMem.ShouldDisableClaudeAutoMemory() || !nilMem.DreamEnabled() ||
+		!nilMem.ShouldDisableClaudeAutoMemory() || nilMem.DreamEnabled() ||
 		nilMem.EffectiveDreamDailyAt() != DefaultMemoryDreamDailyAt ||
 		nilMem.EffectiveDreamMinNewMessages() != DefaultMemoryDreamMinMessages {
 		t.Fatalf("unexpected nil MemoryConfig defaults")
+	}
+	dreamOn := true
+	if !(&MemoryConfig{Dream: &MemoryDreamConfig{Enabled: &dreamOn}}).DreamEnabled() {
+		t.Fatalf("expected explicit Dream.Enabled=true to enable Dream")
 	}
 
 	invalidCases := []*MemoryConfig{
@@ -25,6 +29,10 @@ func TestMemoryConfigDefaultsValidationAndEnvRefs(t *testing.T) {
 		{Dream: &MemoryDreamConfig{Model: "bad model with space"}},
 		{Embedding: &MemoryEmbedConfig{BaseURL: "ftp://invalid.local"}},
 		{Embedding: &MemoryEmbedConfig{Model: "bad model"}},
+		{Embedding: &MemoryEmbedConfig{Provider: "bogus"}},
+		{Embedding: &MemoryEmbedConfig{Provider: MemoryEmbedProviderLocal, LocalModel: "unknown-model"}},
+		{Embedding: &MemoryEmbedConfig{IdleTimeoutSec: MaxMemoryEmbedIdleSec + 1}},
+		{Embedding: &MemoryEmbedConfig{MirrorURL: "ftp://bad.mirror"}},
 	}
 	for i, tc := range invalidCases {
 		if err := ValidateMemoryConfig(tc); err == nil {

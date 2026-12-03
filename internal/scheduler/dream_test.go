@@ -10,6 +10,7 @@ import (
 )
 
 func TestSchedulerDreamTimerSyncAndFailover(t *testing.T) {
+	t.Parallel()
 	h := newTestFailoverHub(t, "standby", 60)
 	s := New(h)
 
@@ -36,22 +37,37 @@ func TestSchedulerDreamTimerSyncAndFailover(t *testing.T) {
 	h.SetOnSchedulesChanged(s.Sync)
 	s.Start(ctx)
 
-	// Armed by default at 03:30.
-	firstNext := s.DreamNextRunAt()
-	if firstNext.IsZero() {
-		t.Fatal("expected system Dream timer armed on Start")
+	// Unarmed by default so nightly Dream never burns background tokens unexpectedly.
+	if firstNext := s.DreamNextRunAt(); !firstNext.IsZero() {
+		t.Fatalf("expected system Dream timer unarmed by default on Start, got %v", firstNext)
 	}
 
-	// Updating DailyAt via SetMemoryConfig re-arms Dream timer via Sync().
+	// Enabling Dream with DailyAt but WITHOUT a configured dreamModel keeps timer unarmed
+	// and skips executeMemoryDream so background Dream never silently burns the main model.
+	enabled := true
 	newTime := "05:15"
 	if err := h.SetMemoryConfig(hub.MemoryConfigPatch{
-		Dream: &hub.MemoryDreamConfigPatch{DailyAt: &newTime},
+		Dream: &hub.MemoryDreamConfigPatch{Enabled: &enabled, DailyAt: &newTime},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if noModelNext := s.DreamNextRunAt(); !noModelNext.IsZero() {
+		t.Fatalf("expected Dream timer unarmed when dreamModel is empty, got %v", noModelNext)
+	}
+	if ran, err := s.executeMemoryDream(ctx, s.currentTime()); err != nil || ran {
+		t.Fatalf("expected executeMemoryDream skipped when dreamModel is empty, got ran=%v err=%v", ran, err)
+	}
+
+	// Configuring dreamModel arms the Dream timer to 05:15 via Sync().
+	dreamModel := "cheap-dream-model"
+	if err := h.SetMemoryConfig(hub.MemoryConfigPatch{
+		Dream: &hub.MemoryDreamConfigPatch{Model: &dreamModel},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	secondNext := s.DreamNextRunAt()
 	if secondNext.IsZero() || secondNext.In(time.Local).Format("15:04") != "05:15" {
-		t.Fatalf("expected Dream timer re-armed to 05:15, got %v", secondNext)
+		t.Fatalf("expected Dream timer armed to 05:15 when enabled with dreamModel, got %v", secondNext)
 	}
 
 	// Standby failover guard: while primary is alive, executeMemoryDream skips.
@@ -73,7 +89,7 @@ func TestSchedulerDreamTimerSyncAndFailover(t *testing.T) {
 		t.Fatalf("expected standby Dream skipped while primary alive, got ran=%v err=%v", ran, err)
 	}
 
-	// Primary goes down; before timeout still skips; after failover timeout takes over.
+	// Primary goes down; first unreachable probe records start, <60s still skips, >=60s takes over.
 	setPrimaryAlive(false)
 	cur := advance(30 * time.Second)
 	ran, err = s.executeMemoryDream(ctx, cur)
@@ -82,6 +98,12 @@ func TestSchedulerDreamTimerSyncAndFailover(t *testing.T) {
 	}
 
 	cur = advance(40 * time.Second)
+	ran, err = s.executeMemoryDream(ctx, cur)
+	if err != nil || ran {
+		t.Fatalf("expected standby Dream still waiting at 40s < 60s, got ran=%v err=%v", ran, err)
+	}
+
+	cur = advance(25 * time.Second)
 	ran, err = s.executeMemoryDream(ctx, cur)
 	if err != nil || !ran {
 		t.Fatalf("expected standby Dream takeover after failover timeout, got ran=%v err=%v", ran, err)

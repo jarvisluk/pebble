@@ -7,15 +7,27 @@ import (
 	"strings"
 )
 
-const PebbleSetupSkillName = "pebble-setup"
+const (
+	PebbleSetupSkillName  = "pebble-setup"
+	PebbleRippleSkillName = "pebble-ripple"
+)
 
 //go:embed skills/pebble-setup/SKILL.md
 var pebbleSetupSkillMD string
+
+//go:embed skills/pebble-ripple/SKILL.md
+var pebbleRippleSkillMD string
 
 // PebbleSetupSkillText returns the managed SKILL.md content describing Pebble's
 // interfaces, model switching, global settings, and safety guardrails.
 func PebbleSetupSkillText() string {
 	return pebbleSetupSkillMD
+}
+
+// PebbleRippleSkillText returns the managed SKILL.md content describing Pebble's
+// Ripple multi-subsession orchestration protocol.
+func PebbleRippleSkillText() string {
+	return pebbleRippleSkillMD
 }
 
 func writeSkillFileIfChanged(target, content string) error {
@@ -43,19 +55,22 @@ func EnsureClaudeWorkspaceSkill(workspace string) error {
 	if ws == "" {
 		return nil
 	}
-	target := filepath.Join(ws, ".claude", "skills", PebbleSetupSkillName, "SKILL.md")
-	return writeSkillFileIfChanged(target, PebbleSetupSkillText())
+	if err := writeSkillFileIfChanged(filepath.Join(ws, ".claude", "skills", PebbleSetupSkillName, "SKILL.md"), PebbleSetupSkillText()); err != nil {
+		return err
+	}
+	return writeSkillFileIfChanged(filepath.Join(ws, ".claude", "skills", PebbleRippleSkillName, "SKILL.md"), PebbleRippleSkillText())
 }
 
-// EnsureWorkspaceSkill writes the managed pebble-setup skill into the bot's
+// EnsureWorkspaceSkill writes the managed pebble-setup and pebble-ripple skills into the bot's
 // cross-tool .agents/skills directory (and .claude/skills when running Claude Code).
 func EnsureWorkspaceSkill(bot *BotConfig) error {
 	if bot == nil || strings.TrimSpace(bot.Workspace) == "" {
 		return nil
 	}
-	content := PebbleSetupSkillText()
-	sharedTarget := filepath.Join(bot.Workspace, ".agents", "skills", PebbleSetupSkillName, "SKILL.md")
-	if err := writeSkillFileIfChanged(sharedTarget, content); err != nil {
+	if err := writeSkillFileIfChanged(filepath.Join(bot.Workspace, ".agents", "skills", PebbleSetupSkillName, "SKILL.md"), PebbleSetupSkillText()); err != nil {
+		return err
+	}
+	if err := writeSkillFileIfChanged(filepath.Join(bot.Workspace, ".agents", "skills", PebbleRippleSkillName, "SKILL.md"), PebbleRippleSkillText()); err != nil {
 		return err
 	}
 	if bot.Harness == "claude" {

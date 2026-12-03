@@ -1,12 +1,20 @@
-import React from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import type {
   ActiveDesktopTarget,
   BotStatus,
   ResolvedLang,
   TakeoverRequest,
 } from '../../types';
+import {
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
+  computeCacheThermalState,
+  computeContextFillState,
+  formatDurationSec,
+  formatTokenCount,
+} from '../../lib/contextStats';
 import { translate } from '../../lib/i18n';
 import { BotAvatar } from '../BotAvatar';
+import { StageBotSwitcher } from '../stage/StageBotSwitcher';
 
 interface ChatHeaderProps {
   inDesktopSidebar: boolean;
@@ -16,6 +24,9 @@ interface ChatHeaderProps {
   activeDeskTarget?: ActiveDesktopTarget;
   deskOpen: boolean;
   hasUnreadLatestStage?: boolean;
+  showContextStats?: boolean;
+  fallbackCacheTtlSec?: number;
+  contextWindowTokens?: number;
   lang: ResolvedLang;
   onOpenMenu: () => void;
   onToggleDesktop: () => void;
@@ -36,6 +47,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   activeDeskTarget,
   deskOpen,
   hasUnreadLatestStage = false,
+  showContextStats = false,
+  fallbackCacheTtlSec = 300,
+  contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
   lang,
   onOpenMenu,
   onToggleDesktop,
@@ -48,9 +62,32 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   onCloseDesktopChat,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
+  const uid = useId();
   const firstTakeover = takeovers[0] || null;
   const latestTitle = activeBot?.latestStage?.title || activeBot?.latestStage?.path || '';
   const stageLabel = latestTitle ? t('stageLatestTab', { title: latestTitle }) : t('stageOpenWorkspace');
+
+  const fill = computeContextFillState(activeBot?.session, contextWindowTokens);
+  const trackThermal = showContextStats && Boolean(fill);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!trackThermal) return;
+    setNowMs(Date.now());
+    const tick = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    const id = window.setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [trackThermal, activeBot?.id, activeBot?.session?.lastCacheTouchAt, activeBot?.session?.lastContextTokens]);
+
+  const thermal = trackThermal
+    ? computeCacheThermalState(activeBot?.session, fallbackCacheTtlSec, nowMs)
+    : null;
 
   return (
     <>
@@ -69,30 +106,67 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           </svg>
         </button>
       )}
-      <div id={inDesktopSidebar ? undefined : 'hdAv'}>
-        {activeBot ? <BotAvatar id={activeBot.id} bots={bots} /> : null}
-      </div>
-      <div className="who">
-        {inDesktopSidebar && bots.length > 0 ? (
-          <select
-            id="deskChatBotSel"
-            className="desk-chat-bot-sel"
-            aria-label={t('deskSwitchBot')}
-            value={activeBot?.id || ''}
-            onChange={(e) => {
-              if (e.target.value) onSelectBot?.(e.target.value);
-            }}
-          >
-            {bots.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.name}
-              </option>
-            ))}
-          </select>
-        ) : (
-          <h1 id={inDesktopSidebar ? undefined : 'hdName'}>{activeBot ? activeBot.name : 'Pebble'}</h1>
-        )}
-      </div>
+      {inDesktopSidebar && bots.length > 0 && onSelectBot ? (
+        <div className="who">
+          <StageBotSwitcher
+            bots={bots}
+            activeBotId={activeBot?.id || ''}
+            lang={lang}
+            onSelectBot={onSelectBot}
+            variant="sidebar"
+            buttonId="deskChatBotSel"
+          />
+        </div>
+      ) : (
+        <>
+          <div id={inDesktopSidebar ? undefined : 'hdAv'}>
+            {activeBot ? <BotAvatar id={activeBot.id} bots={bots} /> : null}
+          </div>
+          <div className="who">
+            <h1 id={inDesktopSidebar ? undefined : 'hdName'}>{activeBot ? activeBot.name : 'Pebble'}</h1>
+          </div>
+        </>
+      )}
+      {fill && (
+        <span
+          id={inDesktopSidebar ? undefined : 'hdCtxPill'}
+          className={`ctx-pill ctx-fill-${fill.level}`}
+          title={
+            thermal
+              ? thermal.isHot
+                ? t('ctxFillThermalHotTitle', {
+                    used: formatTokenCount(fill.usedTokens),
+                    window: formatTokenCount(fill.windowTokens),
+                    pct: fill.pct,
+                    rem: formatDurationSec(thermal.remainingSec),
+                    ttl: formatDurationSec(thermal.ttlSec),
+                  })
+                : t('ctxFillThermalColdTitle', {
+                    used: formatTokenCount(fill.usedTokens),
+                    window: formatTokenCount(fill.windowTokens),
+                    pct: fill.pct,
+                    ttl: formatDurationSec(thermal.ttlSec),
+                  })
+              : t('ctxFillTitle', {
+                  used: formatTokenCount(fill.usedTokens),
+                  window: formatTokenCount(fill.windowTokens),
+                  pct: fill.pct,
+                })
+          }
+        >
+          <span className="ctx-pill-dot" aria-hidden="true" />
+          <span className="ctx-fill-txt">
+            {formatTokenCount(fill.usedTokens)}
+            <span className="ctx-fill-sp"> </span>/<span className="ctx-fill-sp"> </span>
+            {formatTokenCount(fill.windowTokens)} · {fill.pct}%
+          </span>
+          {thermal && (
+            <span className={`ctx-pill-therm ${thermal.isHot ? 'hot' : 'cold'}`}>
+              · {thermal.isHot ? t('ctxCacheHotLabel') : t('ctxCacheColdLabel')}
+            </span>
+          )}
+        </span>
+      )}
       <div className="hd-acts">
         {inDesktopSidebar ? (
           <button
@@ -205,8 +279,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     )}
 
     {firstTakeover && (
-      <div id="takeoverBanner" className="to-banner">
-        <span id="takeoverBannerText" className="to-banner-txt">
+      <div id={inDesktopSidebar ? `${uid}-takeoverBanner` : 'takeoverBanner'} className="to-banner">
+        <span id={inDesktopSidebar ? `${uid}-takeoverBannerText` : 'takeoverBannerText'} className="to-banner-txt">
           {t('takeoverBanner', {
             bot: firstTakeover.botName || firstTakeover.botId || 'Bot',
             target: firstTakeover.target === 'local' ? t('localHost') : firstTakeover.target,
@@ -216,7 +290,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         <div className="to-banner-acts">
           <button
             type="button"
-            id="toBannerOpen"
+            id={inDesktopSidebar ? `${uid}-toBannerOpen` : 'toBannerOpen'}
             className="btn"
             onClick={() => onOpenDesktopTarget(firstTakeover.target || 'local')}
           >
@@ -224,7 +298,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           </button>
           <button
             type="button"
-            id="toBannerResolve"
+            id={inDesktopSidebar ? `${uid}-toBannerResolve` : 'toBannerResolve'}
             className="btn go"
             onClick={() => onResolveTakeover(firstTakeover)}
           >

@@ -8,6 +8,12 @@ extension HubStore {
         if let botId { unread[botId] = nil }
     }
 
+    func clearActiveChat(ifMatching botId: String) {
+        if activeChat == botId {
+            activeChat = nil
+        }
+    }
+
     func toggleUnread(_ id: String) {
         if (unread[id] ?? 0) > 0 {
             unread[id] = nil
@@ -29,29 +35,50 @@ extension HubStore {
                 taskStreamText.removeValue(forKey: t.id)
             }
         }
+        if let removedRipples = ripples.removeValue(forKey: id) {
+            for r in removedRipples {
+                ripplePosts.removeValue(forKey: r.id)
+                rippleEventSeq.removeValue(forKey: r.id)
+            }
+        }
     }
 
     func pushIncoming(_ botId: String, _ msg: ChatMessage) {
         var list = msgs[botId] ?? []
         if list.contains(where: { $0.id == msg.id }) { return }
-        list.append(msg)
+        if msg.role == "context_rotation", let sid = msg.sessionId, !sid.isEmpty, (msg.turn ?? 0) == 0,
+           let insertAt = list.firstIndex(where: { $0.sessionId == sid && $0.role != "context_rotation" }) {
+            list.insert(msg, at: insertAt)
+        } else {
+            list.append(msg)
+        }
         msgs[botId] = list
-        if msg.role != "system" {
-            last[botId] = msg
-            if activeChat != botId { unread[botId, default: 0] += 1 }
-            #if os(macOS)
-            if msg.role != "user" {
-                let botName = bots.first(where: { $0.id == botId })?.displayName ?? botId
-                let preview = plainPreview(msg.body)
-                PushManager.shared.postLocalNotification(
-                    id: "msg-\(msg.id)",
-                    botId: botId,
-                    title: botName,
-                    body: preview.isEmpty ? L.t("newMessage") : preview,
-                    deepLink: "pebble://bot/\(botId)"
-                )
+        if msg.role != "system" && msg.role != "context_rotation" {
+            let redundantAgentReply = isRedundantAgentReply(msg, in: list, currentLast: last[botId])
+            if !redundantAgentReply {
+                last[botId] = msg
+                if activeChat != botId { unread[botId, default: 0] += 1 }
+                #if os(macOS)
+                if msg.role != "user" {
+                    let botName = bots.first(where: { $0.id == botId })?.displayName ?? botId
+                    let preview = plainPreview(msg.body)
+                    let notifBody: String
+                    if msg.role == "agent_reply" {
+                        let label = L.t("agentReplyLabel")
+                        notifBody = preview.isEmpty ? label : "\(label): \(preview)"
+                    } else {
+                        notifBody = preview.isEmpty ? L.t("newMessage") : preview
+                    }
+                    PushManager.shared.postLocalNotification(
+                        id: "msg-\(msg.id)",
+                        botId: botId,
+                        title: botName,
+                        body: notifBody,
+                        deepLink: "pebble://bot/\(enc(botId))"
+                    )
+                }
+                #endif
             }
-            #endif
         }
     }
 
@@ -70,17 +97,20 @@ extension HubStore {
     }
 
     func startStream(_ url: String, _ tok: String) {
+        let seq = connSeq
         stream.start(base: url, token: tok,
                      onStatus: { [weak self] ok in
-                         if self?.online != ok { self?.online = ok }
+                         guard let self, self.connSeq == seq else { return }
+                         if self.online != ok { self.online = ok }
                      },
                      onUnauthorized: { [weak self] in
-                         guard let self else { return }
+                         guard let self, self.connSeq == seq else { return }
                          #if os(macOS)
-                         if self.managedMode {
+                         if self.managedMode && DesktopHostManager.shared.ready {
                              Task { @MainActor [weak self] in
-                                 guard let self, self.managedMode, self.baseURL == url else { return }
+                                 guard let self, self.connSeq == seq, self.managedMode, self.baseURL == url else { return }
                                  await DesktopHostManager.shared.refreshStatus()
+                                 guard self.connSeq == seq, self.managedMode, self.baseURL == url else { return }
                                  let snap = DesktopHostManager.shared.snapshot
                                  let snapURL = self.normalizeEndpointURL(snap.activeUrl)
                                  if !snapURL.isEmpty, snapURL == self.baseURL, snap.activeToken != tok {
@@ -94,6 +124,7 @@ extension HubStore {
                                      return
                                  }
                                  self.online = false
+                                 LiveActivityManager.shared.endAll()
                                  self.connState = .unauthorized
                                  self.connError = L.t("needsToken")
                              }
@@ -101,10 +132,14 @@ extension HubStore {
                          }
                          #endif
                          self.online = false
+                         LiveActivityManager.shared.endAll()
                          self.connState = .unauthorized
                          self.connError = L.t("needsToken")
                      },
-                     onEvent: { [weak self] type, p in self?.handleEvent(type, p, url: url, tok: tok) })
+                     onEvent: { [weak self] type, p in
+                         guard let self, self.connSeq == seq else { return }
+                         self.handleEvent(type, p, url: url, tok: tok)
+                     })
     }
 
     private func handleEvent(_ type: String, _ p: [String: Any], url: String, tok: String) {
@@ -182,9 +217,11 @@ extension HubStore {
             }
         case "routine_updated", "routine_run":
             if let bid = p["botId"] as? String {
+                let seq = connSeq
                 Task { [weak self] in
-                    guard let self else { return }
-                    if let r: RoutinesResp = try? await self.callAPI("/api/bots/\(enc(bid))/routines") {
+                    guard let self, self.connSeq == seq else { return }
+                    if let r: RoutinesResp = try? await self.callAPI("/api/bots/\(enc(bid))/routines"),
+                       self.connSeq == seq {
                         self.routines[bid] = r.routines ?? []
                     }
                 }
@@ -218,9 +255,45 @@ extension HubStore {
                     taskTools[taskId] = tool
                 }
             }
+        case "ripple_created", "ripple_updated":
+            if let ripple = decodeAny(p, as: Ripple.self) {
+                upsertRipple(ripple)
+                rippleEventSeq[ripple.id, default: 0] += 1
+            }
+        case "ripple_post":
+            if let post = decodeAny(p, as: RipplePost.self) {
+                var list = ripplePosts[post.rippleId] ?? []
+                if !list.contains(where: { $0.seq == post.seq }) {
+                    list.append(post)
+                    list.sort { $0.seq < $1.seq }
+                    ripplePosts[post.rippleId] = list
+                }
+                rippleEventSeq[post.rippleId, default: 0] += 1
+            }
         case "update_status":
             if let st = decodeAny(p, as: UpdateStatus.self) {
                 updateStatus = st
+            }
+        case "local_embed_status":
+            if let st = decodeAny(p, as: LocalEmbedStatus.self) {
+                localEmbedStatus = st
+            }
+        case "cache_probe_updated":
+            let decoded = decodeAny(p, as: CacheProbeJob.self)
+                ?? (p["job"].flatMap { decodeAny($0, as: CacheProbeJob.self) })
+            if let job = decoded {
+                upsertCacheProbe(job)
+                if job.isTerminal {
+                    Task { [weak self] in
+                        _ = try? await self?.loadCacheWindows()
+                    }
+                }
+            }
+        case "resync_required":
+            let seq = connSeq
+            Task { [weak self] in
+                guard let self, self.connSeq == seq else { return }
+                await self.resyncSnapshot()
             }
         default: break
         }

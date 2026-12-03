@@ -3,10 +3,8 @@ package mcp
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/url"
-	"strconv"
-	"strings"
+
+	"bot-hub/internal/pebbleapi"
 )
 
 func memoryToolDefinitions() []map[string]any {
@@ -173,10 +171,6 @@ func (s *Server) callMemoryTool(ctx context.Context, name string, rawArgs json.R
 	default:
 		return "", false, false
 	}
-	if s.role == "computer_use" {
-		return name + " cannot be called from inside a computer-use worker", true, true
-	}
-	selfBotID := s.client.SelfBotID()
 
 	switch name {
 	case "recall_memory":
@@ -195,48 +189,21 @@ func (s *Server) callMemoryTool(ctx context.Context, name string, rawArgs json.R
 				return "invalid arguments", true, true
 			}
 		}
-		scope := strings.TrimSpace(args.Scope)
-		botID := strings.TrimSpace(args.BotID)
-		if scope == "" && botID == "" {
-			scope = "all"
-		}
-		if scope == "bot" && botID == "" {
-			botID = selfBotID
-		}
-		q := url.Values{}
-		q.Set("compact", "1")
-		if scope != "" {
-			q.Set("scope", scope)
-		}
-		if botID != "" {
-			q.Set("botId", botID)
-		}
-		if selfBotID != "" {
-			q.Set("callerBotId", selfBotID)
-		}
-		if strings.TrimSpace(args.Query) != "" {
-			q.Set("query", strings.TrimSpace(args.Query))
-		}
-		if strings.TrimSpace(args.Kind) != "" {
-			q.Set("kind", strings.TrimSpace(args.Kind))
-		}
-		if len(args.Tags) > 0 {
-			q.Set("tags", strings.Join(args.Tags, ","))
-		}
-		if strings.TrimSpace(args.Status) != "" {
-			q.Set("status", strings.TrimSpace(args.Status))
-		}
-		if args.IncludeSessions {
-			q.Set("includeSessions", "1")
-		}
-		if args.Limit > 0 {
-			q.Set("limit", strconv.Itoa(args.Limit))
-		}
-		body, err := s.client.DoJSON(ctx, http.MethodGet, "/api/memory?"+q.Encode(), nil)
+		body, err := s.client.SearchMemory(ctx, pebbleapi.MemorySearchRequest{
+			Query:           args.Query,
+			Scope:           args.Scope,
+			BotID:           args.BotID,
+			Kind:            args.Kind,
+			Tags:            args.Tags,
+			Status:          args.Status,
+			IncludeSessions: args.IncludeSessions,
+			Compact:         true,
+			Limit:           args.Limit,
+		})
 		if err != nil {
 			return err.Error(), true, true
 		}
-		return PrettyJSON(body), false, true
+		return pebbleapi.PrettyJSON(body), false, true
 
 	case "read_memory":
 		var args struct {
@@ -251,44 +218,17 @@ func (s *Server) callMemoryTool(ctx context.Context, name string, rawArgs json.R
 				return "invalid arguments", true, true
 			}
 		}
-		id := strings.TrimSpace(args.ID)
-		rawPath := strings.TrimSpace(args.Path)
-		if id == "" && rawPath == "" {
-			return "id or path is required", true, true
-		}
-		pathSeg := id
-		if pathSeg == "" {
-			pathSeg = "_"
-		}
-		q := url.Values{}
-		if rawPath != "" {
-			q.Set("path", rawPath)
-		}
-		botID := strings.TrimSpace(args.BotID)
-		if botID == "" && id == "" && selfBotID != "" {
-			botID = selfBotID
-		}
-		if botID != "" {
-			q.Set("botId", botID)
-		}
-		if selfBotID != "" {
-			q.Set("callerBotId", selfBotID)
-		}
-		if args.StartLine > 0 {
-			q.Set("startLine", strconv.Itoa(args.StartLine))
-		}
-		if args.EndLine > 0 {
-			q.Set("endLine", strconv.Itoa(args.EndLine))
-		}
-		apiPath := "/api/memory/" + url.PathEscape(pathSeg)
-		if enc := q.Encode(); enc != "" {
-			apiPath += "?" + enc
-		}
-		body, err := s.client.DoJSON(ctx, http.MethodGet, apiPath, nil)
+		body, err := s.client.ReadMemory(ctx, pebbleapi.MemoryReadRequest{
+			ID:        args.ID,
+			Path:      args.Path,
+			BotID:     args.BotID,
+			StartLine: args.StartLine,
+			EndLine:   args.EndLine,
+		})
 		if err != nil {
 			return err.Error(), true, true
 		}
-		return PrettyJSON(body), false, true
+		return pebbleapi.PrettyJSON(body), false, true
 
 	case "save_memory":
 		var args struct {
@@ -304,60 +244,27 @@ func (s *Server) callMemoryTool(ctx context.Context, name string, rawArgs json.R
 			Supersedes string   `json:"supersedes"`
 			Daily      bool     `json:"daily"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Text) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "text is required", true, true
 		}
-		scope := strings.TrimSpace(args.Scope)
-		if scope == "" {
-			if selfBotID != "" {
-				scope = "bot"
-			} else {
-				scope = "global"
-			}
-		}
-		payload := map[string]any{
-			"text":         args.Text,
-			"scope":        scope,
-			"sourceAuthor": "agent",
-		}
-		if selfBotID != "" {
-			payload["callerBotId"] = selfBotID
-			if !strings.EqualFold(scope, "global") {
-				payload["botId"] = selfBotID
-			}
-		}
-		if strings.TrimSpace(args.Title) != "" {
-			payload["title"] = strings.TrimSpace(args.Title)
-		}
-		if strings.TrimSpace(args.Kind) != "" {
-			payload["kind"] = strings.TrimSpace(args.Kind)
-		}
-		if len(args.Tags) > 0 {
-			payload["tags"] = args.Tags
-		}
-		if strings.TrimSpace(args.Why) != "" {
-			payload["why"] = strings.TrimSpace(args.Why)
-		}
-		if strings.TrimSpace(args.ID) != "" {
-			payload["id"] = strings.TrimSpace(args.ID)
-		}
-		if args.Pin != nil {
-			payload["pin"] = *args.Pin
-		}
-		if strings.TrimSpace(args.ValidFrom) != "" {
-			payload["validFrom"] = strings.TrimSpace(args.ValidFrom)
-		}
-		if strings.TrimSpace(args.Supersedes) != "" {
-			payload["supersedes"] = strings.TrimSpace(args.Supersedes)
-		}
-		if args.Daily {
-			payload["daily"] = true
-		}
-		body, err := s.client.DoJSON(ctx, http.MethodPost, "/api/memory", payload)
+		body, err := s.client.SaveMemory(ctx, pebbleapi.MemorySaveRequest{
+			Text:         args.Text,
+			Title:        args.Title,
+			Scope:        args.Scope,
+			Kind:         args.Kind,
+			Tags:         args.Tags,
+			Why:          args.Why,
+			ID:           args.ID,
+			Pin:          args.Pin,
+			ValidFrom:    args.ValidFrom,
+			Supersedes:   args.Supersedes,
+			Daily:        args.Daily,
+			SourceAuthor: "agent",
+		})
 		if err != nil {
 			return err.Error(), true, true
 		}
-		return PrettyJSON(body), false, true
+		return pebbleapi.PrettyJSON(body), false, true
 
 	case "forget_memory":
 		var args struct {
@@ -365,28 +272,18 @@ func (s *Server) callMemoryTool(ctx context.Context, name string, rawArgs json.R
 			Reason     string `json:"reason"`
 			HardDelete bool   `json:"hardDelete"`
 		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.ID) == "" {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "id is required", true, true
 		}
-		q := url.Values{}
-		if selfBotID != "" {
-			q.Set("callerBotId", selfBotID)
-		}
-		if strings.TrimSpace(args.Reason) != "" {
-			q.Set("reason", strings.TrimSpace(args.Reason))
-		}
-		if args.HardDelete {
-			q.Set("hard", "1")
-		}
-		apiPath := "/api/memory/" + url.PathEscape(strings.TrimSpace(args.ID))
-		if enc := q.Encode(); enc != "" {
-			apiPath += "?" + enc
-		}
-		body, err := s.client.DoJSON(ctx, http.MethodDelete, apiPath, nil)
+		body, err := s.client.ForgetMemory(ctx, pebbleapi.MemoryForgetRequest{
+			ID:         args.ID,
+			Reason:     args.Reason,
+			HardDelete: args.HardDelete,
+		})
 		if err != nil {
 			return err.Error(), true, true
 		}
-		return PrettyJSON(body), false, true
+		return pebbleapi.PrettyJSON(body), false, true
 	}
 	return "", false, false
 }

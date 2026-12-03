@@ -28,7 +28,22 @@ data class ServerInfo(
     val minClientProtocol: Int? = null,
     val minNodeProtocol: Int? = null,
     val version: String? = null,
+    val hostId: String? = null,
     val capabilities: List<String>? = null,
+)
+
+@Serializable
+data class SessionContextConfig(
+    val autoRotate: Boolean? = null,
+    val recentMessages: Int? = null,
+    val minRotateTokens: Int? = null,
+    val seedMaxChars: Int? = null,
+    val fallbackTtlSec: Int? = null,
+    val showContextStats: Boolean? = null,
+    val contextWindowTokens: Int? = null,
+    val autoCompact: Boolean? = null,
+    val autoCompactThresholdPct: Int? = null,
+    val autoCompactHarnesses: List<String>? = null,
 )
 
 @Serializable
@@ -36,6 +51,52 @@ data class SessionRecord(
     val sessionId: String? = null,
     val turnCount: Int? = null,
     val totalCostUsd: Double? = null,
+    val lastCacheReadTokens: Int? = null,
+    val lastCacheWriteTokens: Int? = null,
+    val lastContextTokens: Int? = null,
+    val lastContextWindowTokens: Int? = null,
+    val contextWindowTokens: Int? = null,
+    val lastCacheTouchAt: String? = null,
+    val provider: String? = null,
+    val effectiveTtlSec: Int? = null,
+)
+
+@Serializable
+data class ContextRotationRecord(
+    val id: String = "",
+    val botId: String = "",
+    val oldSessionId: String = "",
+    val newSessionId: String = "",
+    val harness: String = "",
+    val provider: String = "",
+    val model: String = "",
+    val reason: String = "",
+    val idleSec: Int = 0,
+    val effectiveTtlSec: Int = 0,
+    val hitProb: Double = 0.0,
+    val prevContextTokens: Int = 0,
+    val seedMessages: Int = 0,
+    val seedChars: Int = 0,
+    val memorySnapshotChars: Int = 0,
+    val estSeedTokens: Int = 0,
+    val actualFirstTurnContextTokens: Int = 0,
+    val savedTokens: Int = 0,
+    val createdAt: String = "",
+    val completedAt: String = "",
+)
+
+@Serializable
+data class ContextStatsSummary(
+    val days: Int = 30,
+    val botId: String = "",
+    val totalCacheHitRate: Double = 0.0,
+    val cacheHitCount: Int = 0,
+    val cacheEvalCount: Int = 0,
+    val rotationCount: Int = 0,
+    val completedRotationCount: Int = 0,
+    val avgFirstTurnContextTokens: Int = 0,
+    val totalSavedTokens: Int = 0,
+    val recentRotations: List<ContextRotationRecord> = emptyList(),
 )
 
 @Serializable
@@ -55,8 +116,10 @@ data class BotStatus(
     val permissionMode: String? = null,
     val archivedSessions: Int? = null,
     val busy: Boolean? = null,
+    val compacting: Boolean = false,
     val queued: Int? = null,
     val session: SessionRecord? = null,
+    val sessionContext: SessionContextConfig? = null,
     val instructions: String? = null,
     val latestStage: StageRef? = null,
 ) {
@@ -86,6 +149,8 @@ data class MessageMedia(
 data class ChatMessage(
     val id: String,
     val botId: String? = null,
+    val sessionId: String? = null,
+    val turn: Int? = null,
     val role: String,
     val from: String? = null,
     val to: String? = null,
@@ -96,6 +161,11 @@ data class ChatMessage(
     val tools: List<String>? = null,
     val durationMs: Double? = null,
     val costUsd: Double? = null,
+    val contextTokens: Int? = null,
+    val cacheReadTokens: Int? = null,
+    val cacheWriteTokens: Int? = null,
+    val cacheHitRate: Double? = null,
+    val rotation: ContextRotationRecord? = null,
 ) {
     val body: String get() = text ?: ""
 }
@@ -143,12 +213,62 @@ data class MemoryCounts(
 )
 
 @Serializable
+data class LocalEmbedModelInfo(
+    val id: String,
+    val name: String,
+    val filename: String = "",
+    val sizeBytes: Long = 0L,
+    val dims: Int = 0,
+    val contextLen: Int = 0,
+    val recommended: Boolean = false,
+    val installed: Boolean = false,
+    val active: Boolean = false,
+)
+
+@Serializable
+data class LocalEmbedInstallState(
+    val active: Boolean = false,
+    val modelId: String? = null,
+    val stage: String? = null,
+    val bytesDone: Long = 0L,
+    val bytesTotal: Long = 0L,
+    val error: String? = null,
+)
+
+@Serializable
+data class LocalEmbedStatus(
+    val supported: Boolean = false,
+    val platform: String? = null,
+    val runtimeTag: String? = null,
+    val runtimeInstalled: Boolean = false,
+    val runtimeBytes: Long = 0L,
+    val running: Boolean = false,
+    val runningModel: String? = null,
+    val idleTimeoutSec: Int = 300,
+    val install: LocalEmbedInstallState? = null,
+    val models: List<LocalEmbedModelInfo> = emptyList(),
+)
+
+@Serializable
+data class LocalEmbedActionResp(
+    val ok: Boolean? = null,
+    val cancelled: Boolean? = null,
+    val stopped: Boolean? = null,
+    val status: LocalEmbedStatus? = null,
+)
+
+@Serializable
 data class MemorySemanticStatus(
     val enabled: Boolean? = null,
+    val provider: String? = null,
     val modelReady: Boolean? = null,
     val indexReady: Boolean? = null,
     val active: Boolean? = null,
     val model: String? = null,
+    val embeddedChunks: Int? = null,
+    val totalChunks: Int? = null,
+    val error: String? = null,
+    val local: LocalEmbedStatus? = null,
 )
 
 @Serializable
@@ -183,9 +303,14 @@ data class MemoryDreamConfig(
 @Serializable
 data class MemoryEmbeddingConfig(
     val enabled: Boolean? = null,
+    val provider: String? = null,
+    val localModel: String? = null,
+    val idleTimeoutSec: Int? = null,
+    val mirrorUrl: String? = null,
     val baseUrl: String? = null,
     val apiKey: String? = null,
     val hasApiKey: Boolean? = null,
+    val apiKeyEnvRef: String? = null,
     val model: String? = null,
 )
 
@@ -216,6 +341,7 @@ data class MemoryStatusResp(
     val chunkCount: Int = 0,
     val counts: MemoryCounts? = null,
     val semantic: MemorySemanticStatus? = null,
+    val localEmbed: LocalEmbedStatus? = null,
     val magpie: MemoryMagpieStatus? = null,
     val recentDreams: List<MemoryDreamEntry>? = null,
 )
@@ -285,7 +411,7 @@ data class HarnessInfo(
 ) {
     val title: String get() = if (label.isNullOrEmpty()) id else label
     val supportedModes: List<String>
-        get() = permissions?.modes?.filter { it.isNotEmpty() }?.ifEmpty { listOf("auto") } ?: listOf("auto")
+        get() = normalizeSupportedPermissionModes(permissions?.modes)
 }
 
 @Serializable
@@ -311,6 +437,58 @@ data class SettingsData(
     val sharedUserMd: String? = null,
     val harnesses: List<HarnessInfo>? = null,
     val memory: MemoryConfig? = null,
+    val sessionContext: SessionContextConfig? = null,
+)
+
+@Serializable
+data class CacheWindowProfile(
+    val profileKey: String,
+    val harness: String = "",
+    val provider: String = "",
+    val model: String = "",
+    val status: String = "unknown",
+    val lowerBoundSec: Int = 0,
+    val upperBoundSec: Int = 0,
+    val estimatedTtlSec: Int = 0,
+    val confidence: Double = 0.0,
+    val sampleCount: Int = 0,
+    val lastProbedAt: String? = null,
+    val lastObservedAt: String? = null,
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class CacheProbeJob(
+    val profileKey: String,
+    val harness: String = "",
+    val provider: String = "",
+    val model: String = "",
+    val phase: String = "smoke",
+    val step: Int = 0,
+    val lowerBoundSec: Int = 0,
+    val upperBoundSec: Int = 0,
+    val startedAt: String = "",
+    val message: String? = null,
+    val error: String? = null,
+) {
+    val isTerminal: Boolean
+        get() = phase == "done" || phase == "error" || phase == "cancelled"
+}
+
+@Serializable
+data class CacheWindowsResponse(
+    val profiles: List<CacheWindowProfile> = emptyList(),
+    val activeProbes: List<CacheProbeJob> = emptyList(),
+)
+
+@Serializable
+data class CacheProbeCancelResp(
+    val cancelled: Boolean = false,
+)
+
+@Serializable
+data class CacheProfileDeleteResp(
+    val deleted: Boolean = false,
 )
 
 @Serializable
@@ -449,7 +627,11 @@ data class DesktopTarget(
     val powerState: String? = null,
     val backend: String? = null,
     val screen: ScreenState? = null,
-)
+) {
+    val displayName: String get() = name?.takeIf { it.isNotBlank() } ?: id
+    val isOnline: Boolean get() = supported != false
+    val isSleeping: Boolean get() = powerState == "frozen" || powerState == "stopped"
+}
 
 @Serializable
 data class DesktopFrame(
@@ -675,11 +857,18 @@ data class BotTask(
     val workspaceId: String? = null,
     val isolation: String? = null,
     val branch: String? = null,
+    val baseRef: String? = null,
     val worktreePath: String? = null,
     val checkpointRef: String? = null,
     val delivery: String? = null,
     val dependsOn: List<String>? = null,
     val parentTaskId: String? = null,
+    val rippleId: String? = null,
+    val alias: String? = null,
+    val role: String? = null,
+    val groupName: String? = null,
+    val lastReadSeq: Long? = null,
+    val forkedFrom: String? = null,
     val routineId: String? = null,
     val routineName: String? = null,
     val trigger: String? = null,
@@ -711,7 +900,10 @@ data class BotTask(
         get() = status == "completed" || status == "failed" || status == "cancelled"
 
     val isWaiting: Boolean
-        get() = status == "waiting_approval" || status == "waiting_question" || status == "waiting_takeover"
+        get() = status == "waiting_approval" || status == "waiting_question" || status == "waiting_takeover" || status == "paused_quota"
+
+    val isStandingBy: Boolean
+        get() = status == "waiting"
 
     val isActive: Boolean
         get() = !isTerminal
@@ -765,15 +957,204 @@ data class TaskRollbackResult(
     val branch: String? = null,
     val worktreePath: String? = null,
 )
-@Serializable data class ModelsResp(val models: List<String>? = null)
+
+@Serializable
+data class TaskLandResult(
+    val taskId: String,
+    val landed: Boolean = false,
+    val branch: String? = null,
+    val baseRef: String? = null,
+    val worktreePath: String? = null,
+    val files: List<TaskDiffFile>? = null,
+    val conflicts: List<String>? = null,
+)
+
+@Serializable
+data class Ripple(
+    val id: String,
+    val botId: String,
+    val title: String? = null,
+    val goal: String? = null,
+    val status: String = "active",
+    val coordinatorReadSeq: Long? = null,
+    val maxTurns: Int? = null,
+    val totalTurns: Int? = null,
+    val totalCostUsd: Double? = null,
+    val stallTimeoutSec: Int? = null,
+    val postCount: Int? = null,
+    val activeCount: Int? = null,
+    val waitingCount: Int? = null,
+    val pausedCount: Int? = null,
+    val retiredCount: Int? = null,
+    val latestPost: RipplePost? = null,
+    val members: List<BotTask>? = null,
+    val createdAt: String? = null,
+    val updatedAt: String? = null,
+    val finishedAt: String? = null,
+) {
+    val displayTitle: String
+        get() {
+            val t = title.orEmpty().trim()
+            if (t.isNotEmpty()) return t
+            val g = goal.orEmpty().trim()
+            if (g.isNotEmpty()) {
+                val line = g.lineSequence().firstOrNull().orEmpty().trim()
+                return if (line.length > 48) line.take(48) + "…" else line
+            }
+            return id
+        }
+
+    val isActive: Boolean
+        get() = status == "active" || status == "paused"
+}
+
+@Serializable
+data class RipplePost(
+    val seq: Long,
+    val rippleId: String,
+    val botId: String? = null,
+    val authorKind: String = "worker",
+    val authorId: String? = null,
+    val authorAlias: String? = null,
+    val kind: String? = null,
+    val body: String = "",
+    val mentions: List<String>? = null,
+    val hop: Int? = null,
+    val createdAt: String? = null,
+)
+
+@Serializable data class RipplesResp(val ripples: List<Ripple>? = null)
+@Serializable data class RipplePostsResp(val posts: List<RipplePost>? = null)
+@Serializable data class RippleMembersResp(val members: List<BotTask>? = null)
+@Serializable data class ModelsResp(
+    val models: List<String>? = null,
+    val modelNames: Map<String, String>? = null,
+)
 @Serializable data class TextResp(val text: String? = null)
 @Serializable data class InterruptResp(val interrupted: Boolean? = null)
 @Serializable data class OkResp(val ok: Boolean? = null, val output: String? = null, val error: String? = null)
 @Serializable data class TicketResp(val ticket: String? = null)
+@Serializable
+data class DesktopMachineVirtualScreen(
+    val id: String,
+    val canonicalId: String? = null,
+    val slot: String? = null,
+    val name: String? = null,
+    val powerState: String? = null,
+    val boundBotIds: List<String>? = null,
+    val screen: ScreenState? = null,
+)
+
+@Serializable
+data class DesktopMachine(
+    val machineId: String,
+    val kind: String? = null,
+    val hostId: String? = null,
+    val nodeId: String? = null,
+    val priority: Int? = null,
+    val roleState: String? = null,
+    val name: String? = null,
+    val os: String? = null,
+    val arch: String? = null,
+    val online: Boolean? = null,
+    val powerState: String? = null,
+    val capabilities: List<String>? = null,
+    val primaryTargetId: String? = null,
+    val canonicalId: String? = null,
+    val boundBotIds: List<String>? = null,
+    val screen: ScreenState? = null,
+    val virtualScreens: List<DesktopMachineVirtualScreen>? = null,
+) {
+    val resolvedId: String get() = primaryTargetId?.takeIf { it.isNotBlank() } ?: machineId
+    val displayName: String get() = name?.takeIf { it.isNotBlank() } ?: resolvedId
+}
+
 @Serializable data class TargetsResp(
+    val clusterActiveHostId: String? = null,
+    val machines: List<DesktopMachine>? = null,
     val targets: List<DesktopTarget>? = null,
     val activeTarget: ActiveDesktopTarget? = null,
     val takeovers: List<TakeoverRequest>? = null,
+)
+
+@Serializable
+data class ClusterBotBadge(
+    val id: String,
+    val name: String? = null,
+    val avatar: String? = null,
+    val color: String? = null,
+)
+
+@Serializable
+data class ClusterHostView(
+    val hostId: String,
+    val name: String,
+    val os: String? = null,
+    val arch: String? = null,
+    val priority: Int = 10,
+    val rank: Int = 1,
+    val isSelf: Boolean = false,
+    val roleState: String = "active",
+    val online: Boolean = true,
+    val lastSyncAt: String? = null,
+    val allowPeerView: Boolean = true,
+    val allowPeerControl: Boolean = true,
+    val activeBots: List<ClusterBotBadge>? = null,
+)
+
+@Serializable
+data class ClusterNodeView(
+    val id: String,
+    val name: String? = null,
+    val os: String? = null,
+    val arch: String? = null,
+    val online: Boolean = false,
+    val permissions: List<String>? = null,
+    val workspaces: List<NodeWorkspace>? = null,
+    val maxPermissionMode: String? = null,
+    val activeBots: List<ClusterBotBadge>? = null,
+) {
+    val displayName: String get() = name?.takeIf { it.isNotBlank() } ?: id
+}
+
+@Serializable
+data class ClusterMobileView(
+    val deviceId: String,
+    val name: String,
+    val platform: String,
+    val connectedHost: String? = null,
+    val lastSeenAt: String? = null,
+)
+
+@Serializable
+data class SyncConflictDetail(
+    val conflictId: String,
+    val path: String,
+    val localHost: String? = null,
+    val remoteHost: String? = null,
+    val conflictPath: String = "",
+    val status: String = "unresolved",
+    val resolution: String? = null,
+    val createdAt: String = "",
+    val localPreview: String? = null,
+    val conflictPreview: String? = null,
+)
+
+@Serializable
+data class SyncConflictsResp(val items: List<SyncConflictDetail>? = null)
+
+@Serializable
+data class ClusterStatus(
+    val selfHostId: String = "",
+    val activeHostId: String = "",
+    val roleState: String = "standalone",
+    val offline: Boolean? = null,
+    val hosts: List<ClusterHostView> = emptyList(),
+    val nodes: List<ClusterNodeView> = emptyList(),
+    val mobileClients: List<ClusterMobileView> = emptyList(),
+    val conflicts: List<SyncConflictDetail>? = null,
+    val lastMergeSummary: String? = null,
+    val lastMergedAt: String? = null,
 )
 @Serializable data class ActiveTargetResp(val activeTarget: ActiveDesktopTarget? = null)
 @Serializable data class CommandsResp(val commands: List<SlashCommandItem>? = null)
@@ -791,7 +1172,9 @@ enum class StageKind(val raw: String) {
     FILES("files"),
     FILE("file"),
     DESKTOP("desktop"),
+    DESKTOP_GRID("desktop_grid"),
     TASK("task"),
+    RIPPLE("ripple"),
     BROWSER("browser"),
     ARTIFACT("artifact"),
     MCP_APP("mcp_app");
@@ -818,6 +1201,7 @@ data class StageRef(
     val resourceUri: String? = null,
     val target: String? = null,
     val taskId: String? = null,
+    val rippleId: String? = null,
     val closable: Boolean? = null,
     val createdAt: String? = null,
 ) {
@@ -834,7 +1218,9 @@ data class StageRef(
                     val dest = target?.trim().orEmpty().ifEmpty { "local" }
                     if (dest == "local") "desktop" else "desktop:$dest"
                 }
+                StageKind.DESKTOP_GRID -> "desktop_grid"
                 StageKind.TASK -> "task:${taskId.orEmpty().ifEmpty { "default" }}"
+                StageKind.RIPPLE -> "ripple:${rippleId.orEmpty().ifEmpty { "default" }}"
                 StageKind.NEW -> "new"
                 StageKind.BROWSER -> "browser:${url.orEmpty().ifEmpty { "default" }}"
                 StageKind.ARTIFACT -> "artifact:${path.orEmpty().ifEmpty { title.orEmpty().ifEmpty { "default" } }}"
@@ -855,6 +1241,7 @@ data class StageTab(
     val resourceUri: String? = null,
     val target: String? = null,
     val taskId: String? = null,
+    val rippleId: String? = null,
     val closable: Boolean = true,
 ) {
     val isDesktop: Boolean get() = kind == StageKind.DESKTOP
@@ -914,6 +1301,7 @@ data class StageOpenEvent(
     val resourceUri: String? = null,
     val target: String? = null,
     val taskId: String? = null,
+    val rippleId: String? = null,
     val closable: Boolean? = null,
     val autoOpen: Boolean? = null,
     val createdAt: String? = null,
@@ -922,6 +1310,7 @@ data class StageOpenEvent(
 data class PendingChatInsert(
     val seq: Int,
     val text: String,
+    val botId: String? = null,
 )
 
 @Serializable
@@ -944,6 +1333,18 @@ data class UpdateReleaseInfo(
 )
 
 @Serializable
+data class UpdateDrainStatus(
+    val activeTurns: Int = 0,
+    val queuedTurns: Int = 0,
+    val activeTasks: Int = 0,
+    val pendingInputs: Int = 0,
+    val startedAt: String? = null,
+    val idleSeconds: Int = 0,
+) {
+    val total: Int get() = activeTurns + queuedTurns + activeTasks
+}
+
+@Serializable
 data class UpdateStatus(
     val currentVersion: String = "",
     val state: String = "idle",
@@ -953,7 +1354,17 @@ data class UpdateStatus(
     val error: String? = null,
     val errorCode: String? = null,
     val config: UpdateConfig = UpdateConfig(),
-)
+    val selfUpdateSupported: Boolean = false,
+    val selfUpdateReason: String? = null,
+    val installKind: String? = null,
+    val targetVersion: String? = null,
+    val localSource: Boolean = false,
+    val progress: Int = 0,
+    val drain: UpdateDrainStatus? = null,
+) {
+    val isApplying: Boolean
+        get() = state == "downloading" || state == "verifying" || state == "waiting_idle" || state == "draining" || state == "restarting"
+}
 
 fun JsonElement?.asDisplayString(): String? {
     val p = this as? JsonPrimitive ?: return null

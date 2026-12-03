@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -113,7 +114,9 @@ fun NetworkSettingsTab(
             val n = async { runCatching { store.refreshNodes() } }
             val tc = async { runCatching { store.refreshTailcat() } }
             val ht = async { runCatching { store.refreshHostTailscale() } }
-            n.await(); tc.await(); ht.await()
+            val cl = async { runCatching { store.refreshClusterStatus() } }
+            val cf = async { runCatching { store.refreshSyncConflicts(diff = false) } }
+            n.await(); tc.await(); ht.await(); cl.await(); cf.await()
         }
         if (tsHostnameIn.isEmpty()) store.hostTailscale?.hostname?.takeIf { it.isNotEmpty() }?.let { tsHostnameIn = it }
         if (tsControlUrlIn.isEmpty()) store.hostTailscale?.controlUrl?.takeIf { it.isNotEmpty() }?.let { tsControlUrlIn = it }
@@ -218,6 +221,17 @@ fun NetworkSettingsTab(
             "disabled" -> store.t("tsNotBound")
             else -> t.error?.takeIf { it.isNotEmpty() } ?: store.t("tailcatErr")
         }
+    }
+
+    // Section 0: Devices Matrix & Fleet Priority
+    if (store.isConnected) {
+        DevicesMatrixCard(
+            store = store,
+            onOpenDesktop = onOpenDesktop,
+            onError = onError,
+            onSaved = onSaved,
+            onConfirm = onConfirm,
+        )
     }
 
     // Section 1: Current Connection
@@ -595,7 +609,7 @@ fun NetworkSettingsTab(
                 if (auth.isNotEmpty()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(auth))) } },
+                            onClick = { ai.pebble.android.data.openExternalHttpUrl(context, auth) },
                             colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                         ) {
@@ -782,9 +796,7 @@ fun NetworkSettingsTab(
                         }
                         val host = node.hostname?.takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
                         Text("${node.os.orEmpty()}/${node.arch.orEmpty()}$host", color = p.text2, fontSize = PebbleFont.secondary, fontFamily = MonoFont)
-                        node.maxPermissionMode?.takeIf { it.isNotEmpty() }?.let { maxMode ->
-                            val modeKey = "permMode_$maxMode"
-                            val modeLabel = store.t(modeKey).let { if (it == modeKey) maxMode else it }
+                        store.permissionModeLabel(node.maxPermissionMode)?.let { modeLabel ->
                             Text(store.t("nodeMaxPermMode", mapOf("mode" to modeLabel)), color = p.mute, fontSize = PebbleFont.caption)
                         }
                         if (outdated) {
@@ -894,6 +906,7 @@ private fun QrImageCard(bytes: ByteArray?) {
         Surface(
             color = Color.White,
             shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, p.s2),
         ) {
             Box(
                 modifier = Modifier.size(164.dp).padding(10.dp),

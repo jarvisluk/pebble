@@ -6,10 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"bot-hub/internal/pebbleapi"
 )
 
 // --- node ---
@@ -29,7 +30,7 @@ func runNodeCmd(ctx context.Context, args []string, cwd string, stdout, stderr i
 			return err
 		}
 		c := resolveClient(co, cwd)
-		body, err := c.DoJSON(ctx, http.MethodGet, "/api/nodes", nil)
+		body, err := c.ListNodes(ctx)
 		if err != nil {
 			return err
 		}
@@ -51,10 +52,12 @@ func runNodeCmd(ctx context.Context, args []string, cwd string, stdout, stderr i
 			return errors.New("--command is required")
 		}
 		c := resolveClient(co, cwd)
-		text, isErr := c.CallNode(ctx, *nodeID, "exec", map[string]any{
-			"command": *cmdStr,
-			"cwd":     *cmdCwd,
-		}, *timeout)
+		text, isErr := c.NodeExec(ctx, pebbleapi.NodeExecRequest{
+			NodeID:     *nodeID,
+			Command:    *cmdStr,
+			Cwd:        *cmdCwd,
+			TimeoutSec: *timeout,
+		})
 		if isErr {
 			return errors.New(text)
 		}
@@ -74,13 +77,7 @@ func runNodeCmd(ctx context.Context, args []string, cwd string, stdout, stderr i
 		}
 		visited := map[string]bool{}
 		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
-		actionMap := map[string]string{
-			"read":  "file_read",
-			"write": "file_write",
-			"list":  "file_list",
-		}
-		rpcAction := actionMap[strings.TrimSpace(*op)]
-		if rpcAction == "" || strings.TrimSpace(*path) == "" {
+		if strings.TrimSpace(*op) == "" || strings.TrimSpace(*path) == "" {
 			return errors.New("--op (read|write|list) and --path are required")
 		}
 		writeContent := *content
@@ -96,11 +93,13 @@ func runNodeCmd(ctx context.Context, args []string, cwd string, stdout, stderr i
 			writeContent = string(b)
 		}
 		c := resolveClient(co, cwd)
-		text, isErr := c.CallNode(ctx, *nodeID, rpcAction, map[string]any{
-			"path":    *path,
-			"content": writeContent,
-			"append":  *appendMode,
-		}, 0)
+		text, isErr := c.NodeFile(ctx, pebbleapi.NodeFileRequest{
+			NodeID:  *nodeID,
+			Op:      *op,
+			Path:    *path,
+			Content: writeContent,
+			Append:  *appendMode,
+		})
 		if isErr {
 			return errors.New(text)
 		}

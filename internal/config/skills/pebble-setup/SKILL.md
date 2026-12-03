@@ -9,7 +9,13 @@ Pebble follows `1 Bot = 1 Workspace = 1 Active Session`. Every bot can inspect a
 
 ## Context & Discovery
 
-- The `pebble` CLI automatically discovers `PEBBLE_URL`, `PEBBLE_BOT_ID`, `PEBBLE_CONFIG`, and `PEBBLE_API_TOKEN` from environment variables or workspace MCP config (`opencode.json`, `.agents/mcp_config.json`, `.pi/mcp.json`).
+- The `pebble` CLI and `pebble mcp` automatically discover hub connection context (`hubUrl`, `botId`, `configPath`, `apiToken`) in strict precedence order:
+  1. Explicit CLI/server flags (`--hub-url`, `--bot-id`, `--config`, `--token`)
+  2. `PEBBLE_*` environment variables (`PEBBLE_URL`, `PEBBLE_BOT_ID`, `PEBBLE_CONFIG`, `PEBBLE_API_TOKEN`, falling back to legacy `BOT_HUB_*`)
+  3. `<cwd>/.pebble/context.json` (hub-managed `0600` workspace context file)
+  4. Legacy workspace MCP configs in `<cwd>`: `opencode.json` → `.agents/mcp_config.json` → `.pi/mcp.json`
+  5. Ancestor search for `.pebble/context.json` (when running from a subdirectory inside a bot workspace, stopping at `$HOME` or `/`)
+  6. Default `http://127.0.0.1:3789`
 - All `pebble` subcommands output JSON (except `node exec` / `node file` text responses).
 - Check flags anytime with `pebble <group> --help` (or `pebble` with no args for command usage).
 
@@ -20,15 +26,17 @@ Always inspect live state before changing anything; **never guess model IDs or h
 ```sh
 pebble bot get                       # Current bot's id, name, harness, model, modelInherited, instructions
 pebble bot list                      # All bots in the hub and their status
-pebble settings get                  # Global defaults (defaultHarness, defaultModel, defaultModels, desktop*, harnesses)
-pebble settings get --fresh          # Refresh cached harness auth status
 pebble settings models               # Available models for the current bot's harness
 pebble settings models --harness <h> # Available models for a specific harness
+pebble settings get                  # [Admin-only] Global defaults (defaultHarness, defaultModel, defaultModels, desktop*, harnesses)
+pebble settings get --fresh          # [Admin-only] Refresh cached harness auth status
 ```
+
+> **Scoped Bot Token vs Admin CLI**: Inside bot turns, Pebble injects a hub-issued bot-scoped token (`pbl_s_...`). Bot-scoped tokens can read bots, models (`pebble settings models`), desktop focus/targets (`pebble desktop focus`, `pebble desktop targets`), memory, sessions, tasks, and manage the bot's own routines. Commands that mutate hub/bot configuration (`pebble settings get|set`, `pebble bot create|update|delete`, `pebble memory dream|reindex|embed`, `pebble cache probe|cancel|delete`, `pebble desktop setup|power`, and `pebble update ...`) are **admin-only** (they require operator credentials / master `http.apiToken` and return `403` under a `pbl_s_` bot token). When running inside a bot turn, guide the user or provide the exact operator command rather than bypassing `403`.
 
 ## Safety & Risk Guardrails
 
-1. **Minimum Scope**: When asked to switch "my model" or "your model", change **only the current bot** via `pebble bot update --model ...`. Only touch global defaults (`pebble settings set`) when the user explicitly asks to change global/default settings for the whole hub.
+1. **Minimum Scope**: When asked to switch "my model" or "your model", change **only the current bot** via `pebble bot update --model ...` (admin-only). Only touch global defaults (`pebble settings set`, admin-only) when the user explicitly asks to change global/default settings for the whole hub.
 2. **Pre-Flight Validation & Dry-Run Preview**:
    - `pebble bot create`, `pebble bot update`, and `pebble settings set` send `validate=1` by default so the hub verifies the target harness is installed/authenticated and the model ID exists in that harness's catalog before mutating config.
    - **Always run `--dry-run` first** before changing global defaults (check `affectedBots`) or switching a bot's `harness` (check `sessionWillArchive` and resulting `model`).
@@ -46,26 +54,26 @@ pebble settings models --harness <h> # Available models for a specific harness
 
 ### Don't
 
-- **Never hand-edit** `config/bots.json`, `state/hub.db`, `opencode.json`, `.agents/mcp_config.json`, `.agents/rules/pebble.md`, `.pi/mcp.json`, or `_shared/PEBBLE.md`. Always use `pebble` CLI/HTTP APIs so `${VAR}` environment references and internal locks stay intact.
-- **Never print, log, or copy** `PEBBLE_API_TOKEN`, `webhookSecret`, or vendor API keys into responses or workspace files.
+- **Never hand-edit** `.pebble/context.json`, `config/bots.json`, `state/hub.db`, `opencode.json`, `.agents/mcp_config.json`, `.agents/rules/pebble.md`, `.pi/mcp.json`, or `_shared/PEBBLE.md`. Always use `pebble` CLI/HTTP APIs so `${VAR}` environment references, tokens, and internal locks stay intact.
+- **Never print, log, or copy** `.pebble/context.json`, `PEBBLE_API_TOKEN`, `webhookSecret`, or vendor API keys into responses or workspace files.
 - **Never call sensitive admin/security endpoints** without explicit user confirmation: changing/rotating `http.apiToken` or toggling Tailcat/Tailscale remote access.
-- **Never mutate bot or global config** from inside a `computer_use` worker (`PEBBLE_MCP_ROLE=computer_use`) or unattended background routines.
+- **Respect strict `computer_use` allowlist (`PEBBLE_MCP_ROLE=computer_use`)**: Inside a computer-use worker (overrides `PEBBLE_MCP_TOOLSET`), MCP allows **only** `node_exec`, `node_file`, and `request_takeover`, and CLI allows **only** `pebble node exec`, `pebble node file`, and `pebble desktop takeover`. Never attempt to mutate bot/global config or call other subcommands from a `computer_use` worker or unattended background routines.
 - **Never call `POST /api/bots/{id}/reset` on yourself** (cancels the in-flight turn immediately). To start a fresh session cleanly, use `pebble session rotate --handoff "..."` (defaults to `--defer=true`, archiving after the turn finishes).
 
-## Switch Own Model or Harness
+## Switch Own Model or Harness (Admin-Only Mutations)
 
 ```sh
-# 1. Inspect current bot and valid models
+# 1. Inspect current bot and valid models (allowed for bot-scoped tokens)
 pebble bot get
 pebble settings models
 
-# 2. Switch only this bot's model (takes effect on the next turn; keeps active session)
+# 2. Switch only this bot's model (admin-only; takes effect on the next turn; keeps active session)
 pebble bot update --model <model-id>
 
-# 3. Revert this bot to inherit the hub default model
+# 3. Revert this bot to inherit the hub default model (admin-only)
 pebble bot update --inherit-model
 
-# 4. Preview switching harness (ALWAYS dry-run first; archives current session!)
+# 4. Preview switching harness (admin-only; ALWAYS dry-run first; archives current session!)
 pebble bot update --harness <harness> --inherit-model --dry-run
 pebble bot update --harness <harness> --model <model-id> --dry-run
 pebble bot update --harness <harness> --inherit-model
@@ -79,13 +87,14 @@ pebble bot update --harness <harness> --inherit-model
 - **Empty Inherited Fallback**: On `opencode` and `pi`, using `--inherit-model` when the hub default resolves to `""` preserves the existing session's current model until the session rotates or restarts.
 - **Harness Switch Archives Session**: Changing `harness` via `pebble bot update --harness <h>` immediately archives the active session (`reason=harness_changed`) and starts a fresh session on the next turn; use `recall_session` on the next turn if prior context is needed.
 
-## Global Settings
+## Global Settings (Admin-Only)
 
 Model inheritance precedence: **bot explicit `model` > `defaultModels[harness]` > `defaultModel` > harness CLI default**.
 When resolving `defaultModel` (without a per-harness override): bare IDs/aliases apply to all harnesses; `provider/model` applies only to `opencode` and `pi`.
+(`pebble settings get` and `pebble settings set` require admin credentials and return `403` under scoped `pbl_s_` bot tokens.)
 
 ```sh
-# Read current global settings
+# Read current global settings (admin-only)
 pebble settings get
 pebble settings get --fresh
 
@@ -112,33 +121,27 @@ Note: `pebble settings set` rejects empty strings for `--default-harness`, `--de
 
 ## Complete Pebble Interface Reference
 
-### 1. Built-in MCP Tools (`pebble` MCP, 12 primitives)
+### 1. Built-in MCP Tools (`pebble` MCP)
+
+By default (`PEBBLE_MCP_TOOLSET=core`, when unset), `tools/list` exposes **10 core runtime primitives**:
 
 - `send_message(text?, images?, files?)`: Send visible Markdown text, local images, and/or files to the user in Pebble. Ordinary text output is internal trace hidden from the user (except when replying to another bot via `message_bot`, where ordinary text is the reply).
-- `message_bot(botId, message)`: Send a message/task to another bot and wait for its reply (enforces `hop <= 4` loop protection; recorded in both timelines).
+- `message_bot(botId, message, async?)`: Send a message/task to another bot and wait for its reply (or dispatch asynchronously as a background task when `async=true`; enforces `hop <= 4` loop protection; recorded in both timelines).
 - `recall_memory(query?, scope?, botId?, kind?, tags?, status?, includeSessions?, limit?)`: Search Pebble's native Markdown memory index (returns compact L1 hits; set `includeSessions=true` to also fuse historical chat sessions).
 - `read_memory(id?, path?, botId?, startLine?, endLine?)`: Read a complete L2 memory item by `id` or a line-sliced workspace memory file (`path` jailed to `_shared/USER.md` and `<owner>/memory/`).
 - `save_memory(text, title?, scope?, kind?, tags?, why?, id?, pin?, validFrom?, supersedes?, daily?)`: Create/update a durable memory item (`scope="bot"` default, or `"global"`) or append to today's working log (`daily=true`). Enforces SecretGuard (rejects plaintext API keys/tokens).
-- `forget_memory(id, reason?, hardDelete?)`: Soft-archive (default) or hard-delete a memory item.
-- `recall_session(sessionId?, botId?, tail?, offset?, limit?, query?, maxChars?, messageId?)`: Read sliced messages from `previous`, `active`, or `<sessionId>` (keep slices small; fetch oversized single messages via `messageId`). If `pebble session list` returns a `magpieSession`, pass it to `magpie-sessions__read_session` for raw tool transcripts.
-- `desktop_task(goal, nodeId?, app?, timeoutSec?)`: Delegate multi-step visible desktop GUI or visible-browser tasks to an isolated computer-use worker (omit `nodeId` to use this bot's bound `desktopTarget` or the active desktop target).
-- `request_takeover(reason, nodeId?, app?)`: Pause automation and request human intervention in Remote Desktop (QR login, 2FA, CAPTCHA, payment) until resumed.
-- `node_exec(command, nodeId?, cwd?, timeoutSec?)`: Execute a shell command on a connected remote device node (requires node `exec` permission).
-- `node_file(op, path, nodeId?, content?, append?)`: Read, write, or list files on a connected remote device node (requires node `files` permission).
+- `search_history(query, botId?, sessionId?, before?, after?, limit?, maxChars?)`: Full-text search across rotated and active conversation sessions to retrieve older decisions, commands, or details.
+- `recall_session(sessionId?, botId?, tail?, offset?, limit?, query?, maxChars?, messageId?)`: Read sliced messages from `previous`, `active`, or `<sessionId>` (keep slices small; fetch oversized single messages via `messageId`).
 - `open_stage(kind, path?, taskId?, title?, subtitle?, url?, target?, autoOpen?)`: Submit a side tab in the user's Stage UI (`file` | `files` | `desktop` | `task` | `browser` | `artifact` | `mcp-app`) and post a clickable jump card in chat (`autoOpen` defaults to `false`).
+- `desktop_task(goal, mode?, nodeId?, app?, timeoutSec?)`: Delegate multi-step desktop GUI (`mode="desktop"`, visible screen) or background web/browser (`mode="browser"`, headless/tab-attached without locking the screen) tasks to an isolated computer-use worker (omit `nodeId` to use this bot's bound `desktopTarget` or the active desktop target).
+- `request_takeover(reason, nodeId?, app?)`: Pause automation and request human intervention in Remote Desktop (QR login, 2FA, CAPTCHA, payment) until resumed.
 
-### 2. Full `pebble` CLI Reference
+**Toolsets & Role Policy**:
+- **Full MCP toolset (`PEBBLE_MCP_TOOLSET=full` or `pebble mcp --toolset full`)**: Exposes all 18 tools (19 when `PEBBLE_COORDINATOR_CAN_APPROVE=1`), adding `forget_memory`, `node_exec`, `node_file`, `task_spawn`, `task_status`, `task_read`, `task_send`, `task_cancel`, and conditional `task_approve`. In normal role, all full-set tools remain callable via `tools/call` even when `PEBBLE_MCP_TOOLSET=core` for backward compatibility, though the `pebble` CLI is preferred for management, remote nodes, and background tasks.
+- **Computer-use worker allowlist (`PEBBLE_MCP_ROLE=computer_use`)**: Overrides `PEBBLE_MCP_TOOLSET`. MCP allows **only** `{node_exec, node_file, request_takeover}`; CLI allows **only** `{pebble node exec, pebble node file, pebble desktop takeover}`. All other tools and subcommands are rejected.
+- **Coordinator approval guard (`PEBBLE_COORDINATOR_CAN_APPROVE=1`)**: When acting as a bot (`PEBBLE_BOT_ID` set), both MCP `task_approve` and CLI `pebble task approve` require `PEBBLE_COORDINATOR_CAN_APPROVE=1`.
 
-- **Memory**:
-  - `pebble memory search [--query <q>] [--scope global|bot|all] [--bot <id>] [--kind <k>] [--tags a,b] [--status active|candidate|superseded|archived|all] [--include-sessions] [--compact] [--limit N]`
-  - `pebble memory list [--scope global|bot|all] [--bot <id>] [--kind <k>] [--tags a,b] [--status <s>] [--limit N]`
-  - `pebble memory get [--id <id>] [--path <p>] [--bot <id>] [--start-line N] [--end-line N]`
-  - `pebble memory save [--id <id>] [--scope bot|global] [--bot <id>] [--kind <k>] [--title <t>] [--text "..." | --text-file <path>] [--why "..."] [--tags a,b] [--pin] [--valid-from <ts>] [--supersedes <id>] [--daily]`
-  - `pebble memory forget --id <id> [--reason "..."] [--hard] [--dismiss]`
-  - `pebble memory status [--bot <id>]`
-  - `pebble memory dream [--bot <id>] [--force=true|false]`
-  - `pebble memory reindex`
-  - `pebble memory import-magpie [--mode bots_only|all] [--bot <id>] [--dry-run]`
+### 2. Full `pebble` CLI Reference (Superset)
 
 - **Bots**:
   - `pebble bot list`
@@ -146,16 +149,56 @@ Note: `pebble settings set` rejects empty strings for `--default-harness`, `--de
   - `pebble bot create --id <id> --name <name> [--description ...] [--avatar blob|pebble-1..pebble-7] [--color #rrggbb] [--instructions "..." | --instructions-file <path>] [--harness <h>] [--model <m>] [--private-sessions] [--desktop-target <t>] [--browser-mode auto|isolated|attach] [--force]`
   - `pebble bot update [--id <id>] [--name ...] [--description ...] [--avatar ...] [--color ...] [--instructions "..." | --instructions-file <path>] [--harness <h>] [--model <m> | --inherit-model] [--private-sessions] [--desktop-target <t>] [--browser-mode auto|isolated|attach] [--dry-run] [--force]`
   - `pebble bot delete --id <id> [--confirm-self]`
-  - `pebble bot message --id <target-bot> --message "..."`
+  - `pebble bot message --id <target-bot> --message "..." [--async]`
   - `pebble bot send [--id <id>] [--text "..."] [--image <path>] [--file <path>]`
 - **Settings & Models**:
   - `pebble settings get [--fresh]`
   - `pebble settings models [--harness <h>]`
-  - `pebble settings set [--default-harness <h>] [--default-model <m> | --clear-default-model] [--harness-model <h>=<m>] [--clear-harness-model <h>] [--desktop-harness <h> | --clear-desktop-harness] [--desktop-model <m> | --clear-desktop-model] [--shared-user-md "..." | --shared-user-md-file <path>] [--dry-run] [--force]`
-- **Sessions**:
+  - `pebble settings set [--default-harness <h>] [--default-model <m> | --clear-default-model] [--harness-model <h>=<m>] [--clear-harness-model <h>] [--desktop-harness <h> | --clear-desktop-harness] [--desktop-model <m> | --clear-desktop-model] [--shared-user-md "..." | --shared-user-md-file <path>] [--auto-rotate=true|false] [--recent-messages N] [--min-rotate-tokens N] [--seed-max-chars N] [--fallback-ttl-sec N] [--show-context-stats=true|false] [--context-window N] [--auto-compact=true|false] [--auto-compact-threshold N] [--auto-compact-harnesses a,b] [--dry-run] [--force]`
+- **Sessions & Prompt Cache**:
   - `pebble session list [--bot <id|*>] [--query <q>] [--limit N]`
+  - `pebble session search <query> [--bot <id|*>] [--limit N] [--before <ts>] [--after <ts>] [--session <sid>] [--max-chars N]`
   - `pebble session recall [--id previous|active|<sid>] [--bot <id>] [--tail N] [--offset N] [--limit N] [--query <q>] [--max-chars N] [--message-id <mid>]`
   - `pebble session rotate [--bot <id>] [--handoff "..."] [--defer=true|false]` (rotate regularly on harnesses without native large-context compression such as `agy` or `dsh`)
+  - `pebble cache list`
+  - `pebble cache stats [--bot <id>] [--days N] [--limit N]`
+  - `pebble cache probe [--harness <h>] [--provider <p>] [--model <m>] [--bot <id>]` (**manual-only; spends real LLM tokens — NEVER invoke autonomously unless the user explicitly requests a cache probe**)
+  - `pebble cache cancel <profileKey>`
+  - `pebble cache delete <profileKey>`
+- **Memory**:
+  - `pebble memory search [--query <q>] [--scope global|bot|all] [--bot <id>] [--kind <k>] [--tags a,b] [--status active|candidate|superseded|archived|all] [--include-sessions] [--include-daily] [--compact] [--limit N]`
+  - `pebble memory list [--scope global|bot|all] [--bot <id>] [--kind <k>] [--tags a,b] [--status <s>] [--include-daily] [--limit N]`
+  - `pebble memory get [--id <id>] [--path <p>] [--scope <s>] [--bot <id>] [--start-line N] [--end-line N]`
+  - `pebble memory save [--id <id>] [--scope bot|global] [--bot <id>] [--kind <k>] [--title <t>] [--text "..." | --text-file <path>] [--why "..."] [--tags a,b] [--pin] [--status active|candidate] [--valid-from <ts>] [--valid-until <ts>] [--supersedes <id>] [--daily] [--date YYYY-MM-DD]`
+  - `pebble memory forget --id <id> [--reason "..."] [--hard] [--dismiss]`
+  - `pebble memory status [--bot <id>]`
+  - `pebble memory dream [--bot <id>] [--force=true|false]`
+  - `pebble memory reindex`
+  - `pebble memory embed <status|install|cancel|uninstall|stop> [--model embeddinggemma-300m|qwen3-embedding-0.6b] [--mirror <url>] [--activate=true|false] [--remove-runtime]`
+- **Stage**:
+  - `pebble stage open --kind <file|files|desktop|task|ripple|browser|artifact|mcp-app> [--path <p>] [--task-id <id>] [--ripple-id <id>] [--title <t>] [--subtitle <s>] [--url <u>] [--target <t>] [--auto-open]`
+- **Tasks (Background Workers & Approvals)**:
+  - `pebble task list [--bot <id>] [--kind worker|routine|desktop] [--status <s>] [--limit N]`
+  - `pebble task get --id <taskId>`
+  - `pebble task spawn [--bot <id>] [--title <t>] --prompt "..." [--prompt-file <p>] [--kind worker|desktop] [--device <id>] [--workspace-id <wid>] [--isolation current|worktree|temp_dir] [--harness <h>] [--model <m>] [--permission-mode auto|ask|plan] [--workdir <dir>] [--delivery wake|receipt|silent] [--depends-on <tid>] [--parent-task <tid>] [--timeout N]`
+  - `pebble task read --id <taskId> [--after-seq N] [--limit N]`
+  - `pebble task send --id <taskId> --message "..."`
+  - `pebble task cancel --id <taskId>`
+  - `pebble task approve --id <approvalId> --decision allow_once|allow_always|reject [--option-id <oid>] [--reason "..."]` (requires `PEBBLE_COORDINATOR_CAN_APPROVE=1` when invoked by a bot)
+  - `pebble task diff --id <taskId>`
+  - `pebble task rollback --id <taskId> [--remove-worktree]`
+  - `pebble task land --id <taskId> [--remove-worktree]`
+- **Ripples (Parallel Named Sub-Sessions + Shared Board)**:
+  - `pebble ripple start [--bot <id>] [--title <t>] --goal "..." [--max-turns N] [--stall-sec N]`
+  - `pebble ripple list [--bot <id>] [--status active|paused|completed|cancelled] [--limit N]`
+  - `pebble ripple status --id <rippleId>`
+  - `pebble ripple add --id <rippleId> --alias <name> [--role worker|verifier|reviewer] --brief "..." [--count N | --slice "..."] [--harness <h>] [--model <m>] [--isolation current|worktree|temp_dir] [--no-dirty] [--fork-from <alias|coordinator>] [--device <id>]`
+  - `pebble ripple post --id <rippleId> --body "..." [--kind brief|update|question|review|decision] [--mention <alias>]`
+  - `pebble ripple read --id <rippleId> [--after-seq N] [--limit N] [--member <alias>]`
+  - `pebble ripple model --id <rippleId> --alias <name> [--harness <h>] [--model <m>] [--reason "..."] [--no-resume]`
+  - `pebble ripple land --id <rippleId> --alias <name> [--remove-worktree]`
+  - `pebble ripple retire --id <rippleId> --alias <name> [--force]`
+  - `pebble ripple close|pause|resume --id <rippleId> [--summary "..."] [--cleanup-worktrees]`
 - **Routines (Schedules & Webhooks)**:
   - `pebble routine list [--bot <id>]`
   - `pebble routine upsert [--bot <id>] [--id <rid>] --name <name> --prompt <prompt> [--every-minutes N | --daily-at HH:MM | --cron "<expr>"] [--webhook-trigger] [--webhook-secret <s>] [--webhook-url <url>] [--model <m>] [--main-delivery receipt|notify|none] [--enabled=true|false]`
@@ -165,11 +208,19 @@ Note: `pebble settings set` rejects empty strings for `--default-harness`, `--de
   - `pebble node list`
   - `pebble node exec [--node <id>] --command <cmd> [--cwd <dir>] [--timeout N]`
   - `pebble node file [--node <id>] --op read|write|list --path <path> [--content "..." | --content-file <path>] [--append]`
+  - `pebble desktop focus` (inspect which device/screen the user is currently viewing in Stage or the sidebar)
   - `pebble desktop targets`
-  - `pebble desktop task --goal <goal> [--node <target>] [--app <app>] [--timeout N]`
-  - `pebble desktop takeover --reason <reason> [--node <target>] [--app <app>]`
+  - `pebble desktop task --goal <goal> [--mode desktop|browser] [--node <target>] [--app <app>] [--timeout N]`
+  - `pebble desktop takeover --reason <reason> [--node <target>] [--app <app>] [--timeout N]` (auto-propagates `PEBBLE_TASK_ID` and `PEBBLE_DEVICE_ID`)
   - `pebble desktop setup [--node local|<id>]`
   - `pebble desktop power [--node <target>] --action wake|freeze|stop|keep_awake|allow_sleep`
+- **Updates & Self-Replacement (Admin-Only)**:
+  - `pebble update status [--json]`
+  - `pebble update check [--channel stable|prerelease] [--proxy <url>] [--json]`
+  - `pebble update apply [--version <v>] [--from <path>] [--when-idle <duration>] [--timeout N] [--no-wait] [--force] [--json]`
+  - `pebble update cancel [--json]`
+  - **Admin-only guardrail**: All `pebble update ...` commands require operator/admin credentials (master `http.apiToken`) and are rejected under hub-issued `pbl_s_` bot tokens (never fall back to offline disk apply).
+  - **Developing Pebble on Pebble (operator self-replacement)**: Never overwrite the running `bin/Pebble.app` or `bin/pebble` in place. Build to a separate staging path (`make app APP=build/stage/Pebble.app` or `make build BIN=build/stage/pebble`), then run `pebble update apply --from build/stage/Pebble.app --when-idle 30s` (or `--when-idle 0` to drain and restart as soon as the current turn ends) with admin credentials; `--from` is restricted to local loopback requests.
 
 ### 3. Workspace, Memory & Automation Conventions
 
@@ -177,7 +228,7 @@ Note: `pebble settings set` rejects empty strings for `--default-harness`, `--de
   - `_shared/USER.md`: Hub-wide user preferences shared across all bots (read-only by the memory engine; update via `pebble settings set --shared-user-md-file`).
   - `_shared/memory/` and `<bot>/memory/`: Native Pebble file-first Markdown memory (`MEMORY.md`, `items/`, `daily/`, `dreams/`) indexed in SQLite for hybrid search. Use `recall_memory`, `read_memory`, `save_memory`, `forget_memory` (or `pebble memory ...`).
   - `AGENTS.md`: This bot's role and workspace instructions (never modified by the memory engine).
-  - **Magpie Coexistence Single-Source Boundary**: When ambient Magpie Memory tools (`memory_search` / `memory_save`) are also present on a harness, treat Magpie memory as read-only and never double-write the same fact to both systems. Store bot-scoped and team notes in Pebble; bots with `privateSessions=true` must never write to external Magpie memory.
+  - **External Memory Boundary**: Treat Pebble Memory as the single source of truth for bot and team memory. If the harness also exposes external memory tools, treat them as read-only and never double-write; bots with `privateSessions=true` must never write outside Pebble.
 - **Local Desktop & Browser CLI**:
   - Desktop GUI (`agent-desktop`): inspect via accessibility-tree `snapshot` and act via `@ref` instead of blind coordinates.
   - Browser (`agent-browser`): `AGENT_BROWSER_SESSION` (`bot-<id>`) and `AGENT_BROWSER_PROFILE` (when `browserMode=isolated`) are pre-set per bot. Always pass `--session <bot-id>` inside shared-server harnesses such as `opencode`. Prefer `agent-browser --auto-connect --pin-tab` in `auto`/`attach` mode; use headless (or `--headed` when takeover is needed) in `isolated` mode.

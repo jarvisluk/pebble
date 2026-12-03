@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,6 +30,10 @@ func (s *HTTPServer) syncService() *syncer.Syncer {
 			store = s.hub.Store()
 		}
 		s.syncSvc = syncer.NewWithStore(cfg, store)
+		if s.hub != nil {
+			s.syncSvc.SetApplyPortableFunc(s.hub.ApplyPortableBundle)
+			s.syncSvc.SetExportPortableFunc(s.hub.ExportPortableBundle)
+		}
 	})
 	return s.syncSvc
 }
@@ -46,7 +52,7 @@ func (s *HTTPServer) handleSyncPortableGet(w http.ResponseWriter, _ *http.Reques
 		return
 	}
 	svc := s.syncService()
-	writeJSON(w, http.StatusOK, config.ExportPortable(s.hub.Config(), svc.HostID()))
+	writeJSON(w, http.StatusOK, s.hub.ExportPortableBundle(svc.HostID()))
 }
 
 func (s *HTTPServer) handleSyncPortablePost(w http.ResponseWriter, r *http.Request) {
@@ -59,13 +65,12 @@ func (s *HTTPServer) handleSyncPortablePost(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid portable bundle json"})
 		return
 	}
-	cfg := s.hub.Config()
-	changed, added, updated, err := config.ApplyPortable(cfg, bundle)
+	changed, added, updated, cfgSnap, err := s.hub.ApplyPortableBundle(bundle)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if err := syncer.RebuildWorkspaceGlue(cfg); err != nil {
+	if err := syncer.RebuildWorkspaceGlue(cfgSnap); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -100,7 +105,17 @@ func (s *HTTPServer) handleSyncFileGet(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimSpace(r.URL.Query().Get("path"))
 	data, entry, err := syncer.ReadSyncedFile(s.hub.Config().ProjectRoot, rel)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		status := http.StatusNotFound
+		if strings.Contains(err.Error(), "exceeds max sync size") {
+			status = http.StatusRequestEntityTooLarge
+		} else if strings.Contains(err.Error(), "not syncable") {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	if int64(len(data)) > syncer.MaxSyncFileSize {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds max sync size"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -130,9 +145,15 @@ func (s *HTTPServer) handleSyncFilePut(w http.ResponseWriter, r *http.Request) {
 	}
 	var data []byte
 	if !deleted {
+		limited := http.MaxBytesReader(w, r.Body, syncer.MaxSyncFileSize+1)
 		var rErr error
-		data, rErr = io.ReadAll(io.LimitReader(r.Body, syncer.MaxSyncFileSize+1))
+		data, rErr = io.ReadAll(io.LimitReader(limited, syncer.MaxSyncFileSize+1))
 		if rErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(rErr, &maxErr) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds max sync size"})
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": rErr.Error()})
 			return
 		}
@@ -142,9 +163,14 @@ func (s *HTTPServer) handleSyncFilePut(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sha := strings.TrimSpace(r.URL.Query().Get("sha256"))
-	if !deleted && sha == "" {
+	if !deleted {
 		sum := sha256.Sum256(data)
-		sha = hex.EncodeToString(sum[:])
+		actualSHA := hex.EncodeToString(sum[:])
+		if sha != "" && !strings.EqualFold(sha, actualSHA) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sha256 mismatch"})
+			return
+		}
+		sha = actualSHA
 	}
 	entry := syncer.FileEntry{
 		Path:        rel,
@@ -181,7 +207,7 @@ func (s *HTTPServer) handleSyncGitCheckpoint(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	svc := s.syncService()
-	res, err := syncer.CheckpointPush(r.Context(), s.hub.Config(), svc.HostID())
+	res, err := svc.CheckpointPush(r.Context())
 	svc.RecordCheckpoint(err == nil, err)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -195,7 +221,7 @@ func (s *HTTPServer) handleSyncGitPull(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "hub unavailable"})
 		return
 	}
-	res, err := syncer.CheckpointPull(r.Context(), s.hub.Config())
+	res, err := s.syncService().CheckpointPull(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -262,6 +288,9 @@ func (s *HTTPServer) handleSyncDeltaPost(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	if msgIns > 0 || runIns > 0 {
+		s.hub.InvalidateBotStatusCache("")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
 		"messagesInserted":    msgIns,
@@ -277,6 +306,54 @@ func (s *HTTPServer) handleSyncPeerPush(w http.ResponseWriter, r *http.Request) 
 	s.handleSyncPeer(w, r, false)
 }
 
+func samePeerOrigin(a, b string) bool {
+	a = strings.TrimRight(strings.TrimSpace(a), "/")
+	b = strings.TrimRight(strings.TrimSpace(b), "/")
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.HasPrefix(a, "tailcat://") || strings.HasPrefix(b, "tailcat://") {
+		if !strings.HasPrefix(a, "tailcat://") || !strings.HasPrefix(b, "tailcat://") {
+			return false
+		}
+		linkA, _ := tunnel.ExtractTokenFromLink(a)
+		linkB, _ := tunnel.ExtractTokenFromLink(b)
+		return linkA != "" && linkA == linkB
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Scheme == "" || ub.Scheme == "" || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(ua.Scheme, ub.Scheme) {
+		return false
+	}
+	normPort := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	return strings.EqualFold(ua.Hostname(), ub.Hostname()) && normPort(ua) == normPort(ub)
+}
+
+type stripAuthTransport struct {
+	base http.RoundTripper
+}
+
+func (t stripAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Del("Authorization")
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
+}
+
 func (s *HTTPServer) handleSyncPeer(w http.ResponseWriter, r *http.Request, pull bool) {
 	if s.hub == nil || s.hub.Config() == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "hub unavailable"})
@@ -288,13 +365,15 @@ func (s *HTTPServer) handleSyncPeer(w http.ResponseWriter, r *http.Request, pull
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&body)
 
-	peerURL := strings.TrimSpace(body.PeerURL)
+	_, _, cfgPeerURL, cfgPeerToken := s.hub.ClusterSyncSnapshot()
+	reqPeerURL := strings.TrimSpace(body.PeerURL)
+	peerURL := reqPeerURL
 	peerToken := strings.TrimSpace(body.PeerToken)
-	if peerURL == "" && s.hub.Config().Sync != nil {
-		peerURL = s.hub.Config().Sync.PeerURL
+	if peerURL == "" {
+		peerURL = strings.TrimSpace(cfgPeerURL)
 	}
-	if peerToken == "" && s.hub.Config().Sync != nil {
-		peerToken = s.hub.Config().Sync.PeerToken
+	if peerToken == "" && (reqPeerURL == "" || samePeerOrigin(reqPeerURL, cfgPeerURL)) {
+		peerToken = cfgPeerToken
 	}
 
 	cli := &http.Client{Timeout: 30 * time.Second}
@@ -316,6 +395,11 @@ func (s *HTTPServer) handleSyncPeer(w http.ResponseWriter, r *http.Request, pull
 			},
 		}
 		peerURL = "http://tailcat.local"
+	}
+	if peerToken == "" {
+		// Prevent downstream syncer.resolvePeer from re-injecting the stored
+		// Sync.PeerToken when targeting an untrusted or mismatched origin.
+		cli.Transport = stripAuthTransport{base: cli.Transport}
 	}
 
 	svc := s.syncService()
@@ -345,7 +429,7 @@ func (s *HTTPServer) mountWebDAVIfEnabled(mux *http.ServeMux) {
 	}
 	prefix := cfg.Sync.WebDAV.EffectivePrefix()
 	wsRoot := filepath.Join(cfg.ProjectRoot, "workspaces")
-	dav := syncer.NewWebDAVHandler(wsRoot, cfg.Sync.WebDAVReadOnly())
+	dav := syncer.NewWebDAVHandlerWithPrefix(wsRoot, prefix, cfg.Sync.WebDAVReadOnly())
 	mux.Handle(prefix+"/", http.StripPrefix(prefix, dav))
 	mux.Handle(prefix, http.StripPrefix(prefix, dav))
 }

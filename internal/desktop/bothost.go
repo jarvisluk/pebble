@@ -64,7 +64,6 @@ func ResolveBotHost() string {
 	if home, err := os.UserHomeDir(); err == nil {
 		candidates := []string{
 			filepath.Join(home, ".cache", "opencode-bot", "bin", asset),
-			filepath.Join(home, "codespace", "opencode-bot", "dist", "bin", asset),
 		}
 		for _, cand := range candidates {
 			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
@@ -100,6 +99,7 @@ type botHostClient struct {
 	mu      sync.Mutex
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
+	done    chan struct{}
 	pending map[int64]chan rpcResponse
 	nextID  atomic.Int64
 	closed  bool
@@ -119,8 +119,10 @@ func (c *botHostClient) Close() {
 	c.closed = true
 	cmd := c.cmd
 	stdin := c.stdin
+	done := c.done
 	c.cmd = nil
 	c.stdin = nil
+	c.done = nil
 	c.failAllLocked("desktop host closed")
 	c.mu.Unlock()
 
@@ -128,8 +130,14 @@ func (c *botHostClient) Close() {
 		_ = stdin.Close()
 	}
 	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		select {
+		case <-done:
+		default:
+			_ = cmd.Process.Kill()
+		}
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -139,7 +147,7 @@ func (c *botHostClient) ensureStarted() (io.WriteCloser, error) {
 	if c.closed {
 		return nil, errors.New("desktop host closed")
 	}
-	if c.stdin != nil && c.cmd != nil && c.cmd.ProcessState == nil {
+	if c.stdin != nil && c.cmd != nil {
 		return c.stdin, nil
 	}
 
@@ -166,13 +174,16 @@ func (c *botHostClient) ensureStarted() (io.WriteCloser, error) {
 		_ = stdin.Close()
 		return nil, err
 	}
+	done := make(chan struct{})
 	c.cmd = cmd
 	c.stdin = stdin
-	go c.readLoop(cmd, stdout)
+	c.done = done
+	go c.readLoop(cmd, stdout, done)
 	return stdin, nil
 }
 
-func (c *botHostClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
+func (c *botHostClient) readLoop(cmd *exec.Cmd, stdout io.Reader, done chan struct{}) {
+	defer close(done)
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
 	for sc.Scan() {
@@ -201,8 +212,9 @@ func (c *botHostClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 			_ = c.stdin.Close()
 			c.stdin = nil
 		}
+		c.done = nil
+		c.failAllLocked("bot-host exited")
 	}
-	c.failAllLocked("bot-host exited")
 	c.mu.Unlock()
 }
 

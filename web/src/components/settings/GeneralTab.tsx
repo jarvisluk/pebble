@@ -1,18 +1,22 @@
-import React, { useState } from 'react';
+import React from 'react';
 import type { LangPref, ResolvedLang, ServerInfo, ThemePref, UpdateStatus } from '../../types';
-import { CLIENT_PROTOCOL } from '../../lib/api';
+import { CLIENT_PROTOCOL, safeHttpsUrl } from '../../lib/api';
 import { translate } from '../../lib/i18n';
-import { applyThemePref, getThemePref } from '../../lib/theme';
 
 interface GeneralTabProps {
   lang: ResolvedLang;
   langPref: LangPref;
+  themePref: ThemePref;
   serverInfo: ServerInfo | null;
   updateStatus: UpdateStatus | null;
   updateChecking: boolean;
   canCheckUpdate: boolean;
+  canApplyUpdate: boolean;
+  onThemeChange: (pref: ThemePref) => void;
   onLangChange: (pref: LangPref) => void;
   onCheckUpdates: () => Promise<void>;
+  onApplyUpdate: () => Promise<void>;
+  onCancelUpdate: () => Promise<void>;
   onSaveUpdateConfig: (patch: { autoCheck?: boolean; interval?: string; channel?: string }) => Promise<void>;
   onReopenUnbox: () => void;
 }
@@ -36,207 +40,340 @@ function formatCheckedAt(iso: string | undefined, lang: ResolvedLang): string {
 export const GeneralTab: React.FC<GeneralTabProps> = ({
   lang,
   langPref,
+  themePref,
   serverInfo,
   updateStatus,
   updateChecking,
   canCheckUpdate,
+  canApplyUpdate,
+  onThemeChange,
   onLangChange,
   onCheckUpdates,
+  onApplyUpdate,
+  onCancelUpdate,
   onSaveUpdateConfig,
   onReopenUnbox,
 }) => {
   const t = (k: string, vars?: Record<string, string | number>) => translate(lang, k, vars);
-  const [themePref, setThemePref] = useState<ThemePref>(() => getThemePref());
 
-  const isChecking = updateChecking || updateStatus?.state === 'checking';
+  const state = updateStatus?.state || 'idle';
+  const isChecking = updateChecking || state === 'checking';
+  const isApplying =
+    state === 'downloading' ||
+    state === 'verifying' ||
+    state === 'waiting_idle' ||
+    state === 'draining' ||
+    state === 'restarting';
   const latest = updateStatus?.latest;
   const hasUpdate = Boolean(updateStatus?.hasUpdate && latest?.version);
+  const safeReleaseUrl = safeHttpsUrl(latest?.url);
+  const canSelfUpdate = Boolean(canApplyUpdate && updateStatus?.selfUpdateSupported);
   const checkedText = updateStatus?.checkedAt ? formatCheckedAt(updateStatus.checkedAt, lang) : '';
+  const targetVerLabel = updateStatus?.targetVersion
+    ? `v${updateStatus.targetVersion}`
+    : latest?.tag || (latest?.version ? `v${latest.version}` : '');
+  const drain = updateStatus?.drain;
+  const drainActiveCount = drain ? drain.activeTurns + drain.queuedTurns + drain.activeTasks : 0;
+
+  const applyingText = (() => {
+    switch (state) {
+      case 'downloading':
+        return t('updateDownloading', { version: targetVerLabel, progress: updateStatus?.progress ?? 0 });
+      case 'verifying':
+        return t('updateVerifying', { version: targetVerLabel });
+      case 'waiting_idle': {
+        const sec = Math.max(drain?.idleSeconds ?? 0, 1);
+        if (drainActiveCount > 0) {
+          return t('updateWaitingIdleBusy', { count: drainActiveCount, seconds: sec });
+        }
+        return t('updateWaitingIdle', { seconds: sec });
+      }
+      case 'draining':
+        return t('updateDraining', { count: Math.max(drainActiveCount, 0) });
+      case 'restarting':
+        return t('updateRestarting');
+      default:
+        return '';
+    }
+  })();
 
   const errorText = (() => {
-    if (updateStatus?.state !== 'error') return '';
-    if (updateStatus.errorCode === 'rate_limited') return t('updateErrRateLimited');
-    if (updateStatus.errorCode === 'network_error') return t('updateErrNetwork');
-    return updateStatus.error || t('updateErrGeneric');
+    if (state !== 'error') return '';
+    switch (updateStatus?.errorCode) {
+      case 'rate_limited':
+        return t('updateErrRateLimited');
+      case 'network_error':
+        return t('updateErrNetwork');
+      case 'self_update_unsupported':
+        return t('updateErrUnsupported');
+      case 'not_writable':
+        return t('updateErrNotWritable');
+      case 'asset_not_found':
+        return t('updateErrAssetNotFound');
+      case 'checksum_mismatch':
+        return t('updateErrChecksum');
+      case 'verify_failed':
+        return t('updateErrVerify');
+      case 'drain_timeout':
+        return t('updateErrDrainTimeout');
+      case 'apply_failed':
+        return t('updateErrApply');
+      case 'local_update_forbidden':
+        return t('updateErrLocalForbidden');
+      case 'invalid_local_artifact':
+        return t('updateErrInvalidLocal');
+      default:
+        return updateStatus?.error || t('updateErrGeneric');
+    }
   })();
 
   const autoCheck = updateStatus?.config?.autoCheck ?? true;
   const interval = updateStatus?.config?.interval || '6h';
   const channel = updateStatus?.config?.channel || 'stable';
 
+  const externalArrow = (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M7 17L17 7M9 7h8v8" />
+    </svg>
+  );
+
   return (
     <div id="sTabGeneral" className="tab-pane tab-anim">
-      <section className="set-card">
-        <div className="set-card-hd">
+      <div className="set-group">
+        <div className="set-group-hd">
           <h2>{t('appearance')}</h2>
-          <span className="set-card-desc">{t('appearanceDesc')}</span>
         </div>
-        <div className="fld">
-          <select
-            id="sTheme"
-            value={themePref}
-            onChange={(e) => {
-              const next = e.target.value as ThemePref;
-              setThemePref(next);
-              applyThemePref(next);
-            }}
-          >
-            <option value="system">{t('followSystem')}</option>
-            <option value="light">{t('themeLight')}</option>
-            <option value="dark">{t('themeDark')}</option>
-          </select>
-        </div>
-      </section>
-
-      <section className="set-card">
-        <div className="set-card-hd">
-          <h2>{t('language')}</h2>
-          <span className="set-card-desc">{t('languageDesc')}</span>
-        </div>
-        <div className="fld">
-          <select
-            id="sLang"
-            value={langPref}
-            onChange={(e) => onLangChange(e.target.value as LangPref)}
-          >
-            <option value="system">{t('followSystem')}</option>
-            <option value="zh-CN">简体中文</option>{/* i18n:allow-cjk */}
-            <option value="en">English</option>
-          </select>
-        </div>
-      </section>
-
-      <section className="set-card">
-        <div className="set-card-hd">
-          <h2>{t('ubCardTitle')}</h2>
-          <button type="button" id="sReopenUnbox" className="mp" onClick={onReopenUnbox}>
-            {t('ubReopenBtn')}
-          </button>
-        </div>
-        <p className="set-card-desc">{t('ubCardDesc')}</p>
-      </section>
-
-      {canCheckUpdate && (
-        <section className="set-card">
-          <div className="set-card-hd">
-            <h2>{t('updateSection')}</h2>
-            <button
-              type="button"
-              id="sCheckUpdate"
-              className="mp"
-              disabled={isChecking}
-              onClick={() => void onCheckUpdates()}
-            >
-              {isChecking ? t('updateChecking') : t('updateCheckBtn')}
-            </button>
+        <section className="set-card set-card-rows">
+          <div className="set-row">
+            <div className="set-row-main">
+              <label htmlFor="sTheme" className="set-row-lbl">{t('appearance')}</label>
+              <span className="set-row-sub">{t('appearanceDesc')}</span>
+            </div>
+            <div className="set-row-ctrl">
+              <select
+                id="sTheme"
+                value={themePref}
+                onChange={(e) => onThemeChange(e.target.value as ThemePref)}
+              >
+                <option value="system">{t('followSystem')}</option>
+                <option value="light">{t('themeLight')}</option>
+                <option value="dark">{t('themeDark')}</option>
+              </select>
+            </div>
           </div>
 
-          <div className="update-status-row">
-            <div className="update-status-main">
-              {hasUpdate && latest ? (
-                <>
-                  <span className="mp ok">{t('updateAvailableTag', { version: latest.tag || `v${latest.version}` })}</span>
+          <div className="set-row">
+            <div className="set-row-main">
+              <label htmlFor="sLang" className="set-row-lbl">{t('language')}</label>
+              <span className="set-row-sub">{t('languageDesc')}</span>
+            </div>
+            <div className="set-row-ctrl">
+              <select
+                id="sLang"
+                value={langPref}
+                onChange={(e) => onLangChange(e.target.value as LangPref)}
+              >
+                <option value="system">{t('followSystem')}</option>
+                <option value="zh-CN">简体中文</option>{/* i18n:allow-cjk */}
+                <option value="en">English</option>
+              </select>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div className="set-group">
+        <div className="set-group-hd">
+          <h2>{t('ubCardTitle')}</h2>
+        </div>
+        <section className="set-card set-card-rows">
+          <div className="set-row">
+            <div className="set-row-main">
+              <span className="set-row-lbl">{t('ubCardTitle')}</span>
+              <span className="set-row-sub">{t('ubCardDesc')}</span>
+            </div>
+            <div className="set-row-ctrl">
+              <button type="button" id="sReopenUnbox" className="mp" onClick={onReopenUnbox}>
+                {t('ubReopenBtn')}
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {canCheckUpdate && (
+        <>
+          <div className="set-group">
+            <div className="set-group-hd">
+              <h2>{t('updateSection')}</h2>
+            </div>
+            <section className="set-card set-card-rows">
+              <div className="set-row">
+                <div className="update-status-main">
+                  {isApplying ? (
+                    <>
+                      <span className="update-meta">{applyingText}</span>
+                      {(state === 'draining' || state === 'waiting_idle') && drain && drain.pendingInputs > 0 && (
+                        <span className="mp">{t('updateDrainingPendingInputs', { count: drain.pendingInputs })}</span>
+                      )}
+                    </>
+                  ) : hasUpdate && latest ? (
+                    <span className="mp ok">{t('updateAvailableTag', { version: latest.tag || `v${latest.version}` })}</span>
+                  ) : errorText ? (
+                    <span className="update-err">{errorText}</span>
+                  ) : (
+                    <span className="update-meta">
+                      {checkedText ? t('updateUpToDate') : t('updateNeverChecked')}
+                    </span>
+                  )}
+                </div>
+                <div className="set-row-ctrl">
+                  {isApplying ? (
+                    state !== 'restarting' && (
+                      <button
+                        type="button"
+                        id="sCancelUpdate"
+                        className="mp"
+                        onClick={() => void onCancelUpdate()}
+                      >
+                        {t('updateCancelBtn')}
+                      </button>
+                    )
+                  ) : (
+                    <>
+                      {hasUpdate && canSelfUpdate && (
+                        <button
+                          type="button"
+                          id="sApplyUpdate"
+                          className="mp go"
+                          onClick={() => void onApplyUpdate()}
+                        >
+                          {t('updateApplyBtn')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        id="sCheckUpdate"
+                        className="mp"
+                        disabled={isChecking || isApplying}
+                        onClick={() => void onCheckUpdates()}
+                      >
+                        {isChecking ? t('updateChecking') : t('updateCheckBtn')}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {hasUpdate && latest && safeReleaseUrl && (
+                <div className="set-row">
                   <a
                     id="sViewRelease"
-                    className="mp go"
-                    href={latest.url}
+                    className="set-row-link"
+                    href={safeReleaseUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                   >
-                    {t('updateViewRelease')}
+                    <span>{t('updateViewRelease')}</span>
+                    {externalArrow}
                   </a>
-                </>
-              ) : errorText ? (
-                <span className="update-err">{errorText}</span>
-              ) : (
-                <span className="update-meta">
-                  {checkedText ? t('updateUpToDate') : t('updateNeverChecked')}
-                </span>
-              )}
-            </div>
-            {checkedText && (
-              <span className="update-meta">{t('updateLastChecked', { time: checkedText })}</span>
-            )}
-          </div>
-
-          {hasUpdate && latest?.notes && (
-            <details className="ts-adv">
-              <summary className="link-btn">{t('updateReleaseNotes')}</summary>
-              <pre className="update-notes">{latest.notes}</pre>
-            </details>
-          )}
-
-          {updateStatus && (
-            <div className="update-cfg-list">
-              <div className="update-toggle-row">
-                <label htmlFor="sUpdateAuto">{t('updateAutoCheck')}</label>
-                <button
-                  type="button"
-                  id="sUpdateAuto"
-                  role="switch"
-                  aria-checked={autoCheck}
-                  className={`sw${autoCheck ? ' on' : ''}`}
-                  onClick={() => void onSaveUpdateConfig({ autoCheck: !autoCheck })}
-                />
-              </div>
-
-              {autoCheck && (
-                <div className="fld">
-                  <label htmlFor="sUpdateInterval">{t('updateInterval')}</label>
-                  <select
-                    id="sUpdateInterval"
-                    value={interval}
-                    onChange={(e) => void onSaveUpdateConfig({ interval: e.target.value })}
-                  >
-                    <option value="30m">{t('updateInterval_30m')}</option>
-                    <option value="1h">{t('updateInterval_1h')}</option>
-                    <option value="6h">{t('updateInterval_6h')}</option>
-                    <option value="24h">{t('updateInterval_24h')}</option>
-                  </select>
                 </div>
               )}
 
-              <div className="fld">
-                <label htmlFor="sUpdateChannel">{t('updateChannel')}</label>
-                <select
-                  id="sUpdateChannel"
-                  value={channel}
-                  onChange={(e) => void onSaveUpdateConfig({ channel: e.target.value })}
-                >
-                  <option value="stable">{t('updateChannel_stable')}</option>
-                  <option value="prerelease">{t('updateChannel_prerelease')}</option>
-                </select>
+              {hasUpdate && latest?.notes && (
+                <div className="set-row-block">
+                  <details className="ts-adv">
+                    <summary className="link-btn">{t('updateReleaseNotes')}</summary>
+                    <pre className="update-notes">{latest.notes}</pre>
+                  </details>
+                </div>
+              )}
+            </section>
+            {checkedText && (
+              <p className="set-group-ft">{t('updateLastChecked', { time: checkedText })}</p>
+            )}
+          </div>
+
+          {updateStatus && (
+            <section className="set-card set-card-rows">
+              <div className="set-row">
+                <label htmlFor="sUpdateAuto" className="set-row-lbl">{t('updateAutoCheck')}</label>
+                <div className="set-row-ctrl">
+                  <button
+                    type="button"
+                    id="sUpdateAuto"
+                    role="switch"
+                    aria-checked={autoCheck}
+                    className={`sw${autoCheck ? ' on' : ''}`}
+                    onClick={() => void onSaveUpdateConfig({ autoCheck: !autoCheck })}
+                  />
+                </div>
               </div>
-            </div>
+
+              {autoCheck && (
+                <div className="set-row">
+                  <label htmlFor="sUpdateInterval" className="set-row-lbl">{t('updateInterval')}</label>
+                  <div className="set-row-ctrl">
+                    <select
+                      id="sUpdateInterval"
+                      value={interval}
+                      onChange={(e) => void onSaveUpdateConfig({ interval: e.target.value })}
+                    >
+                      <option value="30m">{t('updateInterval_30m')}</option>
+                      <option value="1h">{t('updateInterval_1h')}</option>
+                      <option value="6h">{t('updateInterval_6h')}</option>
+                      <option value="24h">{t('updateInterval_24h')}</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              <div className="set-row">
+                <label htmlFor="sUpdateChannel" className="set-row-lbl">{t('updateChannel')}</label>
+                <div className="set-row-ctrl">
+                  <select
+                    id="sUpdateChannel"
+                    value={channel}
+                    onChange={(e) => void onSaveUpdateConfig({ channel: e.target.value })}
+                  >
+                    <option value="stable">{t('updateChannel_stable')}</option>
+                    <option value="prerelease">{t('updateChannel_prerelease')}</option>
+                  </select>
+                </div>
+              </div>
+            </section>
           )}
-        </section>
+        </>
       )}
 
-      <section className="set-card">
-        <div className="set-card-hd">
+      <div className="set-group">
+        <div className="set-group-hd">
           <h2>{t('aboutSection')}</h2>
-          <a
-            id="sOpenGitHub"
-            className="mp"
-            href="https://github.com/jarvisluk/pebble"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            {t('openSourceLinkBtn')}
-          </a>
         </div>
-        <div className="set-kv-list">
-          <div className="set-kv-row">
-            <span>{t('clientVersionLbl')}</span>
-            <span>v{CLIENT_PROTOCOL}</span>
+        <section className="set-card set-card-rows">
+          <div className="set-row">
+            <span className="set-row-lbl">{t('clientVersionLbl')}</span>
+            <span className="set-row-val">v{CLIENT_PROTOCOL}</span>
           </div>
-          <div className="set-kv-row">
-            <span>{t('serverVersionLbl')}</span>
-            <span>{serverInfo?.version || '—'}</span>
+          <div className="set-row">
+            <span className="set-row-lbl">{t('serverVersionLbl')}</span>
+            <span className="set-row-val">{serverInfo?.version || '—'}</span>
           </div>
-        </div>
-        <p className="set-card-desc">{t('openSourceDesc')}</p>
-      </section>
+          <div className="set-row">
+            <a
+              id="sOpenGitHub"
+              className="set-row-link"
+              href="https://github.com/jarvisluk/pebble"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span>{t('openSourceLinkBtn')}</span>
+              {externalArrow}
+            </a>
+          </div>
+        </section>
+        <p className="set-group-ft">{t('openSourceDesc')}</p>
+      </div>
     </div>
   );
 };

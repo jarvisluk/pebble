@@ -11,7 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
+
+type embCacheKey struct {
+	chunkID string
+	sha256  string
+}
 
 const docSelectCols = `doc_id, path, scope, bot_id, doc_type, kind, title, body, why, tags_json, status, pin, confidence, valid_from, valid_until, superseded_by, source_session, source_author, created_at, updated_at`
 
@@ -37,12 +43,10 @@ func parseDiskDoc(meta diskFileMeta, raw, sum string) parsedDoc {
 		fm, body, hasFM := ParseMarkdownItem(raw)
 		if hasFM {
 			bodyOffset = frontmatterBodyStartLine(raw)
-			doc.docID = strings.TrimSpace(fm.ID)
-			if fm.Scope == ScopeGlobal || fm.Scope == ScopeBot {
-				doc.scope = fm.Scope
-			}
-			if fm.BotID != "" && doc.scope == ScopeBot {
-				doc.botID = fm.BotID
+			// Filesystem path (meta.scope, meta.botID) is strictly authoritative;
+			// ignore untrusted frontmatter scope/bot_id and reserved doc_id prefixes.
+			if candID := strings.TrimSpace(fm.ID); candID != "" && !isReservedMemoryDocID(candID) {
+				doc.docID = candID
 			}
 			doc.kind = NormalizeKind(fm.Kind)
 			doc.title = DeriveTitle(fm.Title, body)
@@ -96,23 +100,24 @@ func parseDiskDoc(meta diskFileMeta, raw, sum string) parsedDoc {
 		doc.sourceAuthor = AuthorDream
 	}
 
-	doc.chunks = chunkMarkdown(doc.docID, doc.body, bodyOffset)
+	doc.chunks = chunkMarkdownWithTitle(doc.docID, doc.title, doc.body, bodyOffset)
 	return doc
 }
 
 func (s *Store) upsertParsedDocLocked(ctx context.Context, doc parsedDoc) error {
-	preserved := map[string]savedEmbedding{}
+	preserved := map[embCacheKey]savedEmbedding{}
 	if rows, err := s.db.QueryContext(ctx, `
-		SELECT e.chunk_id, e.model, e.dim, e.vec, e.updated_at, c.sha256
+		SELECT e.chunk_id, c.sha256, e.model, e.dim, e.vec, e.updated_at
 		FROM memory_embeddings e
 		JOIN memory_chunks c ON c.chunk_id = e.chunk_id
 		WHERE c.doc_id = ?
 	`, doc.docID); err == nil {
 		for rows.Next() {
-			var cid string
+			var key embCacheKey
 			var se savedEmbedding
-			if rows.Scan(&cid, &se.model, &se.dim, &se.vec, &se.updatedAt, &se.chunkSHA) == nil {
-				preserved[cid] = se
+			if rows.Scan(&key.chunkID, &key.sha256, &se.model, &se.dim, &se.vec, &se.updatedAt) == nil {
+				se.chunkSHA = key.sha256
+				preserved[key] = se
 			}
 		}
 		_ = rows.Close()
@@ -124,10 +129,37 @@ func (s *Store) upsertParsedDocLocked(ctx context.Context, doc parsedDoc) error 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var oldDocID string
-	if tx.QueryRowContext(ctx, `SELECT doc_id FROM memory_docs WHERE path = ? AND doc_id != ?`, doc.relPath, doc.docID).Scan(&oldDocID) == nil && oldDocID != "" {
-		if err := deleteDocTx(ctx, tx, oldDocID); err != nil {
-			return err
+	if err := upsertParsedDocTx(ctx, tx, doc, preserved, true); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateVecCache()
+	return nil
+}
+
+func isReservedMemoryDocID(id string) bool {
+	return strings.HasPrefix(id, "index:") || strings.HasPrefix(id, "daily:") || strings.HasPrefix(id, "dream:")
+}
+
+func upsertParsedDocTx(ctx context.Context, tx *sql.Tx, doc parsedDoc, preserved map[embCacheKey]savedEmbedding, replaceExisting bool) error {
+	// Reject cross-owner doc_id collisions before allowing ON CONFLICT(doc_id) DO UPDATE
+	// so one bot cannot overwrite or hijack global or sibling-bot rows via crafted frontmatter id.
+	var existPath, existScope, existBotID string
+	if qErr := tx.QueryRowContext(ctx, `SELECT path, scope, bot_id FROM memory_docs WHERE doc_id = ? LIMIT 1`, doc.docID).Scan(&existPath, &existScope, &existBotID); qErr == nil {
+		if existScope != doc.scope || existBotID != doc.botID {
+			return fmt.Errorf("%w: %q owned by %s/%s (%s), rejected from %s/%s (%s)",
+				ErrDocIDCollision, doc.docID, existScope, existBotID, existPath, doc.scope, doc.botID, doc.relPath)
+		}
+	}
+
+	if replaceExisting {
+		var oldDocID string
+		if tx.QueryRowContext(ctx, `SELECT doc_id FROM memory_docs WHERE path = ? AND doc_id != ?`, doc.relPath, doc.docID).Scan(&oldDocID) == nil && oldDocID != "" {
+			if err := deleteDocTx(ctx, tx, oldDocID); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -167,13 +199,15 @@ func (s *Store) upsertParsedDocLocked(ctx context.Context, doc parsedDoc) error 
 		return err
 	}
 
-	for _, delSQL := range []string{
-		`DELETE FROM memory_fts_uni WHERE doc_id = ?`,
-		`DELETE FROM memory_fts_tri WHERE doc_id = ?`,
-		`DELETE FROM memory_chunks WHERE doc_id = ?`,
-	} {
-		if _, err := tx.ExecContext(ctx, delSQL, doc.docID); err != nil {
-			return err
+	if replaceExisting {
+		for _, delSQL := range []string{
+			`DELETE FROM memory_fts_uni WHERE doc_id = ?`,
+			`DELETE FROM memory_fts_tri WHERE doc_id = ?`,
+			`DELETE FROM memory_chunks WHERE doc_id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, delSQL, doc.docID); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -200,14 +234,16 @@ func (s *Store) upsertParsedDocLocked(ctx context.Context, doc parsedDoc) error 
 			ch.chunkID, doc.docID, doc.title, tagsText, ftsText); err != nil {
 			return err
 		}
-		if prevEmb, ok := preserved[ch.chunkID]; ok && prevEmb.chunkSHA == ch.sha256 {
-			_, _ = tx.ExecContext(ctx, `
+		if prevEmb, ok := preserved[embCacheKey{chunkID: ch.chunkID, sha256: ch.sha256}]; ok {
+			if _, err := tx.ExecContext(ctx, `
 				INSERT OR REPLACE INTO memory_embeddings(chunk_id, model, dim, vec, updated_at)
 				VALUES (?, ?, ?, ?, ?)
-			`, ch.chunkID, prevEmb.model, prevEmb.dim, prevEmb.vec, prevEmb.updatedAt)
+			`, ch.chunkID, prevEmb.model, prevEmb.dim, prevEmb.vec, prevEmb.updatedAt); err != nil {
+				return err
+			}
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) deleteDocFromIndexLocked(ctx context.Context, docID string) error {
@@ -219,7 +255,12 @@ func (s *Store) deleteDocFromIndexLocked(ctx context.Context, docID string) erro
 	if err := deleteDocTx(ctx, tx, docID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateVecCache()
+	s.diskCache.Store(nil)
+	return nil
 }
 
 func deleteDocTx(ctx context.Context, tx *sql.Tx, docID string) error {
@@ -248,7 +289,43 @@ func frontmatterBodyStartLine(raw string) int {
 	return 1 + strings.Count(norm[:4+endIdx+5], "\n")
 }
 
+func splitLongLine(line string, maxRunes int) []string {
+	runes := []rune(line)
+	if len(runes) <= maxRunes || maxRunes <= 0 {
+		return []string{line}
+	}
+	var out []string
+	minSplit := maxRunes - maxRunes/5
+	if minSplit < 1 {
+		minSplit = 1
+	}
+	for len(runes) > maxRunes {
+		cut := maxRunes
+		for i := maxRunes; i >= minSplit; i-- {
+			if unicode.IsSpace(runes[i-1]) {
+				cut = i
+				break
+			}
+		}
+		if part := strings.TrimSpace(string(runes[:cut])); part != "" {
+			out = append(out, part)
+		}
+		runes = runes[cut:]
+		for len(runes) > 0 && unicode.IsSpace(runes[0]) {
+			runes = runes[1:]
+		}
+	}
+	if rest := strings.TrimSpace(string(runes)); rest != "" {
+		out = append(out, rest)
+	}
+	return out
+}
+
 func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
+	return chunkMarkdownWithTitle(docID, "", body, startLineOffset)
+}
+
+func chunkMarkdownWithTitle(docID, title, body string, startLineOffset int) []docChunk {
 	const maxChunkRunes = 800
 	if startLineOffset <= 0 {
 		startLineOffset = 1
@@ -257,7 +334,7 @@ func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
 	if trimmed == "" {
 		return []docChunk{{
 			chunkID: docID + "#0", chunkIndex: 0, startLine: startLineOffset, endLine: startLineOffset,
-			text: "", sha256: sha256Hex(nil),
+			text: "", sha256: sha256Hex([]byte(title)),
 		}}
 	}
 
@@ -283,7 +360,7 @@ func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
 			startLine:  curStart,
 			endLine:    endLine,
 			text:       text,
-			sha256:     sha256Hex([]byte(curHeading + "\n" + text)),
+			sha256:     sha256Hex([]byte(title + "\n" + curHeading + "\n" + text)),
 		})
 		buf = nil
 		curRunes = 0
@@ -292,18 +369,38 @@ func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
 	for i, line := range lines {
 		lineNo := startLineOffset + i
 		trimmedLine := strings.TrimSpace(line)
+		lineRunes := len([]rune(line))
 		isHeading := strings.HasPrefix(trimmedLine, "#") && len(trimmedLine) > 1 && (trimmedLine[1] == ' ' || trimmedLine[1] == '#')
 		if isHeading {
 			if len(buf) > 0 {
 				flush(lineNo - 1)
 			}
-			curHeading = strings.TrimSpace(strings.TrimLeft(trimmedLine, "# "))
+			curHeading = truncateEmbedInput(strings.TrimSpace(strings.TrimLeft(trimmedLine, "# ")), 200)
+			if lineRunes > maxChunkRunes {
+				for _, part := range splitLongLine(line, maxChunkRunes) {
+					curStart = lineNo
+					buf = append(buf, part)
+					flush(lineNo)
+				}
+				continue
+			}
 			curStart = lineNo
 			buf = append(buf, line)
-			curRunes += len([]rune(line))
+			curRunes += lineRunes
 			continue
 		}
-		lineRunes := len([]rune(line))
+		if lineRunes > maxChunkRunes {
+			if len(buf) > 0 {
+				flush(lineNo - 1)
+			}
+			for _, part := range splitLongLine(line, maxChunkRunes) {
+				curStart = lineNo
+				buf = append(buf, part)
+				flush(lineNo)
+			}
+			curStart = lineNo + 1
+			continue
+		}
 		if len(buf) > 0 && curRunes+lineRunes+1 > maxChunkRunes && trimmedLine == "" {
 			flush(lineNo - 1)
 			curStart = lineNo + 1
@@ -325,7 +422,7 @@ func chunkMarkdown(docID, body string, startLineOffset int) []docChunk {
 	if len(chunks) == 0 {
 		chunks = append(chunks, docChunk{
 			chunkID: docID + "#0", chunkIndex: 0, startLine: startLineOffset,
-			endLine: startLineOffset + len(lines) - 1, text: trimmed, sha256: sha256Hex([]byte(trimmed)),
+			endLine: startLineOffset + len(lines) - 1, text: trimmed, sha256: sha256Hex([]byte(title + "\n\n" + trimmed)),
 		})
 	}
 	return chunks

@@ -17,13 +17,13 @@ const (
 
 // BuildSnapshot renders a deterministic, prompt-cache-friendly memory snapshot for session startup.
 // It combines _shared/USER.md, global MEMORY.md, bot MEMORY.md, recent 48h daily headings, and
-// Magpie coexistence boundary guidance when applicable.
+// external-memory deduplication / boundary guidance when applicable.
 func (s *Store) BuildSnapshot(ctx context.Context, opts SnapshotOpts) (string, error) {
 	if s == nil {
 		return "", nil
 	}
 	if s.db != nil {
-		_, _ = s.SyncFromDisk(ctx)
+		_ = s.ensureSynced(ctx)
 	}
 
 	cfg, _ := s.runtimeConfig()
@@ -42,8 +42,8 @@ func (s *Store) BuildSnapshot(ctx context.Context, opts SnapshotOpts) (string, e
 
 	botID := strings.TrimSpace(opts.BotID)
 	coexistMode := NormalizeCoexistence(firstNonEmpty(opts.Coexistence, cfg.Coexistence))
-	harnessHasMagpie := s.HarnessHasMagpieMemory(ctx, opts.Harness)
-	coexistActive := coexistMode == CoexistenceAuto && harnessHasMagpie
+	extMem := s.detectExternalMemoryForHarness(ctx, opts.Harness)
+	dedupExternal := coexistMode == CoexistenceAuto && extMem.Detected
 
 	// Allocate deterministic per-section character budgets.
 	userBudget := max(400, maxChars/5)
@@ -59,7 +59,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, opts SnapshotOpts) (string, e
 	}
 
 	// 2. Global Memory (_shared/memory/MEMORY.md, or fallback summary of active global items).
-	globalSummary := s.renderGlobalSnapshotSection(ctx, coexistActive)
+	globalSummary := s.renderGlobalSnapshotSection(ctx, dedupExternal)
 	if globalSummary != "" {
 		sections = append(sections, "## Global Memory\n"+truncateSnapshotSection(globalSummary, globalBudget))
 	}
@@ -78,12 +78,12 @@ func (s *Store) BuildSnapshot(ctx context.Context, opts SnapshotOpts) (string, e
 		sections = append(sections, "## Recent Daily Logs (48h)\n"+truncateSnapshotSection(dailyHeadings, dailyBudget))
 	}
 
-	// 5. Magpie single-source coexistence directive (concise 2-line directive).
+	// 5. External-memory single-source boundary directive (concise vendor-neutral directive).
 	var boundarySection string
-	if coexistActive {
-		boundarySection = buildCoexistenceDirective(opts.PrivateSessions)
-	} else if opts.PrivateSessions && harnessHasMagpie {
-		boundarySection = "## Memory Boundary\n- This bot has privateSessions enabled: store all memories exclusively in Pebble and never write to external `magpie-memory`."
+	if dedupExternal {
+		boundarySection = buildExternalMemoryBoundaryDirective(opts.PrivateSessions)
+	} else if opts.PrivateSessions && extMem.Detected {
+		boundarySection = "## Memory Boundary\n- This bot has `privateSessions=true`: store all memories exclusively in Pebble and never write to external memory tools."
 	}
 
 	if len(sections) == 0 && boundarySection == "" {
@@ -120,27 +120,30 @@ func (s *Store) BuildSnapshot(ctx context.Context, opts SnapshotOpts) (string, e
 }
 
 func (s *Store) readSharedUserMD() string {
-	p := filepath.Join(s.workspacesDir, "_shared", "USER.md")
-	raw, err := os.ReadFile(p)
+	safeAbs, _, err := s.resolveSafeReadPath("_shared/USER.md", ScopeGlobal, "")
+	if err != nil {
+		return ""
+	}
+	raw, err := os.ReadFile(safeAbs)
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(strings.ReplaceAll(string(raw), "\r\n", "\n"))
 }
 
-func (s *Store) renderGlobalSnapshotSection(ctx context.Context, omitMagpieImport bool) string {
+func (s *Store) renderGlobalSnapshotSection(ctx context.Context, omitImportedGlobal bool) string {
 	idxDoc, err := s.ReadIndex(ctx, ScopeGlobal, "")
 	if err == nil && strings.TrimSpace(idxDoc.Content) != "" {
 		content := strings.TrimSpace(idxDoc.Content)
-		if omitMagpieImport {
-			content = s.filterMagpieImportedLines(ctx, content)
+		if omitImportedGlobal {
+			content = s.filterImportedGlobalLines(ctx, content)
 		}
 		if strings.TrimSpace(content) != "" {
 			return strings.TrimSpace(content)
 		}
 	}
 	// Fallback: summarize active global items when MEMORY.md is absent or empty.
-	return s.summarizeActiveItemsForSnapshot(ctx, ScopeGlobal, "", omitMagpieImport)
+	return s.summarizeActiveItemsForSnapshot(ctx, ScopeGlobal, "", omitImportedGlobal)
 }
 
 func (s *Store) renderBotSnapshotSection(ctx context.Context, botID string) string {
@@ -151,8 +154,8 @@ func (s *Store) renderBotSnapshotSection(ctx context.Context, botID string) stri
 	return s.summarizeActiveItemsForSnapshot(ctx, ScopeBot, botID, false)
 }
 
-func (s *Store) summarizeActiveItemsForSnapshot(ctx context.Context, scope, botID string, omitMagpieImport bool) string {
-	if s.db == nil {
+func (s *Store) summarizeActiveItemsForSnapshot(ctx context.Context, scope, botID string, omitImportedGlobal bool) string {
+	if s.readerDB() == nil {
 		return ""
 	}
 	where := []string{"doc_type = ?", "scope = ?", "status = ?"}
@@ -161,11 +164,11 @@ func (s *Store) summarizeActiveItemsForSnapshot(ctx context.Context, scope, botI
 		where = append(where, "bot_id = ?")
 		args = append(args, botID)
 	}
-	if omitMagpieImport {
-		where = append(where, "source_author != ?")
-		args = append(args, AuthorMagpieImport)
+	if omitImportedGlobal {
+		where = append(where, "source_author NOT IN (?, ?)")
+		args = append(args, AuthorImport, AuthorMagpieImport)
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readerDB().QueryContext(ctx, `
 		SELECT doc_id, kind, title, pin
 		FROM memory_docs
 		WHERE `+strings.Join(where, " AND ")+`
@@ -193,15 +196,15 @@ func (s *Store) summarizeActiveItemsForSnapshot(ctx context.Context, scope, botI
 	return strings.Join(lines, "\n")
 }
 
-func (s *Store) filterMagpieImportedLines(ctx context.Context, content string) string {
-	if s.db == nil || strings.TrimSpace(content) == "" {
+func (s *Store) filterImportedGlobalLines(ctx context.Context, content string) string {
+	if s.readerDB() == nil || strings.TrimSpace(content) == "" {
 		return content
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readerDB().QueryContext(ctx, `
 		SELECT doc_id, path, title
 		FROM memory_docs
-		WHERE doc_type = ? AND scope = ? AND source_author = ?
-	`, DocTypeItem, ScopeGlobal, AuthorMagpieImport)
+		WHERE doc_type = ? AND scope = ? AND source_author IN (?, ?)
+	`, DocTypeItem, ScopeGlobal, AuthorImport, AuthorMagpieImport)
 	if err != nil {
 		return content
 	}
@@ -288,18 +291,23 @@ func (s *Store) collectRecentDailyHeadings(botID string, now time.Time) string {
 
 	type target struct {
 		label string
-		dir   string
+		owner string
+		scope string
+		botID string
 	}
 	var targets []target
 	if botID != "" && validateBotID(botID) == nil {
 		targets = append(targets, target{
 			label: botID,
-			dir:   filepath.Join(s.workspacesDir, botID, "memory", "daily"),
+			owner: botID,
+			scope: ScopeBot,
+			botID: botID,
 		})
 	}
 	targets = append(targets, target{
 		label: "global",
-		dir:   filepath.Join(s.workspacesDir, "_shared", "memory", "daily"),
+		owner: "_shared",
+		scope: ScopeGlobal,
 	})
 
 	var blocks []string
@@ -308,8 +316,12 @@ func (s *Store) collectRecentDailyHeadings(botID string, now time.Time) string {
 		sort.Strings(sortDates)
 		for i := len(sortDates) - 1; i >= 0; i-- {
 			d := sortDates[i]
-			fp := filepath.Join(tgt.dir, d+".md")
-			info, err := os.Stat(fp)
+			relPath := filepath.ToSlash(filepath.Join(tgt.owner, "memory", "daily", d+".md"))
+			safeAbs, _, err := s.resolveSafeReadPath(relPath, tgt.scope, tgt.botID)
+			if err != nil {
+				continue
+			}
+			info, err := os.Stat(safeAbs)
 			if err != nil || info.IsDir() {
 				continue
 			}
@@ -317,7 +329,7 @@ func (s *Store) collectRecentDailyHeadings(botID string, now time.Time) string {
 			if d == dateSet[2] && info.ModTime().UTC().Before(cutoff) {
 				continue
 			}
-			raw, err := os.ReadFile(fp)
+			raw, err := os.ReadFile(safeAbs)
 			if err != nil {
 				continue
 			}
@@ -345,11 +357,11 @@ func extractMarkdownHeadings(raw string) []string {
 	return out
 }
 
-func buildCoexistenceDirective(privateSessions bool) string {
-	line1 := "- Use Pebble `save_memory`/`recall_memory` for bot and team memory; treat ambient Magpie memory as read-only and never double-write."
-	line2 := "- Keep bot-scoped notes in Pebble; private bots must never write to external `magpie-memory`."
+func buildExternalMemoryBoundaryDirective(privateSessions bool) string {
+	line1 := "- Use Pebble `save_memory`/`recall_memory` as the single source of truth for bot and team memory; treat external harness memory tools as read-only and never double-write."
+	line2 := "- Keep bot-scoped notes in Pebble; private bots must never write to external memory tools."
 	if privateSessions {
-		line2 = "- This bot has `privateSessions=true`: never write any note or summary to external `magpie-memory`."
+		line2 = "- This bot has `privateSessions=true`: store all memories exclusively in Pebble and never write any note or summary to external memory tools."
 	}
 	return "## Memory Boundary\n" + line1 + "\n" + line2
 }

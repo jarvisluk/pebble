@@ -63,6 +63,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import ai.pebble.android.ui.theme.pebbleTopAppBarColors
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -79,8 +81,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.pebble.android.data.BotStatus
 import ai.pebble.android.data.PebbleStore
+import ai.pebble.android.data.applyBotSessionContextPatch
+import ai.pebble.android.data.computeContextFillState
 import ai.pebble.android.data.errText
 import ai.pebble.android.data.resolveDefaultModel
+import ai.pebble.android.ui.chat.ContextUsageDetailBlock
+import ai.pebble.android.ui.chat.rememberContextThermal
 import ai.pebble.android.ui.settings.settingsHarnessList
 import ai.pebble.android.ui.desktop.H264SurfaceView
 import ai.pebble.android.ui.theme.BotAppearancePicker
@@ -131,6 +137,7 @@ fun BotInfoSheet(
     var editHarness by remember(botId) { mutableStateOf("") }
     var editModel by remember(botId) { mutableStateOf("") }
     var editPrivate by remember(botId) { mutableStateOf(false) }
+    var editRecentMessages by remember(botId) { mutableStateOf("") }
     var editDesktopTarget by remember(botId) { mutableStateOf("") }
     var editBrowserMode by remember(botId) { mutableStateOf("") }
     var editPermMode by remember(botId) { mutableStateOf("auto") }
@@ -156,9 +163,16 @@ fun BotInfoSheet(
         ph.ifEmpty { store.t("inheritDefaultPh") }
     }
 
-    val dirty = remember(active, detail, editName, editDesc, editAvatar, editColor, editHarness, editModel, editPrivate, editDesktopTarget, editBrowserMode, editPermMode, editInst, canBindDesktop, canIsolateBrowser) {
+    val recentMessagesPlaceholder = remember(store.settings, store.langRevision) {
+        val globalN = (store.settings?.sessionContext?.recentMessages ?: 16).coerceIn(0, 100)
+        store.t("botRecentMessagesPh", mapOf("n" to globalN))
+    }
+
+    val dirty = remember(active, detail, store.settings, editName, editDesc, editAvatar, editColor, editHarness, editModel, editPrivate, editRecentMessages, editDesktopTarget, editBrowserMode, editPermMode, editInst, canBindDesktop, canIsolateBrowser) {
         val activePerm = store.clampPermissionMode(active?.permissionMode, active?.harness)
+        val effectiveEditPerm = store.clampPermissionMode(editPermMode, editHarness)
         val baseModel = (if (active?.modelInherited == true) "" else active?.model.orEmpty()).trim()
+        val baseRecent = active?.sessionContext?.recentMessages?.toString().orEmpty()
         active != null && (
             editName != (active.name ?: botId) ||
                 editDesc != active.description.orEmpty() ||
@@ -167,9 +181,10 @@ fun BotInfoSheet(
                 editHarness != active.harness.orEmpty() ||
                 editModel.trim() != baseModel ||
                 editPrivate != (active.privateSessions == true) ||
+                editRecentMessages.trim() != baseRecent ||
                 (canBindDesktop && editDesktopTarget != active.desktopTarget.orEmpty()) ||
                 (canIsolateBrowser && editBrowserMode != active.browserMode.orEmpty()) ||
-                editPermMode != activePerm ||
+                effectiveEditPerm != activePerm ||
                 editInst != detail?.instructions.orEmpty()
             )
     }
@@ -220,6 +235,7 @@ fun BotInfoSheet(
         editModel = (if (d.modelInherited == true) "" else d.model.orEmpty()).trim()
         editInst = d.instructions.orEmpty()
         editPrivate = d.privateSessions == true
+        editRecentMessages = d.sessionContext?.recentMessages?.toString().orEmpty()
         editDesktopTarget = d.desktopTarget.orEmpty()
         editBrowserMode = d.browserMode.orEmpty()
         editPermMode = store.clampPermissionMode(d.permissionMode, d.harness)
@@ -238,6 +254,7 @@ fun BotInfoSheet(
         editModel = (if (src?.modelInherited == true) "" else src?.model.orEmpty()).trim()
         editInst = detail?.instructions.orEmpty()
         editPrivate = src?.privateSessions == true
+        editRecentMessages = src?.sessionContext?.recentMessages?.toString().orEmpty()
         editDesktopTarget = src?.desktopTarget.orEmpty()
         editBrowserMode = src?.browserMode.orEmpty()
         editPermMode = store.clampPermissionMode(src?.permissionMode, src?.harness)
@@ -270,10 +287,11 @@ fun BotInfoSheet(
                     "model" to editModel.trim(),
                     "instructions" to editInst,
                     "privateSessions" to editPrivate,
-                    "permissionMode" to editPermMode,
+                    "permissionMode" to store.clampPermissionMode(editPermMode, editHarness),
                 )
                 if (canBindDesktop) payload["desktopTarget"] = editDesktopTarget
                 if (canIsolateBrowser) payload["browserMode"] = editBrowserMode
+                applyBotSessionContextPatch(payload, active?.sessionContext, editRecentMessages)
                 store.updateBot(botId, payload)
                 apply(store.botDetail(botId))
             } catch (e: Throwable) {
@@ -286,14 +304,15 @@ fun BotInfoSheet(
 
     ConfirmAlertDialog(item = confirm, onDismiss = { confirm = null })
 
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = p.page,
         topBar = {
             TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = p.page,
-                    titleContentColor = p.text,
-                ),
+                scrollBehavior = scrollBehavior,
+                colors = pebbleTopAppBarColors(containerColor = p.page, scrolledContainerColor = p.card),
                 navigationIcon = {
                     IconButton(onClick = onClose) {
                         Icon(painterResource(PebbleIcons.Close), contentDescription = store.t("close"), tint = p.text)
@@ -413,6 +432,26 @@ fun BotInfoSheet(
                     DetailRow(store.t("statTurns"), "${active?.session?.turnCount ?: 0}")
                     CardDivider()
                     DetailRow(store.t("statCost"), String.format(Locale.US, "$%.4f", active?.session?.totalCostUsd ?: 0.0))
+                    val infoFill = computeContextFillState(
+                        session = active?.session,
+                        fallbackWindowTokens = store.effectiveContextWindowTokensFor(botId, active?.sessionContext),
+                    )
+                    val infoThermal = if (store.showContextStatsInChatFor(botId, active?.sessionContext)) {
+                        rememberContextThermal(
+                            session = active?.session,
+                            fallbackTtlSec = store.effectiveFallbackTtlSecFor(botId, active?.sessionContext),
+                        )
+                    } else {
+                        null
+                    }
+                    if (infoFill != null) {
+                        CardDivider()
+                        ContextUsageDetailBlock(
+                            store = store,
+                            fill = infoFill,
+                            thermal = infoThermal,
+                        )
+                    }
                 }
             }
 
@@ -450,6 +489,9 @@ fun BotInfoSheet(
                 onEditBrowserModeChange = { editBrowserMode = it },
                 editPrivate = editPrivate,
                 onEditPrivateChange = { editPrivate = it },
+                editRecentMessages = editRecentMessages,
+                onEditRecentMessagesChange = { editRecentMessages = it },
+                recentMessagesPlaceholder = recentMessagesPlaceholder,
                 editInst = editInst,
                 onEditInstChange = { editInst = it },
                 onClose = onClose,

@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,43 +39,54 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
-  id                 TEXT PRIMARY KEY,
-  bot_id             TEXT NOT NULL,
-  runtime_session_id TEXT NOT NULL DEFAULT '',
-  harness            TEXT NOT NULL DEFAULT '',
-  model              TEXT NOT NULL DEFAULT '',
-  status             TEXT NOT NULL DEFAULT 'active',
-  title              TEXT NOT NULL DEFAULT '',
-  last_error         TEXT NOT NULL DEFAULT '',
-  handoff_note       TEXT NOT NULL DEFAULT '',
-  turn_count         INTEGER NOT NULL DEFAULT 0,
-  total_cost_usd     REAL NOT NULL DEFAULT 0,
-  last_input_tokens  INTEGER NOT NULL DEFAULT 0,
-  created_at         TEXT NOT NULL,
-  last_active_at     TEXT NOT NULL,
-  ended_at           TEXT NOT NULL DEFAULT ''
+  id                      TEXT PRIMARY KEY,
+  bot_id                  TEXT NOT NULL,
+  runtime_session_id      TEXT NOT NULL DEFAULT '',
+  harness                 TEXT NOT NULL DEFAULT '',
+  provider                TEXT NOT NULL DEFAULT '',
+  model                   TEXT NOT NULL DEFAULT '',
+  status                  TEXT NOT NULL DEFAULT 'active',
+  title                   TEXT NOT NULL DEFAULT '',
+  last_error              TEXT NOT NULL DEFAULT '',
+  handoff_note            TEXT NOT NULL DEFAULT '',
+  turn_count              INTEGER NOT NULL DEFAULT 0,
+  total_cost_usd          REAL NOT NULL DEFAULT 0,
+  last_input_tokens       INTEGER NOT NULL DEFAULT 0,
+  last_cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+  last_cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  last_context_tokens        INTEGER NOT NULL DEFAULT 0,
+  last_context_window_tokens INTEGER NOT NULL DEFAULT 0,
+  last_cache_touch_at        TEXT NOT NULL DEFAULT '',
+  created_at              TEXT NOT NULL,
+  last_active_at          TEXT NOT NULL,
+  ended_at                TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_bot_active ON sessions(bot_id, last_active_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_runtime    ON sessions(runtime_session_id);
 
 CREATE TABLE IF NOT EXISTS messages (
-  id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  msg_uid       TEXT NOT NULL UNIQUE,
-  session_id    TEXT NOT NULL DEFAULT '',
-  bot_id        TEXT NOT NULL,
-  turn          INTEGER NOT NULL DEFAULT 0,
-  role          TEXT NOT NULL,
-  sender        TEXT NOT NULL DEFAULT '',
-  recipient     TEXT NOT NULL DEFAULT '',
-  text          TEXT NOT NULL,
-  media_json    TEXT NOT NULL DEFAULT '[]',
-  stage_json    TEXT NOT NULL DEFAULT '',
-  tools_json    TEXT NOT NULL DEFAULT '[]',
-  duration_ms   INTEGER NOT NULL DEFAULT 0,
-  cost_usd      REAL NOT NULL DEFAULT 0,
-  input_tokens  INTEGER NOT NULL DEFAULT 0,
-  output_tokens INTEGER NOT NULL DEFAULT 0,
-  created_at    TEXT NOT NULL
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  msg_uid            TEXT NOT NULL UNIQUE,
+  session_id         TEXT NOT NULL DEFAULT '',
+  bot_id             TEXT NOT NULL,
+  turn               INTEGER NOT NULL DEFAULT 0,
+  role               TEXT NOT NULL,
+  sender             TEXT NOT NULL DEFAULT '',
+  recipient          TEXT NOT NULL DEFAULT '',
+  text               TEXT NOT NULL,
+  media_json         TEXT NOT NULL DEFAULT '[]',
+  stage_json         TEXT NOT NULL DEFAULT '',
+  tools_json         TEXT NOT NULL DEFAULT '[]',
+  duration_ms        INTEGER NOT NULL DEFAULT 0,
+  cost_usd           REAL NOT NULL DEFAULT 0,
+  input_tokens       INTEGER NOT NULL DEFAULT 0,
+  output_tokens      INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  context_tokens     INTEGER NOT NULL DEFAULT 0,
+  cache_hit_rate     REAL NOT NULL DEFAULT -1,
+  rotation_json      TEXT NOT NULL DEFAULT '',
+  created_at         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session_turn ON messages(session_id, turn, id);
 CREATE INDEX IF NOT EXISTS idx_messages_bot_id       ON messages(bot_id, id DESC);
@@ -243,7 +256,17 @@ CREATE TABLE IF NOT EXISTS bot_tasks (
   worktree_branch    TEXT NOT NULL DEFAULT '',
   worktree_path      TEXT NOT NULL DEFAULT '',
   checkpoint_ref     TEXT NOT NULL DEFAULT '',
+  base_ref           TEXT NOT NULL DEFAULT '',
+  ripple_id          TEXT NOT NULL DEFAULT '',
+  alias              TEXT NOT NULL DEFAULT '',
+  role               TEXT NOT NULL DEFAULT '',
+  group_name         TEXT NOT NULL DEFAULT '',
+  last_read_seq      INTEGER NOT NULL DEFAULT 0,
+  forked_from        TEXT NOT NULL DEFAULT '',
+  dispatch_seq       INTEGER NOT NULL DEFAULT 0,
   delivery           TEXT NOT NULL DEFAULT 'receipt',
+  reply_to_bot_id    TEXT NOT NULL DEFAULT '',
+  reply_delivery     TEXT NOT NULL DEFAULT '',
   depends_on_json    TEXT NOT NULL DEFAULT '[]',
   parent_task_id     TEXT NOT NULL DEFAULT '',
   routine_id         TEXT NOT NULL DEFAULT '',
@@ -279,11 +302,148 @@ CREATE TABLE IF NOT EXISTS bot_task_events (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_task_events_task_seq ON bot_task_events(task_id, seq);
 
+CREATE TABLE IF NOT EXISTS ripples (
+  id                   TEXT PRIMARY KEY,
+  bot_id               TEXT NOT NULL,
+  title                TEXT NOT NULL DEFAULT '',
+  goal                 TEXT NOT NULL DEFAULT '',
+  status               TEXT NOT NULL DEFAULT 'active',
+  coordinator_read_seq INTEGER NOT NULL DEFAULT 0,
+  max_turns            INTEGER NOT NULL DEFAULT 80,
+  total_turns          INTEGER NOT NULL DEFAULT 0,
+  total_cost_usd       REAL NOT NULL DEFAULT 0,
+  stall_timeout_sec    INTEGER NOT NULL DEFAULT 60,
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL,
+  finished_at          TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ripples_bot_created ON ripples(bot_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ripples_status      ON ripples(status);
+
+CREATE TABLE IF NOT EXISTS ripple_posts (
+  seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+  ripple_id        TEXT NOT NULL,
+  bot_id           TEXT NOT NULL,
+  author_kind      TEXT NOT NULL DEFAULT 'worker',
+  author_id        TEXT NOT NULL DEFAULT '',
+  author_alias     TEXT NOT NULL DEFAULT '',
+  mentions_json    TEXT NOT NULL DEFAULT '[]',
+  kind             TEXT NOT NULL DEFAULT 'update',
+  body             TEXT NOT NULL DEFAULT '',
+  attachments_json TEXT NOT NULL DEFAULT '{}',
+  hop              INTEGER NOT NULL DEFAULT 0,
+  created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ripple_posts_ripple_seq ON ripple_posts(ripple_id, seq);
+
 CREATE TABLE IF NOT EXISTS bot_stage_latest (
   bot_id     TEXT PRIMARY KEY,
   stage_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+  conflict_id   TEXT PRIMARY KEY,
+  path          TEXT NOT NULL,
+  local_host    TEXT NOT NULL DEFAULT '',
+  remote_host   TEXT NOT NULL DEFAULT '',
+  winner_sha    TEXT NOT NULL DEFAULT '',
+  conflict_sha  TEXT NOT NULL DEFAULT '',
+  conflict_path TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL DEFAULT 'unresolved',
+  resolution    TEXT NOT NULL DEFAULT '',
+  created_at    TEXT NOT NULL,
+  resolved_at   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status ON sync_conflicts(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS cache_window_profiles (
+  profile_key       TEXT PRIMARY KEY,
+  harness           TEXT NOT NULL,
+  provider          TEXT NOT NULL DEFAULT '',
+  model             TEXT NOT NULL DEFAULT '',
+  status            TEXT NOT NULL DEFAULT 'unknown',
+  lower_bound_sec   INTEGER NOT NULL DEFAULT 0,
+  upper_bound_sec   INTEGER NOT NULL DEFAULT 0,
+  estimated_ttl_sec INTEGER NOT NULL DEFAULT 0,
+  confidence        REAL NOT NULL DEFAULT 0,
+  sample_count      INTEGER NOT NULL DEFAULT 0,
+  last_probed_at    TEXT NOT NULL DEFAULT '',
+  last_observed_at  TEXT NOT NULL DEFAULT '',
+  updated_at        TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS cache_window_observations (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  profile_key        TEXT NOT NULL,
+  bot_id             TEXT NOT NULL DEFAULT '',
+  harness            TEXT NOT NULL,
+  provider           TEXT NOT NULL DEFAULT '',
+  model              TEXT NOT NULL DEFAULT '',
+  source             TEXT NOT NULL,
+  idle_sec           INTEGER NOT NULL,
+  hit                INTEGER NOT NULL,
+  context_tokens     INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cache_window_obs_profile_created
+  ON cache_window_observations(profile_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS context_rotations (
+  id                               TEXT PRIMARY KEY,
+  bot_id                           TEXT NOT NULL,
+  old_session_id                   TEXT NOT NULL DEFAULT '',
+  new_session_id                   TEXT NOT NULL DEFAULT '',
+  harness                          TEXT NOT NULL DEFAULT '',
+  provider                         TEXT NOT NULL DEFAULT '',
+  model                            TEXT NOT NULL DEFAULT '',
+  reason                           TEXT NOT NULL DEFAULT '',
+  idle_sec                         INTEGER NOT NULL DEFAULT 0,
+  effective_ttl_sec                INTEGER NOT NULL DEFAULT 0,
+  hit_prob                         REAL NOT NULL DEFAULT 0,
+  prev_context_tokens              INTEGER NOT NULL DEFAULT 0,
+  seed_messages                    INTEGER NOT NULL DEFAULT 0,
+  seed_chars                       INTEGER NOT NULL DEFAULT 0,
+  memory_snapshot_chars            INTEGER NOT NULL DEFAULT 0,
+  est_seed_tokens                  INTEGER NOT NULL DEFAULT 0,
+  actual_first_turn_context_tokens INTEGER NOT NULL DEFAULT 0,
+  saved_tokens                     INTEGER NOT NULL DEFAULT 0,
+  divider_msg_uid                  TEXT NOT NULL DEFAULT '',
+  created_at                       TEXT NOT NULL,
+  completed_at                     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_context_rotations_bot_created
+  ON context_rotations(bot_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_context_rotations_new_session
+  ON context_rotations(new_session_id);
+
+CREATE TABLE IF NOT EXISTS harness_bindings (
+  owner_kind          TEXT NOT NULL, -- 'session' | 'task'
+  owner_id            TEXT NOT NULL, -- sessions.id or bot_tasks.id
+  harness             TEXT NOT NULL,
+  runtime_session_id  TEXT NOT NULL DEFAULT '',
+  last_synced_seq     INTEGER NOT NULL DEFAULT 0,
+  last_model          TEXT NOT NULL DEFAULT '',
+  last_cache_touch_at TEXT NOT NULL DEFAULT '',
+  updated_at          TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (owner_kind, owner_id, harness)
+);
+
+CREATE TABLE IF NOT EXISTS agent_deliveries (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_kind  TEXT NOT NULL, -- 'bot' | 'task'
+  target_id    TEXT NOT NULL,
+  source       TEXT NOT NULL DEFAULT '', -- 'ripple:<id>' | 'followup' | 'bot_reply:<id>'
+  board_seq    INTEGER NOT NULL DEFAULT 0,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  status       TEXT NOT NULL DEFAULT 'pending', -- 'pending' | 'in_flight' | 'acked' | 'dead'
+  dispatch_seq INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_agent_deliveries_target_status ON agent_deliveries(target_kind, target_id, status, id);
 `
 
 // DB exposes the underlying SQLite database handle for derived index packages.
@@ -294,28 +454,111 @@ func (s *Store) DB() *sql.DB {
 	return s.db
 }
 
-func openSQLite(dbPath string) (*sql.DB, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		return nil, fmt.Errorf("create state dir for %s: %w", dbPath, err)
+// FixedWidthUTCFormat is a zero-padded UTC RFC3339 timestamp layout whose
+// lexicographical SQLite TEXT order always matches chronological order.
+const FixedWidthUTCFormat = "2006-01-02T15:04:05.000000000Z"
+
+func formatFixedUTC(t time.Time) string {
+	return t.UTC().Format(FixedWidthUTCFormat)
+}
+
+// NormalizeTimestampUTC converts an RFC3339/RFC3339Nano timestamp into FixedWidthUTCFormat.
+// Empty or unparseable values are returned trimmed as-is.
+func NormalizeTimestampUTC(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return formatFixedUTC(t)
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return formatFixedUTC(t)
+	}
+	return s
+}
+
+func randomIDSuffix(numBytes int) string {
+	b := make([]byte, numBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func sqliteDSN(dbPath string) (string, error) {
+	if dbPath == ":memory:" {
+		return "file::memory:?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", nil
+	}
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", err
+	}
+	slash := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     slash,
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
+	}
+	return u.String(), nil
+}
+
+func sqliteReadOnlyDSN(dbPath string) (string, error) {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", err
+	}
+	slash := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     slash,
+		RawQuery: "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(-4000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(33554432)",
+	}
+	return u.String(), nil
+}
+
+func openSQLiteReadOnly(dbPath string) (*sql.DB, error) {
+	dsn, err := sqliteReadOnlyDSN(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("build sqlite ro dsn for %s: %w", dbPath, err)
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite ro %s: %w", dbPath, err)
+	}
+	// Cap the WAL reader pool conservatively so concurrent modernc.org/sqlite readers
+	// do not starve the single writer or multiply per-store memory/libc lock contention.
+	maxOpen := min(max(4, runtime.NumCPU()/3), 6)
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxOpen)
+	db.SetConnMaxIdleTime(30 * time.Second)
+	return db, nil
+}
+
+func openSQLite(dbPath string) (*sql.DB, error) {
+	if dbPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create state dir for %s: %w", dbPath, err)
+		}
+	}
+	dsn, err := sqliteDSN(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("build sqlite dsn for %s: %w", dbPath, err)
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
 	}
 	// Single-writer connection prevents intra-process SQLITE_BUSY under concurrent bots.
 	db.SetMaxOpenConns(1)
 
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
-	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("sqlite %s: %w", p, err)
-		}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite %s: %w", dbPath, err)
 	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
@@ -337,7 +580,201 @@ func openSQLite(dbPath string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate bot_tasks worktree columns: %w", err)
 	}
+	if err := ensureMessagesSyncColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate messages sync columns: %w", err)
+	}
+	if err := ensureSessionsCacheColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate sessions cache columns: %w", err)
+	}
+	if err := ensureMessagesCacheColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate messages cache columns: %w", err)
+	}
+	if err := ensureCacheWindowObservationBotIDColumn(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate cache_window_observations.bot_id: %w", err)
+	}
+	if err := normalizeLegacyRoutineRunTimestamps(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("normalize routine_runs timestamps: %w", err)
+	}
 	return db, nil
+}
+
+func normalizeLegacyRoutineRunTimestamps(db *sql.DB) error {
+	rows, err := db.Query(`
+		SELECT id, started_at, finished_at
+		FROM routine_runs
+		WHERE LENGTH(started_at) != ? OR (finished_at != '' AND LENGTH(finished_at) != ?)
+	`, len(FixedWidthUTCFormat), len(FixedWidthUTCFormat))
+	if err != nil {
+		return err
+	}
+	type tsRow struct {
+		id, startedAt, finishedAt string
+	}
+	var updates []tsRow
+	for rows.Next() {
+		var r tsRow
+		if err := rows.Scan(&r.id, &r.startedAt, &r.finishedAt); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		ns := NormalizeTimestampUTC(r.startedAt)
+		nf := NormalizeTimestampUTC(r.finishedAt)
+		if ns != r.startedAt || nf != r.finishedAt {
+			updates = append(updates, tsRow{id: r.id, startedAt: ns, finishedAt: nf})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`UPDATE routine_runs SET started_at = ?, finished_at = ? WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, u := range updates {
+		if _, err := stmt.Exec(u.startedAt, u.finishedAt, u.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func ensureSessionsCacheColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(sessions)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notnull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &ctyp, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	cols := []struct {
+		name string
+		ddl  string
+	}{
+		{"last_cache_read_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"last_cache_write_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"last_context_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"last_context_window_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"last_cache_touch_at", `TEXT NOT NULL DEFAULT ''`},
+		{"provider", `TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, col := range cols {
+		if existing[col.name] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN ` + col.name + ` ` + col.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureMessagesCacheColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(messages)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notnull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &ctyp, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	cols := []struct {
+		name string
+		ddl  string
+	}{
+		{"cache_read_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"cache_write_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"context_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"cache_hit_rate", `REAL NOT NULL DEFAULT -1`},
+		{"rotation_json", `TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, col := range cols {
+		if existing[col.name] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN ` + col.name + ` ` + col.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureCacheWindowObservationBotIDColumn(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(cache_window_observations)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hasBotID := false
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notnull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &ctyp, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == "bot_id" {
+			hasBotID = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasBotID {
+		if _, err := db.Exec(`ALTER TABLE cache_window_observations ADD COLUMN bot_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err = db.Exec(`CREATE INDEX IF NOT EXISTS idx_cache_window_obs_bot_created ON cache_window_observations(bot_id, created_at DESC)`)
+	return err
 }
 
 func ensureBotTasksWorktreeColumns(db *sql.DB) error {
@@ -363,22 +800,36 @@ func ensureBotTasksWorktreeColumns(db *sql.DB) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	cols := []string{
-		"workspace_id",
-		"isolation",
-		"worktree_branch",
-		"worktree_path",
-		"checkpoint_ref",
+	cols := []struct {
+		name string
+		def  string
+	}{
+		{"workspace_id", "TEXT NOT NULL DEFAULT ''"},
+		{"isolation", "TEXT NOT NULL DEFAULT ''"},
+		{"worktree_branch", "TEXT NOT NULL DEFAULT ''"},
+		{"worktree_path", "TEXT NOT NULL DEFAULT ''"},
+		{"checkpoint_ref", "TEXT NOT NULL DEFAULT ''"},
+		{"base_ref", "TEXT NOT NULL DEFAULT ''"},
+		{"ripple_id", "TEXT NOT NULL DEFAULT ''"},
+		{"alias", "TEXT NOT NULL DEFAULT ''"},
+		{"role", "TEXT NOT NULL DEFAULT ''"},
+		{"group_name", "TEXT NOT NULL DEFAULT ''"},
+		{"last_read_seq", "INTEGER NOT NULL DEFAULT 0"},
+		{"forked_from", "TEXT NOT NULL DEFAULT ''"},
+		{"dispatch_seq", "INTEGER NOT NULL DEFAULT 0"},
+		{"reply_to_bot_id", "TEXT NOT NULL DEFAULT ''"},
+		{"reply_delivery", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, col := range cols {
-		if existing[col] {
+		if existing[col.name] {
 			continue
 		}
-		if _, err := db.Exec(`ALTER TABLE bot_tasks ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+		if _, err := db.Exec(`ALTER TABLE bot_tasks ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
 			return err
 		}
 	}
-	return nil
+	_, err = db.Exec(`CREATE INDEX IF NOT EXISTS idx_bot_tasks_ripple ON bot_tasks(ripple_id, created_at ASC)`)
+	return err
 }
 
 func ensureRoutineRunsSlotKeyColumn(db *sql.DB) error {
@@ -479,7 +930,7 @@ func newSessionID() string {
 
 func (s *Store) newMessageUID() string {
 	n := s.seq.Add(1)
-	return fmt.Sprintf("msg_%d_%d", time.Now().UTC().UnixMilli(), n)
+	return fmt.Sprintf("msg_%d_%d_%s", time.Now().UTC().UnixMilli(), n, randomIDSuffix(4))
 }
 
 func roundCost(v float64) float64 {
@@ -507,20 +958,6 @@ func firstLineSummary(s string, max int) string {
 	}
 	s = strings.Join(strings.Fields(s), " ")
 	return truncateRunes(s, max)
-}
-
-// MagpieSessionFor formats the runtime session reference for magpie-sessions__read_session.
-func MagpieSessionFor(harness, runtimeSessionID string) string {
-	runtimeSessionID = strings.TrimSpace(runtimeSessionID)
-	if runtimeSessionID == "" {
-		return ""
-	}
-	switch harness {
-	case "opencode", "claude", "pi":
-		return harness + ":" + runtimeSessionID
-	default:
-		return ""
-	}
 }
 
 func (s *Store) migrateLegacyIfNeeded() error {
@@ -859,6 +1296,7 @@ func scanSessionRow(scanner interface{ Scan(...any) error }) (SessionRecord, err
 		&rec.BotID,
 		&runtimeID,
 		&rec.Harness,
+		&rec.Provider,
 		&rec.Model,
 		&rec.Status,
 		&rec.Title,
@@ -867,6 +1305,11 @@ func scanSessionRow(scanner interface{ Scan(...any) error }) (SessionRecord, err
 		&rec.TurnCount,
 		&rec.TotalCostUSD,
 		&rec.LastInputTokens,
+		&rec.LastCacheReadTokens,
+		&rec.LastCacheWriteTokens,
+		&rec.LastContextTokens,
+		&rec.LastContextWindowTokens,
+		&rec.LastCacheTouchAt,
 		&rec.CreatedAt,
 		&rec.LastActiveAt,
 		&rec.EndedAt,
@@ -877,28 +1320,32 @@ func scanSessionRow(scanner interface{ Scan(...any) error }) (SessionRecord, err
 	rec.ID = hubID
 	rec.RuntimeSessionID = runtimeID
 	rec.SessionID = nonEmpty(runtimeID, hubID)
-	rec.MagpieSession = MagpieSessionFor(rec.Harness, runtimeID)
 	return rec, nil
 }
 
 func toSummary(rec SessionRecord) SessionSummary {
 	return SessionSummary{
-		SessionID:        rec.ID,
-		RuntimeSessionID: rec.RuntimeSessionID,
-		BotID:            rec.BotID,
-		Harness:          rec.Harness,
-		Model:            rec.Model,
-		Status:           rec.Status,
-		Title:            rec.Title,
-		LastError:        rec.LastError,
-		HandoffNote:      rec.HandoffNote,
-		TurnCount:        rec.TurnCount,
-		TotalCostUSD:     rec.TotalCostUSD,
-		LastInputTokens:  rec.LastInputTokens,
-		CreatedAt:        rec.CreatedAt,
-		LastActiveAt:     rec.LastActiveAt,
-		EndedAt:          rec.EndedAt,
-		MagpieSession:    rec.MagpieSession,
+		SessionID:            rec.ID,
+		RuntimeSessionID:     rec.RuntimeSessionID,
+		BotID:                rec.BotID,
+		Harness:              rec.Harness,
+		Provider:             rec.Provider,
+		Model:                rec.Model,
+		Status:               rec.Status,
+		Title:                rec.Title,
+		LastError:            rec.LastError,
+		HandoffNote:          rec.HandoffNote,
+		TurnCount:            rec.TurnCount,
+		TotalCostUSD:         rec.TotalCostUSD,
+		LastInputTokens:      rec.LastInputTokens,
+		LastCacheReadTokens:  rec.LastCacheReadTokens,
+		LastCacheWriteTokens: rec.LastCacheWriteTokens,
+		LastContextTokens:       rec.LastContextTokens,
+		LastContextWindowTokens: rec.LastContextWindowTokens,
+		LastCacheTouchAt:        rec.LastCacheTouchAt,
+		CreatedAt:            rec.CreatedAt,
+		LastActiveAt:         rec.LastActiveAt,
+		EndedAt:              rec.EndedAt,
 	}
 }
 
@@ -907,6 +1354,8 @@ func scanMessageRow(scanner interface{ Scan(...any) error }) (ChatMessage, error
 	var mediaJSON string
 	var stageJSON string
 	var toolsJSON string
+	var cacheHitRate float64
+	var rotationJSON string
 	err := scanner.Scan(
 		&m.ID,
 		&m.SessionID,
@@ -923,6 +1372,13 @@ func scanMessageRow(scanner interface{ Scan(...any) error }) (ChatMessage, error
 		&m.CostUSD,
 		&m.InputTokens,
 		&m.OutputTokens,
+		&m.CacheReadTokens,
+		&m.CacheWriteTokens,
+		&m.ContextTokens,
+		&cacheHitRate,
+		&rotationJSON,
+		&m.ClientMsgID,
+		&m.OriginHost,
 		&m.CreatedAt,
 	)
 	if err != nil {
@@ -931,7 +1387,24 @@ func scanMessageRow(scanner interface{ Scan(...any) error }) (ChatMessage, error
 	m.Media = decodeMediaJSON(mediaJSON)
 	m.Stage = decodeStageJSON(stageJSON)
 	m.Tools = decodeToolsJSON(toolsJSON)
+	if cacheHitRate >= 0 {
+		v := cacheHitRate
+		m.CacheHitRate = &v
+	}
+	m.Rotation = decodeRotationJSON(rotationJSON)
 	return m, nil
+}
+
+func decodeRotationJSON(raw string) *ContextRotationRecord {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" || raw == "{}" {
+		return nil
+	}
+	var out ContextRotationRecord
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return &out
 }
 
 func decodeMediaJSON(raw string) []MessageMedia {
@@ -968,7 +1441,7 @@ func (s *Store) UpsertBotLatestStage(botID string, ref StageRef) error {
 	}
 	now := ref.CreatedAt
 	if now == "" {
-		now = time.Now().UTC().Format(time.RFC3339Nano)
+		now = formatFixedUTC(time.Now())
 	}
 	_, err = s.db.Exec(`
 		INSERT INTO bot_stage_latest(bot_id, stage_json, updated_at)
@@ -980,11 +1453,11 @@ func (s *Store) UpsertBotLatestStage(botID string, ref StageRef) error {
 
 // GetBotLatestStage returns the persisted latest stage reference for botID, if any.
 func (s *Store) GetBotLatestStage(botID string) (*StageRef, bool) {
-	if s == nil || s.db == nil || strings.TrimSpace(botID) == "" {
+	if s == nil || s.reader() == nil || strings.TrimSpace(botID) == "" {
 		return nil, false
 	}
 	var raw string
-	if err := s.db.QueryRow(`SELECT stage_json FROM bot_stage_latest WHERE bot_id = ? LIMIT 1`, botID).Scan(&raw); err != nil {
+	if err := s.reader().QueryRow(`SELECT stage_json FROM bot_stage_latest WHERE bot_id = ? LIMIT 1`, botID).Scan(&raw); err != nil {
 		return nil, false
 	}
 	ref := decodeStageJSON(raw)

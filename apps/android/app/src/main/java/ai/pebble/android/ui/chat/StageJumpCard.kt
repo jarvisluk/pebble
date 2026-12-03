@@ -44,7 +44,9 @@ internal fun StageJumpCard(
         when (kind) {
             StageKind.FILES -> store.t("stageFilesTab")
             StageKind.DESKTOP -> store.t("stageDesktopTab")
+            StageKind.DESKTOP_GRID -> store.t("stageAllScreens")
             StageKind.TASK -> store.t("stageTaskTab")
+            StageKind.RIPPLE -> store.t("stageRippleTab")
             else -> StageStateOps.basename(ref.path).ifEmpty { ref.kind }
         }
     }
@@ -52,6 +54,7 @@ internal fun StageJumpCard(
         ref.path?.takeIf { it.isNotBlank() }
             ?: ref.url?.takeIf { it.isNotBlank() }
             ?: ref.resourceUri?.takeIf { it.isNotBlank() }
+            ?: ref.rippleId?.takeIf { it.isNotBlank() }
             ?: ref.taskId?.takeIf { it.isNotBlank() }
             ?: ref.target?.takeIf { it.isNotBlank() && it != "local" }
             ?: store.t("stageCardSubmitted")

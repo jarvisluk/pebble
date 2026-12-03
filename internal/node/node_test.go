@@ -22,6 +22,7 @@ import (
 )
 
 func TestRegistryAndAgentEndToEnd(t *testing.T) {
+	t.Parallel()
 	var changes atomic.Int32
 	reg := NewRegistry(func() { changes.Add(1) })
 
@@ -217,22 +218,32 @@ func waitForNodeCondition(t *testing.T, timeout time.Duration, cond func() bool,
 }
 
 func TestIntersectPermissionMode(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		req  string
 		ceil string
 		want string
 	}{
 		{"auto", "auto", "auto"},
-		{"auto", "edit", "edit"},
 		{"auto", "ask", "ask"},
 		{"auto", "plan", "plan"},
+		{"ask", "auto", "ask"},
+		{"ask", "plan", "plan"},
+		{"plan", "auto", "plan"},
+		{"plan", "ask", "plan"},
+		// Legacy "edit" backward compatibility -> normalized to "ask".
+		{"auto", "edit", "ask"},
+		{"edit", "auto", "ask"},
 		{"edit", "ask", "ask"},
 		{"ask", "edit", "ask"},
-		{"plan", "auto", "plan"},
+		{"edit", "edit", "ask"},
 		{"edit", "plan", "plan"},
+		{"plan", "edit", "plan"},
 		{"", "ask", "ask"},
+		{"", "edit", "ask"},
 		{"auto", "", "auto"},
 		{"auto", "invalid", "plan"},
+		{"invalid", "auto", "ask"},
 	}
 	for _, tc := range cases {
 		if got := IntersectPermissionMode(tc.req, tc.ceil); got != tc.want {
@@ -242,6 +253,7 @@ func TestIntersectPermissionMode(t *testing.T) {
 }
 
 func TestWSHandshakeStreamingApprovalsAndCancel(t *testing.T) {
+	t.Parallel()
 	reg := NewRegistry(nil)
 	srv := newWSTestServer(t, reg)
 
@@ -259,7 +271,7 @@ func TestWSHandshakeStreamingApprovalsAndCancel(t *testing.T) {
 	fake := &fakeRemoteHarness{
 		kind: "opencode",
 		caps: harness.PermissionCapabilities{
-			Modes:               []string{config.PermissionModeAuto, config.PermissionModeEdit, config.PermissionModeAsk, config.PermissionModePlan},
+			Modes:               []string{config.PermissionModeAuto, config.PermissionModeAsk, config.PermissionModePlan},
 			InteractiveApproval: true,
 			SupportsAllowAlways: true,
 		},
@@ -422,9 +434,9 @@ func TestWSHandshakeStreamingApprovalsAndCancel(t *testing.T) {
 	if lastOpts.Bot.Workspace != subDir {
 		t.Fatalf("expected resolved workdir %q, got %q", subDir, lastOpts.Bot.Workspace)
 	}
-	if lastOpts.ExtraEnv["PEBBLE_TASK_ID"] != "task-1" || lastOpts.ExtraEnv["PEBBLE_API_TOKEN"] != "node-tok" ||
-		lastOpts.MCPEnv["PEBBLE_TASK_ID"] != "task-1" || !slices.Contains(lastOpts.MCPCommand, "mcp") {
-		t.Fatalf("unexpected MCP/env wiring: cmd=%v extra=%v mcp=%v", lastOpts.MCPCommand, lastOpts.ExtraEnv, lastOpts.MCPEnv)
+	if lastOpts.ExtraEnv["PEBBLE_TASK_ID"] != "task-1" || lastOpts.ExtraEnv["PEBBLE_API_TOKEN"] != "" ||
+		lastOpts.MCPEnv["PEBBLE_TASK_ID"] != "task-1" || lastOpts.MCPEnv["PEBBLE_API_TOKEN"] != "" || !slices.Contains(lastOpts.MCPCommand, "mcp") {
+		t.Fatalf("unexpected MCP/env wiring (node token must never leak): cmd=%v extra=%v mcp=%v", lastOpts.MCPCommand, lastOpts.ExtraEnv, lastOpts.MCPEnv)
 	}
 	if !strings.Contains(lastOpts.Prompt, "Parent summary") || !strings.Contains(lastOpts.Prompt, "ctx.md") {
 		t.Fatalf("expected context summary/files in prompt, got:\n%s", lastOpts.Prompt)
@@ -539,6 +551,7 @@ func TestWSHandshakeStreamingApprovalsAndCancel(t *testing.T) {
 }
 
 func TestPermAgentDenial(t *testing.T) {
+	t.Parallel()
 	reg := NewRegistry(nil)
 	srv := newWSTestServer(t, reg)
 
@@ -566,6 +579,7 @@ func TestPermAgentDenial(t *testing.T) {
 }
 
 func TestWSDisconnectGracePeriodReconnectAndExpiry(t *testing.T) {
+	t.Parallel()
 	reg := NewRegistry(nil)
 	reg.SetDisconnectGracePeriod(300 * time.Millisecond)
 

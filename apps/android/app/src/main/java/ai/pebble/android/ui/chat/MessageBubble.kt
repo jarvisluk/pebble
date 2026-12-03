@@ -1,10 +1,13 @@
 package ai.pebble.android.ui.chat
 
 import android.content.Intent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +19,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
@@ -46,9 +51,16 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -59,7 +71,9 @@ import ai.pebble.android.data.MessageMedia
 import ai.pebble.android.data.PebbleStore
 import ai.pebble.android.data.countToolCalls
 import ai.pebble.android.data.formatClockTime
+import ai.pebble.android.data.formatCompactTokens
 import ai.pebble.android.data.formatDurationMs
+import ai.pebble.android.data.formatPercent
 import ai.pebble.android.ui.theme.LocalPalette
 import ai.pebble.android.ui.theme.PebbleFont
 import ai.pebble.android.ui.theme.MonoFont
@@ -94,32 +108,73 @@ fun MessageBubble(
 
     when (msg.role) {
         "user" -> {
+            val allMedia = msg.media.orEmpty()
+            val userImages = allMedia.filter { it.isImage }
+            val userFiles = allMedia.filterNot { it.isImage }
+            val trimmedBody = msg.body.trim()
+            val showBubble = trimmedBody.isNotEmpty() || userFiles.isNotEmpty()
+            val botIdx = store.bots.indexOfFirst { it.id == botId }
+            val botCustom = if (botIdx >= 0) store.bots[botIdx].color else null
+            val linkColor = p.bot(botId, botIdx.coerceAtLeast(0), botCustom).collabInk
+
             Row(
                 modifier = modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
             ) {
                 Spacer(Modifier.weight(if (inSidebar) 0.1f else 0.15f, fill = false))
-                Surface(
-                    color = if (inSidebar && p.dark) p.s2 else soft,
-                    shape = bubbleShape,
+                Column(
                     modifier = Modifier.widthIn(max = 560.dp),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = hPad, vertical = vPad),
-                        horizontalAlignment = Alignment.End,
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (msg.body.isNotEmpty()) {
-                            SelectionContainer {
-                                Text(
-                                    text = msg.body,
-                                    color = p.text,
-                                    fontSize = PebbleFont.body,
-                                    lineHeight = 22.sp,
-                                )
+                    if (userImages.isNotEmpty()) {
+                        UserImageThumbStrip(
+                            store = store,
+                            images = userImages,
+                            alignEnd = true,
+                            onPreviewMedia = onPreviewMedia,
+                        )
+                    }
+                    if (showBubble) {
+                        Surface(
+                            color = if (inSidebar && p.dark) p.s2 else soft,
+                            shape = bubbleShape,
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = hPad, vertical = vPad),
+                                horizontalAlignment = Alignment.End,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (trimmedBody.isNotEmpty()) {
+                                    SelectionContainer {
+                                        if (userImages.isNotEmpty()) {
+                                            UserMessageInlineText(
+                                                store = store,
+                                                text = msg.body,
+                                                images = userImages,
+                                                linkColor = linkColor,
+                                                onPreviewMedia = onPreviewMedia,
+                                            )
+                                        } else {
+                                            Text(
+                                                text = msg.body,
+                                                color = p.text,
+                                                fontSize = PebbleFont.body,
+                                                lineHeight = PebbleFont.body * 1.45f,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (userFiles.isNotEmpty()) {
+                                    MediaGrid(
+                                        store = store,
+                                        media = userFiles,
+                                        hideImages = true,
+                                        onPreviewMedia = onPreviewMedia,
+                                    )
+                                }
                             }
                         }
-                        MediaGrid(store = store, media = msg.media.orEmpty(), onPreviewMedia = onPreviewMedia)
                     }
                 }
             }
@@ -132,12 +187,16 @@ fun MessageBubble(
                 if (clock.isNotEmpty()) add(clock)
                 if (toolCalls > 0) add(store.t("msgToolCalls", mapOf("count" to toolCalls)))
                 if (dur.isNotEmpty()) add(store.t("msgDuration", mapOf("dur" to dur)))
+                if (store.showContextStatsInChatFor(botId)) {
+                    addAll(formatReplyContextMeta(store, msg))
+                }
                 val cost = msg.costUsd ?: 0.0
                 if (cost > 0.0) add(String.format(Locale.US, "$%.4f", cost))
             }
 
             Surface(
                 modifier = modifier
+                    .testTag("chat.message.assistant")
                     .padding(end = if (inSidebar) 8.dp else 24.dp)
                     .widthIn(max = 680.dp),
                 color = if (inSidebar) p.s1 else p.card,
@@ -169,6 +228,16 @@ fun MessageBubble(
                     }
                 }
             }
+        }
+        "agent_reply" -> {
+            AgentReplyBubble(
+                store = store,
+                msg = msg,
+                botId = botId,
+                inSidebar = inSidebar,
+                onPreviewMedia = onPreviewMedia,
+                modifier = modifier.testTag("chat.message.agent_reply"),
+            )
         }
         "bot_out", "bot_in" -> {
             val isOut = msg.role == "bot_out"
@@ -228,6 +297,14 @@ fun MessageBubble(
                 }
             }
         }
+        "context_rotation" -> {
+            if (!store.showContextStatsInChatFor(botId) && msg.rotation?.reason != "auto_compact") return
+            ContextRotationDivider(
+                store = store,
+                msg = msg,
+                modifier = modifier,
+            )
+        }
         else -> {
             if (msg.from == "command") {
                 Surface(
@@ -247,11 +324,18 @@ fun MessageBubble(
                         )
                     }
                 }
+            } else if (msg.from == "error") {
+                ChatErrorCard(
+                    store = store,
+                    text = msg.body,
+                    modifier = modifier,
+                    inSidebar = inSidebar,
+                )
             } else {
                 SelectionContainer {
                     Text(
                         text = msg.body,
-                        color = if (msg.from == "error") p.danger else p.mute,
+                        color = p.mute,
                         fontSize = PebbleFont.secondary,
                         textAlign = TextAlign.Center,
                         modifier = modifier.fillMaxWidth(),
@@ -262,14 +346,301 @@ fun MessageBubble(
     }
 }
 
+internal fun formatAgentReplyPillMeta(
+    t: (String, Map<String, Any>) -> String,
+    msg: ChatMessage,
+): String {
+    val parts = buildList {
+        val toolCalls = countToolCalls(msg.tools)
+        if (toolCalls > 0) {
+            add(t("msgToolCalls", mapOf("count" to toolCalls)))
+        }
+        val durMs = msg.durationMs ?: 0.0
+        if (durMs >= 1000.0) {
+            val dur = formatDurationMs(durMs)
+            if (dur.isNotEmpty()) add(dur)
+        }
+    }
+    return parts.joinToString(" \u00b7 ")
+}
+
 @Composable
-private fun MediaGrid(
+private fun AgentReplyBubble(
+    store: PebbleStore,
+    msg: ChatMessage,
+    botId: String,
+    inSidebar: Boolean,
+    onPreviewMedia: (MessageMedia) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalPalette.current
+    var expanded by remember(msg.id) { mutableStateOf(false) }
+    val hPad = if (inSidebar) 12.dp else 16.dp
+    val vPad = if (inSidebar) 9.dp else 10.dp
+    val pillMeta = formatAgentReplyPillMeta(store::t, msg)
+
+    Column(
+        modifier = modifier
+            .padding(end = if (inSidebar) 8.dp else 24.dp)
+            .widthIn(max = 680.dp),
+        horizontalAlignment = Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Surface(
+            color = p.s1,
+            shape = CircleShape,
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable { expanded = !expanded },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    painter = painterResource(if (expanded) PebbleIcons.ExpandMore else PebbleIcons.ChevronRight),
+                    contentDescription = store.t(if (expanded) "agentReplyCollapse" else "agentReplyExpand"),
+                    tint = p.mute,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = store.t("agentReplyLabel"),
+                    color = p.text2,
+                    fontSize = PebbleFont.caption,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                if (pillMeta.isNotEmpty()) {
+                    Text(
+                        text = "\u00b7 $pillMeta",
+                        color = p.mute,
+                        fontSize = PebbleFont.caption,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            val clock = formatClockTime(msg.createdAt)
+            val footerMeta = buildList {
+                if (clock.isNotEmpty()) add(clock)
+                if (store.showContextStatsInChatFor(botId)) {
+                    addAll(formatReplyContextMeta(store, msg))
+                }
+                val cost = msg.costUsd ?: 0.0
+                if (cost > 0.0) add(String.format(Locale.US, "$%.4f", cost))
+            }
+
+            Surface(
+                color = p.s1,
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = hPad, vertical = vPad),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (msg.body.isNotEmpty()) {
+                        MarkdownText(text = msg.body)
+                    }
+                    MediaGrid(store = store, media = msg.media.orEmpty(), onPreviewMedia = onPreviewMedia)
+                    if (footerMeta.isNotEmpty()) {
+                        Text(
+                            text = footerMeta.joinToString(" \u00b7 "),
+                            color = p.mute,
+                            fontSize = PebbleFont.caption,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun formatReplyContextMeta(
+    store: PebbleStore,
+    msg: ChatMessage,
+): List<String> = formatReplyContextMeta(store::t, msg)
+
+internal fun formatReplyContextMeta(
+    t: (String, Map<String, Any>) -> String,
+    msg: ChatMessage,
+): List<String> = buildList {
+    val ctxTokens = msg.contextTokens ?: 0
+    if (ctxTokens > 0) {
+        add(t("msgCtxTokens", mapOf("tokens" to formatCompactTokens(ctxTokens))))
+    }
+    // Strictly rely on server-computed Step-1 cacheHitRate; never fall back to
+    // cacheReadTokens/ctxTokens when null (backend clears cacheHitRate on
+    // AggregatedOnly multi-step turns to avoid reporting fake intra-turn hits).
+    val hitRate = msg.cacheHitRate
+    if (hitRate != null) {
+        if (hitRate > 0.0) {
+            add(t("msgCacheHit", mapOf("pct" to formatPercent(hitRate))))
+        } else {
+            add(t("msgCacheCold", emptyMap()))
+        }
+    }
+}
+
+private val inlineImageTokenRegex = Regex("""\[(?:Image|\u56fe\u7247)\s*#(\d+)]""", RegexOption.IGNORE_CASE)
+
+internal fun insertImageTokensIntoDraft(draft: String, startIndex: Int, count: Int): String {
+    if (count <= 0) return draft
+    val tokens = (0 until count).joinToString(" ") { "[Image #${startIndex + it}]" }
+    val needLead = draft.isNotEmpty() && !draft.last().isWhitespace()
+    return draft + (if (needLead) " " else "") + tokens + " "
+}
+
+internal fun removeImageTokenFromDraft(draft: String, removedIndex: Int): String {
+    if (draft.isEmpty() || removedIndex <= 0) return draft
+    var out = inlineImageTokenRegex.replace(draft) { mr ->
+        val num = mr.groupValues[1].toIntOrNull() ?: return@replace mr.value
+        when {
+            num == removedIndex -> ""
+            num > removedIndex -> "[Image #${num - 1}]"
+            else -> mr.value
+        }
+    }
+    out = out.replace(Regex("[ \t]{2,}"), " ")
+    return if (out.isBlank()) "" else out
+}
+
+@Composable
+internal fun UserImageThumbStrip(
+    store: PebbleStore,
+    images: List<MessageMedia>,
+    alignEnd: Boolean,
+    onPreviewMedia: (MessageMedia) -> Unit,
+) {
+    if (images.isEmpty()) return
+    val p = LocalPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = if (alignEnd) Arrangement.spacedBy(6.dp, Alignment.End) else Arrangement.spacedBy(6.dp, Alignment.Start),
+    ) {
+        images.forEachIndexed { idx, img ->
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .border(1.dp, p.s2, RoundedCornerShape(12.dp))
+                    .clickable { onPreviewMedia(img) },
+            ) {
+                AuthMediaImage(
+                    store = store,
+                    path = img.url,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.64f))
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = "#${idx + 1}",
+                        color = Color.White,
+                        fontSize = PebbleFont.caption,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun UserMessageInlineText(
+    store: PebbleStore,
+    text: String,
+    images: List<MessageMedia>,
+    linkColor: Color,
+    onPreviewMedia: (MessageMedia) -> Unit,
+) {
+    val p = LocalPalette.current
+    val linkStyles = remember(linkColor) {
+        TextLinkStyles(
+            style = SpanStyle(
+                color = linkColor,
+                fontWeight = FontWeight.Medium,
+                textDecoration = TextDecoration.Underline,
+            ),
+        )
+    }
+    val annotated = remember(text, images, linkColor, store.resolvedLang, store.langRevision) {
+        buildAnnotatedString {
+            val referenced = mutableSetOf<Int>()
+            var cursor = 0
+            for (mr in inlineImageTokenRegex.findAll(text)) {
+                val idx = mr.groupValues[1].toIntOrNull() ?: continue
+                if (idx !in 1..images.size) continue
+                if (mr.range.first > cursor) {
+                    append(text.substring(cursor, mr.range.first))
+                }
+                val targetImg = images[idx - 1]
+                val label = store.t("inlineImageRef", mapOf("n" to idx))
+                withLink(
+                    LinkAnnotation.Clickable(
+                        tag = "img_$idx",
+                        styles = linkStyles,
+                        linkInteractionListener = { onPreviewMedia(targetImg) },
+                    ),
+                ) {
+                    append(label)
+                }
+                referenced.add(idx)
+                cursor = mr.range.last + 1
+            }
+            if (cursor < text.length) {
+                append(text.substring(cursor))
+            }
+            val unreferenced = (1..images.size).filter { it !in referenced }
+            if (unreferenced.isNotEmpty() && text.isNotBlank()) {
+                if (!text.endsWith(" ") && !text.endsWith("\n")) {
+                    append(" ")
+                }
+                unreferenced.forEachIndexed { pos, idx ->
+                    if (pos > 0) append(" ")
+                    val targetImg = images[idx - 1]
+                    val label = store.t("inlineImageRef", mapOf("n" to idx))
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            tag = "img_$idx",
+                            styles = linkStyles,
+                            linkInteractionListener = { onPreviewMedia(targetImg) },
+                        ),
+                    ) {
+                        append(label)
+                    }
+                }
+            }
+        }
+    }
+    Text(
+        text = annotated,
+        color = p.text,
+        fontSize = PebbleFont.body,
+        lineHeight = PebbleFont.body * 1.45f,
+    )
+}
+
+@Composable
+internal fun MediaGrid(
     store: PebbleStore,
     media: List<MessageMedia>,
     onPreviewMedia: (MessageMedia) -> Unit,
+    hideImages: Boolean = false,
 ) {
     if (media.isEmpty()) return
-    val images = media.filter { it.isImage }
+    val images = if (hideImages) emptyList() else media.filter { it.isImage }
     val files = media.filterNot { it.isImage }
 
     if (images.isNotEmpty()) {
@@ -376,8 +747,12 @@ private fun FileAttachmentRow(
                         try {
                             val data = store.fetchMediaBytes(file.url)
                             val uri = withContext(Dispatchers.IO) {
-                                val dir = File(context.cacheDir, "pebble-files-${file.id}").apply { mkdirs() }
-                                val safeName = File(displayName).name.ifEmpty { file.id }
+                                val rootDir = File(context.cacheDir, "pebble-files")
+                                val dir = File(rootDir, ai.pebble.android.data.sanitizeTempFileName(file.id, "media")).apply { mkdirs() }
+                                val safeName = ai.pebble.android.data.sanitizeTempFileName(
+                                    displayName,
+                                    ai.pebble.android.data.sanitizeTempFileName(file.id, "file"),
+                                )
                                 val dst = File(dir, safeName)
                                 dst.writeBytes(data)
                                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dst)

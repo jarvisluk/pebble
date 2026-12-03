@@ -17,15 +17,27 @@ CLANG="$(xcrun --find clang)"
 IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 
+if command -v shasum >/dev/null 2>&1; then
+  SHA256_CMD=(shasum -a 256)
+elif command -v sha256sum >/dev/null 2>&1; then
+  SHA256_CMD=(sha256sum)
+else
+  echo "ERROR: neither shasum nor sha256sum is available" >&2
+  exit 1
+fi
+GO_VERSION="$(go version)"
+
 compute_hash() {
   {
-    printf '%s\n%s\n%s\nIOS_UNIVERSAL_SIM=%s\n' "$IOS_SDK" "$SIM_SDK" "$GO_TAGS" "$IOS_UNIVERSAL_SIM"
-    find "$ROOT/cmd/libbothub" "$ROOT/internal/tunnel" -type f -name '*.go' | sort | xargs shasum -a 256
-    shasum -a 256 "$ROOT/go.mod" "$ROOT/go.sum" "$ROOT/scripts/build-tunnel-ios.sh"
+    printf '%s\n%s\n%s\n%s\nIOS_UNIVERSAL_SIM=%s\n' "$GO_VERSION" "$IOS_SDK" "$SIM_SDK" "$GO_TAGS" "$IOS_UNIVERSAL_SIM"
+    find "$ROOT/cmd/libbothub" "$ROOT/internal/tunnel" -type f -name '*.go' -print0 \
+      | LC_ALL=C sort -z \
+      | xargs -0 "${SHA256_CMD[@]}"
+    "${SHA256_CMD[@]}" "$ROOT/go.mod" "$ROOT/go.sum" "$ROOT/scripts/build-tunnel-ios.sh"
     if [ -f "$TAGS_FILE" ]; then
-      shasum -a 256 "$TAGS_FILE"
+      "${SHA256_CMD[@]}" "$TAGS_FILE"
     fi
-  } | shasum -a 256 | awk '{print $1}'
+  } | "${SHA256_CMD[@]}" | awk '{print $1}'
 }
 
 copy_tree() {
@@ -53,8 +65,23 @@ if [ "${FORCE_TUNNEL_REBUILD:-0}" != "1" ] && [ -f "$CACHE_DIR/PebbleTunnel.xcfr
   exit 0
 fi
 
+WORK=""
+TMP_CACHE=""
+LOCK_DIR=""
+cleanup() {
+  if [ -n "$WORK" ]; then
+    rm -rf "$WORK"
+  fi
+  if [ -n "$TMP_CACHE" ]; then
+    rm -rf "$TMP_CACHE"
+  fi
+  if [ -n "$LOCK_DIR" ]; then
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
 
 mkdir -p "$WORK/device/headers" "$WORK/sim-arm64" "$WORK/sim-amd64" "$WORK/sim/headers" "$OUT_BASE"
 
@@ -116,15 +143,44 @@ xcodebuild -create-xcframework \
 
 printf '%s\n' "$BUILD_HASH" > "$HASH_FILE"
 
+publish_cache() {
+  local tmp_cache="$1" cache_dir="$2" force="$3"
+  local lock_path="${cache_dir}.lock"
+  if mkdir "$lock_path" 2>/dev/null; then
+    LOCK_DIR="$lock_path"
+    if [ "$force" = "1" ] && [ -e "$cache_dir" ]; then
+      local old_cache="${cache_dir}.old.$$.$RANDOM"
+      rm -rf "$old_cache"
+      if mv "$cache_dir" "$old_cache" 2>/dev/null; then
+        if mv "$tmp_cache" "$cache_dir" 2>/dev/null; then
+          TMP_CACHE=""
+          rm -rf "$old_cache"
+        else
+          mv "$old_cache" "$cache_dir" 2>/dev/null || true
+        fi
+      fi
+    elif [ ! -e "$cache_dir" ]; then
+      if mv "$tmp_cache" "$cache_dir" 2>/dev/null; then
+        TMP_CACHE=""
+      fi
+    fi
+    if [ -n "$TMP_CACHE" ]; then
+      rm -rf "$TMP_CACHE"
+      TMP_CACHE=""
+    fi
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    LOCK_DIR=""
+  else
+    rm -rf "$tmp_cache"
+    TMP_CACHE=""
+  fi
+}
+
 mkdir -p "$CACHE_ROOT"
 if [ ! -d "$CACHE_DIR" ] || [ "${FORCE_TUNNEL_REBUILD:-0}" = "1" ]; then
-  TMP_CACHE="$CACHE_ROOT/.tmp.$$.$RANDOM"
-  mkdir -p "$TMP_CACHE"
+  TMP_CACHE="$(mktemp -d "$CACHE_ROOT/.tmp.XXXXXX")"
   copy_tree "$OUT_BASE/PebbleTunnel.xcframework" "$TMP_CACHE/PebbleTunnel.xcframework"
-  if [ "${FORCE_TUNNEL_REBUILD:-0}" = "1" ]; then
-    rm -rf "$CACHE_DIR"
-  fi
-  mv "$TMP_CACHE" "$CACHE_DIR" 2>/dev/null || rm -rf "$TMP_CACHE"
+  publish_cache "$TMP_CACHE" "$CACHE_DIR" "${FORCE_TUNNEL_REBUILD:-0}"
 fi
 
 echo "Built $OUT_BASE/PebbleTunnel.xcframework"

@@ -4,13 +4,16 @@ import type {
   BotDetail,
   BotStatus,
   BotTask,
+  CacheProbeJob,
   ChatMessage,
   ConfirmOptions,
   LangPref,
+  LocalEmbedStatusEvent,
   NodeInfo,
   PendingApproval,
   PendingQuestion,
   ResolvedLang,
+  Ripple,
   ScreenState,
   ServerInfo,
   SettingsData,
@@ -19,18 +22,30 @@ import type {
   StageRef,
   StageTab,
   TakeoverRequest,
+  ThemePref,
   UpdateStatus,
 } from './types';
 import {
+  APIError,
+  applyUpdate,
+  cancelUpdate,
   checkForUpdates,
   CLIENT_PROTOCOL,
   fetchUpdateStatus,
   isUnsupportedCapabilityError,
+  safeHttpsUrl,
   saveUpdateConfig,
   setUnauthorizedHandler,
 } from './lib/api';
+import { DEFAULT_CONTEXT_WINDOW_TOKENS } from './lib/contextStats';
+import {
+  type HashRoute,
+  type HashRouteScrollRequest,
+  parseHashRoute,
+} from './lib/hashRoute';
 import { getLangPref, resolveLang, setLangPref, translate } from './lib/i18n';
 import { installMacWindowDragBridge } from './lib/macShell';
+import { applyThemePref, getThemePref } from './lib/theme';
 import { useViewTransition } from './lib/useViewTransition';
 import { useAppLayout } from './hooks/useAppLayout';
 import { useHubData } from './hooks/useHubData';
@@ -40,15 +55,17 @@ import {
   type BotStageState,
   closeTab,
   createDesktopTab,
+  createFileTab,
   createFilesTab,
   createNewTab,
+  createRippleTab,
   createTaskTab,
   ensureNonEmptyStageState,
   replaceNewTabOrOpen,
   stageTabFromRef,
   upsertTab,
 } from './lib/stageTabs';
-import { upsertTaskList } from './lib/tasks';
+import { upsertRippleList, upsertTaskList } from './lib/tasks';
 import { Sidebar } from './components/Sidebar';
 import { ChatView } from './components/ChatView';
 import { AppOverlays } from './components/AppOverlays';
@@ -60,6 +77,7 @@ import { UnboxPage } from './components/onboarding/UnboxPage';
 const VIEW_ORDER = ['chat', 'settings'] as const;
 
 export default function App() {
+  const [themePref, setThemePrefState] = useState<ThemePref>(() => getThemePref());
   const [langPref, setLangPrefState] = useState<LangPref>(() => getLangPref());
   const [lang, setLang] = useState<ResolvedLang>(() => resolveLang());
   const t = useCallback(
@@ -74,13 +92,17 @@ export default function App() {
   const [unreadMap, setUnreadMap] = useState<Record<string, number>>({});
   const [toolMap, setToolMap] = useState<Record<string, string>>({});
   const [tasksMap, setTasksMap] = useState<Record<string, BotTask[]>>({});
+  const [ripplesMap, setRipplesMap] = useState<Record<string, Ripple[]>>({});
   const [taskToolMap, setTaskToolMap] = useState<Record<string, string>>({});
   const [taskChunksMap, setTaskChunksMap] = useState<Record<string, string>>({});
   const [taskEventSeqMap, setTaskEventSeqMap] = useState<Record<string, number>>({});
+  const [rippleEventSeqMap, setRippleEventSeqMap] = useState<Record<string, number>>({});
   const [filter, setFilter] = useState('');
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [modelsMap, setModelsMap] = useState<Record<string, string[]>>({});
   const modelsRef = useRef<Record<string, string[]>>({});
+  const [modelNamesMap, setModelNamesMap] = useState<Record<string, Record<string, string>>>({});
+  const modelNamesRef = useRef<Record<string, Record<string, string>>>({});
   const modelsInFlightRef = useRef<Record<string, Promise<string[]> | undefined>>({});
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
   const [nodesFromEvents, setNodesFromEvents] = useState<NodeInfo[] | null>(null);
@@ -94,6 +116,8 @@ export default function App() {
   const [compatDismissedProto, setCompatDismissedProto] = useState(0);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
+  const [cacheProbeEvent, setCacheProbeEvent] = useState<{ seq: number; job: CacheProbeJob } | null>(null);
+  const [localEmbedEvent, setLocalEmbedEvent] = useState<LocalEmbedStatusEvent | null>(null);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() => {
     try {
       return localStorage.getItem('pebble.dismissedUpdate') || '';
@@ -106,6 +130,7 @@ export default function App() {
   const viewTx = useViewTransition(view, VIEW_ORDER);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const settingsDirtyRef = useRef(false);
+  const settingsSavingRef = useRef(false);
   const settingsSaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const settingsResetRef = useRef<(() => void) | null>(null);
   const [sideCollapsed, setSideCollapsed] = useState<boolean>(() => {
@@ -131,7 +156,7 @@ export default function App() {
 
   const [deskOpen, setDeskOpen] = useState(false);
   const [botStages, setBotStages] = useState<Record<string, BotStageState>>({});
-  const [stageInsert, setStageInsert] = useState<{ seq: number; text: string } | null>(null);
+  const [stageInsert, setStageInsert] = useState<{ seq: number; botId: string; text: string } | null>(null);
   const [deskTarget, setDeskTarget] = useState('local');
   const [activeDeskTarget, setActiveDeskTarget] = useState<ActiveDesktopTarget>({
     target: 'local',
@@ -143,21 +168,29 @@ export default function App() {
   const [panelDetail, setPanelDetail] = useState<BotDetail | null>(null);
   const [collabPeerId, setCollabPeerId] = useState<string | null>(null);
   const [routineRefreshSeq, setRoutineRefreshSeq] = useState(0);
+  const [clusterRefreshSeq, setClusterRefreshSeq] = useState(0);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [unboxOpen, setUnboxOpen] = useState(false);
   const [unboxStep, setUnboxStep] = useState<1 | 2 | 3>(1);
   const [bootReady, setBootReady] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
+  const [loginPendingBots, setLoginPendingBots] = useState(false);
   const [confirmOpts, setConfirmOpts] = useState<ConfirmOptions | null>(null);
   const [toastMsg, setToastMsg] = useState('');
+  const [routeScrollReq, setRouteScrollReq] = useState<HashRouteScrollRequest | null>(null);
 
   const seenIdsRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
   const unboxAutoPromptedRef = useRef(false);
   const esRef = useRef<EventSource | null>(null);
   const lastEventIdRef = useRef<number>(0);
+  const langRef = useRef(lang);
+  const botsRef = useRef(bots);
   const activeBotIdRef = useRef(activeBotId);
+  const msgsMapRef = useRef(msgsMap);
+  const lastMapRef = useRef(lastMap);
+  const tasksMapRef = useRef(tasksMap);
   const viewRef = useRef(view);
   const deskOpenRef = useRef(deskOpen);
   const deskTargetRef = useRef(deskTarget);
@@ -165,20 +198,32 @@ export default function App() {
   const activeBotDesktopTargetRef = useRef('');
   const panelOpenRef = useRef(panelOpen);
   const panelDetailRef = useRef(panelDetail);
+  const bootReadyRef = useRef(bootReady);
   const loginOpenRef = useRef(loginOpen);
+  const loginPendingBotsRef = useRef(loginPendingBots);
+  const pendingHashRouteRef = useRef<HashRoute | null>(null);
+  const routeScrollSeqRef = useRef(0);
+  const hashNavSeqRef = useRef(0);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const deskInputRef = useRef<HTMLTextAreaElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
 
+  langRef.current = lang;
+  botsRef.current = bots;
   activeBotIdRef.current = activeBotId;
+  msgsMapRef.current = msgsMap;
+  lastMapRef.current = lastMap;
+  tasksMapRef.current = tasksMap;
   viewRef.current = view;
   deskOpenRef.current = deskOpen;
   deskTargetRef.current = deskTarget;
   activeDeskTargetRef.current = activeDeskTarget;
   panelOpenRef.current = panelOpen;
   panelDetailRef.current = panelDetail;
+  bootReadyRef.current = bootReady;
   loginOpenRef.current = loginOpen;
+  loginPendingBotsRef.current = loginPendingBots;
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -206,6 +251,7 @@ export default function App() {
 
   const canUseFiles = hasServerCap('stage.files');
   const canCheckUpdate = hasServerCap('update.check');
+  const canApplyUpdate = hasServerCap('update.apply');
 
   const refreshUpdateStatus = useCallback(async () => {
     try {
@@ -251,6 +297,32 @@ export default function App() {
     [markCapUnsupported, showToast, t]
   );
 
+  const handleApplyUpdate = useCallback(async () => {
+    try {
+      const st = await applyUpdate({});
+      setUpdateStatus(st);
+    } catch (e) {
+      if (e instanceof APIError && e.code === 'self_update_unsupported') {
+        showToast(t('updateErrUnsupported'));
+      } else if (isUnsupportedCapabilityError(e)) {
+        markCapUnsupported('update.apply');
+      } else if (e instanceof Error && e.message !== 'unauthorized') {
+        showToast(e.message);
+      }
+    }
+  }, [markCapUnsupported, showToast, t]);
+
+  const handleCancelUpdate = useCallback(async () => {
+    try {
+      const st = await cancelUpdate();
+      setUpdateStatus(st);
+    } catch (e) {
+      if (e instanceof Error && e.message !== 'unauthorized') {
+        showToast(e.message);
+      }
+    }
+  }, [showToast]);
+
   useEffect(() => {
     if (!canUseFiles) {
       setBotStages((prev) => {
@@ -271,26 +343,53 @@ export default function App() {
   }, [canUseFiles, t]);
 
   useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
+  useEffect(() => {
     document.documentElement.style.removeProperty('--accent');
     document.documentElement.style.removeProperty('--accent-text');
     try {
       localStorage.removeItem('bothub.accent');
     } catch {}
-    document.documentElement.lang = lang;
     setUnauthorizedHandler(() => {
+      esRef.current?.close();
+      esRef.current = null;
       setUnsupportedCaps(new Set());
       setCompatDismissedProto(0);
       setLoginOpen(true);
     });
+    const onDocCopyClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const copyBtn = target?.closest<HTMLElement>('[data-copy]');
+      if (!copyBtn) return;
+      const code =
+        copyBtn.closest('.code')?.querySelector('code')?.textContent || copyBtn.dataset.copy || '';
+      if (!navigator.clipboard?.writeText) return;
+      void navigator.clipboard
+        .writeText(code)
+        .then(() => {
+          copyBtn.textContent = translate(langRef.current, 'copied');
+          window.setTimeout(() => {
+            copyBtn.textContent = translate(langRef.current, 'copy');
+          }, 1200);
+        })
+        .catch(() => {
+          showToast(translate(langRef.current, 'copyFailed'));
+        });
+    };
+    document.addEventListener('click', onDocCopyClick);
     const uninstallDrag = installMacWindowDragBridge();
     return () => {
+      document.removeEventListener('click', onDocCopyClick);
       setUnauthorizedHandler(null);
       uninstallDrag();
     };
-  }, []);
+  }, [showToast]);
 
   const confirmLeaveSettingsThen = useCallback(
     (proceed: () => void, isTabSwitch = false) => {
+      if (settingsSavingRef.current) return;
       if (!settingsDirtyRef.current) {
         proceed();
         return;
@@ -307,8 +406,14 @@ export default function App() {
         okText: isTabSwitch ? t('saveAndSwitch') : t('saveAndLeave'),
         okClass: 'go',
         onOk: async () => {
-          const ok = await settingsSaveRef.current?.();
-          if (ok !== false) proceed();
+          if (settingsSavingRef.current) return;
+          settingsSavingRef.current = true;
+          try {
+            const ok = await settingsSaveRef.current?.();
+            if (ok !== false) proceed();
+          } finally {
+            settingsSavingRef.current = false;
+          }
         },
       });
     },
@@ -329,7 +434,9 @@ export default function App() {
 
   const {
     loadMessages,
+    markMessageUpdated,
     loadBotTasks,
+    loadBotRipples,
     loadBots,
     loadSettings,
     loadModels,
@@ -345,6 +452,10 @@ export default function App() {
   } = useHubData({
     t,
     showToast,
+    botsRef,
+    msgsMapRef,
+    lastMapRef,
+    tasksMapRef,
     activeBotIdRef,
     activeBotDesktopTargetRef,
     activeDeskTargetRef,
@@ -352,9 +463,15 @@ export default function App() {
     panelDetailRef,
     seenIdsRef,
     modelsRef,
+    modelNamesRef,
     modelsInFlightRef,
     setBots,
     setTasksMap,
+    setTaskChunksMap,
+    setTaskToolMap,
+    setTaskEventSeqMap,
+    setBotStages,
+    setRipplesMap,
     setNodes,
     setActiveBotId,
     setMsgsMap,
@@ -363,6 +480,7 @@ export default function App() {
     setToolMap,
     setSettings,
     setModelsMap,
+    setModelNamesMap,
     setTakeovers,
     setApprovals,
     setQuestions,
@@ -378,6 +496,7 @@ export default function App() {
     openPanel,
     handleResolveTakeover,
     handleReplyApproval,
+    handleUpdateBotRuntime,
     handleChangePermissionMode,
     handleReplyQuestion,
     handleSendMessage,
@@ -386,6 +505,8 @@ export default function App() {
     t,
     showToast,
     activeBotId,
+    activeBotIdRef,
+    deskOpenRef,
     viewRef,
     settingsDirtyRef,
     panelDetailRef,
@@ -394,6 +515,7 @@ export default function App() {
     confirmLeaveSettingsThen,
     loadMessages,
     loadBotTasks,
+    loadBotRipples,
     loadBots,
     refreshApprovals,
     refreshQuestions,
@@ -442,6 +564,12 @@ export default function App() {
     });
   }, []);
 
+  useEffect(() => {
+    if (deskOpen && activeBotId) {
+      clearUnreadLatestStage(activeBotId);
+    }
+  }, [deskOpen, activeBotId, clearUnreadLatestStage]);
+
   const openStageWithTab = useCallback(
     (botId: string, tab: StageTab, replaceNew = false) => {
       if (!botId) return;
@@ -462,18 +590,47 @@ export default function App() {
   );
 
   const openTaskInStage = useCallback(
-    (botId: string, taskOrId: BotTask | string) => {
+    (
+      botId: string,
+      taskOrId: BotTask | string,
+      translateFn: (k: string, vars?: Record<string, string | number>) => string = t
+    ) => {
       if (!botId) return;
       const resolved =
         typeof taskOrId === 'string'
-          ? (tasksMap[botId] || []).find((item) => item.id === taskOrId) || {
+          ? (tasksMap[botId] || []).find((item) => item.id === taskOrId) ||
+            Object.values(tasksMap)
+              .flat()
+              .find((item) => item.id === taskOrId) || {
               id: taskOrId,
               botId,
             }
           : taskOrId;
-      openStageWithTab(botId, createTaskTab(resolved, t), false);
+      openStageWithTab(botId, createTaskTab(resolved, translateFn), false);
     },
     [openStageWithTab, t, tasksMap]
+  );
+
+  const openRippleInStage = useCallback(
+    (
+      botId: string,
+      rippleOrId: Ripple | string,
+      translateFn: (k: string, vars?: Record<string, string | number>) => string = t
+    ) => {
+      if (!botId) return;
+      const resolved =
+        typeof rippleOrId === 'string'
+          ? (ripplesMap[botId] || []).find((item) => item.id === rippleOrId) ||
+            Object.values(ripplesMap)
+              .flat()
+              .find((item) => item.id === rippleOrId) || {
+              id: rippleOrId,
+              botId,
+            }
+          : rippleOrId;
+      openStageWithTab(botId, createRippleTab(resolved, translateFn), false);
+    },
+    [openStageWithTab, ripplesMap, t]
   );
 
   const openStageByRef = useCallback(
@@ -489,11 +646,11 @@ export default function App() {
   );
 
   const openLatestStageForBot = useCallback(
-    (botId: string) => {
+    (botId: string, translateFn: (k: string, vars?: Record<string, string | number>) => string = t) => {
       const bot = bots.find((b) => b.id === botId);
       const cur = botStages[botId];
       if (bot?.latestStage) {
-        const tab = stageTabFromRef(bot.latestStage, t, botId);
+        const tab = stageTabFromRef(bot.latestStage, translateFn, botId);
         if (canUseFiles || (tab.kind !== 'files' && tab.kind !== 'file')) {
           openStageWithTab(botId, tab, false);
           return;
@@ -504,7 +661,7 @@ export default function App() {
         openStageShell();
         return;
       }
-      openStageWithTab(botId, createNewTab(t), false);
+      openStageWithTab(botId, createNewTab(translateFn), false);
     },
     [botStages, bots, canUseFiles, clearUnreadLatestStage, openStageShell, openStageWithTab, t]
   );
@@ -550,6 +707,9 @@ export default function App() {
     esRef,
     lastEventIdRef,
     activeBotIdRef,
+    seenIdsRef,
+    msgsMapRef,
+    lastMapRef,
     deskOpenRef,
     deskTargetRef,
     panelOpenRef,
@@ -557,6 +717,8 @@ export default function App() {
     unboxAutoPromptedRef,
     loginOpenRef,
     loadBots,
+    loadMessages,
+    markMessageUpdated,
     loadSettings,
     refreshNodes,
     refreshTakeovers,
@@ -576,6 +738,8 @@ export default function App() {
     setTaskToolMap,
     setTaskChunksMap,
     setTaskEventSeqMap,
+    setRipplesMap,
+    setRippleEventSeqMap,
     setNodesFromEvents,
     setLiveScreen,
     setScreenSeq,
@@ -583,7 +747,10 @@ export default function App() {
     setQuestions,
     setApprovals,
     setRoutineRefreshSeq,
+    setClusterRefreshSeq,
     setUpdateStatus,
+    setCacheProbeEvent,
+    setLocalEmbedEvent,
     setUnboxStep,
     setUnboxOpen,
     setBootReady,
@@ -613,6 +780,308 @@ export default function App() {
     setSideWidth,
     setSideResizing,
   });
+
+  const handleThemeChange = useCallback((pref: ThemePref) => {
+    setThemePrefState(pref);
+    applyThemePref(pref);
+  }, []);
+
+  const handleLangChange = useCallback((pref: LangPref): ResolvedLang => {
+    setLangPrefState(pref);
+    const resolved = setLangPref(pref);
+    setLang(resolved);
+    return resolved;
+  }, []);
+
+  const applyHashAppearance = useCallback(
+    (route: HashRoute | null): ResolvedLang => {
+      if (!route) return langRef.current;
+      if (route.theme) {
+        handleThemeChange(route.theme);
+      }
+      if (route.lang) {
+        return handleLangChange(route.lang);
+      }
+      return langRef.current;
+    },
+    [handleLangChange, handleThemeChange]
+  );
+
+  const applyHashNavigation = useCallback(
+    (route: HashRoute, resolvedLang: ResolvedLang) => {
+      if (route.kind === 'appearance') return;
+
+      const navSeq = ++hashNavSeqRef.current;
+      const routeT = (k: string, vars?: Record<string, string | number>) =>
+        translate(resolvedLang, k, vars);
+
+      const clearSettingsDirtyForNav = () => {
+        if (settingsDirtyRef.current) {
+          settingsResetRef.current?.();
+          settingsDirtyRef.current = false;
+        }
+      };
+
+      switch (route.kind) {
+        case 'chat':
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          closeAllOverlays();
+          setRouteScrollReq(null);
+          setDeskOpen(false);
+          setView('chat');
+          return;
+
+        case 'bot': {
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          closeAllOverlays();
+          setView('chat');
+          const bot = botsRef.current.find((b) => b.id === route.botId);
+          if (!bot) {
+            setRouteScrollReq(null);
+            setDeskOpen(false);
+            return;
+          }
+          const selectPromise = selectBot(route.botId);
+          if (route.scroll) {
+            const position = route.scroll;
+            const botId = route.botId;
+            const dispatchScroll = () => {
+              routeScrollSeqRef.current += 1;
+              setRouteScrollReq({
+                seq: routeScrollSeqRef.current,
+                botId,
+                position,
+              });
+            };
+            dispatchScroll();
+            void selectPromise.then(() => {
+              if (hashNavSeqRef.current === navSeq) {
+                dispatchScroll();
+              }
+            });
+          } else {
+            setRouteScrollReq(null);
+          }
+
+          if (route.panel === 'chat') {
+            setDeskOpen(false);
+            return;
+          }
+          if (route.panel === 'detail' || route.panel === 'info') {
+            setDeskOpen(false);
+            void openPanel(route.botId);
+            return;
+          }
+          if (route.panel === 'files') {
+            if (canUseFiles) {
+              setDeskChatOpen(window.innerWidth > 820);
+              if (route.path) {
+                openStageWithTab(route.botId, createFileTab(route.path), false);
+              } else {
+                openStageWithTab(route.botId, createFilesTab(routeT), false);
+              }
+            } else {
+              setDeskOpen(false);
+            }
+            return;
+          }
+          if (route.panel === 'stage') {
+            switch (route.stageKind) {
+              case 'task': {
+                setDeskChatOpen(window.innerWidth > 820);
+                const targetTask = route.taskId || (tasksMap[route.botId] || [])[0];
+                if (targetTask) {
+                  openTaskInStage(route.botId, targetTask, routeT);
+                } else {
+                  openLatestStageForBot(route.botId, routeT);
+                }
+                return;
+              }
+              case 'ripple': {
+                setDeskChatOpen(window.innerWidth > 820);
+                const targetRipple = route.rippleId || (ripplesMap[route.botId] || [])[0];
+                if (targetRipple) {
+                  openRippleInStage(route.botId, targetRipple, routeT);
+                } else {
+                  openLatestStageForBot(route.botId, routeT);
+                }
+                return;
+              }
+              case 'file': {
+                if (!canUseFiles) {
+                  setDeskOpen(false);
+                  return;
+                }
+                setDeskChatOpen(window.innerWidth > 820);
+                if (route.path) {
+                  openStageWithTab(route.botId, createFileTab(route.path), false);
+                } else {
+                  openStageWithTab(route.botId, createFilesTab(routeT), false);
+                }
+                return;
+              }
+              case 'files': {
+                if (!canUseFiles) {
+                  setDeskOpen(false);
+                  return;
+                }
+                setDeskChatOpen(window.innerWidth > 820);
+                const filesTab = createFilesTab(routeT);
+                openStageWithTab(
+                  route.botId,
+                  route.path ? { ...filesTab, path: route.path } : filesTab,
+                  false
+                );
+                return;
+              }
+              case 'desktop': {
+                setDeskChatOpen(window.innerWidth > 820);
+                const resolvedTarget =
+                  bot.desktopTarget || activeDeskTargetRef.current.target || 'local';
+                openStageWithTab(route.botId, createDesktopTab(routeT, resolvedTarget), false);
+                return;
+              }
+              case 'new': {
+                setDeskChatOpen(window.innerWidth > 820);
+                const existingNew = botStages[route.botId]?.tabs.find((tab) => tab.kind === 'new');
+                if (existingNew) {
+                  openStageWithTab(
+                    route.botId,
+                    { ...existingNew, title: routeT('stageNewTab') },
+                    false
+                  );
+                } else {
+                  openStageWithTab(route.botId, createNewTab(routeT), false);
+                }
+                return;
+              }
+              default:
+                setDeskChatOpen(window.innerWidth > 820);
+                openLatestStageForBot(route.botId, routeT);
+                return;
+            }
+          }
+          return;
+        }
+
+        case 'settings':
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          closeAllOverlays();
+          setRouteScrollReq(null);
+          setDeskOpen(false);
+          setSettingsTab(route.tab);
+          setView('settings');
+          void loadSettings().catch(() => {});
+          return;
+
+        case 'close-settings':
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          setRouteScrollReq(null);
+          setView('chat');
+          return;
+
+        case 'create-bot':
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          closeAllOverlays();
+          setRouteScrollReq(null);
+          setDeskOpen(false);
+          setView('chat');
+          setCreateOpen(true);
+          void loadSettings().catch(() => {});
+          return;
+
+        case 'desktop': {
+          clearSettingsDirtyForNav();
+          setConfirmOpts(null);
+          setUnboxOpen(false);
+          closeAllOverlays();
+          setRouteScrollReq(null);
+          setView('chat');
+          setDeskChatOpen(window.innerWidth > 820);
+          const targetBot =
+            (route.botId && botsRef.current.find((b) => b.id === route.botId)) ||
+            (activeBotIdRef.current && botsRef.current.find((b) => b.id === activeBotIdRef.current)) ||
+            botsRef.current[0];
+          if (targetBot && targetBot.id !== activeBotIdRef.current) {
+            void selectBot(targetBot.id);
+          }
+          const resolvedTarget =
+            route.target || targetBot?.desktopTarget || activeDeskTargetRef.current.target || 'local';
+          if (targetBot) {
+            openStageWithTab(targetBot.id, createDesktopTab(routeT, resolvedTarget), false);
+          } else {
+            setDeskTarget(resolvedTarget);
+            openStageShell();
+          }
+          return;
+        }
+      }
+    },
+    [
+      botStages,
+      canUseFiles,
+      closeAllOverlays,
+      loadSettings,
+      openLatestStageForBot,
+      openPanel,
+      openRippleInStage,
+      openStageShell,
+      openStageWithTab,
+      openTaskInStage,
+      ripplesMap,
+      selectBot,
+      tasksMap,
+    ]
+  );
+
+  const hashHandlersRef = useRef({ applyHashAppearance, applyHashNavigation });
+  hashHandlersRef.current = { applyHashAppearance, applyHashNavigation };
+
+  useEffect(() => {
+    const initial = parseHashRoute(window.location.hash);
+    if (initial) {
+      hashHandlersRef.current.applyHashAppearance(initial);
+      if (initial.kind !== 'appearance') {
+        pendingHashRouteRef.current = initial;
+      }
+    }
+
+    const onHashChange = () => {
+      const next = parseHashRoute(window.location.hash);
+      if (!next) return;
+      const resolvedLang = hashHandlersRef.current.applyHashAppearance(next);
+      if (next.kind === 'appearance') return;
+      if (bootReadyRef.current && !loginOpenRef.current && !loginPendingBotsRef.current) {
+        pendingHashRouteRef.current = null;
+        hashHandlersRef.current.applyHashNavigation(next, resolvedLang);
+      } else {
+        pendingHashRouteRef.current = next;
+      }
+    };
+
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      window.removeEventListener('hashchange', onHashChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!bootReady || loginOpen || loginPendingBots) return;
+    const pending = pendingHashRouteRef.current;
+    if (!pending) return;
+    pendingHashRouteRef.current = null;
+    hashHandlersRef.current.applyHashNavigation(pending, langRef.current);
+  }, [bootReady, loginOpen, loginPendingBots]);
 
   if (unboxOpen) {
     return (
@@ -660,15 +1129,16 @@ export default function App() {
         })()
       : null;
 
+  const safeUpdateUrl = safeHttpsUrl(updateStatus?.latest?.url);
   const updateNotice =
     !compatNotice?.required &&
     updateStatus?.hasUpdate &&
     updateStatus.latest?.version &&
-    updateStatus.latest.url &&
+    safeUpdateUrl &&
     dismissedUpdateVer !== updateStatus.latest.version
       ? {
           version: updateStatus.latest.version,
-          url: updateStatus.latest.url,
+          url: safeUpdateUrl,
           text: t('updateBannerText', { version: updateStatus.latest.tag || `v${updateStatus.latest.version}` }),
         }
       : null;
@@ -690,6 +1160,23 @@ export default function App() {
           settingsTab={settingsTab}
           bots={bots}
           activeBotId={activeBotId}
+          tasksMap={tasksMap}
+          ripplesMap={ripplesMap}
+          taskToolMap={taskToolMap}
+          activeStageTaskId={(() => {
+            if (!deskOpen || !activeBotId) return '';
+            const st = botStages[activeBotId];
+            const tab = st?.tabs.find((x) => x.id === st.activeTabId);
+            if (!tab || tab.kind !== 'task') return '';
+            return tab.taskId || (tab.id.startsWith('task:') ? tab.id.slice(5) : tab.id);
+          })()}
+          activeStageRippleId={(() => {
+            if (!deskOpen || !activeBotId) return '';
+            const st = botStages[activeBotId];
+            const tab = st?.tabs.find((x) => x.id === st.activeTabId);
+            if (!tab || tab.kind !== 'ripple') return '';
+            return tab.rippleId || (tab.id.startsWith('ripple:') ? tab.id.slice(7) : tab.id);
+          })()}
           lastMessages={lastMap}
           unread={unreadMap}
           toolUse={toolMap}
@@ -718,6 +1205,18 @@ export default function App() {
               : undefined
           }
           onSelectBot={(id) => void selectBot(id)}
+          onSelectSubBot={(botId, task) => {
+            if (botId !== activeBotIdRef.current) {
+              void selectBot(botId);
+            }
+            openTaskInStage(botId, task);
+          }}
+          onSelectRipple={(botId, ripple) => {
+            if (botId !== activeBotIdRef.current) {
+              void selectBot(botId);
+            }
+            openRippleInStage(botId, ripple);
+          }}
           onOpenCreate={() => {
             closeAllOverlays();
             setCreateOpen(true);
@@ -772,6 +1271,7 @@ export default function App() {
             activeBot={activeBot}
             messages={activeBotId ? msgsMap[activeBotId] || [] : []}
             tasks={activeBotId ? tasksMap[activeBotId] || [] : []}
+            ripples={activeBotId ? ripplesMap[activeBotId] || [] : []}
             taskToolMap={taskToolMap}
             nodes={effectiveNodes}
             seenIds={seenIdsRef.current}
@@ -780,14 +1280,25 @@ export default function App() {
             activeDeskTarget={activeDeskTarget}
             approvals={activeBotId ? approvals.filter((a) => a.botId === activeBotId) : []}
             questions={activeBotId ? questions.filter((q) => q.botId === activeBotId) : []}
+            settings={settings}
             harnesses={settings?.harnesses}
+            models={modelsMap}
+            modelNames={modelNamesMap}
+            showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
+            fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
+            contextWindowTokens={
+              settings?.sessionContext?.contextWindowTokens || DEFAULT_CONTEXT_WINDOW_TOKENS
+            }
             deskOpen={deskOpen}
             hasUnreadLatestStage={Boolean(activeBotId && botStages[activeBotId]?.unreadLatestStageId)}
             lang={lang}
             inputRef={inputRef}
+            scrollRequest={routeScrollReq}
             onReplyApproval={handleReplyApproval}
             onReplyQuestion={handleReplyQuestion}
             onChangePermissionMode={handleChangePermissionMode}
+            onLoadModels={loadModels}
+            onUpdateBotRuntime={handleUpdateBotRuntime}
             onOpenMenu={() => {
               if (matchMedia('(min-width: 821px)').matches) {
                 toggleDesktopSidebar(false);
@@ -829,6 +1340,9 @@ export default function App() {
             onInspectTask={(taskId) => {
               if (activeBotId) openTaskInStage(activeBotId, taskId);
             }}
+            onInspectRipple={(rippleId) => {
+              if (activeBotId) openRippleInStage(activeBotId, rippleId);
+            }}
             onOpenCollab={(peerId) => {
               setPanelOpen(false);
               setCollabPeerId(peerId);
@@ -853,20 +1367,28 @@ export default function App() {
             updateStatus={updateStatus}
             updateChecking={updateChecking}
             canCheckUpdate={canCheckUpdate}
+            canApplyUpdate={canApplyUpdate}
             models={modelsMap}
             nodesFromEvents={nodesFromEvents}
+            clusterRefreshSeq={clusterRefreshSeq}
+            cacheProbeEvent={cacheProbeEvent}
+            localEmbedEvent={localEmbedEvent}
             lang={lang}
             langPref={langPref}
+            themePref={themePref}
             onOpenMenu={() => setMobileSideOpen(true)}
+            onThemeChange={handleThemeChange}
             onLangChange={(pref) => {
-              setLangPrefState(pref);
-              setLang(setLangPref(pref));
+              handleLangChange(pref);
             }}
             onCheckUpdates={handleCheckUpdates}
+            onApplyUpdate={handleApplyUpdate}
+            onCancelUpdate={handleCancelUpdate}
             onSaveUpdateConfig={handleSaveUpdateConfig}
             onToast={showToast}
             onConfirm={setConfirmOpts}
             onSettingsUpdated={setSettings}
+            onReloadSettings={loadSettings}
             onReloadBots={loadBots}
             onLoadModels={loadModels}
             onResetModels={resetModels}
@@ -898,6 +1420,7 @@ export default function App() {
 
 
       <StageShell
+        authenticated={bootReady && !loginOpen}
         deskOpen={deskOpen}
         deskChatOpen={deskChatOpen}
         botStageState={activeBotId ? botStages[activeBotId] : undefined}
@@ -907,25 +1430,39 @@ export default function App() {
         activeBotId={activeBotId}
         msgsMap={msgsMap}
         tasksMap={tasksMap}
+        ripplesMap={ripplesMap}
         taskToolMap={taskToolMap}
         taskChunksMap={taskChunksMap}
         taskEventSeqMap={taskEventSeqMap}
+        rippleEventSeqMap={rippleEventSeqMap}
         nodes={effectiveNodes}
         seenIds={seenIdsRef.current}
         toolMap={toolMap}
         takeovers={takeovers}
         approvals={approvals}
         questions={questions}
+        settings={settings}
         harnesses={settings?.harnesses}
+        models={modelsMap}
+        modelNames={modelNamesMap}
+        showContextStats={Boolean(settings?.sessionContext?.showContextStats)}
+        fallbackCacheTtlSec={settings?.sessionContext?.fallbackTtlSec || 300}
+        contextWindowTokens={
+          settings?.sessionContext?.contextWindowTokens || DEFAULT_CONTEXT_WINDOW_TOKENS
+        }
         lang={lang}
         deskInputRef={deskInputRef}
+        scrollRequest={routeScrollReq}
         stageInsert={stageInsert}
         deskTarget={deskTarget}
         activeDeskTarget={activeDeskTarget}
         screenSeq={screenSeq}
         liveScreen={liveScreen}
+        supportsV2={hasServerCap('desktop.v2')}
+        supportsV2HEVC={hasServerCap('desktop.v2_hevc')}
         supportsWS={hasServerCap('desktop.ws_h264')}
         supportsHEVC={hasServerCap('desktop.ws_hevc')}
+        selfHostId={serverInfo?.hostId || ''}
         onUnsupportedCap={markCapUnsupported}
         setDeskOpen={setDeskOpen}
         setDeskChatOpen={setDeskChatOpen}
@@ -966,6 +1503,12 @@ export default function App() {
             [task.botId]: upsertTaskList(prev[task.botId] || [], task),
           }));
         }}
+        onRippleUpdated={(ripple) => {
+          setRipplesMap((prev) => ({
+            ...prev,
+            [ripple.botId]: upsertRippleList(prev[ripple.botId] || [], ripple),
+          }));
+        }}
         closeAllOverlays={closeAllOverlays}
         selectBot={selectBot}
         selectDesktopTarget={selectDesktopTarget}
@@ -973,11 +1516,16 @@ export default function App() {
         handleReplyApproval={handleReplyApproval}
         handleReplyQuestion={handleReplyQuestion}
         handleChangePermissionMode={handleChangePermissionMode}
+        onLoadModels={loadModels}
+        handleUpdateBotRuntime={handleUpdateBotRuntime}
         handleResolveTakeover={handleResolveTakeover}
         handleSendMessage={handleSendMessage}
         handleInterrupt={handleInterrupt}
         onInspectTask={(taskId) => {
           if (activeBotId) openTaskInStage(activeBotId, taskId);
+        }}
+        onInspectRipple={(rippleId) => {
+          if (activeBotId) openRippleInStage(activeBotId, rippleId);
         }}
         onOpenPermissions={() => {
           setDeskOpen(false);
@@ -1031,16 +1579,25 @@ export default function App() {
         setCollabPeerId={setCollabPeerId}
         setCreateOpen={setCreateOpen}
         onLoginSuccess={async () => {
+          loginOpenRef.current = false;
+          setLoginPendingBots(true);
           setLoginOpen(false);
           setUnsupportedCaps(new Set());
           setCompatDismissedProto(0);
           connectEvents();
-          await loadBots();
+          try {
+            await loadBots();
+          } catch {
+            // Keep remaining post-login refreshes running even if initial loadBots fails.
+          } finally {
+            setLoginPendingBots(false);
+          }
           void refreshNodes();
           void refreshTakeovers();
           void refreshActiveDesktopTarget();
           void refreshApprovals();
           void refreshQuestions();
+          void refreshUpdateStatus();
           loadSettings()
             .then((s) => maybeAutoOpenUnbox(s))
             .catch(() => {});

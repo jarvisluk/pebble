@@ -79,9 +79,10 @@ svg { display: block; }
 .btn.ghost-bad:hover:not(:disabled) { background: var(--s2); }
 
 .perms { display: flex; flex-wrap: wrap; gap: 6px; }
-.perm { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px 0 10px; border-radius: 999px; background: var(--s1); color: var(--text-2); font-size: var(--fs-sm); cursor: pointer; transition: background var(--dur-fast), color var(--dur-fast); user-select: none; }
+.perm { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px 0 10px; border-radius: 999px; background: var(--s1); color: var(--text-2); font-size: var(--fs-sm); white-space: nowrap; cursor: pointer; transition: background var(--dur-fast), color var(--dur-fast); user-select: none; }
 .perm:hover { background: var(--s2); color: var(--text); }
-.perm input { accent-color: var(--accent); margin: 0; cursor: pointer; }
+.perm input,
+.fld .perm input[type="checkbox"] { width: 14px; height: 14px; min-width: 14px; padding: 0; margin: 0; border: 0; border-radius: 3px; background: transparent; flex: 0 0 auto; accent-color: var(--accent); cursor: pointer; }
 .perm-card { background: var(--card); }
 .note .perm { background: var(--float); }
 .note .perm:hover { background: var(--s2); }
@@ -193,5 +194,73 @@ button.mp:hover { background: var(--s2); color: var(--text); }
   .dlg-wrap,
   .dlg {
     transition: none !important;
+  }
+}
+
+/* ---------- native CSS scroll-driven soft edge fades ---------- */
+@property --scroll-fade-t {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-fade-b {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes scroll-edge-top {
+  from { --scroll-fade-t: 0px; }
+  to { --scroll-fade-t: 18px; }
+}
+@keyframes scroll-edge-bottom {
+  from { --scroll-fade-b: 18px; }
+  to { --scroll-fade-b: 0px; }
+}
+@supports (animation-timeline: scroll()) {
+  .scroll,
+  .list,
+  .panel-b,
+  .dlg-b {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0,
+      #000 var(--scroll-fade-t),
+      #000 calc(100% - var(--scroll-fade-b)),
+      transparent 100%
+    );
+    animation:
+      scroll-edge-top linear both,
+      scroll-edge-bottom linear both;
+    animation-timeline: scroll(self y);
+    animation-range:
+      0px 24px,
+      calc(100% - 24px) 100%;
+  }
+  /* Chat threads already have .composer-wrap bottom fade, so only soften the top edge */
+  .chat-col > .scroll {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0,
+      #000 var(--scroll-fade-t),
+      #000 100%
+    );
+    animation: scroll-edge-top linear both;
+    animation-timeline: scroll(self y);
+    animation-range: 0px 24px;
+  }
+  /* Stage sidebar chat already has a hairline border under .chat-hd */
+  .desk-chat-pane .scroll {
+    mask-image: none;
+    animation: none;
+  }
+}
+@supports not (animation-timeline: scroll()) {
+  .dlg-h,
+  .panel-hd {
+    border-bottom: 1px solid var(--s2);
+  }
+  .dlg-f,
+  .panel-f {
+    border-top: 1px solid var(--s2);
   }
 }
