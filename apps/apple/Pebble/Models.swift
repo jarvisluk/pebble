@@ -11,6 +11,7 @@ struct ServerInfo: Codable, Equatable {
     var minClientProtocol: Int?
     var minNodeProtocol: Int?
     var version: String?
+    var hostId: String?
     var capabilities: [String]?
 }
 
@@ -722,6 +723,7 @@ struct TakeoverRequest: Codable, Identifiable, Hashable {
 
 struct DesktopTarget: Codable, Identifiable, Hashable {
     var id: String
+    var canonicalId: String?
     var name: String?
     var local: Bool?
     var hostId: String?
